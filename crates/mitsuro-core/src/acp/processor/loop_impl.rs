@@ -16,8 +16,9 @@ use crate::agent::{LoopInput, OrchestratorServices, RunBudget, RunProvenance, Ru
 use crate::ai::client::CallOptions;
 use crate::ai::types::{Content, Role};
 use crate::skills::SkillsManager;
+#[cfg(test)]
+use crate::storage::Database;
 use crate::storage::SessionType;
-use crate::storage::{Database, DelegationStore};
 
 use super::content::convert_acp_content;
 use super::PromptProcessor;
@@ -30,74 +31,6 @@ use crate::acp::tools::{
 };
 
 impl PromptProcessor {
-    /// Project canonical durable delegation state/events through standard ACP
-    /// tool calls. The session-scoped cursor fences reconnect and polling
-    /// duplicates while the storage query enforces parent-session ownership.
-    pub(crate) async fn replay_delegation_state<C: AcpClient>(
-        &self,
-        session: &SessionState,
-        connection: &C,
-    ) -> Result<(), AcpError> {
-        let store = DelegationStore::new(
-            Database::new(&self.db_path)
-                .map_err(|error| AcpError::InternalError(error.to_string()))?,
-        );
-        let (initialized, cursor) = {
-            let projection = session.delegation_projection.lock().map_err(|_| {
-                AcpError::InternalError("ACP delegation projection poisoned".into())
-            })?;
-            (projection.is_initialized(), projection.cursor())
-        };
-
-        let updates = if !initialized {
-            // Fence the snapshot before reading group state. Events committed
-            // after this cursor remain eligible for the next replay instead of
-            // being skipped behind a newer cursor paired with stale groups.
-            let latest_cursor = store
-                .list_latest_session_events(&session.id.to_string(), 1)
-                .map_err(|error| AcpError::InternalError(error.to_string()))?
-                .last()
-                .map(|event| event.event_id)
-                .unwrap_or(0);
-            let groups = store
-                .list_groups_for_session(&session.id.to_string(), 1000)
-                .map_err(|error| AcpError::InternalError(error.to_string()))?;
-            session
-                .delegation_projection
-                .lock()
-                .map_err(|_| AcpError::InternalError("ACP delegation projection poisoned".into()))?
-                .hydrate(&groups, latest_cursor)
-        } else {
-            let events = store
-                .list_session_events_after(&session.id.to_string(), cursor, 1000)
-                .map_err(|error| AcpError::InternalError(error.to_string()))?;
-            let mut projection = session.delegation_projection.lock().map_err(|_| {
-                AcpError::InternalError("ACP delegation projection poisoned".into())
-            })?;
-            let mut updates = Vec::new();
-            for event in events {
-                // Resolve only through the event's session-filtered group id;
-                // projection never accepts an event queried for another owner.
-                let group = store
-                    .get_group(&event.delegation_group_id)
-                    .map_err(|error| AcpError::InternalError(error.to_string()))?;
-                if group
-                    .as_ref()
-                    .is_some_and(|group| group.parent_session_id != session.id.to_string())
-                {
-                    continue;
-                }
-                updates.extend(projection.apply_event(&event, group.as_ref()));
-            }
-            updates
-        };
-
-        for update in updates {
-            send_update(session, connection, update).await?;
-        }
-        Ok(())
-    }
-
     /// Process an ACP prompt through Mitsuro's canonical agentic orchestrator.
     pub async fn process_prompt<C: AcpClient>(
         &self,
@@ -213,28 +146,7 @@ impl PromptProcessor {
         let mut last_error = None::<String>;
         let mut source_references = SourceReferences::default();
 
-        self.replay_delegation_state(session, connection).await?;
-        // ACP has no delegation push extension. A 400ms storage cadence keeps
-        // live lifecycle updates responsive without opening/querying SQLite at
-        // token-stream frequency; tool-result and finish boundaries replay
-        // immediately below.
-        let mut delegation_tick = tokio::time::interval(std::time::Duration::from_millis(400));
-        delegation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            let event = tokio::select! {
-                event = event_rx.recv() => event,
-                _ = delegation_tick.tick() => {
-                    if let Err(error) = self.replay_delegation_state(session, connection).await {
-                        flush_source_references(session, connection, &mut source_references).await?;
-                        return Err(error);
-                    }
-                    continue;
-                }
-            };
-            let Some(event) = event else {
-                break;
-            };
+        while let Some(event) = event_rx.recv().await {
             if !matches!(
                 &event,
                 LoopEvent::TextDelta { .. }
@@ -318,7 +230,6 @@ impl PromptProcessor {
                         create_tool_call_complete(&id, vec![text_to_tool_content(&output)])
                     };
                     send_update(session, connection, SessionUpdate::ToolCallUpdate(update)).await?;
-                    self.replay_delegation_state(session, connection).await?;
                 }
                 LoopEvent::ToolApprovalRequired {
                     id,
@@ -415,7 +326,6 @@ impl PromptProcessor {
                     last_error = Some(error);
                 }
                 LoopEvent::Finished { stop_reason, .. } => {
-                    self.replay_delegation_state(session, connection).await?;
                     return convert_loop_stop_reason(stop_reason, last_error);
                 }
                 LoopEvent::AgentBackgroundStarted {
@@ -423,13 +333,10 @@ impl PromptProcessor {
                     agent_type,
                     description,
                 } => {
-                    self.replay_delegation_state(session, connection).await?;
-                    if !canonical_delegation_group_projected(session, &delegated_run_id) {
-                        if let Some(update) =
-                            delegated_tools.started(delegated_run_id, agent_type, description)
-                        {
-                            send_update(session, connection, update).await?;
-                        }
+                    if let Some(update) =
+                        delegated_tools.started(delegated_run_id, agent_type, description)
+                    {
+                        send_update(session, connection, update).await?;
                     }
                 }
                 LoopEvent::AgentBackgroundCompleted {
@@ -438,16 +345,13 @@ impl PromptProcessor {
                     success,
                     summary,
                 } => {
-                    self.replay_delegation_state(session, connection).await?;
-                    if !canonical_delegation_group_projected(session, &delegated_run_id) {
-                        if let Some(update) = delegated_tools.completed(
-                            delegated_run_id,
-                            agent_type,
-                            success,
-                            summary,
-                        ) {
-                            send_update(session, connection, update).await?;
-                        }
+                    if let Some(update) = delegated_tools.completed(
+                        delegated_run_id,
+                        agent_type,
+                        success,
+                        summary,
+                    ) {
+                        send_update(session, connection, update).await?;
                     }
                 }
                 LoopEvent::ToolCallPreparing { .. }
@@ -489,14 +393,6 @@ async fn flush_source_references<C: AcpClient>(
         send_text_update(session, connection, false, text).await?;
     }
     Ok(())
-}
-
-fn canonical_delegation_group_projected(session: &SessionState, group_id: &str) -> bool {
-    session
-        .delegation_projection
-        .lock()
-        .map(|projection| projection.contains_group(group_id))
-        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

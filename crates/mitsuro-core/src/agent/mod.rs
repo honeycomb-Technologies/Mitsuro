@@ -18,26 +18,14 @@
 //! - `PinchContext` - Structured context for session transitions
 //! - `SummarizationResult` - Output from summarization agent
 //!
-//! ## Sub-agents
-//! - `SubAgentPool` - Concurrent execution of lightweight agents
-//! - `SubAgentTask` - Task configuration for sub-agents
-//!
-//! ## Autonomy (Hive)
-//! - `TickEngine` - Autonomous wake/sleep driver for Hive sessions
-//! - `coordinator_prompt` - Hive coordinator system prompt surface
-//! - dynamic delegated agents - Background work through AgentSpec and lifecycle controls
-//! - `AutoClassifierHook` - Autonomous tool-call guardrail hook
-//!
-//! ## Builder Swarm (Octopod)
-//! - `subagent::build_context` - Shared coordination for builder agents
-//! - Type registry, file locks, conventions
+//! ## Child Agents (`spawn_agent`)
+//! - `subagent` - Streaming child `AgenticOrchestrator` runner + git worktree isolation
 
 pub mod cancellation;
 pub mod compaction;
 pub mod constants;
 pub mod context;
 pub mod context_ledger;
-pub mod delegation;
 pub mod executor;
 pub mod failure;
 pub mod history_policy;
@@ -57,8 +45,6 @@ pub mod summarizer;
 mod tool_control;
 pub mod user_hooks;
 
-use serde::{Deserialize, Serialize};
-
 pub use cancellation::AgentCancellation;
 pub(crate) use compaction::estimate_with_usage as estimate_tokens_with_usage;
 pub use compaction::{
@@ -69,10 +55,6 @@ pub use compaction::{
 pub use context::{
     build_plan_context, build_project_context, build_skills_context, inject_context,
 };
-pub use delegation::{
-    CoordinatedSynthesisOwnerFence, CoordinatedSynthesisPermit, CoordinatedTaskPermit,
-    DelegationCoordinator, DelegationTaskOutcome,
-};
 pub use hooks::{LoggingHook, PlanModeHook, SafetyHook};
 pub use loop_events::{LoopEvent, LoopInput, PlanTaskInfo, ProviderRequestSnapshot};
 pub use observability::{ProviderCallTraceContext, ProviderCallTraceOutcome};
@@ -81,41 +63,12 @@ pub use pinch_context::{PinchContext, PinchContextInput};
 pub use progress::{ActionClass, ProgressGuardAction, ProgressGuardTelemetry, ProgressLedger};
 pub use run_spec::{RunContextMode, RunKernel, RunProvenance, RunSpec, RunSpecBuilder, RunSpecError};
 pub use state::{AgentConfig, RunBudget, RunBudgetResolution, RunBudgetSource};
-pub use subagent::build_context;
-pub use subagent::build_context::SharedBuildContext;
+pub use subagent::{
+    ChildAgentRegistry, ChildCompletionEvent, SpawnAgentMode, SpawnAgentModel, SpawnAgentOutput,
+    SpawnAgentRequest, WorktreeDiffSummary,
+};
 pub use summarizer::{generate_summary, SummarizationResult};
 pub use user_hooks::{
     PackageHookConfig, PackageHookLoadReport, UserHook, UserHookExecutor, UserHookManager,
     UserHookResult, UserHookSource, UserHookType, UserPostToolHook, UserPreToolHook,
 };
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum DelegatedToolKind {
-    Explore,
-    Build,
-    Plan,
-    Verify,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum DelegatedRunStage {
-    Created,
-    Running,
-    Synthesizing,
-    Complete,
-    Degraded,
-    Failed,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DelegatedProgressEvent {
-    pub delegated_run_id: String,
-    pub parent_session_id: String,
-    pub tool_call_id: String,
-    pub kind: DelegatedToolKind,
-    pub stage: DelegatedRunStage,
-    pub progress: subagent::AgentProgress,
-}

@@ -723,10 +723,10 @@ struct BackgroundFixtureTool;
 #[async_trait::async_trait]
 impl crate::tools::registry::Tool for BackgroundFixtureTool {
     fn name(&self) -> &str {
-        "agent"
+        "spawn_agent"
     }
     fn description(&self) -> &str {
-        "Create a durable background child fixture"
+        "Create a durable background child session fixture"
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object"})
@@ -736,25 +736,24 @@ impl crate::tools::registry::Tool for BackgroundFixtureTool {
         _params: Value,
         ctx: &crate::tools::ToolContext,
     ) -> crate::tools::ToolResult {
-        let result = (|| -> anyhow::Result<_> {
-            let store = DelegatedRunStore::new(Database::new(ctx.db_path.as_ref().unwrap())?);
-            store.create_background_run(&crate::storage::DelegatedRunStartInput {
-                delegated_run_id: "background-fixture".into(),
-                parent_session_id: ctx.session_id.clone().unwrap(),
-                parent_tool_call_id: ctx.tool_use_id.clone(),
-                role: crate::storage::DelegatedRunRole::Explore,
-                stage: super::super::DelegatedRunStage::Running,
-                provider: None,
-                model: None,
-                resumable: false,
-                resumed_from_run_id: None,
-                target_scope: vec![],
-            })?;
-            Ok(())
+        let result = (|| -> anyhow::Result<String> {
+            let sessions = SessionManager::new(Database::new(ctx.db_path.as_ref().unwrap())?);
+            let child_id = sessions.create_child_session(
+                ctx.session_id.as_deref(),
+                "Agent: Inspect isolated area",
+                Some("fixture-model"),
+                Some(ctx.working_dir.to_string_lossy().as_ref()),
+                None,
+                crate::storage::WorkspaceMode::Neutral,
+                ctx.user_id.as_deref(),
+                ctx.permission_mode,
+            )?;
+            sessions.set_agent_state(&child_id, "streaming")?;
+            Ok(child_id)
         })();
         match result {
-            Ok(()) => crate::tools::ToolResult::success_data(
-                json!({"delegated_run_id":"background-fixture","status":"background_started"}),
+            Ok(child_id) => crate::tools::ToolResult::success_data(
+                json!({"child_session_id": child_id, "status": "running", "background": true}),
             ),
             Err(error) => crate::tools::ToolResult::error(error.to_string()),
         }
@@ -777,8 +776,8 @@ async fn background_child_allows_independent_parent_work_then_durable_wait() -> 
         "The child will inspect one independent area.",
         Some((
             "background-start",
-            "agent",
-            json!({"agent_type":"explore","prompt":"Inspect the isolated child area.","run_in_background":true}),
+            "spawn_agent",
+            json!({"task":"Inspect the isolated child area.","mode":"read","background":true}),
         )),
     );
     let (request, second) = fixture.request().await?;
@@ -811,17 +810,14 @@ async fn background_child_allows_independent_parent_work_then_durable_wait() -> 
         &fixture.services.db_path,
         &fixture.session_id
     )?);
-    let store = DelegatedRunStore::new(Database::new(&fixture.services.db_path)?);
-    store.finalize_run(
-        "background-fixture",
-        super::super::DelegatedRunStage::Complete,
-        &json!({"summary":"inspection done"}),
-        None,
-        false,
+    let db = Database::new(&fixture.services.db_path)?;
+    db.conn().execute(
+        "UPDATE sessions SET agent_state = 'idle' WHERE parent_session_id = ?1",
+        [&fixture.session_id],
     )?;
     assert!(
         !awaiting_background_delegation(&fixture.services.db_path, &fixture.session_id)?,
-        "A terminal report must be synthesized instead of treated as an ongoing wait"
+        "A terminal child session must be synthesized instead of treated as an ongoing wait"
     );
     Ok(())
 }

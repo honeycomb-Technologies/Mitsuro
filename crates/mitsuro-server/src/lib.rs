@@ -55,7 +55,6 @@ type SessionLockMap = HashMap<String, (SessionGuard, Instant)>;
 type SessionInputMap =
     HashMap<String, tokio::sync::mpsc::UnboundedSender<mitsuro_core::agent::LoopInput>>;
 type SessionPresenceMap = presence::SessionPresenceMap;
-type DelegatedStateMap = HashMap<String, Vec<types::DelegatedToolStateResponse>>;
 pub mod auth;
 pub mod error;
 pub mod notifications;
@@ -159,8 +158,6 @@ pub struct AppState {
     pub(crate) session_control_leases: Arc<RwLock<control_leases::SessionControlLeaseRegistry>>,
     /// Bounded canonical live/replay events for interactive Code Agent views.
     pub(crate) agent_streams: Arc<RwLock<agent_streams::AgentStreamHub>>,
-    /// Active delegated tool snapshots per session for reconnect/reload parity.
-    pub delegated_state: Arc<RwLock<DelegatedStateMap>>,
     /// Cached remote-access authority configuration.
     pub remote_access: Arc<RwLock<remote_access::RemoteAccessConfig>>,
     /// Count of currently active agent SSE streams.
@@ -250,12 +247,12 @@ impl AppState {
     }
 
     async fn ensure_agent_tool_registered(&self, client: Arc<AiClient>) {
-        if self.tool_registry.get("agent").await.is_some() {
+        if self.tool_registry.get("spawn_agent").await.is_some() {
             return;
         }
 
         register_agent_tool(&self.tool_registry, client, self.cancellation.clone()).await;
-        tracing::info!("Registered unified agent sub-agent tool");
+        tracing::info!("Registered spawn_agent sub-agent tool");
     }
 }
 
@@ -406,7 +403,6 @@ pub(crate) async fn build_app_state(
             control_leases::SessionControlLeaseRegistry::default(),
         )),
         agent_streams: Arc::new(RwLock::new(agent_streams::AgentStreamHub::default())),
-        delegated_state: Arc::new(RwLock::new(HashMap::new())),
         remote_access,
         active_agent_streams: Arc::new(AtomicUsize::new(0)),
         peak_rss_bytes: Arc::new(AtomicU64::new(0)),
@@ -421,7 +417,7 @@ pub(crate) async fn build_app_state(
     process_wake::install_process_completion_wake(process_registry, state.clone()).await;
     // Background child agents wake the parent the same way (no status thrash).
     child_wake::install_child_completion_wake(
-        state.tool_registry.agent_runtime_manager(),
+        state.tool_registry.child_agent_registry(),
         state.clone(),
     )
     .await;

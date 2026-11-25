@@ -16,8 +16,8 @@ use crate::ai::types::{AiToolCall, Content, ModelMessage, Role};
 #[cfg(test)]
 use crate::storage::DelegationMode;
 use crate::tools::registry::{
-    agent_call_action, agent_call_requests_write, effective_tool_call, tool_policy_for_call,
-    trusted_changed, ToolCategory,
+    agent_call_requests_write, effective_tool_call, tool_policy_for_call, trusted_changed,
+    ToolCategory,
 };
 
 use super::failure;
@@ -841,13 +841,13 @@ fn action_class(name: &str, arguments: &Value, call: &AiToolCall) -> ActionClass
                 ActionClass::Observe
             }
         }
-        "agent" => match agent_call_action(arguments) {
-            "list" | "status" | "wait" => ActionClass::Observe,
-            "message" | "followup" => ActionClass::Communicate,
-            "interrupt" => ActionClass::Control,
-            _ if agent_call_requests_write(arguments) => ActionClass::Mutate,
-            _ => ActionClass::Delegate,
-        },
+        "spawn_agent" | "agent" => {
+            if agent_call_requests_write(arguments) {
+                ActionClass::Mutate
+            } else {
+                ActionClass::Delegate
+            }
+        }
         "send_user_message" | "report" => ActionClass::Communicate,
         "set_work_mode" | "enter_plan_mode" | "workflow_propose" | "workflow_update"
         | "task_start" | "task_complete" | "add_subtask" | "set_dependency" | "sleep" => {

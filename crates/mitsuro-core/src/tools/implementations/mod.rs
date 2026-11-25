@@ -5,7 +5,6 @@
 //! does not also own runtime exposure decisions.
 
 pub mod add_subtask;
-pub mod agent;
 pub mod apply_patch;
 pub mod ask_user;
 pub mod bash;
@@ -27,6 +26,7 @@ pub mod set_dependency;
 pub mod set_work_mode;
 pub mod set_workspace_context;
 pub mod skill;
+pub mod spawn_agent;
 pub mod task_complete;
 pub mod task_start;
 pub mod tool_search;
@@ -41,7 +41,6 @@ mod registration;
 mod web_utils;
 
 pub use add_subtask::AddSubtaskTool;
-pub use agent::AgentTool;
 pub use apply_patch::ApplyPatchTool;
 pub use ask_user::AskUserQuestionTool;
 pub use bash::BashTool;
@@ -63,6 +62,7 @@ pub use set_dependency::SetDependencyTool;
 pub use set_work_mode::SetWorkModeTool;
 pub use set_workspace_context::SetWorkspaceContextTool;
 pub use skill::SkillTool;
+pub use spawn_agent::SpawnAgentTool;
 pub use task_complete::TaskCompleteTool;
 pub use task_start::TaskStartTool;
 pub use tool_search::ToolSearchTool;

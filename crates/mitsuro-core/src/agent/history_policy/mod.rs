@@ -41,7 +41,14 @@ pub(crate) fn tool_retention(name: &str) -> ToolRetention {
         "grep" | "glob" | "list" | "write" | "edit" | "multiedit" | "apply_patch" => {
             ToolRetention::SummarizeAfterTurn
         }
-        "agent" | "bash" | "processes" | "web_search" | "web_fetch" | "explore" | "build" => {
+        "spawn_agent"
+        | "agent"
+        | "bash"
+        | "processes"
+        | "web_search"
+        | "web_fetch"
+        | "explore"
+        | "build" => {
             ToolRetention::DropAfterCompaction
         }
         _ => ToolRetention::RetainFull,

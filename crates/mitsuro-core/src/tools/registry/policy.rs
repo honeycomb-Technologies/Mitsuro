@@ -18,7 +18,6 @@ pub const DEFAULT_CODE_TOOL_LIMIT: usize = 20;
 
 const STANDARD_CODE_TOOLS: &[&str] = &[
     "AskUserQuestion",
-    "agent",
     "apply_patch",
     "bash",
     "enter_plan_mode",
@@ -30,6 +29,7 @@ const STANDARD_CODE_TOOLS: &[&str] = &[
     "read",
     "search_compaction_segments",
     "skill",
+    "spawn_agent",
     "tool_search",
     "web_fetch",
     "web_search",
@@ -37,7 +37,6 @@ const STANDARD_CODE_TOOLS: &[&str] = &[
 
 const STANDARD_EDIT_WRITE_TOOLS: &[&str] = &[
     "AskUserQuestion",
-    "agent",
     "bash",
     "edit",
     "enter_plan_mode",
@@ -50,6 +49,7 @@ const STANDARD_EDIT_WRITE_TOOLS: &[&str] = &[
     "read",
     "search_compaction_segments",
     "skill",
+    "spawn_agent",
     "tool_search",
     "web_fetch",
     "web_search",
@@ -58,7 +58,6 @@ const STANDARD_EDIT_WRITE_TOOLS: &[&str] = &[
 
 const PLAN_MODE_TOOLS: &[&str] = &[
     "AskUserQuestion",
-    "agent",
     "glob",
     "grep",
     "list",
@@ -67,6 +66,7 @@ const PLAN_MODE_TOOLS: &[&str] = &[
     "read",
     "search_compaction_segments",
     "skill",
+    "spawn_agent",
     "tool_search",
     "web_fetch",
     "web_search",
@@ -75,7 +75,6 @@ const PLAN_MODE_TOOLS: &[&str] = &[
 
 const ACTIVE_PLAN_TOOLS: &[&str] = &[
     "AskUserQuestion",
-    "agent",
     "apply_patch",
     "bash",
     "glob",
@@ -86,6 +85,7 @@ const ACTIVE_PLAN_TOOLS: &[&str] = &[
     "read",
     "search_compaction_segments",
     "skill",
+    "spawn_agent",
     "task_complete",
     "task_start",
     "tool_search",
@@ -96,7 +96,6 @@ const ACTIVE_PLAN_TOOLS: &[&str] = &[
 
 const ACTIVE_PLAN_EDIT_WRITE_TOOLS: &[&str] = &[
     "AskUserQuestion",
-    "agent",
     "bash",
     "edit",
     "glob",
@@ -108,6 +107,7 @@ const ACTIVE_PLAN_EDIT_WRITE_TOOLS: &[&str] = &[
     "read",
     "search_compaction_segments",
     "skill",
+    "spawn_agent",
     "task_complete",
     "task_start",
     "tool_search",
@@ -241,7 +241,7 @@ impl ToolRequestPolicy {
                 self.permission_mode != PermissionMode::Supervised
                     || self.supervised_approval_available
                     || (!tool_policy(&tool.name).requires_supervised_approval
-                        && !matches!(tool.name.as_str(), "agent" | "tool_search"))
+                        && !matches!(tool.name.as_str(), "spawn_agent" | "agent" | "tool_search"))
             })
             .collect::<Vec<_>>();
 
@@ -305,16 +305,6 @@ impl ToolPolicy {
             retry_timeout_once: true,
             allowed_in_plan_mode: true,
             timeout_override: None,
-        }
-    }
-
-    const fn read_only_with_timeout(timeout_override: Duration) -> Self {
-        Self {
-            category: ToolCategory::ReadOnly,
-            requires_supervised_approval: false,
-            retry_timeout_once: true,
-            allowed_in_plan_mode: true,
-            timeout_override: Some(timeout_override),
         }
     }
 
@@ -672,7 +662,7 @@ impl DelegationPolicy {
         if self.is_subagent()
             && matches!(
                 tool_name,
-                "agent" | "skill" | "enter_plan_mode" | "set_work_mode" | "set_workspace_context"
+                "spawn_agent" | "agent" | "skill" | "enter_plan_mode" | "set_work_mode" | "set_workspace_context"
             )
         {
             return Err(format!(
@@ -816,7 +806,7 @@ pub fn filter_code_tools_for_mode(
 
 pub fn tool_policy_for_call(name: &str, params: &Value) -> ToolPolicy {
     match name {
-        "agent" => agent_tool_policy(params),
+        "spawn_agent" | "agent" => agent_tool_policy(params),
         "tool_search" => tool_search_policy(params),
         "processes" => processes_tool_policy(params),
         _ => tool_policy(name),
@@ -863,23 +853,10 @@ fn tool_search_policy(params: &Value) -> ToolPolicy {
 }
 
 fn agent_tool_policy(params: &Value) -> ToolPolicy {
-    match agent_call_action(params) {
-        "message" | "interrupt" => ToolPolicy::interactive(),
-        // A followup steers a live child when one exists, but the same call
-        // resumes a terminal child as a new run. Authorize the maximum side
-        // effect of the wrapper so a write-capable durable contract cannot be
-        // restarted through an approval-free interactive call.
-        "followup" => ToolPolicy::write_with_timeout(DELEGATED_TOOL_TIMEOUT),
-        "list" | "status" | "wait" => ToolPolicy::read_only_with_timeout(DELEGATED_TOOL_TIMEOUT),
-        "resume" => ToolPolicy::write_with_timeout(DELEGATED_TOOL_TIMEOUT),
-        _ if agent_call_requests_write(params) => {
-            ToolPolicy::write_with_timeout(DELEGATED_TOOL_TIMEOUT)
-        }
-        // A read-capable spawn is read-only with respect to the workspace, but
-        // it creates a durable run and starts provider work. Retrying it after
-        // the outer timeout would create a second child after the first run's
-        // lease has been cancelled, so run-start calls are non-retryable.
-        _ => ToolPolicy::read_only_without_retry_with_timeout(DELEGATED_TOOL_TIMEOUT),
+    if agent_call_requests_write(params) {
+        ToolPolicy::write_with_timeout(DELEGATED_TOOL_TIMEOUT)
+    } else {
+        ToolPolicy::read_only_without_retry_with_timeout(DELEGATED_TOOL_TIMEOUT)
     }
 }
 
@@ -891,25 +868,17 @@ pub fn agent_call_action(params: &Value) -> &str {
 }
 
 pub fn agent_call_starts_run(params: &Value) -> bool {
-    // A terminal followup may resume internally, but a live followup is only
-    // mailbox steering. Keep definite run accounting separate from the
-    // conservative write authorization applied to every followup.
     matches!(agent_call_action(params), "spawn" | "resume")
 }
 
-/// Whether an Agent call needs the delegated-progress execution bridge.
-///
-/// Unlike `agent_call_starts_run`, this is intentionally conservative: a
-/// followup can be mailbox-only for a live child or become a new durable run
-/// after the tool resolves the referenced record. Installing a progress sender
-/// for both cases is harmless; the executor decides whether to detach that
-/// sender from the returned result, once it knows whether a background run was
-/// actually started.
 pub fn agent_call_may_start_run(params: &Value) -> bool {
     matches!(agent_call_action(params), "spawn" | "resume" | "followup")
 }
 
 pub fn agent_call_requests_write(params: &Value) -> bool {
+    if params.get("mode").and_then(Value::as_str) == Some("write") {
+        return true;
+    }
     if agent_call_action(params) == "resume" {
         return true;
     }
@@ -1023,7 +992,9 @@ fn resolved_agent_call_capabilities(params: &Value) -> ResolvedAgentCallCapabili
 /// Resolve the canonical policy for a tool name.
 pub fn tool_policy(name: &str) -> ToolPolicy {
     match name {
-        "agent" => ToolPolicy::read_only_without_retry_with_timeout(DELEGATED_TOOL_TIMEOUT),
+        "spawn_agent" | "agent" => {
+            ToolPolicy::read_only_without_retry_with_timeout(DELEGATED_TOOL_TIMEOUT)
+        }
         "read"
         | "browser_check"
         | "glob"

@@ -406,7 +406,7 @@ mod tests {
             vec![
                 tool("web_search"),
                 tool("web_fetch"),
-                tool("agent"),
+                tool("spawn_agent"),
                 tool("bash"),
             ],
             SessionType::Chat,

@@ -143,14 +143,6 @@ impl ProviderHttpError {
         )
     }
 
-    pub(crate) fn status(&self) -> u16 {
-        self.status
-    }
-
-    pub(crate) fn retry_after_value(&self) -> Option<Duration> {
-        self.retry_after
-    }
-
     fn from_observation(
         label: impl Into<String>,
         status: u16,
@@ -971,8 +963,8 @@ mod tests {
         let error = provider_http_error(response, "API error").await;
         server.await.expect("test server should finish");
 
-        assert_eq!(error.status(), 503);
-        assert_eq!(error.retry_after_value(), Some(Duration::from_secs(7)));
+        assert_eq!(error.status, 503);
+        assert_eq!(error.retry_after, Some(Duration::from_secs(7)));
         assert!(error.request_id_fingerprint.is_some());
         assert_eq!(error.captured_body_bytes, MAX_PROVIDER_ERROR_BODY_BYTES);
         assert!(error.body_truncated);

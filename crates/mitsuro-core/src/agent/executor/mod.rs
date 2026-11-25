@@ -68,7 +68,6 @@ pub(crate) async fn execute_tools(
     permission_mode: PermissionMode,
     current_mode: WorkMode,
     recovery_partial_assistant: Option<&PartialAssistantState>,
-    delegated_progress_tx: Option<&mpsc::UnboundedSender<crate::agent::DelegatedProgressEvent>>,
     event_tx: &mpsc::UnboundedSender<LoopEvent>,
     provider_call_trace: Option<&ProviderCallTraceContext>,
     input_inbox: &mut LoopInputInbox,
@@ -159,7 +158,6 @@ pub(crate) async fn execute_tools(
                             permission_mode,
                             false,
                             work_mode,
-                            delegated_progress_tx,
                             event_tx,
                             provider_call_trace,
                             subagent_max_turns_override,
@@ -226,6 +224,8 @@ pub(crate) async fn execute_tools(
                 };
 
                 for (parallel_call, result) in parallel_calls.iter().zip(batch_results.iter()) {
+                    background_agent_started |=
+                        successful_background_agent_start(parallel_call, result);
                     results.push(tool_control.publish_result(parallel_call, result, event_tx));
                 }
                 parallel_calls_to_skip = parallel_calls.len() - 1;
@@ -366,7 +366,6 @@ pub(crate) async fn execute_tools(
                 permission_mode,
                 requires_approval,
                 work_mode,
-                delegated_progress_tx,
                 event_tx,
                 provider_call_trace,
                 subagent_max_turns_override,
@@ -608,7 +607,7 @@ mod tests {
     #[async_trait]
     impl Tool for CapturingAgentTool {
         fn name(&self) -> &str {
-            "agent"
+            "spawn_agent"
         }
 
         fn description(&self) -> &str {
@@ -776,7 +775,6 @@ mod tests {
             PermissionMode::Autonomous,
             WorkMode::Build,
             None,
-            None,
             &event_tx,
             None,
             &mut input_inbox,
@@ -867,7 +865,6 @@ mod tests {
             PermissionMode::Autonomous,
             WorkMode::Build,
             None,
-            None,
             &event_tx,
             None,
             &mut input_inbox,
@@ -928,7 +925,6 @@ mod tests {
             None,
             PermissionMode::Supervised,
             WorkMode::Build,
-            None,
             None,
             &event_tx,
             None,
@@ -1014,7 +1010,6 @@ mod tests {
             PermissionMode::Autonomous,
             WorkMode::Build,
             None,
-            None,
             &blocked_event_tx,
             None,
             &mut blocked_input_inbox,
@@ -1076,7 +1071,6 @@ mod tests {
             PermissionMode::Autonomous,
             WorkMode::Build,
             None,
-            None,
             &allowed_event_tx,
             None,
             &mut allowed_input_inbox,
@@ -1134,7 +1128,6 @@ mod tests {
             PermissionMode::Autonomous,
             WorkMode::Build,
             None,
-            None,
             &exact_event_tx,
             None,
             &mut exact_input_inbox,
@@ -1188,15 +1181,15 @@ mod tests {
             })
             .expect("approval input should be queued");
         let mut input_inbox = LoopInputInbox::new(input_rx);
-        let advertised = HashSet::from(["agent".to_string()]);
-        let exact_scope = HashSet::from(["agent".to_string()]);
+        let advertised = HashSet::from(["spawn_agent".to_string()]);
+        let exact_scope = HashSet::from(["spawn_agent".to_string()]);
         let call = AiToolCall {
             id: "scoped-agent".to_string(),
-            name: "agent".to_string(),
+            name: "spawn_agent".to_string(),
             arguments: json!({
-                "agent_type": "build",
-                "prompt": "attempt mutation",
-                "run_in_background": true
+                "mode": "write",
+                "task": "attempt mutation",
+                "background": true
             }),
         };
 
@@ -1213,7 +1206,6 @@ mod tests {
             None,
             PermissionMode::Supervised,
             WorkMode::Build,
-            None,
             None,
             &event_tx,
             None,
@@ -1284,7 +1276,6 @@ mod tests {
             None,
             PermissionMode::Autonomous,
             WorkMode::Build,
-            None,
             None,
             &event_tx,
             None,

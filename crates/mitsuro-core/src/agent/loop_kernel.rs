@@ -12,16 +12,12 @@ use crate::tools::registry::{effective_tool_call, tool_policy_for_call, ToolCate
 /// Audience for a loop-guard landing turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LandingAudience {
-    /// The parent loop addresses the user directly.
+    /// The loop addresses the caller directly.
     User,
-    /// A delegated child reports back to its parent agent.
-    ParentAgent,
 }
 
 /// Deterministic landing answer when the synthesis turn itself returns no text.
 pub(crate) const LANDING_FALLBACK_USER: &str = "I stopped this run after the loop guard detected repeated work without enough new evidence. The evidence gathered so far remains available; a new instruction can steer a different approach.";
-pub(crate) const LANDING_FALLBACK_PARENT_AGENT: &str =
-    "The delegated loop stopped after repeated work without enough new semantic progress.";
 
 /// Build the one-shot system instruction for a loop-guard landing turn.
 pub(crate) fn loop_guard_landing_instruction(
@@ -31,9 +27,6 @@ pub(crate) fn loop_guard_landing_instruction(
     let audience_instruction = match audience {
         LandingAudience::User => {
             "Give the user a concise evidence-based answer, identify any unresolved blocker, and state what new direction would be needed to continue."
-        }
-        LandingAudience::ParentAgent => {
-            "Using only evidence already gathered, return a concise report to the parent with established findings, paths or changes, unresolved gaps, and the materially different direction needed to continue."
         }
     };
     format!(
@@ -66,14 +59,6 @@ mod tests {
         let user = loop_guard_landing_instruction("diag", LandingAudience::User);
         assert!(user.contains("[LOOP GUARD LANDING]\ndiag\n"));
         assert!(user.contains("Give the user a concise evidence-based answer"));
-
-        let child = loop_guard_landing_instruction("diag", LandingAudience::ParentAgent);
-        assert!(child.contains("return a concise report to the parent"));
-    }
-
-    #[test]
-    fn landing_fallbacks_are_distinct_by_audience() {
-        assert_ne!(LANDING_FALLBACK_USER, LANDING_FALLBACK_PARENT_AGENT);
     }
 
     #[test]

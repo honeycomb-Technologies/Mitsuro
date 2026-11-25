@@ -45,21 +45,21 @@ impl DelegationMode {
     pub fn prompt_contract(self) -> String {
         let guidance = match self {
             Self::ExplicitOnly => {
-                "Use the agent tool only when the user explicitly requests delegation or asks to continue an existing delegated run. Otherwise work directly."
+                "Use `spawn_agent` only when the user explicitly requests delegation. Otherwise work directly."
             }
             Self::Balanced => {
-                "Delegate substantial independent work when parallelism, a fresh focused context, or background execution clearly improves the outcome. Work directly for simple, tightly coupled, or sequential tasks."
+                "Use `spawn_agent` for substantial independent work when parallel read-only inspection, a fresh focused context, Oracle deep reasoning, or background execution clearly improves the outcome. Work directly for simple or tightly coupled tasks."
             }
             Self::Proactive => {
-                "Actively identify substantial independent work that benefits from parallel agents, fresh context, or background execution. Do not delegate trivial, tightly coupled, or coordination-heavy work."
+                "Actively identify substantial independent work that benefits from parallel `spawn_agent` calls, fresh context, or background execution. Do not delegate trivial or tightly coupled tasks."
             }
             Self::Orchestrator => {
-                "For substantial decomposable objectives, coordinate through focused agents early. Keep tightly coupled decisions in the parent, avoid duplicate work, and do not delegate trivial actions."
+                "For substantial decomposable objectives, coordinate through focused `spawn_agent` calls early. Keep tightly coupled decisions in the parent, avoid duplicate work, and do not delegate trivial actions."
             }
         };
 
         format!(
-            "[DELEGATION MODE: {}]\n{} The parent must coordinate, inspect evidence, and verify delegated results. For one decomposable operation, prefer one agent spawn with a structured tasks graph over several separate spawn calls: give every task a stable id, bounded instructions, minimum capabilities, scope, declared write_intent, and real depends_on edges. Independent ready tasks may run concurrently. Tasks that must consume another task's edits, or that intentionally touch the same mutable files, must be dependency-ordered instead of described as parallel. A delegated max_turns budget includes one final tool-free handoff turn reserved by the runtime, so size the preceding tool-work phases accordingly and omit a per-task override when the inherited group budget is appropriate. Do not create multiple agents merely to multiply activity.",
+            "[DELEGATION MODE: {}]\n{} The parent coordinates, inspects evidence, and verifies child results. Use `mode: \"read\"` for parallel exploration, `mode: \"write\"` (with optional `worktree: true`) for isolated edits, and `model: \"fast\"` or `\"oracle\"` when speed or deeper reasoning helps.",
             self.as_str().to_ascii_uppercase(),
             guidance
         )

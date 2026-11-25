@@ -41,13 +41,12 @@ use crate::constants;
 use crate::process::ProcessRegistry;
 use crate::skills::SkillsManager;
 use crate::storage::{
-    Database, DelegatedRunRecord, DelegatedRunStore, PartialAssistantState,
-    PendingInteractionSnapshot, ProjectSettings, RecoveryStatus, SessionManager, SessionType,
-    WorkMode,
+    Database, PartialAssistantState, PendingInteractionSnapshot, ProjectSettings, RecoveryStatus,
+    SessionManager, SessionType, WorkMode,
 };
 use crate::tools::registry::{
-    agent_call_action, agent_call_is_research, agent_call_requests_write, trusted_changed,
-    FileObservationTracker, PermissionMode, ToolRegistry,
+    agent_call_requests_write, trusted_changed, FileObservationTracker, PermissionMode,
+    ToolRegistry,
 };
 use crate::workflow::{AttemptStatus, GoalStatus, WorkflowManager, WorkflowStepStatus};
 
@@ -65,8 +64,6 @@ use super::progress::{DelegationNudgeTracker, LoopGuard};
 use super::run_spec::RunContextMode;
 use super::state::{RunBudget, RunBudgetResolution};
 use super::stream;
-use super::subagent::AgentCapability;
-use super::DelegatedProgressEvent;
 
 use self::message_builder::{build_assistant_message, finalize_explore_only_turn};
 use self::persistence::{
@@ -161,114 +158,22 @@ fn terminal_agent_state_after_interruption(stop_reason: &LoopStopReason) -> &'st
     }
 }
 
-fn is_research_action(
-    call: &AiToolCall,
-    tool_results: &[Content],
-    delegated_store: Option<&DelegatedRunStore>,
-    session_id: &str,
-) -> bool {
+fn is_research_action(call: &AiToolCall) -> bool {
     if matches!(
         call.name.as_str(),
         "read" | "glob" | "grep" | "list" | "web_search" | "web_fetch"
     ) {
         return true;
     }
-    if call.name != "agent" {
-        return false;
-    }
-
-    let action = agent_call_action(&call.arguments);
-    let source_run_id = call
-        .arguments
-        .get("delegated_run_id")
-        .and_then(serde_json::Value::as_str);
-    let returned_run_id = successful_agent_result_run_id(&call.id, tool_results);
-    let returned_run = returned_run_id
-        .as_deref()
-        .and_then(|run_id| load_owned_delegated_run(delegated_store, run_id, session_id))
-        .filter(|record| {
-            record
-                .parent_tool_call_id
-                .as_deref()
-                .is_none_or(|parent_tool_call_id| parent_tool_call_id == call.id)
-        });
-
-    match action {
-        // Prefer the durable child contract over request labels. Static request
-        // classification remains the fallback for a failed spawn that never
-        // produced a durable run.
-        "spawn" => returned_run
-            .as_ref()
-            .map(delegated_run_is_research)
-            .unwrap_or_else(|| agent_call_is_research(&call.arguments)),
-        // Resume restores its capability ceiling from storage, so a bare resume
-        // cannot be classified from the top-level arguments. Prefer the newly
-        // created continuation, then the source contract if the attempt failed
-        // before creating one.
-        "resume" => returned_run
-            .as_ref()
-            .map(delegated_run_is_research)
-            .or_else(|| {
-                source_run_id
-                    .and_then(|run_id| {
-                        load_owned_delegated_run(delegated_store, run_id, session_id)
-                    })
-                    .as_ref()
-                    .map(delegated_run_is_research)
-            })
-            .unwrap_or(false),
-        // A live followup only writes to an existing mailbox and is not a new
-        // research action. A terminal followup returns a different run id after
-        // it has been converted into a real Spawn; classify that durable child.
-        "followup" if returned_run_id.as_deref() != source_run_id => returned_run
-            .as_ref()
-            .map(delegated_run_is_research)
-            .unwrap_or(false),
-        _ => false,
-    }
-}
-
-fn successful_agent_result_run_id(tool_call_id: &str, tool_results: &[Content]) -> Option<String> {
-    tool_results.iter().find_map(|result| {
-        let Content::ToolResult {
-            tool_use_id,
-            output,
-            is_error,
-        } = result
-        else {
-            return None;
-        };
-        if tool_use_id != tool_call_id
-            || is_error.unwrap_or(false)
-            || output
-                .get("is_error")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-        {
-            return None;
-        }
-        let result = output.get("result").unwrap_or(output);
-        let payload = result.get("data").unwrap_or(result);
-        payload
-            .get("delegated_run_id")
+    if call.name == "spawn_agent" {
+        return call
+            .arguments
+            .get("mode")
             .and_then(serde_json::Value::as_str)
-            .map(ToString::to_string)
-    })
-}
-
-fn load_owned_delegated_run(
-    delegated_store: Option<&DelegatedRunStore>,
-    delegated_run_id: &str,
-    session_id: &str,
-) -> Option<DelegatedRunRecord> {
-    delegated_store
-        .and_then(|store| store.get_run(delegated_run_id).ok().flatten())
-        .filter(|record| record.parent_session_id == session_id)
-}
-
-fn delegated_run_is_research(record: &DelegatedRunRecord) -> bool {
-    let capabilities = record.effective_capabilities();
-    capabilities.contains(&AgentCapability::Read) && !capabilities.contains(&AgentCapability::Write)
+            .unwrap_or("read")
+            == "read";
+    }
+    false
 }
 
 fn tool_batch_made_material_progress(tool_results: &[Content]) -> bool {
@@ -621,8 +526,6 @@ pub(crate) struct OrchestratorConfig {
     /// Whether to generate a title on first AI response.
     /// Set to true for new sessions, false for resumed conversations.
     pub(crate) generate_title: bool,
-    /// Optional explore delegated progress channel for external surfaces.
-    pub(crate) delegated_progress_tx: Option<mpsc::UnboundedSender<DelegatedProgressEvent>>,
 }
 
 impl Default for OrchestratorConfig {
@@ -641,7 +544,6 @@ impl Default for OrchestratorConfig {
             user_id: None,
             initial_work_mode: WorkMode::default(),
             generate_title: false,
-            delegated_progress_tx: None,
         }
     }
 }
@@ -808,7 +710,6 @@ impl AgenticOrchestrator {
             user_id,
             initial_work_mode,
             generate_title,
-            delegated_progress_tx,
         } = self.config;
 
         // Load per-project settings from .mitsuro/settings.json
@@ -2212,7 +2113,6 @@ impl AgenticOrchestrator {
                         permission_mode,
                         work_mode,
                         Some(&ask_user_partial_assistant),
-                        delegated_progress_tx.as_ref(),
                         &event_tx,
                         Some(&provider_call_trace),
                         &mut input_inbox,
@@ -2230,18 +2130,10 @@ impl AgenticOrchestrator {
                 input_inbox.collect_ready();
                 cancelled |= input_inbox.take_cancel();
                 if cancelled {
-                    let delegated_store = Database::new(&db_path).ok().map(DelegatedRunStore::new);
                     let research_actions = result
                         .tool_calls
                         .iter()
-                        .filter(|call| {
-                            is_research_action(
-                                call,
-                                &all_results,
-                                delegated_store.as_ref(),
-                                &session_id,
-                            )
-                        })
+                        .filter(|call| is_research_action(call))
                         .count();
                     finish_cancelled_tool_batch(
                         &db_path,
@@ -2301,18 +2193,10 @@ impl AgenticOrchestrator {
                     update_token_count(&db_path, &session_id, last_token_count);
                 }
                 if active_goal {
-                    let delegated_store = Database::new(&db_path).ok().map(DelegatedRunStore::new);
                     let research_actions = result
                         .tool_calls
                         .iter()
-                        .filter(|call| {
-                            is_research_action(
-                                call,
-                                &tool_msg.content,
-                                delegated_store.as_ref(),
-                                &session_id,
-                            )
-                        })
+                        .filter(|call| is_research_action(call))
                         .count();
                     if let Err(error) = record_active_attempt_progress(
                         &db_path,
@@ -2406,7 +2290,6 @@ impl AgenticOrchestrator {
                 permission_mode,
                 work_mode,
                 Some(&tool_execution_partial_assistant),
-                delegated_progress_tx.as_ref(),
                 &event_tx,
                 Some(&provider_call_trace),
                 &mut input_inbox,
@@ -2434,14 +2317,11 @@ impl AgenticOrchestrator {
                 execution_tool_allowlist.as_ref(),
             );
             let tool_results = tool_batch.results;
-            let delegated_store = Database::new(&db_path).ok().map(DelegatedRunStore::new);
             let current_turn_tool_calls = result.tool_calls.len();
             let current_turn_research_actions = result
                 .tool_calls
                 .iter()
-                .filter(|call| {
-                    is_research_action(call, &tool_results, delegated_store.as_ref(), &session_id)
-                })
+                .filter(|call| is_research_action(call))
                 .count();
             goal_tool_call_count = goal_tool_call_count.saturating_add(current_turn_tool_calls);
             goal_research_action_count =
@@ -3010,7 +2890,7 @@ fn is_mutation_call(call: &crate::ai::types::AiToolCall) -> bool {
     let (name, arguments) = crate::tools::registry::effective_tool_call(&call.name, &call.arguments);
     match name {
         "edit" | "write" | "multiedit" | "apply_patch" => true,
-        "agent" => agent_call_requests_write(arguments),
+        "spawn_agent" | "agent" => agent_call_requests_write(arguments),
         "bash" | "shell" | "execute" => arguments
             .get("command")
             .and_then(|value| value.as_str())
@@ -3097,7 +2977,6 @@ async fn apply_in_place_compaction(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
 
     use super::effective_context_window_for_runtime;
     use super::empty_completion_action;
@@ -3122,14 +3001,9 @@ mod tests {
         is_stale_compaction_snapshot_error, mpsc, reload_persisted_conversation, ContextLedger,
     };
     use crate::agent::loop_events::{LoopInput, LoopInputInbox, LoopStopReason};
-    use crate::agent::subagent::AgentCapability;
-    use crate::agent::DelegatedRunStage;
     use crate::ai::client::CallOptions;
     use crate::ai::types::{AiTool, AiToolCall, Content, ModelMessage, Role};
-    use crate::storage::{
-        Database, DelegatedRunRole, DelegatedRunScope, DelegatedRunStartInput, DelegatedRunStore,
-        ProjectSettings, SessionManager, SessionType,
-    };
+    use crate::storage::{Database, ProjectSettings, SessionManager, SessionType};
     use crate::tools::registry::PermissionMode;
     use crate::workflow::{
         AttemptStatus, CompleteStepInput, CreateGoalInput, CriterionInput, GoalStatus,
@@ -3153,177 +3027,28 @@ mod tests {
         assert_eq!(tracker.local_counts("attempt-b", 7, 13, 7, 1, 0), (3, 5, 2));
     }
 
-    fn seed_research_accounting_run(
-        store: &DelegatedRunStore,
-        session_id: &str,
-        delegated_run_id: &str,
-        parent_tool_call_id: &str,
-        role: DelegatedRunRole,
-        stage: DelegatedRunStage,
-        capabilities: BTreeSet<AgentCapability>,
-    ) -> anyhow::Result<()> {
-        store.create_run_with_child_contract(
-            &DelegatedRunStartInput {
-                delegated_run_id: delegated_run_id.to_string(),
-                parent_session_id: session_id.to_string(),
-                parent_tool_call_id: Some(parent_tool_call_id.to_string()),
-                role,
-                stage,
-                provider: None,
-                model: None,
-                resumable: true,
-                resumed_from_run_id: None,
-                target_scope: vec![DelegatedRunScope {
-                    label: "workspace".to_string(),
-                    path: ".".to_string(),
-                    kind: "workspace".to_string(),
-                }],
-            },
-            Some(delegated_run_id),
-            &capabilities,
-        )?;
-        Ok(())
-    }
-
-    fn successful_agent_result(
-        tool_call_id: &str,
-        delegated_run_id: &str,
-        status: &str,
-    ) -> Content {
-        Content::ToolResult {
-            tool_use_id: tool_call_id.to_string(),
-            output: json!({
-                "tool": "agent",
-                "is_error": false,
-                "result": {
-                    "status": status,
-                    "delegated_run_id": delegated_run_id,
-                }
-            }),
-            is_error: None,
-        }
-    }
-
     #[test]
-    fn research_accounting_uses_durable_resume_and_followup_contracts() -> anyhow::Result<()> {
-        let temp = TempDir::new()?;
-        let db_path = temp.path().join("delegated-research-accounting.db");
-        let sessions = SessionManager::new(Database::new(&db_path)?);
-        let session_id =
-            sessions.create_session("research accounting", Some("test-model"), None)?;
-        drop(sessions);
-        let store = DelegatedRunStore::new(Database::new(&db_path)?);
-
-        seed_research_accounting_run(
-            &store,
-            &session_id,
-            "read-source",
-            "original-read-call",
-            DelegatedRunRole::Explore,
-            DelegatedRunStage::Complete,
-            BTreeSet::from([AgentCapability::Read]),
-        )?;
-        seed_research_accounting_run(
-            &store,
-            &session_id,
-            "write-source",
-            "original-write-call",
-            DelegatedRunRole::Build,
-            DelegatedRunStage::Complete,
-            BTreeSet::from([AgentCapability::Read, AgentCapability::Write]),
-        )?;
-        seed_research_accounting_run(
-            &store,
-            &session_id,
-            "read-continuation",
-            "terminal-followup-read",
-            DelegatedRunRole::Explore,
-            DelegatedRunStage::Created,
-            BTreeSet::from([AgentCapability::Read]),
-        )?;
-        seed_research_accounting_run(
-            &store,
-            &session_id,
-            "write-continuation",
-            "terminal-followup-write",
-            DelegatedRunRole::Build,
-            DelegatedRunStage::Created,
-            BTreeSet::from([AgentCapability::Read, AgentCapability::Write]),
-        )?;
-
-        let bare_read_resume = AiToolCall {
-            id: "resume-read".to_string(),
-            name: "agent".to_string(),
-            arguments: json!({"action": "resume", "delegated_run_id": "read-source"}),
+    fn research_accounting_classifies_spawn_agent_read_vs_write() {
+        let read_default = AiToolCall {
+            id: "spawn-1".to_string(),
+            name: "spawn_agent".to_string(),
+            arguments: json!({"task": "inspect auth module"}),
         };
-        assert!(is_research_action(
-            &bare_read_resume,
-            &[],
-            Some(&store),
-            &session_id
-        ));
+        assert!(is_research_action(&read_default));
 
-        let bare_write_resume = AiToolCall {
-            id: "resume-write".to_string(),
-            name: "agent".to_string(),
-            arguments: json!({"action": "resume", "delegated_run_id": "write-source"}),
+        let read_explicit = AiToolCall {
+            id: "spawn-2".to_string(),
+            name: "spawn_agent".to_string(),
+            arguments: json!({"task": "inspect auth module", "mode": "read"}),
         };
-        assert!(!is_research_action(
-            &bare_write_resume,
-            &[],
-            Some(&store),
-            &session_id
-        ));
+        assert!(is_research_action(&read_explicit));
 
-        let live_followup = AiToolCall {
-            id: "live-followup".to_string(),
-            name: "agent".to_string(),
-            arguments: json!({"action": "followup", "delegated_run_id": "read-source"}),
+        let write_child = AiToolCall {
+            id: "spawn-3".to_string(),
+            name: "spawn_agent".to_string(),
+            arguments: json!({"task": "fix auth bug", "mode": "write"}),
         };
-        assert!(!is_research_action(
-            &live_followup,
-            &[successful_agent_result(
-                "live-followup",
-                "read-source",
-                "queued"
-            )],
-            Some(&store),
-            &session_id
-        ));
-
-        let terminal_read_followup = AiToolCall {
-            id: "terminal-followup-read".to_string(),
-            name: "agent".to_string(),
-            arguments: json!({"action": "followup", "delegated_run_id": "read-source"}),
-        };
-        assert!(is_research_action(
-            &terminal_read_followup,
-            &[successful_agent_result(
-                "terminal-followup-read",
-                "read-continuation",
-                "background_started"
-            )],
-            Some(&store),
-            &session_id
-        ));
-
-        let terminal_write_followup = AiToolCall {
-            id: "terminal-followup-write".to_string(),
-            name: "agent".to_string(),
-            arguments: json!({"action": "followup", "delegated_run_id": "write-source"}),
-        };
-        assert!(!is_research_action(
-            &terminal_write_followup,
-            &[successful_agent_result(
-                "terminal-followup-write",
-                "write-continuation",
-                "background_started"
-            )],
-            Some(&store),
-            &session_id
-        ));
-
-        Ok(())
+        assert!(!is_research_action(&write_child));
     }
 
     #[test]

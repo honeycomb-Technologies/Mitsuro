@@ -7,7 +7,7 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 
 use crate::agent::hooks::{HookResult, PostToolHook, PreToolHook};
-use crate::agent::subagent::AgentRuntimeManager;
+use crate::agent::subagent::ChildAgentRegistry;
 use crate::ai::types::AiTool;
 
 use super::policy::DEFAULT_TOOL_TIMEOUT;
@@ -67,15 +67,10 @@ pub(super) fn should_apply_outer_timeout(
     params: &Value,
     context_override: Option<Duration>,
 ) -> bool {
-    if name != "agent" || context_override.is_some() {
+    if name != "spawn_agent" || context_override.is_some() {
         return true;
     }
-    let action = params
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("spawn");
-    let foreground_run = matches!(action, "spawn" | "resume" | "followup")
-        && params.get("run_in_background").and_then(Value::as_bool) != Some(true);
+    let foreground_run = params.get("background").and_then(Value::as_bool) != Some(true);
     !foreground_run
 }
 
@@ -112,8 +107,8 @@ pub struct ToolRegistry {
     pre_hooks: Vec<Arc<dyn PreToolHook>>,
     /// Post-execution hooks (run after each tool)
     post_hooks: Vec<Arc<dyn PostToolHook>>,
-    /// Live delegated-run control shared across agent tool re-registration.
-    agent_runtime_manager: AgentRuntimeManager,
+    /// Live child-agent control shared across `spawn_agent` re-registration.
+    child_agent_registry: ChildAgentRegistry,
 }
 impl Default for ToolRegistry {
     fn default() -> Self {
@@ -128,7 +123,7 @@ impl ToolRegistry {
             default_timeout: DEFAULT_TOOL_TIMEOUT,
             pre_hooks: Vec::new(),
             post_hooks: Vec::new(),
-            agent_runtime_manager: AgentRuntimeManager::default(),
+            child_agent_registry: ChildAgentRegistry::default(),
         }
     }
 
@@ -153,8 +148,8 @@ impl ToolRegistry {
         self.tools.write().await.remove(name)
     }
 
-    pub fn agent_runtime_manager(&self) -> AgentRuntimeManager {
-        self.agent_runtime_manager.clone()
+    pub fn child_agent_registry(&self) -> ChildAgentRegistry {
+        self.child_agent_registry.clone()
     }
 
     /// Add a pre-execution hook
@@ -213,7 +208,8 @@ impl ToolRegistry {
                 let name = t.name();
                 if matches!(
                     name,
-                    "agent"
+                    "spawn_agent"
+                        | "agent"
                         | "skill"
                         | "enter_plan_mode"
                         | "set_work_mode"

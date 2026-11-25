@@ -7,7 +7,6 @@ use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::loop_events::LoopEvent;
-use crate::agent::subagent::AgentProgress;
 use crate::agent::ProviderCallTraceContext;
 use crate::ai::client::AiClient;
 use crate::ai::models::ModelKey;
@@ -158,8 +157,6 @@ pub struct ToolContext {
     pub tool_use_id: Option<String>,
     /// Whether plan mode is active (restricts write tools)
     pub plan_mode: bool,
-    /// Channel for delegated agent progress updates (explore, build, plan, verify)
-    pub agent_progress_tx: Option<mpsc::UnboundedSender<AgentProgress>>,
     /// Current user-selected model (for non-Anthropic providers, subagents use this)
     pub current_model: Option<String>,
     /// Exact provider/auth/transport identity for the current run.
@@ -221,7 +218,6 @@ impl Default for ToolContext {
             output_tx: None,
             tool_use_id: None,
             plan_mode: false,
-            agent_progress_tx: None,
             current_model: None,
             current_model_key: None,
             ai_client: None,
@@ -369,12 +365,6 @@ impl ToolContext {
     ) -> Self {
         self.output_tx = Some(tx);
         self.tool_use_id = Some(tool_use_id);
-        self
-    }
-
-    /// Add delegated agent progress channel to context
-    pub fn with_agent_progress(mut self, tx: mpsc::UnboundedSender<AgentProgress>) -> Self {
-        self.agent_progress_tx = Some(tx);
         self
     }
 

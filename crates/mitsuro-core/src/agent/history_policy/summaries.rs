@@ -42,7 +42,7 @@ pub(super) fn summarize_tool_result(
         "edit" => summarize_edit(parsed, is_error),
         "multiedit" => summarize_multiedit(parsed, is_error),
         "apply_patch" => summarize_apply_patch(parsed, is_error),
-        "agent" => summarize_agent(parsed, is_error),
+        "spawn_agent" | "agent" => summarize_agent(parsed, is_error),
         "explore" => {
             summarize_structured_or_large_text_tool(parsed, "explore", raw_output, is_error)
         }
@@ -61,7 +61,7 @@ pub(super) fn summarized_result(tool_name: &str, parsed: &Value, raw_output: &st
         "edit" => summarize_edit_result(parsed),
         "multiedit" => summarize_multiedit_result(parsed),
         "apply_patch" => summarize_apply_patch_result(parsed),
-        "agent" => summarize_agent_result(parsed),
+        "spawn_agent" | "agent" => summarize_agent_result(parsed),
         "explore" | "build" => json!({
             "preview": truncate_utf8(raw_output, MAX_PREVIEW_CHARS),
         }),

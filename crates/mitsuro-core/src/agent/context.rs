@@ -9,7 +9,6 @@ mod memory;
 mod plan;
 mod project;
 mod reports;
-mod runtime_state;
 mod skills;
 mod workspace;
 
@@ -80,7 +79,6 @@ pub fn inject_context(
         conversation,
     );
     let plan_ctx = build_plan_context(db_path, session_id, work_mode);
-    let delegated_ctx = runtime_state::build_delegated_context(db_path, session_id);
     let report_ctx = reports::build_report_context(
         db_path,
         context_project_dir.as_deref(),
@@ -117,7 +115,6 @@ pub fn inject_context(
     for text in [
         project_context.settings,
         plan_ctx,
-        delegated_ctx,
         report_ctx,
         skills_ctx,
     ] {

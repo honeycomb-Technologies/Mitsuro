@@ -151,6 +151,39 @@ impl SessionManager {
         Ok(id)
     }
 
+    /// Create a linked child session owned by `parent_session_id` (used by `spawn_agent`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_child_session(
+        &self,
+        parent_session_id: Option<&str>,
+        title: &str,
+        model: Option<&str>,
+        working_dir: Option<&str>,
+        project_dir: Option<&str>,
+        workspace_mode: WorkspaceMode,
+        user_id: Option<&str>,
+        permission_mode: PermissionMode,
+    ) -> Result<String> {
+        let id = self.create_session_for_user_with_config_and_permission(
+            title,
+            model,
+            working_dir,
+            project_dir,
+            workspace_mode,
+            user_id,
+            None,
+            SessionType::Code,
+            permission_mode,
+        )?;
+        if let Some(parent_id) = parent_session_id {
+            self.db.conn().execute(
+                "UPDATE sessions SET parent_session_id = ?1 WHERE id = ?2",
+                params![parent_id, id],
+            )?;
+        }
+        Ok(id)
+    }
+
     /// Create a session with an exact caller-chosen id for Canvas resource bind.
     pub fn create_session_for_user_with_id_config_and_permission(
         &self,

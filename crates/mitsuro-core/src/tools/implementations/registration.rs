@@ -5,10 +5,11 @@ use crate::ai::client::AiClient;
 use crate::tools::registry::ToolRegistry;
 
 use super::{
-    AddSubtaskTool, AgentTool, ApplyPatchTool, AskUserQuestionTool, BashTool, BrowserCheckTool,
+    AddSubtaskTool, ApplyPatchTool, AskUserQuestionTool, BashTool, BrowserCheckTool,
     EditTool, EnterPlanModeTool, GlobTool, GrepTool, ListTool, MemoryTool, MultiEditTool,
     ProcessesTool, ReadTool, ReportTool, SearchCompactionSegmentsTool, SendUserMessageTool,
-    SetDependencyTool, SetWorkModeTool, SetWorkspaceContextTool, SkillTool, TaskCompleteTool,
+    SetDependencyTool, SetWorkModeTool, SetWorkspaceContextTool, SkillTool, SpawnAgentTool,
+    TaskCompleteTool,
     TaskStartTool, ToolSearchTool, WebFetchTool, WebSearchTool, WorkflowProposeTool,
     WorkflowReadTool, WorkflowUpdateTool, WriteTool,
 };
@@ -71,7 +72,7 @@ pub async fn register_acp_tools(registry: &ToolRegistry) {
     registry.register(Arc::new(ToolSearchTool)).await;
 }
 
-/// Register the unified agent tool (explore, plan, verify, build)
+/// Register the lean streaming `spawn_agent` tool.
 ///
 /// Call this after authentication when the AI client is available.
 pub async fn register_agent_tool(
@@ -79,9 +80,9 @@ pub async fn register_agent_tool(
     client: Arc<AiClient>,
     cancellation: AgentCancellation,
 ) {
-    let runtime = registry.agent_runtime_manager();
+    let children = registry.child_agent_registry();
     registry
-        .register(Arc::new(AgentTool::new(client, cancellation, runtime)))
+        .register(Arc::new(SpawnAgentTool::new(client, cancellation, children)))
         .await;
 }
 
@@ -125,30 +126,6 @@ mod tests {
         )
         .await;
 
-        let unhosted_catalog = registry.get_ai_tools_all().await;
-        let unhosted_agent = unhosted_catalog
-            .iter()
-            .find(|tool| tool.name == "agent")
-            .expect("agent tool should be registered");
-        assert!(unhosted_agent.input_schema["properties"]
-            .get("run_in_background")
-            .is_none());
-        assert!(unhosted_agent.input_schema["properties"]["action"]["enum"]
-            .as_array()
-            .is_some_and(|actions| actions.iter().any(|action| action == "wait")));
-        assert!(unhosted_agent.input_schema["properties"]
-            .get("wait_timeout_ms")
-            .is_some());
-
-        let (completion_tx, _completion_rx) = tokio::sync::mpsc::unbounded_channel();
-        registry
-            .agent_runtime_manager()
-            .set_completion_sender(completion_tx);
-        let (reconciliation_tx, _reconciliation_rx) = tokio::sync::mpsc::unbounded_channel();
-        registry
-            .agent_runtime_manager()
-            .set_completion_reconciliation_sender(reconciliation_tx);
-
         let wire_tools = registry.get_ai_tools().await;
         let catalog = registry.get_ai_tools_all().await;
 
@@ -158,60 +135,21 @@ mod tests {
         assert!(catalog.iter().any(|tool| tool.name == "memory"));
         assert!(catalog.iter().any(|tool| tool.name == "browser_check"));
         assert!(!wire_tools.iter().any(|tool| tool.name == "browser_check"));
-        let agent = catalog
+        let spawn = catalog
             .iter()
-            .find(|tool| tool.name == "agent")
-            .expect("agent tool should be registered");
-        assert!(agent.description.contains("parallel"));
-        assert!(agent.description.contains("not simple lookups"));
-        for field in ["name", "instructions", "capabilities"] {
-            assert!(
-                agent.input_schema["properties"].get(field).is_some(),
-                "current Agent contract must expose {field}"
-            );
-        }
-        assert!(
-            agent.input_schema["properties"]["run_in_background"]["description"]
-                .as_str()
-                .is_some_and(|description| description.contains("do not poll"))
-        );
-        assert!(agent.input_schema["properties"]["action"]["enum"]
-            .as_array()
-            .is_some_and(|actions| actions.iter().all(|action| action != "wait")));
-        assert!(agent.input_schema["properties"]
-            .get("wait_timeout_ms")
-            .is_none());
-        assert!(agent.input_schema["properties"]["limit"]["description"]
-            .as_str()
-            .is_some_and(|description| description.contains("not a turn budget")));
-        assert!(agent.input_schema["properties"]["action"]["enum"]
-            .as_array()
-            .is_some_and(|actions| actions.iter().any(|action| action == "resume")));
-        assert!(agent.input_schema.get("required").is_none());
-        assert!(agent.input_schema["properties"].get("agent_type").is_none());
+            .find(|tool| tool.name == "spawn_agent")
+            .expect("spawn_agent tool should be registered");
         assert_eq!(
-            agent.input_schema["properties"]["task_ids"]["items"]["type"],
-            "string"
+            spawn.input_schema["required"],
+            serde_json::json!(["task"])
         );
-        assert!(agent.input_schema["properties"]["task_ids"]["description"]
-            .as_str()
-            .is_some_and(|description| description.contains("corresponding to components")));
-        let task_properties = &agent.input_schema["properties"]["tasks"]["items"]["properties"];
-        assert!(task_properties.get("max_turns").is_none());
-        assert!(task_properties["working_dir"]["description"]
-            .as_str()
-            .is_some_and(|description| description.contains("scope remains human-readable")));
-        assert!(
-            agent.input_schema["properties"]["components"]["description"]
-                .as_str()
-                .is_some_and(|description| description.contains("when tasks is provided"))
-        );
+        assert!(catalog.iter().all(|tool| tool.name != "agent"));
 
         let provider_tools =
             get_format_handler(ApiFormat::OpenAIResponses).convert_tools(&wire_tools);
         assert!(serde_json::to_string(&provider_tools)
             .expect("serialize provider tools")
-            .contains("not simple lookups"));
+            .contains("spawn_agent"));
         for (tool, provider_tool) in wire_tools.iter().zip(provider_tools.iter()) {
             println!(
                 "tool_schema name={} bytes={}",

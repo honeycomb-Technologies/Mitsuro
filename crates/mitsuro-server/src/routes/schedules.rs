@@ -240,7 +240,6 @@ mod tests {
                 crate::control_leases::SessionControlLeaseRegistry::default(),
             )),
             agent_streams: Arc::new(RwLock::new(crate::agent_streams::AgentStreamHub::default())),
-            delegated_state: Arc::new(RwLock::new(HashMap::new())),
             remote_access: Arc::new(RwLock::new(crate::remote_access::RemoteAccessConfig {
                 enabled: false,
                 token: String::new(),

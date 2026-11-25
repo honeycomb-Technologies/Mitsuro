@@ -5,7 +5,6 @@ use axum::{
 };
 
 use mitsuro_core::agent::LoopInput;
-use mitsuro_core::storage::{Database, DelegationStore};
 
 use super::{load_owned_session, open_session_manager};
 use crate::auth::CurrentUser;
@@ -30,18 +29,12 @@ pub(super) async fn cancel_session(
     )
     .await?;
 
-    // Close the durable wake fence before signalling live work. This ordering
-    // prevents a racing child finalizer from re-queuing a cancelled session.
-    DelegationStore::new(Database::new(&state.db_path)?)
-        .suppress_parent_continuations_for_session(&session_id)?;
-
-    // A hosted background Agent run intentionally survives the foreground
-    // loop that launched it. Cancel it by durable parent-session ownership as
-    // well as signalling any foreground loop that is still active.
+    // Cancel any running child agents owned by this parent session as well as
+    // signalling any active foreground loop.
     state
         .tool_registry
-        .agent_runtime_manager()
-        .cancel_for_session(&session_id);
+        .child_agent_registry()
+        .cancel_for_parent(&session_id);
 
     let sender = state.session_inputs.read().await.get(&session_id).cloned();
     if let Some(sender) = sender {

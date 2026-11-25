@@ -20,7 +20,6 @@ use crate::tools::registry::PermissionMode;
 use super::loop_events::{LoopEvent, LoopInput};
 use super::orchestrator::{AgenticOrchestrator, OrchestratorConfig, OrchestratorServices};
 use super::state::RunBudget;
-use super::DelegatedProgressEvent;
 
 /// Product surface that resolved a canonical run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,7 +38,6 @@ pub enum RunProvenance {
 #[serde(rename_all = "snake_case")]
 pub enum RunKernel {
     StreamingOrchestrator,
-    DelegatedToolLoop,
 }
 
 /// Request-context and execution capability profile for one orchestrator run.
@@ -53,7 +51,6 @@ impl RunKernel {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::StreamingOrchestrator => "streaming_orchestrator",
-            Self::DelegatedToolLoop => "delegated_tool_loop",
         }
     }
 }
@@ -70,12 +67,7 @@ impl RunProvenance {
     }
 
     pub const fn kernel(self) -> RunKernel {
-        match self {
-            Self::Delegated => RunKernel::DelegatedToolLoop,
-            Self::Server | Self::Tui | Self::Acp | Self::Scheduler => {
-                RunKernel::StreamingOrchestrator
-            }
-        }
+        RunKernel::StreamingOrchestrator
     }
 }
 
@@ -258,14 +250,6 @@ impl RunSpecBuilder {
         self
     }
 
-    pub fn delegated_progress_tx(
-        mut self,
-        delegated_progress_tx: Option<mpsc::UnboundedSender<DelegatedProgressEvent>>,
-    ) -> Self {
-        self.config.delegated_progress_tx = delegated_progress_tx;
-        self
-    }
-
     pub fn call_options(mut self, call_options: CallOptions) -> Self {
         self.call_options = call_options;
         self
@@ -372,7 +356,7 @@ fn validate_surface(
         RunProvenance::Acp => session_type == SessionType::Code,
         RunProvenance::Scheduler => matches!(session_type, SessionType::Code | SessionType::Hive),
         RunProvenance::Tui => session_type == SessionType::Code,
-        RunProvenance::Delegated => unreachable!("delegated kernel rejected above"),
+        RunProvenance::Delegated => session_type == SessionType::Code,
     };
     if valid {
         Ok(())
@@ -482,14 +466,12 @@ mod tests {
         ));
         assert_eq!(
             RunProvenance::Delegated.kernel(),
-            RunKernel::DelegatedToolLoop
+            RunKernel::StreamingOrchestrator
         );
+        assert!(validate_surface(RunProvenance::Delegated, SessionType::Code).is_ok());
         assert!(matches!(
-            validate_surface(RunProvenance::Delegated, SessionType::Code),
-            Err(RunSpecError::UnsupportedKernel {
-                provenance: "delegated",
-                kernel: "delegated_tool_loop"
-            })
+            validate_surface(RunProvenance::Delegated, SessionType::Chat),
+            Err(RunSpecError::SurfaceSessionTypeMismatch { .. })
         ));
     }
 

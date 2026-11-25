@@ -15,6 +15,7 @@ const NON_DEFERRED_TOOLS: &[&str] = &[
     "AskUserQuestion",
     "add_subtask",
     "agent",
+    "spawn_agent",
     "enter_plan_mode",
     "send_user_message",
     "set_dependency",

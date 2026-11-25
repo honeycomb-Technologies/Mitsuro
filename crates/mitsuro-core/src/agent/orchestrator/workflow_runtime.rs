@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::storage::{Database, DelegatedRunStore};
+use crate::storage::Database;
 use crate::tools::registry::PermissionMode;
 use crate::workflow::{
     AttemptProgressInput, AttemptStatus, ExecutionAttempt, GoalStatus, PlanRevisionStatus,
@@ -417,12 +417,22 @@ pub(super) fn goal_final_disposition(
     }
 }
 
-/// Only nonterminal children that own a durable parent wake justify waiting.
-/// A completed report must be consumed by the parent, never treated as a wait.
+/// Only actively running linked child sessions justify pausing a Goal to wait
+/// for background completion.
 pub(super) fn awaiting_background_delegation(
     db_path: &Path,
     session_id: &str,
 ) -> anyhow::Result<bool> {
-    let store = DelegatedRunStore::new(Database::new(db_path)?);
-    store.has_active_parent_wake(session_id)
+    let db = Database::new(db_path)?;
+    let active: i64 = db.conn().query_row(
+        "SELECT EXISTS(
+             SELECT 1
+               FROM sessions
+              WHERE parent_session_id = ?1
+                AND agent_state IN ('streaming', 'tool_executing')
+         )",
+        [session_id],
+        |row| row.get(0),
+    )?;
+    Ok(active != 0)
 }

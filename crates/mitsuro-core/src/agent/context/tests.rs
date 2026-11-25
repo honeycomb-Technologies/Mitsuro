@@ -10,15 +10,11 @@ use super::{
     build_skills_context, inject_context, MAX_DYNAMIC_CONTEXT_BYTES,
 };
 
-use crate::agent::DelegatedRunStage;
 use crate::ai::types::{Content, ModelMessage, Role};
 use crate::plan::PlanManager;
 use crate::skills::SkillsManager;
 use crate::storage::reports::{CreateReportInput, ReportScope};
-use crate::storage::{
-    Database, DelegatedRunRole, DelegatedRunScope, DelegatedRunStartInput, DelegatedRunStore,
-    MemoryStore, MemoryType, ReportStore, SessionManager, WorkMode,
-};
+use crate::storage::{Database, MemoryStore, MemoryType, ReportStore, SessionManager, WorkMode};
 use crate::workflow::{
     AttemptStatus, CollaborationMode, ExecutionAttempt, Goal, GoalCriterion, GoalStatus,
     PlanRevision, PlanRevisionStatus, WorkflowSnapshot, WorkflowStep, WorkflowStepStatus,
@@ -689,91 +685,6 @@ fn inject_context_omits_reports_when_none_are_relevant() {
             !matches!(content, Content::Text { text, .. } if text.contains("[RELEVANT REPORTS]"))
         })
     }));
-}
-
-#[test]
-fn inject_context_includes_recent_delegated_run_guidance() {
-    let temp = TempDir::new().unwrap();
-    let repo = temp.path();
-    fs::create_dir_all(repo.join(".git")).unwrap();
-    let db_path = repo.join("mitsuro.db");
-    let db = Database::new(&db_path).unwrap();
-    let session_manager = SessionManager::new(Database::new(&db_path).unwrap());
-    let session_id = session_manager
-        .create_session("test", None, Some(repo.to_string_lossy().as_ref()))
-        .unwrap();
-    let store = DelegatedRunStore::new(db);
-    store
-        .create_run(&DelegatedRunStartInput {
-            delegated_run_id: "run-1".to_string(),
-            parent_session_id: session_id.clone(),
-            parent_tool_call_id: Some("tool-1".to_string()),
-            role: DelegatedRunRole::Explore,
-            stage: DelegatedRunStage::Created,
-            provider: Some("MiniMax".to_string()),
-            model: Some("MiniMax-M2.5".to_string()),
-            resumable: true,
-            resumed_from_run_id: None,
-            target_scope: vec![DelegatedRunScope {
-                label: "src/storage".to_string(),
-                path: "crates/mitsuro-core/src/storage".to_string(),
-                kind: "directory".to_string(),
-            }],
-        })
-        .unwrap();
-    store
-        .finalize_run(
-            "run-1",
-            DelegatedRunStage::Complete,
-            &serde_json::json!({"outcome":"success"}),
-            Some("Architecture review completed across 1 targets."),
-            true,
-        )
-        .unwrap();
-
-    let skills = RwLock::new(SkillsManager::with_defaults(repo));
-    let conversation = vec![ModelMessage {
-        role: Role::User,
-        content: vec![Content::text(
-            "Review the existing delegated findings".to_string(),
-        )],
-    }];
-
-    let injected = inject_context(
-        &conversation,
-        db_path.as_path(),
-        &session_id,
-        repo,
-        Some(repo),
-        WorkMode::Build,
-        &skills,
-        None,
-        None,
-        None,
-    );
-
-    let guidance = injected
-        .iter()
-        .flat_map(|message| &message.content)
-        .find_map(|content| match content {
-            Content::Text { text, .. } if text.contains("[RECENT DELEGATED RUNS]") => Some(text),
-            _ => None,
-        })
-        .expect("recent delegated evidence should be included");
-    for expected in [
-        "run-1",
-        "src/storage",
-        "Architecture review completed across 1 targets.",
-        "Reuse relevant completed evidence",
-        "`agent` tool's status action reads terminal evidence",
-        "do not poll running children",
-        "Continue useful independent work directly",
-        "Prior delegation does not require delegating again",
-    ] {
-        assert!(guidance.contains(expected), "missing guidance: {expected}");
-    }
-    assert!(!guidance.contains("prefer calling `explore` again"));
-    assert!(!guidance.contains("Only fall back to manual probing"));
 }
 
 #[test]

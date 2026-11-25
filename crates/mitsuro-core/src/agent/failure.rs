@@ -288,7 +288,7 @@ pub fn detect_repeated_validation_sequence(
 
 pub(crate) fn is_validation_call(call: &AiToolCall) -> bool {
     let (name, arguments) = effective_tool_call(&call.name, &call.arguments);
-    if name == "agent" {
+    if matches!(name, "spawn_agent" | "agent") {
         return agent_call_execution_profile(arguments) == "verify";
     }
     if !matches!(name, "bash" | "shell" | "execute") {
@@ -300,7 +300,7 @@ pub(crate) fn is_validation_call(call: &AiToolCall) -> bool {
 
 fn validation_signature(call: &AiToolCall) -> String {
     let (name, arguments) = effective_tool_call(&call.name, &call.arguments);
-    if name == "agent" {
+    if matches!(name, "spawn_agent" | "agent") {
         return "agent:verify".to_string();
     }
     let families = validation_families(arguments).join("+");
@@ -358,7 +358,7 @@ pub fn detect_terminal_explore_failure(
     let explore_calls = tool_calls
         .iter()
         .filter(|call| {
-            call.name == "agent"
+            matches!(call.name.as_str(), "spawn_agent" | "agent")
                 && agent_call_starts_run(&call.arguments)
                 && agent_call_execution_profile(&call.arguments) == "explore"
         })

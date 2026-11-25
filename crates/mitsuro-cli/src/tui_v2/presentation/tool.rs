@@ -202,7 +202,7 @@ fn classify_tool(part: &ToolPart) -> (ArtifactPanelKind, Option<String>) {
     match name.as_str() {
         "bash" | "shell" | "terminal" => (ArtifactPanelKind::Terminal, None),
         // Delegated sub-agents: scrollable chat of dialog + tool use.
-        "agent" | "subagent" => (ArtifactPanelKind::AgentChat, None),
+        "spawn_agent" | "agent" | "subagent" => (ArtifactPanelKind::AgentChat, None),
         "read" | "read_file" => {
             let path = field(part, "path")
                 .or_else(|| field(part, "file_path"))
@@ -340,7 +340,7 @@ fn tool_label(name: &str) -> &str {
         "glob" | "list" | "list_files" => "Files",
         "web_search" => "Web",
         "web_fetch" | "fetch" => "Fetch",
-        "agent" | "subagent" => "Agent",
+        "spawn_agent" | "agent" | "subagent" => "Agent",
         "askuserquestion" => "Question",
         "planconfirm" => "Plan",
         _ if name.is_empty() => "Tool",
@@ -364,6 +364,7 @@ fn tool_summary(part: &ToolPart) -> String {
         "file_path",
         "pattern",
         "query",
+        "task",
         "description",
         "agent_type",
         "url",
@@ -436,7 +437,10 @@ fn status_kind(part: &ToolPart) -> StatusKind {
 }
 
 fn is_agent_tool(name: &str) -> bool {
-    matches!(name.to_ascii_lowercase().as_str(), "agent" | "subagent")
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "spawn_agent" | "agent" | "subagent"
+    )
 }
 
 fn is_interactive_tool(name: &str) -> bool {
@@ -479,7 +483,9 @@ fn build_artifact_view(part: &ToolPart) -> (ArtifactPanelKind, Vec<ArtifactLine>
     let name = part.name.to_ascii_lowercase();
     match name.as_str() {
         "bash" | "shell" | "terminal" => (ArtifactPanelKind::Terminal, terminal_lines(part), None),
-        "agent" | "subagent" => (ArtifactPanelKind::AgentChat, agent_chat_lines(part), None),
+        "spawn_agent" | "agent" | "subagent" => {
+            (ArtifactPanelKind::AgentChat, agent_chat_lines(part), None)
+        }
         "read" | "read_file" => {
             let path = field(part, "path")
                 .or_else(|| field(part, "file_path"))

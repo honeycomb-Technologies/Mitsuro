@@ -359,6 +359,7 @@ impl<'a> MessageStore<'a> {
     /// still the parent session's active project. The workspace comparison is
     /// performed inside the same immediate transaction as canonicalization so
     /// a concurrent project switch cannot race the authority check.
+    #[allow(dead_code)]
     pub(crate) fn promote_pending_child_wake(
         &self,
         session_id: &str,

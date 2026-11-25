@@ -10,9 +10,8 @@ use anyhow::{anyhow, Context, Result};
 use mitsuro_core::{
     agent::{
         plan_handler::parse_plan_confirm_choice, run_compaction_pipeline, AgentCancellation,
-        AgentConfig, CompactionManager, CompactionRequest, CompactionTrigger,
-        DelegatedProgressEvent, LoopEvent, LoopInput, OrchestratorServices, RunProvenance,
-        RunSpecBuilder,
+        AgentConfig, CompactionManager, CompactionRequest, CompactionTrigger, LoopEvent,
+        LoopInput, OrchestratorServices, RunProvenance, RunSpecBuilder,
     },
     ai::{
         client::{config::AnthropicAdaptiveEffort, AiClient, CallOptions, CodexReasoningEffort},
@@ -26,8 +25,8 @@ use mitsuro_core::{
     },
     process::ProcessRegistry,
     storage::{
-        Database, DelegationGroupRecord, DelegationStore, PendingInteractionSnapshot,
-        ProjectSettings, SessionManager, SessionRecoveryState, SessionType, WorkMode,
+        Database, PendingInteractionSnapshot, ProjectSettings, SessionManager,
+        SessionRecoveryState, SessionType, WorkMode,
     },
     tools::{
         load_from_clipboard_rgba, load_from_path, load_from_url, register_agent_tool,
@@ -137,8 +136,6 @@ pub struct LoadedSession {
     pub recovery: Option<SessionRecoveryState>,
     /// Last persisted agent context size (sessions.token_count).
     pub token_count: Option<usize>,
-    /// Canonical delegated work projected independently from transcript replay.
-    pub delegation_groups: Vec<DelegationGroupRecord>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,8 +222,6 @@ pub struct StartedRun {
     pub title: String,
     pub events: mpsc::UnboundedReceiver<LoopEvent>,
     pub input: mpsc::UnboundedSender<LoopInput>,
-    /// Live sub-agent / explore-build progress while the parent turn runs.
-    pub delegated_progress: mpsc::UnboundedReceiver<DelegatedProgressEvent>,
 }
 
 pub struct PreparedInput {
@@ -546,8 +541,6 @@ impl RuntimeServices {
         let mode_aware_code_tools = options.tools.is_some();
         let db_path = paths::config_dir().join("mitsuro.db");
         let ai_client = Arc::new(client);
-        let (delegated_progress_tx, delegated_progress_rx) =
-            mpsc::unbounded_channel::<DelegatedProgressEvent>();
         let run_spec = RunSpecBuilder::new(
             RunProvenance::Tui,
             session_id.clone(),
@@ -562,7 +555,6 @@ impl RuntimeServices {
         .initial_work_mode(self.work_mode)
         .mode_aware_code_tools(mode_aware_code_tools)
         .generate_title(message_to_persist.is_some() && conversation.len() <= 1)
-        .delegated_progress_tx(Some(delegated_progress_tx))
         .call_options(options)
         .build(ai_client.as_ref())?;
         let runtime = OrchestratorServices {
@@ -584,7 +576,6 @@ impl RuntimeServices {
             title,
             events,
             input,
-            delegated_progress: delegated_progress_rx,
         })
     }
 
@@ -972,9 +963,6 @@ impl RuntimeServices {
         }
         let messages = self.load_conversation(session_id)?;
         let recovery = manager.load_recovery_state(session_id)?;
-        let delegation_groups =
-            DelegationStore::new(Database::new(&paths::config_dir().join("mitsuro.db"))?)
-                .list_groups_for_session(session_id, 100)?;
         self.current_session_id = Some(session.id.clone());
         self.work_mode = session.work_mode;
         self.permission_mode = session.permission_mode;
@@ -996,7 +984,6 @@ impl RuntimeServices {
             messages,
             recovery,
             token_count: session.token_count,
-            delegation_groups,
         })
     }
 
