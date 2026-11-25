@@ -12,6 +12,9 @@ pub const HIVE_USER_FILE: &str = "HIVE_USER.md";
 pub const HIVE_HEARTBEAT_FILE: &str = "HIVE_HEARTBEAT.md";
 pub const HIVE_MEMORY_FILE: &str = "HIVE_MEMORY.md";
 pub const HIVE_CHANNELS_FILE: &str = "HIVE_CHANNELS.md";
+pub const USER_MEMORY_FILE: &str = "USER.md";
+pub const GLOBAL_MEMORY_FILE: &str = "MEMORY.md";
+pub const PROJECT_MEMORY_FILE: &str = "MEMORY.md";
 
 /// Get the mitsuro config directory (~/.mitsuro)
 pub fn config_dir() -> PathBuf {
@@ -96,6 +99,21 @@ pub fn project_state_dir(project_root: &Path) -> PathBuf {
 /// Get the per-project reports directory (<project>/.mitsuro/reports)
 pub fn project_reports_dir(project_root: &Path) -> PathBuf {
     project_state_dir(project_root).join("reports")
+}
+
+/// Get the always-loaded bounded user profile file (`~/.mitsuro/USER.md`).
+pub fn user_memory_path() -> PathBuf {
+    config_dir().join(USER_MEMORY_FILE)
+}
+
+/// Get the always-loaded bounded global machine/environment memory file (`~/.mitsuro/MEMORY.md`).
+pub fn global_memory_path() -> PathBuf {
+    config_dir().join(GLOBAL_MEMORY_FILE)
+}
+
+/// Get the always-loaded bounded per-project memory file (`<project>/.mitsuro/MEMORY.md`).
+pub fn project_memory_path(project_root: &Path) -> PathBuf {
+    project_state_dir(project_root).join(PROJECT_MEMORY_FILE)
 }
 
 /// Get the global Hive home directory (~/.mitsuro/hive)

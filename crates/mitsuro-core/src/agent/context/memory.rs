@@ -6,7 +6,8 @@ use chrono::{DateTime, Utc};
 use crate::agent::context_ledger::ContextLedger;
 use crate::ai::types::ModelMessage;
 use crate::storage::{
-    is_compaction_flush_memory, is_current_snapshot, AgentMemory, MemoryStore, MemoryType,
+    build_hermes_memory_files_prompt, is_compaction_flush_memory, is_current_snapshot, AgentMemory,
+    MemoryStore, MemoryType,
 };
 
 use super::{open_context_database, truncate_utf8, truncate_utf8_bytes};
@@ -27,6 +28,22 @@ const MAX_MEMORY_CONTEXT_BYTES: usize = 2 * 1024;
 /// compaction flush memories are never injected; exact archived history belongs
 /// in compaction segments and `search_compaction_segments`.
 pub(super) fn build_memory_context(
+    db_path: &Path,
+    project_dir: Option<&str>,
+    user_id: Option<&str>,
+    conversation: &[ModelMessage],
+) -> String {
+    let hermes_files_block = build_hermes_memory_files_prompt(project_dir.map(Path::new), user_id);
+    let sqlite_block = build_sqlite_memory_context(db_path, project_dir, user_id, conversation);
+    match (hermes_files_block.is_empty(), sqlite_block.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => hermes_files_block,
+        (true, false) => sqlite_block,
+        (false, false) => format!("{hermes_files_block}\n\n{sqlite_block}"),
+    }
+}
+
+fn build_sqlite_memory_context(
     db_path: &Path,
     project_dir: Option<&str>,
     user_id: Option<&str>,

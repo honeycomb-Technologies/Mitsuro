@@ -43,7 +43,7 @@ mod loader;
 mod manager;
 mod skill;
 
-pub use manager::{SkillRoot, SkillsManager};
+pub use manager::{SkillRoot, SkillWriteScope, SkillsManager};
 pub use skill::{Skill, SkillInfo, SkillPermission, SkillSource};
 
 // Re-export loader functions for direct use

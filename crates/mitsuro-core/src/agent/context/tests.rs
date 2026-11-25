@@ -716,7 +716,7 @@ fn inject_context_adds_balanced_contract_for_code_sessions() {
             &message.content[0],
             Content::Text { text, .. }
                 if text.contains("[DELEGATION MODE: BALANCED]")
-                    && text.contains("Work directly for simple, tightly coupled, or sequential tasks")
+                    && text.contains("Work directly for simple or tightly coupled tasks")
         )
     }));
 }

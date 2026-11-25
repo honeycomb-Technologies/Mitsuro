@@ -6,11 +6,11 @@ use crate::tools::registry::ToolRegistry;
 
 use super::{
     AddSubtaskTool, ApplyPatchTool, AskUserQuestionTool, BashTool, BrowserCheckTool,
-    EditTool, EnterPlanModeTool, GlobTool, GrepTool, ListTool, MemoryTool, MultiEditTool,
-    ProcessesTool, ReadTool, ReportTool, SearchCompactionSegmentsTool, SendUserMessageTool,
-    SetDependencyTool, SetWorkModeTool, SetWorkspaceContextTool, SkillTool, SpawnAgentTool,
-    TaskCompleteTool,
-    TaskStartTool, ToolSearchTool, WebFetchTool, WebSearchTool, WorkflowProposeTool,
+    DiagnosticsTool, EditTool, EnterPlanModeTool, GitTool, GlobTool, GrepTool, ListTool,
+    MemoryTool, MultiEditTool, ProcessesTool, ProjectsTool, ReadTool, ReportTool,
+    SearchCompactionSegmentsTool, SendUserMessageTool, SetDependencyTool, SetWorkModeTool,
+    SetWorkspaceContextTool, SkillTool, SpawnAgentTool, TaskCompleteTool, TaskStartTool,
+    ThreadsTool, ToolSearchTool, WebFetchTool, WebSearchTool, WorkflowProposeTool,
     WorkflowReadTool, WorkflowUpdateTool, WriteTool,
 };
 
@@ -22,6 +22,8 @@ pub async fn register_all_tools(registry: &ToolRegistry) {
     registry.register(Arc::new(MultiEditTool)).await;
     registry.register(Arc::new(BashTool)).await;
     registry.register(Arc::new(BrowserCheckTool)).await;
+    registry.register(Arc::new(DiagnosticsTool)).await;
+    registry.register(Arc::new(GitTool)).await;
     registry.register(Arc::new(GrepTool)).await;
     registry.register(Arc::new(GlobTool)).await;
     registry.register(Arc::new(ListTool)).await;
@@ -29,9 +31,11 @@ pub async fn register_all_tools(registry: &ToolRegistry) {
     registry.register(Arc::new(WebFetchTool)).await;
     registry.register(Arc::new(ApplyPatchTool)).await;
     registry.register(Arc::new(ProcessesTool)).await;
+    registry.register(Arc::new(ProjectsTool)).await;
     registry.register(Arc::new(SkillTool)).await;
     registry.register(Arc::new(MemoryTool)).await;
     registry.register(Arc::new(ReportTool)).await;
+    registry.register(Arc::new(ThreadsTool)).await;
     registry
         .register(Arc::new(SearchCompactionSegmentsTool))
         .await;

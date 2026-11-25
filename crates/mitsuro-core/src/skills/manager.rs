@@ -30,6 +30,26 @@ const MAX_CATALOG_DIAGNOSTICS: usize = 8_192;
 const MAX_FINGERPRINT_ENTRIES: usize = 100_000;
 const MAX_FINGERPRINT_BYTES: usize = MAX_CATALOG_CONTENT_BYTES;
 
+/// Target root for agent-authored or user-authored `SKILL.md` skills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillWriteScope {
+    Global,
+    Project,
+}
+
+impl SkillWriteScope {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "global" | "user" => Ok(Self::Global),
+            "project" => Ok(Self::Project),
+            other => Err(anyhow!(
+                "Invalid skill scope '{other}'. Expected 'global' or 'project'"
+            )),
+        }
+    }
+}
+
 /// One filesystem root participating in skill discovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkillRoot {
@@ -672,6 +692,176 @@ impl SkillsManager {
     pub fn policy_write_path(&self) -> &Path {
         &self.policy_write_path
     }
+
+    /// Create or overwrite a `SKILL.md` package (or an auxiliary file inside
+    /// it) in the Global (`~/.mitsuro/skills/<name>/`) or Project
+    /// (`<project>/.mitsuro/skills/<name>/`) root, then immediately refresh the
+    /// discovery cache so the skill is usable in the same session.
+    pub fn write_skill(
+        &mut self,
+        name: &str,
+        description: &str,
+        body: &str,
+        scope: SkillWriteScope,
+        extra_file: Option<(&str, &str)>,
+        allow_overwrite: bool,
+    ) -> Result<PathBuf> {
+        validate_skill_name(name)?;
+        let root_dir = self.resolve_write_root(scope)?;
+        let skill_dir = root_dir.join(name);
+        let definition_path = skill_dir.join("SKILL.md");
+
+        if !allow_overwrite && extra_file.is_none() && definition_path.exists() {
+            return Err(anyhow!(
+                "Skill '{name}' already exists at {}; use action='update' or 'patch'",
+                definition_path.display()
+            ));
+        }
+
+        fs::create_dir_all(&skill_dir).with_context(|| {
+            format!("creating skill directory {}", skill_dir.display())
+        })?;
+
+        if let Some((rel_path, file_content)) = extra_file {
+            let target = resolve_safe_skill_subpath(&skill_dir, rel_path)?;
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            write_file_atomic(&target, file_content)?;
+            self.refresh();
+            return Ok(target);
+        }
+
+        let trimmed_desc = description.trim();
+        if trimmed_desc.is_empty() {
+            return Err(anyhow!("Skill description must not be empty"));
+        }
+        let trimmed_body = body.trim();
+        if trimmed_body.is_empty() {
+            return Err(anyhow!("Skill instructions content must not be empty"));
+        }
+
+        let rendered = if trimmed_body.starts_with("---") {
+            format!("{trimmed_body}\n")
+        } else {
+            let escaped_desc = trimmed_desc.replace('"', "\\\"");
+            format!(
+                "---\nname: {name}\ndescription: \"{escaped_desc}\"\n---\n\n{trimmed_body}\n"
+            )
+        };
+        if rendered.len() > MAX_SKILL_DEFINITION_BYTES {
+            return Err(anyhow!(
+                "Skill '{name}' exceeds maximum size ({} > {MAX_SKILL_DEFINITION_BYTES} bytes)",
+                rendered.len()
+            ));
+        }
+
+        write_file_atomic(&definition_path, &rendered)?;
+        self.refresh();
+        Ok(definition_path)
+    }
+
+    /// Surgically patch an existing Global or Project skill in place.
+    /// Package-provided skills are read-only and cannot be mutated.
+    pub fn patch_skill(
+        &mut self,
+        name: &str,
+        old_text: &str,
+        new_text: &str,
+        file: Option<&str>,
+    ) -> Result<PathBuf> {
+        self.ensure_cache();
+        let skill = self
+            .cache
+            .get(name)
+            .cloned()
+            .ok_or_else(|| anyhow!("Skill '{name}' was not found"))?;
+        if skill.source == SkillSource::Package {
+            return Err(anyhow!(
+                "Skill '{name}' comes from a read-only package root; create a project or global override instead"
+            ));
+        }
+        if old_text.is_empty() {
+            return Err(anyhow!("old_text must not be empty"));
+        }
+
+        let target = match file {
+            Some(rel_path) => resolve_safe_skill_subpath(&skill.path, rel_path)?,
+            None => skill.definition_path.clone(),
+        };
+        let current = fs::read_to_string(&target)
+            .with_context(|| format!("reading skill file {}", target.display()))?;
+        if !current.contains(old_text) {
+            return Err(anyhow!(
+                "Target old_text was not found in {}",
+                target.display()
+            ));
+        }
+        let updated = current.replacen(old_text, new_text, 1);
+        if updated.len() > MAX_SKILL_DEFINITION_BYTES {
+            return Err(anyhow!(
+                "Patched skill file exceeds maximum size ({MAX_SKILL_DEFINITION_BYTES} bytes)"
+            ));
+        }
+        write_file_atomic(&target, &updated)?;
+        self.refresh();
+        Ok(target)
+    }
+
+    /// Delete a Global or Project skill directory and refresh the catalog.
+    pub fn delete_skill(&mut self, name: &str, scope: SkillWriteScope) -> Result<bool> {
+        validate_skill_name(name)?;
+        let root_dir = self.resolve_write_root(scope)?;
+        let skill_dir = root_dir.join(name);
+        if !skill_dir.exists() {
+            return Ok(false);
+        }
+        fs::remove_dir_all(&skill_dir)
+            .with_context(|| format!("removing skill directory {}", skill_dir.display()))?;
+        self.refresh();
+        Ok(true)
+    }
+
+    fn resolve_write_root(&self, scope: SkillWriteScope) -> Result<PathBuf> {
+        match scope {
+            SkillWriteScope::Global => Ok(self.global_dir.clone()),
+            SkillWriteScope::Project => self.project_dir.clone().ok_or_else(|| {
+                anyhow!("Project skill scope requires an active project workspace")
+            }),
+        }
+    }
+}
+
+fn resolve_safe_skill_subpath(skill_dir: &Path, rel_path: &str) -> Result<PathBuf> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Skill file path must not be empty"));
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return Err(anyhow!("Skill file path must be relative"));
+    }
+    for component in rel.components() {
+        if matches!(
+            component,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return Err(anyhow!(
+                "Skill file path '{}' must stay inside the skill directory",
+                rel_path
+            ));
+        }
+    }
+    Ok(skill_dir.join(rel))
+}
+
+fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, content).with_context(|| format!("writing temp file {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("committing file {}", path.display()))?;
+    Ok(())
 }
 
 fn merge_policy_file(

@@ -21,6 +21,7 @@ const STANDARD_CODE_TOOLS: &[&str] = &[
     "apply_patch",
     "bash",
     "enter_plan_mode",
+    "git",
     "glob",
     "grep",
     "list",
@@ -30,6 +31,7 @@ const STANDARD_CODE_TOOLS: &[&str] = &[
     "search_compaction_segments",
     "skill",
     "spawn_agent",
+    "threads",
     "tool_search",
     "web_fetch",
     "web_search",
@@ -40,6 +42,7 @@ const STANDARD_EDIT_WRITE_TOOLS: &[&str] = &[
     "bash",
     "edit",
     "enter_plan_mode",
+    "git",
     "glob",
     "grep",
     "list",
@@ -50,6 +53,7 @@ const STANDARD_EDIT_WRITE_TOOLS: &[&str] = &[
     "search_compaction_segments",
     "skill",
     "spawn_agent",
+    "threads",
     "tool_search",
     "web_fetch",
     "web_search",
@@ -58,6 +62,7 @@ const STANDARD_EDIT_WRITE_TOOLS: &[&str] = &[
 
 const PLAN_MODE_TOOLS: &[&str] = &[
     "AskUserQuestion",
+    "git",
     "glob",
     "grep",
     "list",
@@ -67,6 +72,7 @@ const PLAN_MODE_TOOLS: &[&str] = &[
     "search_compaction_segments",
     "skill",
     "spawn_agent",
+    "threads",
     "tool_search",
     "web_fetch",
     "web_search",
@@ -77,6 +83,7 @@ const ACTIVE_PLAN_TOOLS: &[&str] = &[
     "AskUserQuestion",
     "apply_patch",
     "bash",
+    "git",
     "glob",
     "grep",
     "list",
@@ -88,6 +95,7 @@ const ACTIVE_PLAN_TOOLS: &[&str] = &[
     "spawn_agent",
     "task_complete",
     "task_start",
+    "threads",
     "tool_search",
     "web_fetch",
     "web_search",
@@ -98,6 +106,7 @@ const ACTIVE_PLAN_EDIT_WRITE_TOOLS: &[&str] = &[
     "AskUserQuestion",
     "bash",
     "edit",
+    "git",
     "glob",
     "grep",
     "list",
@@ -110,6 +119,7 @@ const ACTIVE_PLAN_EDIT_WRITE_TOOLS: &[&str] = &[
     "spawn_agent",
     "task_complete",
     "task_start",
+    "threads",
     "tool_search",
     "web_fetch",
     "web_search",
@@ -809,13 +819,37 @@ pub fn tool_policy_for_call(name: &str, params: &Value) -> ToolPolicy {
         "spawn_agent" | "agent" => agent_tool_policy(params),
         "tool_search" => tool_search_policy(params),
         "processes" => processes_tool_policy(params),
+        "skill" => skill_tool_policy(params),
+        "git" => git_tool_policy(params),
+        "projects" => projects_tool_policy(params),
         _ => tool_policy(name),
+    }
+}
+
+fn git_tool_policy(params: &Value) -> ToolPolicy {
+    match params.get("action").and_then(Value::as_str) {
+        Some("status" | "diff" | "log" | "branches") => ToolPolicy::read_only(),
+        _ => ToolPolicy::write(),
+    }
+}
+
+fn projects_tool_policy(params: &Value) -> ToolPolicy {
+    match params.get("action").and_then(Value::as_str) {
+        Some("list" | "get") => ToolPolicy::read_only(),
+        _ => ToolPolicy::write(),
+    }
+}
+
+fn skill_tool_policy(params: &Value) -> ToolPolicy {
+    match params.get("action").and_then(Value::as_str) {
+        None | Some("read" | "list") => ToolPolicy::read_only(),
+        _ => ToolPolicy::write(),
     }
 }
 
 fn processes_tool_policy(params: &Value) -> ToolPolicy {
     match params.get("action").and_then(Value::as_str) {
-        Some("list" | "status") => ToolPolicy::read_only(),
+        Some("list" | "status" | "ports") => ToolPolicy::read_only(),
         _ => ToolPolicy::write(),
     }
 }
@@ -997,10 +1031,12 @@ pub fn tool_policy(name: &str) -> ToolPolicy {
         }
         "read"
         | "browser_check"
+        | "diagnostics"
         | "glob"
         | "grep"
         | "list"
         | "search_compaction_segments"
+        | "threads"
         | "web_search"
         | "web_fetch"
         | "skill"

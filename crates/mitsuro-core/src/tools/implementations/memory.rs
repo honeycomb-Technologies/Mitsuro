@@ -9,8 +9,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::storage::{
-    is_compaction_flush_memory, is_current_snapshot, is_current_snapshot_title,
-    refresh_current_snapshot, AgentMemory, Database, MemoryStore, MemoryType,
+    add_memory_file_entry, is_compaction_flush_memory, is_current_snapshot,
+    is_current_snapshot_title, read_memory_file, refresh_current_snapshot,
+    remove_memory_file_entry, replace_memory_file_text, set_memory_file_content, AgentMemory,
+    Database, MemoryFileScope, MemoryStore, MemoryType,
 };
 use crate::tools::parse_params;
 use crate::tools::registry::{Tool, ToolContext, ToolResult};
@@ -30,6 +32,10 @@ struct Params {
     memory_id: Option<String>,
     #[serde(default)]
     include_content: Option<bool>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    old_text: Option<String>,
 }
 
 #[async_trait]
@@ -39,26 +45,28 @@ impl Tool for MemoryTool {
     }
 
     fn description(&self) -> &str {
-        "Save, update, or delete persistent memories that survive across sessions. Use to remember user preferences, feedback, project context, and external references."
+        "Read, add, replace, remove, or compact always-loaded bounded memory files (USER.md, global MEMORY.md, project .mitsuro/MEMORY.md), and manage structured SQLite memories across sessions."
     }
 
     fn prompt(&self) -> Option<&str> {
         Some(
-            r#"Save memories when you learn something worth retaining across sessions:
-- User role, expertise, or preferences -> memory_type "user"
-- Corrections to your approach or confirmed conventions -> memory_type "feedback"
-- Project decisions, deadlines, ongoing work context -> memory_type "project"
-- Pointers to external systems (issue trackers, dashboards) -> memory_type "reference"
+            r#"Use bounded memory files for concise durable facts that should be present on every turn:
+- scope "user" (~/.mitsuro/USER.md, 1400 chars): user role, preferences, communication style, hardware/workflow rules
+- scope "global" (~/.mitsuro/MEMORY.md, 2400 chars): machine-wide environment, tool paths, cross-repo conventions
+- scope "project" (<project>/.mitsuro/MEMORY.md, 2400 chars): repo build/test commands, architectural traps, conventions
 
-Do NOT save: code patterns (derivable from code), git history, debugging solutions, compaction summaries, or current conversation context.
+Memory file actions:
+- "file_read": Inspect one scope ("user", "global", "project") or "all" with char budget usage
+- "file_add": Append one crisp bullet to `scope` (requires scope, content)
+- "file_replace": Replace `old_text` with `content` inside `scope` (requires scope, old_text, content)
+- "file_remove": Remove lines matching `old_text` from `scope` (requires scope, old_text)
+- "file_set": Atomically replace full `scope` file content within char budget (use to compact when nearing 85%)
 
-Do NOT call the memory tool for generic/non-project questions unless the user explicitly asks about stored memory.
-
-Actions:
-- "save": Create a new memory (requires memory_type, title, content)
-- "update": Update an existing memory (requires memory_id, plus title and/or content)
-- "delete": Delete a memory (requires memory_id)
-- "list": List memory previews (optionally filtered by memory_type; full content is omitted unless include_content is true and the user asked for stored memory)"#,
+Structured SQLite memory actions:
+- "save": Create a new SQLite memory (requires memory_type, title, content)
+- "update": Update an existing SQLite memory (requires memory_id, plus title and/or content)
+- "delete": Delete a SQLite memory (requires memory_id)
+- "list": List SQLite memory previews (optionally filtered by memory_type)"#,
         )
     }
 
@@ -68,29 +76,48 @@ Actions:
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["save", "update", "delete", "list"],
+                    "enum": [
+                        "file_read",
+                        "file_add",
+                        "file_replace",
+                        "file_remove",
+                        "file_set",
+                        "save",
+                        "update",
+                        "delete",
+                        "list"
+                    ],
                     "description": "The operation to perform"
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["user", "global", "project", "all"],
+                    "description": "Bounded memory file scope for file_* actions"
+                },
+                "old_text": {
+                    "type": "string",
+                    "description": "Target substring for file_replace or line filter for file_remove"
                 },
                 "memory_type": {
                     "type": "string",
                     "enum": ["user", "feedback", "project", "reference"],
-                    "description": "Category of memory (required for save, optional filter for list)"
+                    "description": "Category of SQLite memory (required for save, optional filter for list)"
                 },
                 "title": {
                     "type": "string",
-                    "description": "Short label for the memory (required for save, optional for update)"
+                    "description": "Short label for SQLite memory (required for save, optional for update)"
                 },
                 "content": {
                     "type": "string",
-                    "description": "Memory content (required for save, optional for update)"
+                    "description": "Memory content (entry/replacement/full text for file_* or SQLite save/update)"
                 },
                 "memory_id": {
                     "type": "string",
-                    "description": "Memory ID (required for update and delete)"
+                    "description": "SQLite memory ID (required for update and delete)"
                 },
                 "include_content": {
                     "type": "boolean",
-                    "description": "For list only: include full memory content. Defaults to false; use only when the user explicitly asks to inspect stored memory."
+                    "description": "For list only: include full memory content."
                 }
             },
             "required": ["action"],
@@ -103,6 +130,11 @@ Actions:
             Ok(p) => p,
             Err(e) => return e,
         };
+
+        // Bounded Hermes memory files work even without a SQLite db handle.
+        if params.action.starts_with("file_") {
+            return execute_memory_file_action(&params, ctx);
+        }
 
         let Some(db_path) = ctx.db_path.as_deref() else {
             return ToolResult::error("memory tool requires database access");
@@ -128,10 +160,111 @@ Actions:
             "delete" => execute_delete(&store, db_path, &params, user_id),
             "list" => execute_list(&store, &params, project_dir.as_deref(), user_id),
             other => ToolResult::invalid_parameters(format!(
-                "Unknown action '{}'. Valid actions: save, update, delete, list",
+                "Unknown action '{}'. Valid actions: file_read, file_add, file_replace, file_remove, file_set, save, update, delete, list",
                 other
             )),
         }
+    }
+}
+
+fn execute_memory_file_action(params: &Params, ctx: &ToolContext) -> ToolResult {
+    let project_dir = ctx.project_dir.as_deref();
+    let is_local_owner = ctx.user_id.is_none();
+
+    if params.action == "file_read" {
+        let requested = params.scope.as_deref().unwrap_or("all");
+        if requested.eq_ignore_ascii_case("all") {
+            let mut files = Vec::new();
+            let scopes: &[MemoryFileScope] = if is_local_owner {
+                &[
+                    MemoryFileScope::User,
+                    MemoryFileScope::Global,
+                    MemoryFileScope::Project,
+                ]
+            } else {
+                &[MemoryFileScope::Project]
+            };
+            for &scope in scopes {
+                if let Ok(snapshot) = read_memory_file(scope, project_dir) {
+                    files.push(snapshot);
+                }
+            }
+            return ToolResult::success_data(json!({ "files": files }));
+        }
+        let scope = match MemoryFileScope::parse(requested) {
+            Ok(scope) => scope,
+            Err(err) => return ToolResult::invalid_parameters(err.to_string()),
+        };
+        if !is_local_owner && !matches!(scope, MemoryFileScope::Project) {
+            return ToolResult::error_with_code(
+                "forbidden_scope",
+                "Global/user memory files are only accessible in single-tenant local mode",
+            );
+        }
+        return match read_memory_file(scope, project_dir) {
+            Ok(snapshot) => ToolResult::success_data(json!(snapshot)),
+            Err(err) => ToolResult::error(err.to_string()),
+        };
+    }
+
+    let Some(scope_raw) = params.scope.as_deref() else {
+        return ToolResult::invalid_parameters(format!("'{}' requires scope", params.action));
+    };
+    let scope = match MemoryFileScope::parse(scope_raw) {
+        Ok(scope) => scope,
+        Err(err) => return ToolResult::invalid_parameters(err.to_string()),
+    };
+    if !is_local_owner && !matches!(scope, MemoryFileScope::Project) {
+        return ToolResult::error_with_code(
+            "forbidden_scope",
+            "Global/user memory files are only writable in single-tenant local mode",
+        );
+    }
+
+    match params.action.as_str() {
+        "file_add" => {
+            let Some(content) = params.content.as_deref() else {
+                return ToolResult::invalid_parameters("'file_add' requires content");
+            };
+            match add_memory_file_entry(scope, project_dir, content) {
+                Ok(snapshot) => ToolResult::success_data(json!(snapshot)),
+                Err(err) => ToolResult::error_with_code("memory_file_error", err.to_string()),
+            }
+        }
+        "file_replace" => {
+            let Some(old_text) = params.old_text.as_deref() else {
+                return ToolResult::invalid_parameters("'file_replace' requires old_text");
+            };
+            let Some(content) = params.content.as_deref() else {
+                return ToolResult::invalid_parameters("'file_replace' requires content");
+            };
+            match replace_memory_file_text(scope, project_dir, old_text, content) {
+                Ok(snapshot) => ToolResult::success_data(json!(snapshot)),
+                Err(err) => ToolResult::error_with_code("memory_file_error", err.to_string()),
+            }
+        }
+        "file_remove" => {
+            let Some(old_text) = params.old_text.as_deref() else {
+                return ToolResult::invalid_parameters("'file_remove' requires old_text");
+            };
+            match remove_memory_file_entry(scope, project_dir, old_text) {
+                Ok((snapshot, removed)) => ToolResult::success_data(json!({
+                    "removed_lines": removed,
+                    "file": snapshot,
+                })),
+                Err(err) => ToolResult::error_with_code("memory_file_error", err.to_string()),
+            }
+        }
+        "file_set" => {
+            let Some(content) = params.content.as_deref() else {
+                return ToolResult::invalid_parameters("'file_set' requires content");
+            };
+            match set_memory_file_content(scope, project_dir, content) {
+                Ok(snapshot) => ToolResult::success_data(json!(snapshot)),
+                Err(err) => ToolResult::error_with_code("memory_file_error", err.to_string()),
+            }
+        }
+        other => ToolResult::invalid_parameters(format!("Unknown memory file action '{other}'")),
     }
 }
 
@@ -616,5 +749,70 @@ mod tests {
         let list_result = MemoryTool.execute(json!({ "action": "list" }), &ctx).await;
         let parsed: Value = serde_json::from_str(&list_result.output).unwrap();
         assert_eq!(parsed["data"]["count"], 0);
+    }
+
+    #[tokio::test]
+    async fn memory_file_actions_read_add_replace_compact_and_remove() {
+        let project = tempfile::tempdir().expect("project dir");
+        let ctx = ToolContext {
+            working_dir: project.path().to_path_buf(),
+            project_dir: Some(project.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        let added = MemoryTool
+            .execute(
+                json!({
+                    "action": "file_add",
+                    "scope": "project",
+                    "content": "Always cap cargo jobs to 4"
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(!added.is_error, "{}", added.output);
+
+        let read = MemoryTool
+            .execute(json!({"action": "file_read", "scope": "project"}), &ctx)
+            .await;
+        assert!(!read.is_error);
+        assert!(read.output.contains("Always cap cargo jobs to 4"));
+
+        let replaced = MemoryTool
+            .execute(
+                json!({
+                    "action": "file_replace",
+                    "scope": "project",
+                    "old_text": "cap cargo jobs to 4",
+                    "content": "pass -j 4 -- --test-threads=4"
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(!replaced.is_error, "{}", replaced.output);
+
+        let compacted = MemoryTool
+            .execute(
+                json!({
+                    "action": "file_set",
+                    "scope": "project",
+                    "content": "- Use -j 4"
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(!compacted.is_error, "{}", compacted.output);
+
+        let removed = MemoryTool
+            .execute(
+                json!({
+                    "action": "file_remove",
+                    "scope": "project",
+                    "old_text": "-j 4"
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(!removed.is_error, "{}", removed.output);
     }
 }

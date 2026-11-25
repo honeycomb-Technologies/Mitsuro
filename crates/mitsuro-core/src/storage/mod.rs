@@ -21,6 +21,7 @@ pub mod expo_push_devices;
 mod file_activity;
 mod knowledge;
 mod memories;
+mod memory_files;
 mod messages;
 pub mod notification_intents;
 mod plans;
@@ -53,6 +54,12 @@ pub use memories::{
     is_compaction_flush_memory, AgentMemory, AgentMemoryRevision, CanonicalMemoryInput,
     MemoryAclScope, MemoryNamespace, MemoryRevisionEvent, MemorySensitivity, MemorySource,
     MemoryStatus, MemoryStore, MemoryType, COMPACTION_FLUSH_TITLE_PREFIX,
+};
+pub use memory_files::{
+    add_memory_file_entry, build_hermes_memory_files_prompt, read_memory_file,
+    remove_memory_file_entry, replace_memory_file_text, set_memory_file_content,
+    MemoryFileScope, MemoryFileSnapshot, GLOBAL_MEMORY_MAX_CHARS, PROJECT_MEMORY_MAX_CHARS,
+    USER_MEMORY_MAX_CHARS,
 };
 pub use messages::{
     search_threads_fts, MessageStore, StoredMessageRecord, ThreadSearchHit, ThreadSearchQuery,
