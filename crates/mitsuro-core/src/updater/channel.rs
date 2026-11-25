@@ -8,7 +8,6 @@ use super::checker::policy::MANAGED_UPDATE_MESSAGE;
 const MANAGED_CURRENT: &str = ".mitsuro-current";
 const MANAGED_RELEASES: &str = ".mitsuro-releases";
 const MANAGED_SYSTEMD_MARKER: &str = ".mitsuro-systemd-managed";
-const HIVE_BINARY: &str = "mitsuro-hive";
 
 /// How a running binary can be upgraded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +58,6 @@ pub struct ManagedInstall {
     pub install_dir: PathBuf,
     pub current_link: PathBuf,
     pub current_release: PathBuf,
-    pub has_hive: bool,
     pub systemd_managed: bool,
 }
 
@@ -179,7 +177,6 @@ fn managed_from_install_dir(install_dir: &Path) -> Option<ManagedInstall> {
         current_release.parent()?.to_path_buf()
     };
     Some(ManagedInstall {
-        has_hive: current_release.join(HIVE_BINARY).is_file(),
         systemd_managed: install_dir.join(MANAGED_SYSTEMD_MARKER).is_file(),
         install_dir: install_dir.to_path_buf(),
         current_link,
@@ -212,7 +209,6 @@ mod tests {
             .join("v1.0.0-x86_64-unknown-linux-gnu-deadbeef");
         fs::create_dir_all(&release).expect("release dir");
         fs::write(release.join("mitsuro"), b"bin").expect("binary");
-        fs::write(release.join(HIVE_BINARY), b"hive").expect("hive");
         symlink(
             Path::new(".mitsuro-releases/v1.0.0-x86_64-unknown-linux-gnu-deadbeef"),
             install_dir.join(MANAGED_CURRENT),
@@ -221,7 +217,6 @@ mod tests {
         let exe = release.join("mitsuro");
         match detect_channel(Some(&exe), Some(Path::new("/home/dev/Mitsuro"))) {
             UpdateChannel::ManagedUnix(managed) => {
-                assert!(managed.has_hive);
                 assert_eq!(managed.install_dir, install_dir);
             }
             other => panic!("expected managed unix, got {other:?}"),

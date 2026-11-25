@@ -24,7 +24,6 @@ import {
   useWorkspaceStore,
 } from "../../hooks/useStores";
 import { useShallow } from "zustand/react/shallow";
-import { HiveIcon } from "../../components/brand";
 import {
   type Attachment as ChatBarAttachment,
   ChatBar,
@@ -32,28 +31,18 @@ import {
 import { SessionDrawer } from "../../components/chat/SessionDrawer";
 import { DesktopShell } from "../../components/layout/DesktopShell";
 import { ToolboxPanel } from "../../components/ToolboxPanel";
-import { HiveScreen } from "../../components/hive/HiveScreen";
-import { HiveMobileThreadControls } from "../../components/hive/HiveMobileThreadControls";
-import {
-  assertCurrentHiveWorkerSendBinding,
-  assertHiveWorkerSendAvailable,
-} from "../../components/hive/workerSessionSendFence";
-import { useHiveWorkers } from "../../components/hive/hooks/useHiveWorkers";
 import { MobileAppHeader } from "../../components/navigation/MobileAppHeader";
 import { AdaptiveMaterialMotionGate } from "../../components/ui/AdaptiveMaterial";
 import { StreamSideEffectsCoordinator } from "../../components/chat/StreamSideEffectsCoordinator";
 import { modeForHorizontalSwipe } from "../../components/navigation/modeSwipe";
 import { createLatestIntentScheduler } from "../../components/navigation/latestIntentScheduler";
 import { resolveRouteNavigationIntent } from "../../components/navigation/routeNavigationIntent";
-import { isCurrentSessionNavigationIntent } from "../../components/navigation/sessionNavigationIntentFence";
 import { displayThreadTitle } from "../../components/navigation/threadTitle";
 import { useSplashState } from "../../hooks/useSplashState";
 import { useEntranceAnimation } from "../../hooks/useEntranceAnimation";
 import Animated, { runOnJS } from "react-native-reanimated";
 
 import type { SessionResponse, SessionType } from "@mitsuro/api";
-import type { HiveTopLevelView } from "../../components/hive/types";
-import type { HiveChatContext } from "../../components/hive/types";
 import type {
   Attachment as SessionAttachment,
   PermissionMode,
@@ -80,7 +69,6 @@ import {
 import { useSessionActions } from "../../components/chat-screen/useSessionActions";
 import { useSessionController } from "../../components/chat-screen/useSessionController";
 import { ActiveConversationSurface } from "../../components/chat-screen/ActiveConversationSurface";
-import { buildEmptyHiveDispatchSelection } from "../../components/chat-screen/emptyHiveDispatchSelection";
 
 type LoadedStores = NonNullable<ReturnType<typeof useStores>>;
 type MobileSheet = "threads" | "toolbox" | null;
@@ -207,14 +195,6 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     })),
     activeMode,
   );
-  const hiveThinking = useSessionStore(
-    (state) => (activeMode === "hive" ? state.isThinking : false),
-    activeMode,
-  );
-  const hiveLoading = useSessionStore(
-    (state) => (activeMode === "hive" ? state.isLoading : false),
-    activeMode,
-  );
   const sessionId = sessionView.sessionId ?? null;
   const sessionTitle = sessionView.title ?? null;
   const isStreaming = sessionView.isStreaming ?? false;
@@ -237,19 +217,6 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
   const setDrawerOpen = useCallback((open: boolean) => {
     setActiveSheet(open ? "threads" : null);
   }, []);
-  const [hiveTopLevel, setHiveTopLevel] = useState<HiveTopLevelView>("hive");
-  // A Worker selection is visible immediately, but transcript hydration stays
-  // behind the existing quiet-window scheduler. Keep the old Hive session
-  // fenced off until the store has synchronously adopted the exact target.
-  const [pendingHiveThreadSessionId, setPendingHiveThreadSessionId] = useState<
-    string | null
-  >(null);
-  const [hiveNotificationTarget, setHiveNotificationTarget] = useState<
-    {
-      messageId?: string;
-      reportId?: string;
-    } | null
-  >(null);
   const toolboxOpen = isDesktop
     ? desktopToolboxOpen
     : activeSheet === "toolbox";
@@ -279,14 +246,6 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
   const [composerReserveHeight, setComposerReserveHeight] = useState(
     CHAT_BAR_ZONE,
   );
-  const [
-    mobileHiveIntroductionReserveHeight,
-    setMobileHiveIntroductionReserveHeight,
-  ] = useState(0);
-  const [
-    mobileHiveGoalTrackerReserveHeight,
-    setMobileHiveGoalTrackerReserveHeight,
-  ] = useState(0);
   const [mobileHeaderHeight, setMobileHeaderHeight] = useState(88);
   const [errorBannerHeight, setErrorBannerHeight] = useState(0);
   /** Measured desktop chat pane width (split host, before soft-cap). */
@@ -305,9 +264,6 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     modeStores: stores.modes,
     sessions,
   });
-  // One roster owner serves both the desktop Hive surface and the stable
-  // mobile transcript controls. Only the committed Hive mode enables reads.
-  const hiveWorkers = useHiveWorkers(activeMode === "hive");
 
   const selectedModelInfo = useMemo(
     () =>
@@ -388,22 +344,15 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
         ? sessions.find((candidate) => candidate.id === targetSessionId)
         : null;
       const focusedSessionType =
-        focus === "chat" || focus === "code" || focus === "hive" ? focus : null;
-      const targetType = targetSession?.session_type ?? focusedSessionType ??
-        activeMode;
+        focus === "chat" || focus === "code" ? focus : null;
+      const targetType: SessionType = targetSession?.session_type === "chat"
+        ? "chat"
+        : targetSession?.session_type === "code"
+        ? "code"
+        : focusedSessionType ?? activeMode;
 
-      if (focus === "hive") {
-        setHiveTopLevel("hive");
-        setHiveNotificationTarget({
-          ...(params?.messageId ? { messageId: params.messageId } : {}),
-          ...(params?.reportId ? { reportId: params.reportId } : {}),
-        });
-      }
       setActiveTab(tabForSessionType(targetType));
       if (!targetSessionId) {
-        if (focus === "hive") {
-          await stores.modes.hive.session.getState().ensureHiveMainSession();
-        }
         return;
       }
 
@@ -477,17 +426,8 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     navigationIntentGenerationRef,
   });
 
-  const handleOpenHiveWorkerDm = useCallback(
-    (targetSessionId: string) => {
-      setPendingHiveThreadSessionId(targetSessionId);
-      void loadSessionById(targetSessionId);
-    },
-    [loadSessionById],
-  );
-
   const handleOpenSession = useCallback(
     (session: SessionResponse) => {
-      setPendingHiveThreadSessionId(null);
       void loadSession(session);
     },
     [loadSession],
@@ -495,34 +435,10 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
 
   const handleOpenSessionById = useCallback(
     (targetSessionId: string) => {
-      setPendingHiveThreadSessionId(null);
       return loadSessionById(targetSessionId);
     },
     [loadSessionById],
   );
-
-  useEffect(() => {
-    if (!pendingHiveThreadSessionId) {
-      return;
-    }
-    if (activeMode !== "hive") {
-      // A drawer-origin Worker selection requests Hive immediately, while the
-      // committed mode still waits behind the same 72 ms quiet-window used by
-      // every mode switch. Preserve the exact-session fence during that gap;
-      // explicit navigation away from Hive clears both requested intent and
-      // the pending target through the handlers above.
-      if (requestedMode !== "hive") {
-        setPendingHiveThreadSessionId(null);
-      }
-      return;
-    }
-    if (sessionId !== pendingHiveThreadSessionId) return;
-
-    // loadSession adopts the destination shell synchronously before network
-    // hydration. Only now may the single transcript surface replace Workers.
-    setPendingHiveThreadSessionId(null);
-    setHiveTopLevel("hive");
-  }, [activeMode, pendingHiveThreadSessionId, requestedMode, sessionId]);
 
   const handleSessionToolApproval = useCallback(
     (targetSessionId: string, toolCallId: string, approved: boolean) => {
@@ -570,126 +486,9 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
         mimeType: attachment.mimeType ?? "application/octet-stream",
       })) as SessionAttachment[];
 
-      if (activeMode === "hive" && !sessionStore.getState().sessionId) {
-        const task = content.trim();
-        if (!client || !task) {
-          return;
-        }
-        const hiveStore = stores.modes.hive.session;
-        const dispatchIntentGeneration = navigationIntentGenerationRef.current;
-        const isCurrentDispatchPhase = (expectedSessionId: string | null) =>
-          activeModeRef.current === "hive" &&
-          isCurrentSessionNavigationIntent(
-            dispatchIntentGeneration,
-            navigationIntentGenerationRef.current,
-            expectedSessionId,
-            hiveStore.getState().sessionId,
-          );
-        if (normalizedAttachments.length > 0) {
-          if (!isCurrentDispatchPhase(null)) return;
-          hiveStore.setState({
-            error:
-              "Start the Hive thread with text, then attach files in the conversation.",
-          });
-          return;
-        }
-        if (!isCurrentDispatchPhase(null)) return;
-        const resolvedModel = await ensureModelReady();
-        if (!isCurrentDispatchPhase(null)) return;
-        if (!resolvedModel) {
-          hiveStore.setState({
-            error: "Choose an available model before starting Hive.",
-          });
-          return;
-        }
-        const dispatchModelSelection = buildEmptyHiveDispatchSelection(
-          resolvedModel,
-          hiveStore.getState().modelKey,
-        );
-        let dispatchedSessionId: string | null = null;
-        try {
-          if (!isCurrentDispatchPhase(null)) return;
-          const response = await client.dispatchHive(task, {
-            projectDir: workspaceDirectory ?? undefined,
-            ...dispatchModelSelection,
-          });
-          if (!isCurrentDispatchPhase(null)) return;
-          dispatchedSessionId = response.session_id;
-          lastSessionIdByTypeRef.current.hive = response.session_id;
-          await sessionsStore.getState().loadSessions();
-          if (!isCurrentDispatchPhase(null)) return;
-          await hiveStore.getState().loadSession(response.session_id, true);
-          if (!isCurrentDispatchPhase(response.session_id)) return;
-          void Haptics.notificationAsync(
-            Haptics.NotificationFeedbackType.Success,
-          );
-        } catch (dispatchError) {
-          const isCurrentFailure = isCurrentDispatchPhase(null) ||
-            (dispatchedSessionId != null &&
-              isCurrentDispatchPhase(dispatchedSessionId));
-          if (!isCurrentFailure) return;
-          hiveStore.setState({
-            error: dispatchError instanceof Error
-              ? dispatchError.message
-              : "Failed to start the Hive thread.",
-          });
-        }
-        return;
-      }
-
       await handleSend(content, normalizedAttachments);
     },
-    [
-      activeMode,
-      client,
-      ensureModelReady,
-      handleSend,
-      sessionStore,
-      sessionsStore,
-      stores.modes.hive.session,
-      workspaceDirectory,
-    ],
-  );
-
-  const handleHiveWorkerSend = useCallback(
-    async (expectedSessionId: string, content: string) => {
-      const assertCurrentTarget = () => {
-        assertCurrentHiveWorkerSendBinding(expectedSessionId, {
-          activeMode: activeModeRef.current,
-          sessionId: stores.modes.hive.session.getState().sessionId,
-        });
-      };
-      assertCurrentTarget();
-      // The dedicated composer clears optimistically. Reject before entering
-      // the generic sender when disconnected so this exact Worker's draft is
-      // restored instead of being silently discarded.
-      assertHiveWorkerSendAvailable(Boolean(client) && isConnected);
-      await handleSend(content, [], {
-        assertCurrent: assertCurrentTarget,
-        skipModelReadiness: true,
-        rethrowErrors: true,
-        sendOptions: { hiveConversationKind: "worker_dm" },
-      });
-    },
-    [client, handleSend, isConnected, stores.modes.hive.session],
-  );
-
-  const handleHiveWorkerStop = useCallback(
-    (expectedSessionId: string) => {
-      try {
-        assertCurrentHiveWorkerSendBinding(expectedSessionId, {
-          activeMode: activeModeRef.current,
-          sessionId: stores.modes.hive.session.getState().sessionId,
-        });
-      } catch {
-        return;
-      }
-      stopCurrentStream(true, {
-        expectedSessionId,
-        hiveConversationKind: "worker_dm",
-      });
-    },
-    [stopCurrentStream, stores.modes.hive.session],
+    [handleSend],
   );
 
   const handleRenameSession = useCallback(() => {
@@ -783,7 +582,6 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     (mode: SessionType) => {
       if (mode === requestedMode) return;
       cancelPendingSessionSelection();
-      setPendingHiveThreadSessionId(null);
       finishModeSwitchSpanRef.current?.();
       finishModeSwitchSpanRef.current = beginMitsuroPerformanceSpan(
         "mode.switch",
@@ -804,30 +602,6 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     finishModeSwitchSpanRef.current = null;
   }, [activeMode]);
 
-  const handleNewHiveSession = useCallback(() => {
-    // handleModeChange intentionally elides same-mode requests. New Hive is a
-    // distinct navigation intent even while already in Hive, so invalidate
-    // every older async continuation before clearing the current thread.
-    navigationIntentGenerationRef.current += 1;
-    cancelPendingSessionSelection();
-    setPendingHiveThreadSessionId(null);
-    handleModeChange("hive");
-    setActiveSheet(null);
-    const hiveStore = stores.modes.hive.session;
-    hiveStore.getState().detachSession();
-    hiveStore.getState().clearSession();
-  }, [cancelPendingSessionSelection, handleModeChange, stores.modes]);
-
-  const handleSelectHiveView = useCallback(
-    (view: HiveTopLevelView) => {
-      cancelPendingSessionSelection();
-      setPendingHiveThreadSessionId(null);
-      handleModeChange("hive");
-      setHiveTopLevel(view);
-      setDrawerOpen(false);
-    },
-    [cancelPendingSessionSelection, handleModeChange],
-  );
   const modeSwipeBlocked = isDesktop || drawerOpen || toolboxOpen ||
     bottomControlsOpen;
   const modeSwipeBlockedRef = useRef(modeSwipeBlocked);
@@ -904,18 +678,6 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
         </Pressable>
 
         <View style={styles.topBarActions}>
-          <Pressable
-            onPress={() => handleSelectHiveView("hive")}
-            style={styles.toolboxCornerBtn}
-            accessibilityRole="button"
-            accessibilityLabel="Open Hive"
-          >
-            <HiveIcon
-              size={20}
-              color={t.mutedForeground}
-              strokeWidth={1.8}
-            />
-          </Pressable>
           <Pressable
             onPress={() => {
               void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -1030,17 +792,12 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
         activeMode={activeMode}
         sessionType={activeMode}
         activeToolCallId={activeToolCallId}
-        bottomPadding={composerReserveHeight +
-          (activeMode === "hive" && !isDesktop
-            ? mobileHiveIntroductionReserveHeight +
-              mobileHiveGoalTrackerReserveHeight +
-              (mobileHiveGoalTrackerReserveHeight > 0 ? 8 : 0)
-            : 0)}
+        bottomPadding={composerReserveHeight}
         topFadeHeight={isDesktop ? undefined : mobileHeaderHeight + 128}
         topFadeOffset={isDesktop ? undefined : 0}
         topContentPadding={isDesktop ? undefined : mobileHeaderHeight + 16}
         hideJumpToLatest={bottomControlsOpen}
-        showPlanTracker={activeMode !== "hive"}
+        showPlanTracker={true}
         hidePlanTracker={bottomControlsOpen}
         errorBannerHeight={errorBannerHeight}
         onErrorBannerHeightChange={(nextHeight) => {
@@ -1052,22 +809,6 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
         onDenyTool={handleDenyTranscriptTool}
         onSubmitToolResult={handleSubmitTranscriptTool}
         onPlanConfirm={handleTranscriptPlanConfirm}
-        renderThreadControls={!isDesktop && activeMode === "hive"
-          ? (activity) => (
-            <HiveMobileThreadControls
-              {...activity}
-              workers={hiveWorkers}
-              primaryComposer={sharedComposer}
-              onSend={handleHiveWorkerSend}
-              onStop={handleHiveWorkerStop}
-              composerHeight={composerReserveHeight}
-              introductionHeight={mobileHiveIntroductionReserveHeight}
-              onComposerHeightChange={setComposerReserveHeight}
-              onIntroductionHeightChange={setMobileHiveIntroductionReserveHeight}
-              onGoalTrackerHeightChange={setMobileHiveGoalTrackerReserveHeight}
-            />
-          )
-          : undefined}
       />
     </Animated.View>
   );
@@ -1168,102 +909,6 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     </SafeAreaView>
   );
 
-  const hiveChat: HiveChatContext = {
-    sessionId,
-    title: sessionTitle,
-    error,
-    isLoading: hiveLoading,
-    isStreaming,
-    isThinking: hiveThinking,
-    activeToolCallId,
-    thinkingLevel: thinkingLevel as ThinkingLevel,
-    permissionMode: permissionMode as PermissionMode,
-    fastModeEnabled,
-    fastModeSupported,
-    mode,
-    model,
-    modelKey,
-    models,
-    tokenCount,
-    onApproveTool: (targetSessionId, toolCallId) =>
-      handleSessionToolApproval(targetSessionId, toolCallId, true),
-    onDenyTool: (targetSessionId, toolCallId) =>
-      handleSessionToolApproval(targetSessionId, toolCallId, false),
-    onSubmitToolResult: (targetSessionId, toolCallId, result) =>
-      void handleInteractiveToolResult(targetSessionId, toolCallId, result),
-    onPlanConfirm: (targetSessionId, toolCallId, choice) =>
-      void handlePlanConfirm(targetSessionId, toolCallId, choice),
-    onSend: handleChatBarSend,
-    onWorkerSend: handleHiveWorkerSend,
-    onWorkerStop: handleHiveWorkerStop,
-    onStop: handleStop,
-    onThinkingChange: (level) =>
-      sessionStore.getState().setThinkingLevel(level),
-    onPermissionModeToggle: () =>
-      sessionStore.getState().togglePermissionMode(),
-    onFastModeToggle: handleFastModeToggle,
-    onModeToggle: () =>
-      sessionStore.getState().setMode(mode === "build" ? "plan" : "build"),
-    onModelSelect: handleModelSelect,
-  };
-
-  // Desktop owns the full Hive product surface. Mobile mounts this tree only
-  // for non-thread management views; its thread stays in the single stable
-  // transcript/composer surface below.
-  const hiveContent = (
-    <Animated.View
-      style={[
-        styles.flex,
-        entrance.settled
-          ? null
-          : entrance.contentStyle,
-      ]}
-    >
-      <HiveScreen
-        workspaceDirectory={workspaceDirectory}
-        requestedTopLevel={hiveTopLevel}
-        requestedThreadMessageId={hiveNotificationTarget?.messageId}
-        requestedReportId={hiveNotificationTarget?.reportId}
-        onOpenRunById={handleOpenSessionById}
-        onOpenWorkerDm={handleOpenHiveWorkerDm}
-        onOpenProject={openProjectInCode}
-        onDeleteRun={(id) =>
-          handleDeleteSession(id, "hive")}
-        onOpenMenu={!isDesktop ? () => setDrawerOpen(true) : undefined}
-        onTopLevelChange={setHiveTopLevel}
-        chat={hiveChat}
-        workers={hiveWorkers}
-      />
-    </Animated.View>
-  );
-
-  const showMobileHiveManagement = activeMode === "hive" &&
-    hiveTopLevel !== "hive";
-  const showMobileHiveThreadTransition = activeMode === "hive" &&
-    pendingHiveThreadSessionId !== null &&
-    sessionId !== pendingHiveThreadSessionId;
-
-  const mobileHiveThreadTransition = (
-    <SafeAreaView
-      style={[styles.container, { backgroundColor: t.background }]}
-      edges={["top"]}
-    >
-      <View
-        style={{
-          flex: 1,
-          alignItems: "center",
-          justifyContent: "center",
-          gap: 12,
-        }}
-        accessibilityRole="progressbar"
-        accessibilityLabel="Opening Hive Worker conversation"
-      >
-        <ActivityIndicator color={t.thinking} />
-        <Text style={{ color: t.mutedForeground }}>Opening Worker…</Text>
-      </View>
-    </SafeAreaView>
-  );
-
   const mobileConversationSurface = (
     <GestureDetector gesture={modeSwipeGesture}>
       <View
@@ -1281,11 +926,6 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
             backgroundColor: t.background,
           }}
         >
-          {
-            /* One stable native transcript tree for every mobile mode. Parallel
-              FlatLists crashed under New Architecture, while swapping the
-              Hive tree forced expensive Fabric unmount/mount transactions. */
-          }
           {chatTranscriptSurface}
         </View>
       </View>
@@ -1299,7 +939,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     >
       {topBar}
       {mobileConversationSurface}
-      {activeMode === "hive" ? null : sharedComposer}
+      {sharedComposer}
       <ToolboxPanel
         variant="overlay"
         visible={toolboxOpen}
@@ -1312,7 +952,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
           setActiveSheet(null);
           router.navigate("/(tabs)/settings");
         }}
-        onOpenHiveRun={(id) => void loadSessionById(id)}
+        onOpenHiveRun={(id) => void handleOpenSessionById(id)}
         onOpenProject={(path, branch) => void openProjectInCode(path, branch)}
       />
     </SafeAreaView>
@@ -1402,8 +1042,6 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
       onOpenSettings={() => router.navigate("/(tabs)/settings")}
       activeTab={activeTab}
       onTabChange={(index) => handleModeChange(sessionTypeForTab(index))}
-      activeHiveView={hiveTopLevel}
-      onSelectHiveView={handleSelectHiveView}
     >
       <AdaptiveMaterialMotionGate safe={entrance.materialSafe}>
         <StreamSideEffectsCoordinator
@@ -1411,15 +1049,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
           suppressCompletionRef={suppressCompletionRef}
         />
         {renameModal}
-        {isDesktop
-          ? (
-            activeTab === 2 ? hiveContent : chatContent
-          )
-          : showMobileHiveManagement
-          ? hiveContent
-          : showMobileHiveThreadTransition
-          ? mobileHiveThreadTransition
-          : mobileContent}
+        {isDesktop ? chatContent : mobileContent}
 
         {!isDesktop && (
           <SessionDrawer
@@ -1428,11 +1058,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
             sessions={sessions}
             activeSessionId={sessionId}
             onSelectSession={handleOpenSession}
-            onSelectHiveSession={handleOpenHiveWorkerDm}
-            activeHiveView={hiveTopLevel}
-            onSelectHiveView={handleSelectHiveView}
             onNewSession={(type) => void handleNewSession(type)}
-            onNewHiveSession={handleNewHiveSession}
             onNewSessionWithDir={(path) => void handleDirectorySelected(path)}
             onDeleteSession={handleDeleteSession}
             onSetSessionPinned={handleSetSessionPinned}

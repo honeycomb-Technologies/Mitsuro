@@ -434,20 +434,7 @@ pub(super) async fn delete_session(
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     let session_manager = open_session_manager(&state)?;
-    let session = load_owned_session(&session_manager, &id, user.as_ref())?;
-    state
-        .hive_runtime
-        .ensure_generic_session_delete_allowed(&state, &id, current_user_id(user.as_ref()))
-        .map_err(crate::hive_runtime::control_plane_app_error)?;
-
-    if session.session_type == SessionType::Hive {
-        state
-            .hive_runtime
-            .delete_session_for_user(&state, &id, current_user_id(user.as_ref()), None)
-            .await
-            .map_err(crate::hive_runtime::control_plane_app_error)?;
-        return Ok(StatusCode::NO_CONTENT);
-    }
+    let _session = load_owned_session(&session_manager, &id, user.as_ref())?;
 
     session_manager.delete_session(&id)?;
 

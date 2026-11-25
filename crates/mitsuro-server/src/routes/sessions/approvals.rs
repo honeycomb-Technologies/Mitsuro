@@ -26,7 +26,6 @@ pub(super) async fn tool_approval_for_session(
     headers: HeaderMap,
     Json(req): Json<SessionToolApprovalRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let idempotency_key = crate::routes::hive::idempotency_key_from_headers(&headers)?;
     submit_tool_approval(
         &state,
         user.as_ref(),
@@ -36,7 +35,6 @@ pub(super) async fn tool_approval_for_session(
             tool_call_id: req.tool_call_id,
             approved: req.approved,
         },
-        idempotency_key.as_deref(),
         &headers,
     )
     .await

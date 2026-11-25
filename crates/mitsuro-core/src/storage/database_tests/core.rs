@@ -291,15 +291,15 @@ fn privacy_migration_releases_exclusive_lock_while_first_handle_stays_open() {
     drop(seed);
 
     let first = Database::new(&db_path).expect("complete privacy migration");
-    assert_eq!(first.get_schema_version(), 80);
+    assert_eq!(first.get_schema_version(), SCHEMA_VERSION);
 
     // Keep the migration-winning handle alive. A locking-mode restore without
     // a subsequent database access retains SQLite's exclusive lock and makes
     // this second independently supervised process time out.
     let second = Database::new(&db_path)
         .expect("second process should open while migration winner remains alive");
-    assert_eq!(second.get_schema_version(), 80);
-    assert_eq!(first.get_schema_version(), 80);
+    assert_eq!(second.get_schema_version(), SCHEMA_VERSION);
+    assert_eq!(first.get_schema_version(), SCHEMA_VERSION);
 }
 
 #[test]
@@ -359,7 +359,7 @@ fn privacy_migration_never_publishes_completion_while_a_peer_pins_wal() {
         .expect("release peer snapshot");
     drop(reader);
     let recovered = Database::new(&db_path).expect("retry privacy migration after peer release");
-    assert_eq!(recovered.get_schema_version(), 80);
+    assert_eq!(recovered.get_schema_version(), SCHEMA_VERSION);
 }
 
 #[test]
@@ -408,7 +408,7 @@ fn migration_33_removes_legacy_compaction_memory_and_duplicate_history() {
     drop(conn);
 
     let db = Database::new(&db_path).expect("migrate db");
-    assert_eq!(db.get_schema_version(), 80);
+    assert_eq!(db.get_schema_version(), SCHEMA_VERSION);
 
     let flush_count: i64 = db
         .conn()
@@ -478,7 +478,7 @@ fn migration_34_backfills_provider_call_classification() {
     drop(conn);
 
     let db = Database::new(&db_path).expect("migrate db");
-    assert_eq!(db.get_schema_version(), 80);
+    assert_eq!(db.get_schema_version(), SCHEMA_VERSION);
     let (call_kind, operation): (Option<String>, Option<String>) = db
         .conn()
         .query_row(
@@ -557,7 +557,7 @@ fn migration_39_upgrades_legacy_memories_and_separates_generated_snapshot() {
     drop(conn);
 
     let db = Database::new(&db_path).expect("migrate legacy memories");
-    assert_eq!(db.get_schema_version(), 80);
+    assert_eq!(db.get_schema_version(), SCHEMA_VERSION);
 
     let fact_metadata: (String, String, f64) = db
         .conn()
@@ -754,7 +754,7 @@ fn migration_43_redacts_legacy_mako_payloads_and_physically_erases_secrets() {
     );
 
     let migrated = Database::new(&db_path).expect("apply privacy migration");
-    assert_eq!(migrated.get_schema_version(), 80);
+    assert_eq!(migrated.get_schema_version(), SCHEMA_VERSION);
     let event_payloads: String = migrated
         .conn()
         .query_row(
@@ -851,7 +851,7 @@ fn migration_44_resumes_physical_privacy_cleanup_after_a_crash_checkpoint() {
     );
 
     let recovered = Database::new(&db_path).expect("resume physical privacy cleanup");
-    assert_eq!(recovered.get_schema_version(), 80);
+    assert_eq!(recovered.get_schema_version(), SCHEMA_VERSION);
     drop(recovered);
 
     for path in [

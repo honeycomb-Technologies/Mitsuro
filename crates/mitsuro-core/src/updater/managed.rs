@@ -25,13 +25,9 @@ use super::checker::GITHUB_REPO;
 use super::UpdateStatus;
 
 const MAX_RELEASE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
-const SYSTEMD_UNITS: &[&str] = &[
-    "mitsuro-hive.socket",
-    "mitsuro-hive.service",
-    "mitsuro-serve.service",
-];
+const SYSTEMD_UNITS: &[&str] = &["mitsuro-serve.service"];
 const REQUIRED_BINARIES: &[&str] = &["mitsuro"];
-const OPTIONAL_BINARIES: &[&str] = &["mitsuro-hive", "agent-browser"];
+const OPTIONAL_BINARIES: &[&str] = &["agent-browser"];
 
 pub async fn apply_managed_release_update(
     version: &str,
@@ -106,11 +102,6 @@ pub async fn apply_managed_release_update_to(
         progress: "Extracting release...".into(),
     });
     let extracted = extract_unix_release(&bytes)?;
-    if install.has_hive && extracted.hive.is_none() {
-        return Err(anyhow!(
-            "Refusing to replace a supervised Hive release with a mitsuro-only archive."
-        ));
-    }
 
     let _ = progress_tx.send(UpdateStatus::Installing {
         progress: "Installing release...".into(),
@@ -140,7 +131,6 @@ pub async fn apply_managed_release_update_to(
 
 struct ExtractedRelease {
     mitsuro: Vec<u8>,
-    hive: Option<Vec<u8>>,
     agent_browser: Option<Vec<u8>>,
     systemd: Vec<(String, Vec<u8>)>,
 }
@@ -149,7 +139,6 @@ fn extract_unix_release(bytes: &[u8]) -> Result<ExtractedRelease> {
     let decoder = GzDecoder::new(bytes);
     let mut archive = Archive::new(decoder);
     let mut mitsuro = None;
-    let mut hive = None;
     let mut agent_browser = None;
     let mut systemd = Vec::new();
 
@@ -178,7 +167,6 @@ fn extract_unix_release(bytes: &[u8]) -> Result<ExtractedRelease> {
 
         match name.as_str() {
             "mitsuro" => mitsuro = Some(contents),
-            "mitsuro-hive" => hive = Some(contents),
             "agent-browser" => agent_browser = Some(contents),
             name if name.starts_with("systemd/") => {
                 let unit = name.trim_start_matches("systemd/");
@@ -192,21 +180,9 @@ fn extract_unix_release(bytes: &[u8]) -> Result<ExtractedRelease> {
     }
 
     let mitsuro = mitsuro.ok_or_else(|| anyhow!("Release archive is missing mitsuro"))?;
-    if hive.is_some() && systemd.len() != SYSTEMD_UNITS.len() {
-        return Err(anyhow!(
-            "A release must ship mitsuro-hive and its complete systemd unit set together."
-        ));
-    }
-    if hive.is_none() && !systemd.is_empty() {
-        return Err(anyhow!(
-            "A release must ship mitsuro-hive and its complete systemd unit set together."
-        ));
-    }
-
     let _ = (REQUIRED_BINARIES, OPTIONAL_BINARIES);
     Ok(ExtractedRelease {
         mitsuro,
-        hive,
         agent_browser,
         systemd,
     })
@@ -256,9 +232,6 @@ fn stage_release(
     }
     fs::create_dir_all(&stage)?;
     write_mode(&stage.join("mitsuro"), &extracted.mitsuro, 0o555)?;
-    if let Some(hive) = &extracted.hive {
-        write_mode(&stage.join("mitsuro-hive"), hive, 0o555)?;
-    }
     if let Some(browser) = &extracted.agent_browser {
         write_mode(&stage.join("agent-browser"), browser, 0o555)?;
     }
@@ -312,7 +285,7 @@ fn activate_release(
     )?;
     if install.systemd_managed {
         let _ = progress_tx.send(UpdateStatus::Installing {
-            progress: "Restarting Hive and server...".into(),
+            progress: "Restarting Mitsuro server...".into(),
         });
         let _ = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
@@ -324,20 +297,18 @@ fn activate_release(
 }
 
 fn publish_command_links(install: &ManagedInstall) -> Result<()> {
-    for name in ["mitsuro", "mitsuro-hive"] {
-        let dest = install.install_dir.join(name);
-        let target = format!(".mitsuro-current/{name}");
-        if dest.exists() || dest.symlink_metadata().is_ok() {
-            if dest.is_symlink()
-                || dest
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_symlink())
-            {
-                atomic_symlink(&target, &dest)?;
-            }
-        } else if name == "mitsuro" {
-            atomic_symlink(&target, &dest)?;
+    let dest = install.install_dir.join("mitsuro");
+    let target = ".mitsuro-current/mitsuro";
+    if dest.exists() || dest.symlink_metadata().is_ok() {
+        if dest.is_symlink()
+            || dest
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            atomic_symlink(target, &dest)?;
         }
+    } else {
+        atomic_symlink(target, &dest)?;
     }
     Ok(())
 }
@@ -373,9 +344,6 @@ fn verify_active_units(install: &ManagedInstall) -> Result<()> {
         }
         if active.iter().all(|unit| unit_is_active(unit)) {
             if active.iter().any(|unit| *unit == "mitsuro-serve.service") && !server_health_ok() {
-                continue;
-            }
-            if active.iter().any(|unit| *unit == "mitsuro-hive.service") && !hive_ping_ok(install) {
                 continue;
             }
             return Ok(());
@@ -414,33 +382,6 @@ fn server_health_ok() -> bool {
             output.status.success()
                 && String::from_utf8_lossy(&output.stdout).contains("\"status\":\"ok\"")
         })
-}
-
-fn hive_ping_ok(install: &ManagedInstall) -> bool {
-    let hive = install.install_dir.join("mitsuro-hive");
-    if !hive.exists() {
-        return false;
-    }
-    let runtime =
-        std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", users_uid()));
-    let socket = format!("{runtime}/mitsuro/hive.sock");
-    let key = crate::paths::config_dir().join("run/hive-ipc.key");
-    Command::new(hive)
-        .args(["ping", "--socket", &socket, "--key"])
-        .arg(key)
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-fn users_uid() -> u32 {
-    #[cfg(unix)]
-    {
-        unsafe { libc::geteuid() }
-    }
-    #[cfg(not(unix))]
-    {
-        0
-    }
 }
 
 fn read_current_target(current_link: &Path) -> Result<String> {
@@ -584,7 +525,6 @@ mod tests {
     fn sample_release() -> ExtractedRelease {
         ExtractedRelease {
             mitsuro: b"mitsuro-bin".to_vec(),
-            hive: Some(b"hive-bin".to_vec()),
             agent_browser: None,
             systemd: SYSTEMD_UNITS
                 .iter()
@@ -600,7 +540,6 @@ mod tests {
         let old = install_dir.join(".mitsuro-releases").join("old");
         fs::create_dir_all(&old).expect("old release");
         fs::write(old.join("mitsuro"), b"old").expect("old binary");
-        fs::write(old.join("mitsuro-hive"), b"old-hive").expect("old hive");
         fs::create_dir_all(install_dir.join(".mitsuro-releases")).expect("releases");
         symlink(
             ".mitsuro-releases/old",
@@ -612,7 +551,6 @@ mod tests {
             install_dir: install_dir.clone(),
             current_link: install_dir.join(".mitsuro-current"),
             current_release: old,
-            has_hive: true,
             systemd_managed: false,
         };
         let release_id = "v9.9.9-test-abc";
@@ -643,24 +581,5 @@ mod tests {
     fn rejects_path_traversal_members() {
         let error = normalize_member_path(Path::new("../mitsuro")).expect_err("escape");
         assert!(error.to_string().contains("escapes"));
-    }
-
-    #[test]
-    fn refuses_hive_less_payload_over_hive_install() {
-        let extracted = ExtractedRelease {
-            hive: None,
-            systemd: Vec::new(),
-            ..sample_release()
-        };
-        let dir = tempfile::tempdir().expect("tempdir");
-        let install = ManagedInstall {
-            install_dir: dir.path().to_path_buf(),
-            current_link: dir.path().join(".mitsuro-current"),
-            current_release: dir.path().to_path_buf(),
-            has_hive: true,
-            systemd_managed: false,
-        };
-        // Staging itself is fine; the apply gate is the one that refuses.
-        assert!(install.has_hive && extracted.hive.is_none());
     }
 }

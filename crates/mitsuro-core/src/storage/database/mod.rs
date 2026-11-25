@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Current schema version
-pub(crate) const SCHEMA_VERSION: i32 = 80;
+pub(crate) const SCHEMA_VERSION: i32 = 81;
 
 /// Shared database handle for connection reuse
 ///
@@ -64,11 +64,6 @@ impl Database {
     /// Get the underlying connection
     pub fn conn(&self) -> &Connection {
         &self.conn
-    }
-
-    /// Get the underlying connection mutably for atomic multi-row stores.
-    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
-        &mut self.conn
     }
 
     /// Create a shared database handle for connection reuse

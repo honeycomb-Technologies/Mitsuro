@@ -760,7 +760,7 @@ fn record_expo_attempt(
 ) {
     let endpoint = format!(
         "https://exp.host/--/api/v2/push/send/sha256:{}",
-        &mitsuro_core::storage::hash_request_bytes(device.expo_push_token.as_bytes())[..12],
+        &mitsuro_core::storage::sha256_hex(device.expo_push_token.as_bytes())[..12],
     );
     let _ = PushDeliveryAttemptStore::new(db).record_attempt(PushDeliveryAttemptInput {
         user_id: device.user_id.as_deref(),

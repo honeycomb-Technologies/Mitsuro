@@ -17,7 +17,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::response::sse::{Event, KeepAlive, Sse};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::types::AgenticEvent;
@@ -106,57 +106,4 @@ pub(crate) async fn forward_sse_event(
         }
         Err(mpsc::error::TrySendError::Closed(_)) => false,
     }
-}
-
-/// Pump a broadcast event stream into an SSE channel.
-///
-/// Replay events are delivered first. Broadcast lag is surfaced to the client
-/// as `AgenticEvent::Lagged`. With `break_on_terminal`, the pump stops after a
-/// terminal (`Finish`/`Error`) event has been delivered.
-pub(crate) fn spawn_broadcast_sse_pump(
-    mut receiver: broadcast::Receiver<AgenticEvent>,
-    tx: mpsc::Sender<SseItem>,
-    replay: Vec<AgenticEvent>,
-    break_on_terminal: bool,
-) {
-    tokio::spawn(async move {
-        for event in replay {
-            let Some(sse_event) = event_to_sse(&event) else {
-                continue;
-            };
-            if tx.send(Ok(sse_event)).await.is_err() {
-                return;
-            }
-        }
-
-        loop {
-            match receiver.recv().await {
-                Ok(event) => {
-                    let terminal = break_on_terminal
-                        && matches!(
-                            event,
-                            AgenticEvent::Finish { .. } | AgenticEvent::Error { .. }
-                        );
-                    let Some(sse_event) = event_to_sse(&event) else {
-                        continue;
-                    };
-                    if tx.send(Ok(sse_event)).await.is_err() || terminal {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    let event = AgenticEvent::Lagged {
-                        skipped: usize::try_from(skipped).unwrap_or(usize::MAX),
-                    };
-                    let Some(sse_event) = event_to_sse(&event) else {
-                        continue;
-                    };
-                    if tx.send(Ok(sse_event)).await.is_err() {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
 }

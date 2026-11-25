@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
 use axum::{
     extract::{DefaultBodyLimit, State},
     http::Method,
@@ -37,9 +36,7 @@ use mitsuro_core::process::ProcessRegistry;
 use mitsuro_core::skills::SkillsManager;
 use mitsuro_core::storage::credentials::CredentialStore;
 use mitsuro_core::storage::Database;
-use mitsuro_core::tools::{
-    register_agent_tool, register_all_tools, register_hive_tools, ToolRegistry,
-};
+use mitsuro_core::tools::{register_agent_tool, register_all_tools, ToolRegistry};
 
 use self::ai_bootstrap::{
     create_ai_client, create_ai_client_for_key, create_ai_client_for_model, initialize_models,
@@ -49,7 +46,6 @@ use self::ai_bootstrap::{
 type SessionGuard = Arc<Mutex<()>>;
 const SESSION_LOCK_MAX_ENTRIES: usize = 1000;
 const SESSION_LOCK_MAX_AGE: Duration = Duration::from_secs(3600);
-mod acceptance;
 mod agent_streams;
 mod ai_bootstrap;
 mod child_wake;
@@ -62,19 +58,16 @@ type SessionPresenceMap = presence::SessionPresenceMap;
 type DelegatedStateMap = HashMap<String, Vec<types::DelegatedToolStateResponse>>;
 pub mod auth;
 pub mod error;
-pub mod hive_execution_host;
-pub mod hive_runtime;
 pub mod notifications;
 pub(crate) mod oauth_flow;
 pub mod presence;
 pub mod push;
 pub mod remote_access;
 pub mod routes;
+pub mod scheduler;
 pub mod types;
 pub mod utils;
 pub mod ws;
-
-pub use acceptance::{start_hive_acceptance_server, HiveAcceptanceServerConfig};
 
 pub(crate) const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 100 * 1024 * 1024;
 /// Compatibility version for the server's shared HTTP/SSE/WebSocket contract.
@@ -180,8 +173,8 @@ pub struct AppState {
     pub push_service: Option<Arc<push::PushService>>,
     /// Active OAuth flows keyed by provider storage key.
     pub oauth_flows: Arc<Mutex<HashMap<String, oauth_flow::OAuthFlowState>>>,
-    /// Background runtime owner for autonomous Hive sessions.
-    pub hive_runtime: Arc<hive_runtime::HiveRuntimeManager>,
+    /// In-process background scheduler for recurring/scheduled threads.
+    pub scheduler: Arc<scheduler::SchedulerService>,
 }
 
 impl AppState {
@@ -266,45 +259,23 @@ impl AppState {
     }
 }
 
-fn register_autonomous_classifier_hook(
-    tool_registry_inner: &mut ToolRegistry,
-    ai_client: Option<Arc<AiClient>>,
-) {
-    use mitsuro_core::agent::autonomy::auto_classifier::AutoClassifierHook;
-
-    let hook = match ai_client {
-        Some(client) => AutoClassifierHook::new(client),
-        None => AutoClassifierHook::without_bootstrap_client(),
-    };
-    tool_registry_inner.add_pre_hook(Arc::new(hook));
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum HiveRuntimeMode {
-    DaemonProxy,
-    ExecutionHost,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerRuntimeMode {
+    Standard,
+    DesktopManaged,
     IsolatedEvaluation,
 }
 
 async fn initialize_mcp_manager(
-    mode: HiveRuntimeMode,
+    mode: ServerRuntimeMode,
     working_dir: &std::path::Path,
     tool_registry: &ToolRegistry,
 ) -> Arc<McpManager> {
     let manager = Arc::new(McpManager::new(working_dir.to_path_buf()));
-    if matches!(
-        mode,
-        HiveRuntimeMode::ExecutionHost | HiveRuntimeMode::IsolatedEvaluation
-    ) {
-        // The daemon can execute runs for many frozen project roots. Loading
-        // `.mcp.json` from its launch directory would expose the wrong remote
-        // tools to every project, while HTTP-process connect/trust state cannot
-        // safely authorize a different process. Keep autonomous MCP fail-closed
-        // until the daemon has canonical project+config trust and child/server
-        // lifecycle ownership.
+    if matches!(mode, ServerRuntimeMode::IsolatedEvaluation) {
         tracing::info!(
             working_dir = %working_dir.display(),
-            "Skipping cwd-scoped MCP bootstrap in the Hive execution host"
+            "Skipping cwd-scoped MCP bootstrap in isolated evaluation mode"
         );
         return manager;
     }
@@ -319,38 +290,27 @@ async fn initialize_mcp_manager(
 }
 
 fn initialize_remote_access(
-    mode: HiveRuntimeMode,
+    mode: ServerRuntimeMode,
     db_path: &std::path::Path,
 ) -> anyhow::Result<remote_access::RemoteAccessConfig> {
     match mode {
-        HiveRuntimeMode::DaemonProxy => remote_access::RemoteAccessConfig::load_or_create(db_path),
-        HiveRuntimeMode::ExecutionHost | HiveRuntimeMode::IsolatedEvaluation => {
+        ServerRuntimeMode::Standard => remote_access::RemoteAccessConfig::load_or_create(db_path),
+        ServerRuntimeMode::DesktopManaged | ServerRuntimeMode::IsolatedEvaluation => {
             Ok(remote_access::RemoteAccessConfig::disabled_ephemeral())
         }
     }
 }
-/// Build the shared agent/tool state used by an HTTP process or the standalone
-/// Hive executor. Production HTTP discovers its daemon, isolated acceptance
-/// may inject one explicit daemon client, and the executor receives an
-/// embedded manager so it cannot recursively call its own socket.
+
+/// Build the shared agent/tool/scheduler state used by the HTTP server.
 pub(crate) async fn build_app_state(
     config: &ServerConfig,
-    hive_mode: HiveRuntimeMode,
+    mode: ServerRuntimeMode,
     database_path: Option<PathBuf>,
 ) -> anyhow::Result<AppState> {
-    build_app_state_with_hive_runtime(config, hive_mode, database_path, None).await
-}
-
-async fn build_app_state_with_hive_runtime(
-    config: &ServerConfig,
-    hive_mode: HiveRuntimeMode,
-    database_path: Option<PathBuf>,
-    hive_runtime_override: Option<Arc<hive_runtime::HiveRuntimeManager>>,
-) -> anyhow::Result<AppState> {
-    let isolated_evaluation = matches!(hive_mode, HiveRuntimeMode::IsolatedEvaluation);
+    let isolated_evaluation = matches!(mode, ServerRuntimeMode::IsolatedEvaluation);
     let db_path = database_path.unwrap_or_else(|| paths::config_dir().join("mitsuro.db"));
     let _db = Database::new(&db_path)?;
-    if matches!(hive_mode, HiveRuntimeMode::DaemonProxy) {
+    if matches!(mode, ServerRuntimeMode::Standard | ServerRuntimeMode::DesktopManaged) {
         reconcile_transient_agent_states(&db_path)?;
     }
 
@@ -379,16 +339,11 @@ async fn build_app_state_with_hive_runtime(
     let mut tool_registry_inner = ToolRegistry::new();
     tool_registry_inner.add_pre_hook(Arc::new(SafetyHook::new()));
     tool_registry_inner.add_pre_hook(Arc::new(PlanModeHook::new()));
-    // Auto-classifier for Hive autonomous sessions (no-op when permission_mode != Autonomous).
-    // Register even when no bootstrap client exists so later per-user Hive clients
-    // are classified via ToolContext instead of bypassing the hook chain.
-    register_autonomous_classifier_hook(&mut tool_registry_inner, ai_client.clone());
     tool_registry_inner.add_post_hook(Arc::new(LoggingHook::new()));
     tool_registry_inner.add_pre_hook(Arc::new(UserPreToolHook::new(hook_manager.clone())));
     tool_registry_inner.add_post_hook(Arc::new(UserPostToolHook::new(hook_manager.clone())));
     let tool_registry = Arc::new(tool_registry_inner);
     register_all_tools(&tool_registry).await;
-    register_hive_tools(&tool_registry).await;
     routes::browser::register_tool(&tool_registry).await;
 
     // Register unified agent tool (explore, plan, verify, build) if AI client is available
@@ -398,7 +353,7 @@ async fn build_app_state_with_hive_runtime(
     }
 
     let mcp_manager =
-        initialize_mcp_manager(hive_mode, &config.working_dir, &tool_registry).await;
+        initialize_mcp_manager(mode, &config.working_dir, &tool_registry).await;
     let tool_count = tool_registry.get_ai_tools_all().await.len();
     tracing::info!("Tool registry initialized with {} tools", tool_count);
 
@@ -421,21 +376,8 @@ async fn build_app_state_with_hive_runtime(
             service.recover_notification_intents().await;
         });
     }
-    let remote_access = Arc::new(RwLock::new(initialize_remote_access(hive_mode, &db_path)?));
-    let hive_runtime = match (hive_runtime_override, hive_mode) {
-        (Some(runtime), HiveRuntimeMode::IsolatedEvaluation) => runtime,
-        (Some(_), _) => {
-            anyhow::bail!("a Hive runtime override is valid only for isolated evaluation")
-        }
-        (None, HiveRuntimeMode::DaemonProxy) => {
-            hive_runtime::HiveRuntimeManager::daemon_from_discovered()
-                .await
-                .context("connecting mitsuro-server to the Hive daemon")?
-        }
-        (None, HiveRuntimeMode::ExecutionHost | HiveRuntimeMode::IsolatedEvaluation) => {
-            hive_runtime::HiveRuntimeManager::execution_host()
-        }
-    };
+    let remote_access = Arc::new(RwLock::new(initialize_remote_access(mode, &db_path)?));
+    let scheduler = scheduler::SchedulerService::new();
 
     let mut skills = if isolated_evaluation {
         SkillsManager::new(config.working_dir.join(".mitsuro/evaluation-skills"), None)
@@ -471,7 +413,7 @@ async fn build_app_state_with_hive_runtime(
         peak_virtual_bytes: Arc::new(AtomicU64::new(0)),
         push_service,
         oauth_flows: Arc::new(Mutex::new(HashMap::new())),
-        hive_runtime,
+        scheduler,
     };
 
     // Detached bash jobs wake their parent session on terminal status so the
@@ -489,11 +431,8 @@ async fn build_app_state_with_hive_runtime(
         state.credential_store.clone(),
         state.db_path.clone(),
     );
-    if matches!(hive_mode, HiveRuntimeMode::DaemonProxy) {
-        state
-            .hive_runtime
-            .restore_persisted_sessions(state.clone())
-            .await?;
+    if !isolated_evaluation {
+        state.scheduler.start(state.clone());
     }
 
     Ok(state)
@@ -501,16 +440,16 @@ async fn build_app_state_with_hive_runtime(
 
 /// Build the Axum router with all API routes.
 pub async fn build_router(config: &ServerConfig) -> anyhow::Result<(Router, AppState)> {
-    build_router_with_runtime_mode(config, HiveRuntimeMode::DaemonProxy).await
+    build_router_with_runtime_mode(config, ServerRuntimeMode::Standard).await
 }
 
 async fn build_router_with_runtime_mode(
     config: &ServerConfig,
-    hive_mode: HiveRuntimeMode,
+    mode: ServerRuntimeMode,
 ) -> anyhow::Result<(Router, AppState)> {
-    let isolated_evaluation = matches!(hive_mode, HiveRuntimeMode::IsolatedEvaluation);
+    let isolated_evaluation = matches!(mode, ServerRuntimeMode::IsolatedEvaluation);
     let http_policy = ServerHttpPolicy::default();
-    let state = build_app_state(config, hive_mode, config.database_path.clone()).await?;
+    let state = build_app_state(config, mode, config.database_path.clone()).await?;
 
     let cors = http_policy.cors_layer();
 
@@ -628,7 +567,7 @@ pub async fn start_server_with_listener(
     config: ServerConfig,
     listener: tokio::net::TcpListener,
 ) -> anyhow::Result<()> {
-    start_server_with_listener_mode(config, listener, HiveRuntimeMode::DaemonProxy).await
+    start_server_with_listener_mode(config, listener, ServerRuntimeMode::Standard).await
 }
 
 /// Start the canonical server from a pre-bound listener and drain in-flight
@@ -643,7 +582,7 @@ where
 {
     let local_addr = listener.local_addr()?;
     let (app, _state) =
-        build_router_with_runtime_mode(&config, HiveRuntimeMode::DaemonProxy).await?;
+        build_router_with_runtime_mode(&config, ServerRuntimeMode::Standard).await?;
 
     tracing::info!(
         bind_address = %local_addr,
@@ -661,8 +600,8 @@ where
     Ok(())
 }
 
-/// Start a desktop-managed companion that keeps the full HTTP API but does
-/// not attach to a shared Hive daemon.
+/// Start a desktop-managed companion that keeps the full HTTP API with
+/// ephemeral local-only remote-access defaults.
 pub async fn start_desktop_managed_server_with_listener_and_shutdown<F>(
     config: ServerConfig,
     listener: tokio::net::TcpListener,
@@ -673,7 +612,7 @@ where
 {
     let local_addr = listener.local_addr()?;
     let (app, _state) =
-        build_router_with_runtime_mode(&config, HiveRuntimeMode::ExecutionHost).await?;
+        build_router_with_runtime_mode(&config, ServerRuntimeMode::DesktopManaged).await?;
 
     tracing::info!(
         bind_address = %local_addr,
@@ -691,25 +630,25 @@ where
     Ok(())
 }
 
-/// Start a server that is isolated from the shared Hive control plane.
+/// Start a server for disposable candidate evaluation.
 ///
-/// This is intended for disposable candidate evaluation. It keeps the normal
-/// HTTP agent runtime and credential catalog but disables Hive daemon
-/// discovery, persistent remote-access state, and project MCP auto-connect.
+/// Keeps the normal HTTP agent runtime and credential catalog while disabling
+/// persistent remote-access state, background scheduler ticks, and project MCP
+/// auto-connect.
 pub async fn start_isolated_server_with_listener(
     config: ServerConfig,
     listener: tokio::net::TcpListener,
 ) -> anyhow::Result<()> {
-    start_server_with_listener_mode(config, listener, HiveRuntimeMode::IsolatedEvaluation).await
+    start_server_with_listener_mode(config, listener, ServerRuntimeMode::IsolatedEvaluation).await
 }
 
 async fn start_server_with_listener_mode(
     config: ServerConfig,
     listener: tokio::net::TcpListener,
-    hive_mode: HiveRuntimeMode,
+    mode: ServerRuntimeMode,
 ) -> anyhow::Result<()> {
     let local_addr = listener.local_addr()?;
-    let (app, _state) = build_router_with_runtime_mode(&config, hive_mode).await?;
+    let (app, _state) = build_router_with_runtime_mode(&config, mode).await?;
 
     tracing::info!(
         bind_address = %local_addr,
@@ -763,17 +702,11 @@ struct HealthResponse {
 mod tests {
     use std::fs;
 
-    use axum::async_trait;
-    use serde_json::{json, Value};
     use tempfile::TempDir;
 
-    use mitsuro_core::tools::registry::{
-        PermissionMode, Tool, ToolContext, ToolRegistry, ToolResult,
-    };
+    use mitsuro_core::tools::registry::ToolRegistry;
 
     use super::*;
-
-    struct TestWriteTool;
 
     #[test]
     fn health_payload_carries_canonical_server_identity_and_process_pid() {
@@ -786,7 +719,6 @@ mod tests {
             capabilities: HashMap::from([
                 ("agent_streams".to_string(), 1),
                 ("browser_sessions".to_string(), 1),
-                ("desktop_canvases".to_string(), 1),
                 ("terminal_sessions".to_string(), 2),
             ]),
             features: HashMap::new(),
@@ -802,8 +734,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execution_host_does_not_load_daemon_cwd_mcp_config() {
-        let temp = TempDir::new().expect("temporary daemon root should exist");
+    async fn isolated_evaluation_does_not_load_cwd_mcp_config() {
+        let temp = TempDir::new().expect("temporary root should exist");
         fs::write(
             temp.path().join(".mcp.json"),
             r#"{
@@ -815,11 +747,12 @@ mod tests {
                 }
             }"#,
         )
-        .expect("daemon-root MCP config should be written");
+        .expect("MCP config should be written");
         let registry = ToolRegistry::new();
 
         let manager =
-            initialize_mcp_manager(HiveRuntimeMode::ExecutionHost, temp.path(), &registry).await;
+            initialize_mcp_manager(ServerRuntimeMode::IsolatedEvaluation, temp.path(), &registry)
+                .await;
 
         assert!(manager.list_servers().await.is_empty());
         assert!(registry
@@ -830,15 +763,15 @@ mod tests {
     }
 
     #[test]
-    fn execution_host_remote_access_is_ephemeral_and_does_not_write_preferences() {
+    fn desktop_managed_remote_access_is_ephemeral_and_does_not_write_preferences() {
         use mitsuro_core::storage::Preferences;
 
-        let temp = TempDir::new().expect("temporary daemon root should exist");
+        let temp = TempDir::new().expect("temporary root should exist");
         let db_path = temp.path().join("mitsuro.db");
         let _db = Database::new(&db_path).expect("test database should initialize");
 
-        let config = initialize_remote_access(HiveRuntimeMode::ExecutionHost, &db_path)
-            .expect("execution host placeholder should initialize");
+        let config = initialize_remote_access(ServerRuntimeMode::DesktopManaged, &db_path)
+            .expect("desktop-managed placeholder should initialize");
 
         assert!(!config.enabled);
         assert!(config.token.is_empty());
@@ -846,67 +779,5 @@ mod tests {
             Preferences::new(Database::new(&db_path).expect("test database should reopen"));
         assert!(preferences.get("server_remote_access_enabled").is_none());
         assert!(preferences.get("server_remote_access_token").is_none());
-    }
-
-    #[async_trait]
-    impl Tool for TestWriteTool {
-        fn name(&self) -> &str {
-            "write"
-        }
-
-        fn description(&self) -> &str {
-            "test write tool"
-        }
-
-        fn parameters_schema(&self) -> Value {
-            json!({"type": "object"})
-        }
-
-        async fn execute(&self, _params: Value, _ctx: &ToolContext) -> ToolResult {
-            ToolResult::success_data(json!({"executed": true}))
-        }
-    }
-
-    #[tokio::test]
-    async fn no_bootstrap_tool_registry_uses_deterministic_autonomous_policy() {
-        let mut registry = ToolRegistry::new();
-        register_autonomous_classifier_hook(&mut registry, None);
-        let registry = Arc::new(registry);
-        registry.register(Arc::new(TestWriteTool)).await;
-        let ctx = ToolContext {
-            permission_mode: PermissionMode::Autonomous,
-            ..Default::default()
-        };
-
-        let result = registry
-            .execute(
-                "write",
-                json!({"path": "src/lib.rs", "content": "unsafe autonomous write"}),
-                &ctx,
-            )
-            .await
-            .expect("test write tool should be registered");
-
-        assert!(
-            !result.is_error,
-            "workspace mutation should not require a classifier model: {}",
-            result.output
-        );
-
-        let blocked = registry
-            .execute(
-                "write",
-                json!({"path": "/etc/shadow", "content": "unsafe autonomous write"}),
-                &ctx,
-            )
-            .await
-            .expect("test write tool should be registered");
-
-        assert!(blocked.is_error, "sensitive path must fail closed");
-        assert!(
-            blocked.output.contains("credential or system path"),
-            "unexpected result output: {}",
-            blocked.output
-        );
     }
 }

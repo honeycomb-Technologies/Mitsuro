@@ -296,12 +296,3 @@ fn memory_preview(content: &str) -> String {
     let compact = content.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_utf8(&compact, MAX_MEMORY_CONTENT_CHARS)
 }
-
-pub(super) fn format_memory_kind(memory_type: MemoryType) -> &'static str {
-    match memory_type {
-        MemoryType::User => "User",
-        MemoryType::Feedback => "Feedback",
-        MemoryType::Project => "Project",
-        MemoryType::Reference => "Reference",
-    }
-}

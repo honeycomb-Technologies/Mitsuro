@@ -5,11 +5,10 @@ use crate::ai::client::AiClient;
 use crate::tools::registry::ToolRegistry;
 
 use super::{
-    AddSubtaskTool, AgentTool, ApplyPatchTool, AskUserQuestionTool, AutonomousTaskTool, BashTool,
-    BrowserCheckTool, EditTool, EnterPlanModeTool, GlobTool, GrepTool, ListTool, MemoryTool,
-    MultiEditTool, PostToGroupTool, ProcessesTool, ReadTool, ReportTool,
-    SearchCompactionSegmentsTool, SendToWorkerTool, SendUserMessageTool, SetDependencyTool,
-    SetWorkModeTool, SetWorkspaceContextTool, SkillTool, SleepTool, TaskCompleteTool,
+    AddSubtaskTool, AgentTool, ApplyPatchTool, AskUserQuestionTool, BashTool, BrowserCheckTool,
+    EditTool, EnterPlanModeTool, GlobTool, GrepTool, ListTool, MemoryTool, MultiEditTool,
+    ProcessesTool, ReadTool, ReportTool, SearchCompactionSegmentsTool, SendUserMessageTool,
+    SetDependencyTool, SetWorkModeTool, SetWorkspaceContextTool, SkillTool, TaskCompleteTool,
     TaskStartTool, ToolSearchTool, WebFetchTool, WebSearchTool, WorkflowProposeTool,
     WorkflowReadTool, WorkflowUpdateTool, WriteTool,
 };
@@ -31,6 +30,7 @@ pub async fn register_all_tools(registry: &ToolRegistry) {
     registry.register(Arc::new(ProcessesTool)).await;
     registry.register(Arc::new(SkillTool)).await;
     registry.register(Arc::new(MemoryTool)).await;
+    registry.register(Arc::new(ReportTool)).await;
     registry
         .register(Arc::new(SearchCompactionSegmentsTool))
         .await;
@@ -47,7 +47,6 @@ pub async fn register_all_tools(registry: &ToolRegistry) {
     registry.register(Arc::new(WorkflowReadTool)).await;
     registry.register(Arc::new(ToolSearchTool)).await;
     registry.register(Arc::new(SendUserMessageTool)).await;
-    registry.register(Arc::new(SleepTool)).await;
 }
 
 /// Register tools for ACP.
@@ -84,21 +83,6 @@ pub async fn register_agent_tool(
     registry
         .register(Arc::new(AgentTool::new(client, cancellation, runtime)))
         .await;
-}
-
-/// Register Hive-specific tools (autonomous tasks and reports).
-///
-/// These are additive — call after `register_all_tools` so Hive sessions
-/// get both the standard Code tools and the Hive extensions. Hive delegates
-/// through the `agent` tool; the legacy mailbox `send_message` path is not
-/// part of the autonomous contract.
-pub async fn register_hive_tools(registry: &ToolRegistry) {
-    registry.register(Arc::new(AutonomousTaskTool)).await;
-    registry.register(Arc::new(ReportTool)).await;
-    // Group-room speech. Outside a group member run the tool returns a
-    // structured not_a_group_run error, so registration stays hive-wide.
-    registry.register(Arc::new(PostToGroupTool)).await;
-    registry.register(Arc::new(SendToWorkerTool)).await;
 }
 
 #[cfg(test)]

@@ -3,14 +3,12 @@ use std::sync::Arc;
 
 use tokio::sync::OwnedMutexGuard;
 
-use mitsuro_core::agent::autonomy::coordinator_prompt::system_prompt_for_session;
 use mitsuro_core::ai::client::{AiClient, CallOptions};
 use mitsuro_core::ai::models::{ModelKey, ModelLookupError, ModelMetadata, ProjectModelRef};
 use mitsuro_core::ai::types::{ModelMessage, WebFetchConfig, WebSearchConfig};
 use mitsuro_core::plan::{has_active_workflow_or_plan, PlanManager};
 use mitsuro_core::storage::{
-    Database, HiveRuntimeStateStore, ProjectSettings, SessionInfo, SessionType, WorkMode,
-    WorkspaceMode,
+    Database, ProjectSettings, SessionInfo, SessionType, WorkMode, WorkspaceMode,
 };
 use mitsuro_core::tools::registry::PermissionMode;
 use mitsuro_core::SessionManager;
@@ -47,7 +45,6 @@ pub(super) struct ChatSessionContext {
     pub(super) session_type: SessionType,
     pub(super) permission_mode: PermissionMode,
     pub(super) execution_tool_allowlist: Option<std::collections::HashSet<String>>,
-    pub(super) hive_crew_slug: Option<String>,
     pub(super) user_id: Option<String>,
     pub(super) guard: OwnedMutexGuard<()>,
 }
@@ -114,7 +111,6 @@ impl<'a> RequestedModel<'a> {
 
 pub(super) struct PreparedChatRouteSession {
     pub(super) session_id: String,
-    pub(super) session_type: SessionType,
     pub(super) is_first_message: bool,
     pub(super) pending_model_update: Option<Option<String>>,
 }
@@ -166,15 +162,10 @@ pub(super) async fn prepare_chat_route_session(
             let messages = sm.load_session_messages(id)?;
             Ok(PreparedChatRouteSession {
                 session_id: id.to_string(),
-                session_type: session.session_type,
                 is_first_message: messages.is_empty(),
-                pending_model_update: (session.session_type != SessionType::Hive)
-                    .then(|| {
-                        requested_model
-                            .persisted()
-                            .map(|model| model.map(ToOwned::to_owned))
-                    })
-                    .flatten(),
+                pending_model_update: requested_model
+                    .persisted()
+                    .map(|model| model.map(ToOwned::to_owned)),
             })
         }
         None => {
@@ -292,7 +283,6 @@ pub(super) async fn prepare_chat_route_session(
 
             Ok(PreparedChatRouteSession {
                 session_id,
-                session_type: requested_session_type,
                 is_first_message: true,
                 pending_model_update: None,
             })
@@ -794,20 +784,13 @@ pub(super) async fn setup_chat_session_with_guard(
         fast_mode_format,
         system_prompt: match session.session_type {
             SessionType::Chat => Some(chat_system_prompt()),
-            SessionType::Hive => system_prompt_for_session(SessionType::Hive),
-            SessionType::Code => None, // uses default Krusty coding assistant prompt
+            SessionType::Code | SessionType::Hive => None,
         },
         ..Default::default()
     };
     if effective_thinking_level.is_enabled() {
         apply_thinking_config(effective_thinking_level, &mut options);
     }
-
-    let hive_runtime = if session.session_type == SessionType::Hive {
-        HiveRuntimeStateStore::new(Database::new(&state.db_path)?).get_state(session_id)?
-    } else {
-        None
-    };
 
     Ok(ChatSessionContext {
         ai_client,
@@ -821,7 +804,6 @@ pub(super) async fn setup_chat_session_with_guard(
         session_type: session.session_type,
         permission_mode: session.permission_mode,
         execution_tool_allowlist: None,
-        hive_crew_slug: hive_runtime.and_then(|runtime| runtime.crew_slug),
         user_id,
         guard,
     })

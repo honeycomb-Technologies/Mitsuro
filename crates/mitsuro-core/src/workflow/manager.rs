@@ -1661,12 +1661,7 @@ impl WorkflowManager {
                     "SELECT attempt.id, goal.id, goal.session_id, goal.revision
                        FROM workflow_execution_attempts attempt
                        JOIN workflow_goals goal ON goal.id = attempt.goal_id
-                      WHERE attempt.status = 'running'
-                        AND NOT EXISTS (
-                            SELECT 1 FROM hive_runs run
-                            WHERE run.kind = 'worker_workflow'
-                              AND run.workflow_attempt_id = attempt.id
-                        )",
+                      WHERE attempt.status = 'running'",
                 )?;
                 let rows = statement
                     .query_map([], |row| {
@@ -1893,112 +1888,6 @@ impl WorkflowManager {
         tx.commit()?;
         Ok(output)
     }
-}
-
-/// Pause every active Goal bound to a Worker's private or group execution
-/// lanes as part of the caller's Worker-archive transaction. Keeping this
-/// transaction-bearing prevents an archived Worker from retaining an active
-/// Goal if the process dies between independent commits.
-pub fn pause_worker_goals_for_archive_in_transaction(
-    tx: &Transaction<'_>,
-    worker_id: &str,
-    actor: &str,
-) -> Result<usize, WorkflowError> {
-    validate_operation("worker-archive", actor)?;
-    let mut statement = tx.prepare(
-        "SELECT goal.id, goal.session_id, goal.revision
-         FROM workflow_goals goal
-         JOIN hive_workers worker ON worker.id = ?1
-         WHERE goal.status = 'active'
-           AND (
-               goal.session_id = worker.dm_session_id
-               OR EXISTS (
-                   SELECT 1 FROM hive_group_worker_lanes lane
-                   WHERE lane.worker_id = worker.id
-                     AND lane.session_id = goal.session_id
-               )
-           )
-         ORDER BY goal.session_id ASC, goal.id ASC",
-    )?;
-    let goals = statement
-        .query_map([worker_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(statement);
-    for (goal_id, session_id, revision) in &goals {
-        let timestamp = now();
-        tx.execute(
-            "INSERT OR IGNORE INTO hive_worker_provider_call_outcomes (
-                 provider_call_id, state, outcome, remote_acceptance,
-                 unknown_reason, finished_at
-             )
-             SELECT call.provider_call_id, 'unknown', 'worker_archived',
-                    'possibly_sent',
-                    'Worker was archived while its Workflow provider call was unresolved',
-                    ?2
-             FROM hive_worker_provider_calls call
-             JOIN hive_runs run ON run.id = call.run_id
-             WHERE run.workflow_goal_id = ?1 AND run.kind = 'worker_workflow'
-               AND NOT EXISTS (
-                   SELECT 1 FROM hive_worker_provider_call_outcomes terminal
-                   WHERE terminal.provider_call_id = call.provider_call_id
-               )",
-            params![goal_id, timestamp],
-        )?;
-        tx.execute(
-            "UPDATE hive_run_attempts
-             SET finished_at = COALESCE(finished_at, ?2), outcome = 'cancelled',
-                 stop_reason = 'worker_archived', error = NULL
-             WHERE run_id IN (
-                 SELECT id FROM hive_runs
-                 WHERE workflow_goal_id = ?1 AND kind = 'worker_workflow'
-                   AND status IN (
-                       'queued', 'leased', 'running', 'sleeping', 'awaiting_input',
-                       'retry_wait', 'recovery_required'
-                   )
-             ) AND finished_at IS NULL",
-            params![goal_id, timestamp],
-        )?;
-        tx.execute(
-            "UPDATE hive_runs
-             SET status = 'cancelled', lease_owner = NULL, lease_token = NULL,
-                 lease_epoch = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
-                 last_stop_reason = 'worker_archived', last_error = NULL,
-                 finished_at = COALESCE(finished_at, ?2), updated_at = ?2
-             WHERE workflow_goal_id = ?1 AND kind = 'worker_workflow'
-               AND status IN (
-                   'queued', 'leased', 'running', 'sleeping', 'awaiting_input',
-                   'retry_wait', 'recovery_required'
-               )",
-            params![goal_id, timestamp],
-        )?;
-        let next_revision = bump_goal_revision(tx, session_id, goal_id, *revision)?;
-        tx.execute(
-            "UPDATE workflow_goals
-             SET status = 'paused', status_reason = 'worker_archived', updated_at = ?1
-             WHERE id = ?2 AND session_id = ?3 AND status = 'active'",
-            params![now(), goal_id, session_id],
-        )?;
-        pause_running_attempt(tx, goal_id, "worker_archived")?;
-        let operation_id = format!("worker-archive:{worker_id}:{goal_id}:{next_revision}");
-        finish_changed(
-            tx,
-            "pause_worker_goals_for_archive",
-            session_id,
-            goal_id,
-            next_revision,
-            &operation_id,
-            "goal_paused",
-            actor,
-            None,
-        )?;
-    }
-    Ok(goals.len())
 }
 
 fn validate_operation(operation_id: &str, actor: &str) -> Result<(), WorkflowError> {

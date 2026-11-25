@@ -12,68 +12,17 @@ use crate::agent::{DelegatedProgressEvent, DelegatedRunStage, DelegatedToolKind}
 use crate::ai::client::AiClient;
 use crate::ai::providers::ReasoningEffort;
 use crate::ai::types::AiToolCall;
-use crate::process::{CommandEnvironmentPolicy, ProcessRegistry};
+use crate::process::ProcessRegistry;
 use crate::skills::SkillsManager;
 use crate::storage::{Database, DelegatedRunRole, DelegatedRunStore, WorkMode, WorkspaceMode};
 use crate::tools::registry::{
     agent_call_execution_profile, agent_call_may_start_run, agent_call_starts_run,
-    FileObservationTracker, PermissionMode, ShellIsolationPolicy, ToolContext, ToolRegistry,
-    ToolResult,
+    FileObservationTracker, PermissionMode, ToolContext, ToolRegistry, ToolResult,
 };
 
 use super::super::loop_events::LoopEvent;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-
-fn configure_worker_goal_shell_context(ctx: &mut ToolContext) {
-    let root = ctx
-        .filesystem_access_root()
-        .unwrap_or_else(|| ctx.working_dir.clone());
-    let root_text = root.display().to_string();
-    let runtime_root = root.join(".mitsuro/worker-goal-runtime");
-
-    // Use the shared explicit-only environment primitive with deterministic
-    // sandbox-local values. Foreground and tracked background commands consume
-    // this same map; no host environment entry is inherited.
-    ctx.command_environment.clear();
-    for (key, value) in [
-        (
-            "PATH",
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
-        ),
-        ("HOME", root_text.clone()),
-        ("USERPROFILE", root_text),
-        ("USER", "mitsuro-worker".to_string()),
-        ("LOGNAME", "mitsuro-worker".to_string()),
-        ("TMPDIR", "/tmp".to_string()),
-        ("TMP", "/tmp".to_string()),
-        ("TEMP", "/tmp".to_string()),
-        (
-            "XDG_CACHE_HOME",
-            runtime_root.join("cache").display().to_string(),
-        ),
-        (
-            "CARGO_HOME",
-            runtime_root.join("cargo").display().to_string(),
-        ),
-        (
-            "RUSTUP_HOME",
-            runtime_root.join("rustup").display().to_string(),
-        ),
-        (
-            "npm_config_cache",
-            runtime_root.join("npm").display().to_string(),
-        ),
-        (
-            "NPM_CONFIG_CACHE",
-            runtime_root.join("npm").display().to_string(),
-        ),
-    ] {
-        ctx.command_environment.insert(key.to_string(), value);
-    }
-    ctx.command_environment_policy = CommandEnvironmentPolicy::Explicit;
-    ctx.shell_isolation_policy = ShellIsolationPolicy::WorkspaceOnly;
-}
 
 pub(super) async fn execute_regular_tool(
     call: &AiToolCall,
@@ -95,9 +44,7 @@ pub(super) async fn execute_regular_tool(
     subagent_max_turns_override: Option<usize>,
     delegated_reasoning_effort: Option<ReasoningEffort>,
     execution_tool_allowlist: Option<&HashSet<String>>,
-    hive_group_run: Option<&crate::storage::HiveGroupRunContext>,
     file_observations: Arc<FileObservationTracker>,
-    worker_goal_shell_isolation: bool,
     execution_cancellation: Option<CancellationToken>,
 ) -> ToolResult {
     let (output_tx, mut output_rx) =
@@ -159,17 +106,12 @@ pub(super) async fn execute_regular_tool(
     .with_subagent_max_turns(subagent_max_turns_override)
     .with_delegated_reasoning_effort(delegated_reasoning_effort)
     .with_execution_tool_allowlist(execution_tool_allowlist)
-    .with_hive_group_run(hive_group_run.cloned())
     .with_ai_client(ai_client.clone())
     .with_skills_manager(Arc::clone(skills_manager))
     .with_tool_registry(Arc::clone(tool_registry))
     .with_loop_event_tx(event_tx.clone())
     .with_file_observation_tracker(file_observations)
     .with_output_stream(output_tx, call.id.clone());
-
-    if worker_goal_shell_isolation {
-        configure_worker_goal_shell_context(&mut ctx);
-    }
 
     if let Some(cancellation) = execution_cancellation {
         ctx = ctx.with_execution_cancellation(cancellation);

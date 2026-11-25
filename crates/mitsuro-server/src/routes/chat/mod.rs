@@ -27,9 +27,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use self::content::{build_user_content, content_blocks_include_images, validate_content_blocks};
 pub(crate) use self::interactions::deliver_steering_with_rollover;
 pub(crate) use self::interactions::submit_tool_approval;
-use self::interactions::{
-    hive_control_error, hive_response_sse, steer, tool_approval, tool_result,
-};
+use self::interactions::{steer, tool_approval, tool_result};
 #[cfg(test)]
 use self::session::{prepare_chat_contract_for_test, select_model_for_chat_request};
 use self::session::{
@@ -130,7 +128,6 @@ async fn chat(
     validate_content_blocks(&req.content)?;
 
     let user_id = current_user_id(user.as_ref()).map(ToOwned::to_owned);
-    let idempotency_key = super::hive::idempotency_key_from_headers(&headers)?;
     let requested_model =
         RequestedModel::from_request_parts(req.model.as_deref(), req.model_key.as_ref())?;
     let requested_session_type =
@@ -146,22 +143,8 @@ async fn chat(
     )
     .await?;
     let session_id = prepared.session_id;
-    let session_type = prepared.session_type;
     let is_first_message = prepared.is_first_message;
     let pending_model_update = prepared.pending_model_update;
-
-    if session_type == SessionType::Hive {
-        return dispatch_hive_session_message(
-            &state,
-            state.db_path.as_ref().clone(),
-            &req,
-            &session_id,
-            user_id.as_deref(),
-            is_first_message,
-            idempotency_key.as_deref(),
-        )
-        .await;
-    }
 
     let mut ctx = setup_chat_session(
         &state,
@@ -201,9 +184,6 @@ async fn chat(
 
 /// Validate the session-targeting parts of a chat request and return the
 /// effective requested session type.
-///
-/// Hive sessions are daemon-owned: messages may not create them implicitly and
-/// may not smuggle mutation overrides.
 async fn validate_chat_session_request(
     state: &AppState,
     req: &ChatRequest,
@@ -211,25 +191,9 @@ async fn validate_chat_session_request(
     headers: &HeaderMap,
 ) -> Result<SessionType, AppError> {
     let requested_session_type = req.session_type.unwrap_or(SessionType::Code);
-    if req.session_id.is_none() && requested_session_type == SessionType::Hive {
-        return Err(AppError::Conflict(
-            "Create Hive sessions through POST /hive/dispatch before sending chat messages".into(),
-        ));
-    }
     if let Some(session_id) = req.session_id.as_deref() {
         let manager = SessionManager::new(Database::new(&state.db_path)?);
         let existing = load_owned_session(&manager, session_id, user)?;
-        if existing.session_type == SessionType::Hive
-            && (req.model.is_some()
-                || req.model_key.is_some()
-                || req.target_branch.is_some()
-                || req.mode.is_some()
-                || req.permission_mode.is_some())
-        {
-            return Err(AppError::Conflict(
-                "Hive model, branch, work mode, and permission mode are daemon-owned; send the message without mutation overrides".into(),
-            ));
-        }
         crate::control_leases::authorize_code_agent_mutation(
             state,
             session_id,
@@ -239,64 +203,6 @@ async fn validate_chat_session_request(
         .await?;
     }
     Ok(requested_session_type)
-}
-
-/// Dispatch a message to a Hive session through its owning runtime.
-async fn dispatch_hive_session_message(
-    state: &AppState,
-    db_path: std::path::PathBuf,
-    req: &ChatRequest,
-    session_id: &str,
-    user_id: Option<&str>,
-    is_first_message: bool,
-    idempotency_key: Option<&str>,
-) -> Result<Sse<ReceiverStream<Result<Event, Infallible>>>, AppError> {
-    if !req.content.is_empty() {
-        return Err(AppError::BadRequest(
-            "Hive daemon messages currently support text content only".to_string(),
-        ));
-    }
-    let message = req.message.trim();
-    if message.is_empty() {
-        return Err(AppError::BadRequest(
-            "A Hive message cannot be empty".to_string(),
-        ));
-    }
-    let receiver = if state.hive_runtime.is_daemon_backed() {
-        state
-            .hive_runtime
-            .begin_daemon_chat_turn_for_user(
-                db_path,
-                session_id,
-                message,
-                user_id,
-                is_first_message,
-                idempotency_key,
-            )
-            .await
-            .map_err(hive_control_error)?
-    } else {
-        // Preserve the embedded runner used by focused tests. Its message
-        // method persists and starts the run itself, unlike daemon IPC.
-        let receiver = state
-            .hive_runtime
-            .subscribe_for_user(session_id, user_id)
-            .await
-            .map_err(hive_control_error)?;
-        state
-            .hive_runtime
-            .send_message_for_user(
-                state.clone(),
-                session_id.to_string(),
-                message,
-                user_id,
-                idempotency_key,
-            )
-            .await
-            .map_err(hive_control_error)?;
-        receiver
-    };
-    Ok(hive_response_sse(receiver))
 }
 
 /// Persist an explicit per-request model override on top of the resolved

@@ -1,13 +1,13 @@
 use rusqlite::params;
 use tempfile::TempDir;
 
-use super::activity::{SnapshotRunSummary, SnapshotTaskOutcome};
+use super::activity::SnapshotRunSummary;
 use super::render::build_current_snapshot_content;
 use super::*;
 use crate::agent::loop_events::LoopStopReason;
 use crate::storage::{
-    AgentMemory, AutonomousTaskStore, Database, MemoryNamespace, MemorySensitivity, MemorySource,
-    MemoryStatus, MemoryStore, MemoryType, ReportScope, ReportStore, TaskStatus,
+    AgentMemory, Database, MemoryNamespace, MemorySensitivity, MemorySource, MemoryStatus,
+    MemoryStore, MemoryType, ReportScope, ReportStore,
 };
 
 fn create_db() -> (std::path::PathBuf, TempDir) {
@@ -73,14 +73,9 @@ fn build_current_snapshot_content_excludes_existing_snapshot_memory() {
         "Full old transcript should not enter snapshots.",
     );
 
-    let content = build_current_snapshot_content(
-        &[snapshot, durable, compaction_flush],
-        &[],
-        &[],
-        &[],
-        Some("/repo"),
-    )
-    .unwrap();
+    let content =
+        build_current_snapshot_content(&[snapshot, durable, compaction_flush], &[], &[], Some("/repo"))
+            .unwrap();
 
     assert!(content.contains("Wake cadence"));
     assert!(!content.contains("old"));
@@ -244,17 +239,6 @@ fn refresh_snapshot_same_project_isolates_memory_reports_and_activity_by_exact_o
             .unwrap();
     }
 
-    let task_store = AutonomousTaskStore::new(Database::new(&db_path).unwrap());
-    for (session_id, subject) in [
-        ("snapshot-local", "local-task-marker"),
-        ("snapshot-alice", "alice-task-marker"),
-        ("snapshot-bob", "bob-task-marker"),
-    ] {
-        task_store
-            .create_task(session_id, subject, "", &[])
-            .unwrap();
-    }
-
     let alice = refresh_current_snapshot(&db_path, Some(project), Some("alice"))
         .unwrap()
         .unwrap();
@@ -268,21 +252,21 @@ fn refresh_snapshot_same_project_isolates_memory_reports_and_activity_by_exact_o
     for (snapshot, owned, foreign_a, foreign_b) in [
         (
             &alice,
-            ["alice-memory", "Alice report", "alice-task-marker"],
-            ["bob-memory", "Bob report", "bob-task-marker"],
-            ["local-memory", "Local report", "local-task-marker"],
+            ["alice-memory", "Alice report"],
+            ["bob-memory", "Bob report"],
+            ["local-memory", "Local report"],
         ),
         (
             &bob,
-            ["bob-memory", "Bob report", "bob-task-marker"],
-            ["alice-memory", "Alice report", "alice-task-marker"],
-            ["local-memory", "Local report", "local-task-marker"],
+            ["bob-memory", "Bob report"],
+            ["alice-memory", "Alice report"],
+            ["local-memory", "Local report"],
         ),
         (
             &local,
-            ["local-memory", "Local report", "local-task-marker"],
-            ["alice-memory", "Alice report", "alice-task-marker"],
-            ["bob-memory", "Bob report", "bob-task-marker"],
+            ["local-memory", "Local report"],
+            ["alice-memory", "Alice report"],
+            ["bob-memory", "Bob report"],
         ),
     ] {
         for marker in owned {
@@ -324,37 +308,24 @@ fn refresh_removes_empty_materialization_without_creating_memory() {
 }
 
 #[test]
-fn build_current_snapshot_content_includes_run_and_task_activity() {
+fn build_current_snapshot_content_includes_run_activity() {
     let content = build_current_snapshot_content(
         &[],
         &[],
         &[SnapshotRunSummary {
             title: "Wake audit".to_string(),
             updated_at: "2026-04-07T00:00:00Z".to_string(),
-            pending_tasks: 1,
-            in_progress_tasks: 1,
-            completed_tasks: 2,
-            failed_tasks: 0,
-            blocked_tasks: 1,
-            focus_subjects: vec!["Lock runtime cadence".to_string()],
             tool_calls: 4,
             awaiting_input_events: 0,
             provider_failures: 0,
             tool_errors: 0,
             last_stop_reason: Some(LoopStopReason::Completed),
         }],
-        &[SnapshotTaskOutcome {
-            session_title: "Wake audit".to_string(),
-            subject: "Lock runtime cadence".to_string(),
-            status: TaskStatus::Completed,
-            updated_at: "2026-04-07T00:10:00Z".to_string(),
-            result: Some("Cadence is now configurable per workspace.".to_string()),
-        }],
         Some("/repo"),
     )
     .expect("snapshot content");
 
-    assert!(content.contains("Recent Hive runs: 1"));
+    assert!(content.contains("Recent runs: 1"));
     assert!(content.contains("## Active Work"));
-    assert!(content.contains("Lock runtime cadence"));
+    assert!(content.contains("Wake audit"));
 }

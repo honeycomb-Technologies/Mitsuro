@@ -7,10 +7,7 @@ use uuid::Uuid;
 use super::disk::write_report_to_disk;
 use super::model::{CreateReportInput, Report, ReportScope};
 use crate::storage::database::Database;
-use crate::storage::{
-    load_group_worker_lane_with_conn, resolve_worker_conversation_with_conn, MemoryAclScope,
-    MemoryNamespace,
-};
+use crate::storage::{MemoryAclScope, MemoryNamespace};
 
 pub struct ReportStore {
     pub(super) db: Database,
@@ -33,20 +30,15 @@ impl ReportStore {
         // rebind cannot race between validation and persistence.
         let tx = Transaction::new_unchecked(self.db.conn(), TransactionBehavior::Immediate)
             .context("acquiring report creation lock")?;
-        let (owner_user_id, session_type) = tx
+        let owner_user_id: Option<String> = tx
             .query_row(
-                "SELECT user_id, session_type FROM sessions WHERE id = ?1",
+                "SELECT user_id FROM sessions WHERE id = ?1",
                 [input.session_id],
-                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+                |row| row.get(0),
             )
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("report source session does not exist"))?;
-        let authoritative_scope = authoritative_report_scope(
-            &tx,
-            input.session_id,
-            &session_type,
-            owner_user_id.as_deref(),
-        )?;
+        let authoritative_scope = ReportScope::owner_shared();
         ensure!(
             input.scope == authoritative_scope,
             "report scope does not match the persisted source session"
@@ -377,35 +369,6 @@ impl ReportStore {
             .execute("DELETE FROM reports WHERE id = ?1", params![id])?;
         Ok(())
     }
-}
-
-fn authoritative_report_scope(
-    conn: &rusqlite::Connection,
-    session_id: &str,
-    session_type: &str,
-    owner_user_id: Option<&str>,
-) -> Result<ReportScope> {
-    let Some(binding) = resolve_worker_conversation_with_conn(conn, session_id)? else {
-        return Ok(ReportScope::owner_shared());
-    };
-    ensure!(
-        session_type == "hive",
-        "Worker report source must be a Hive session"
-    );
-    ensure!(
-        binding.worker.user_id.as_deref() == owner_user_id,
-        "Worker report source does not match the session owner"
-    );
-    if let Some(group_id) = binding.group_id.as_deref() {
-        let lane = load_group_worker_lane_with_conn(conn, group_id, &binding.worker.id)?
-            .ok_or_else(|| anyhow::anyhow!("Worker report source has no valid group lane"))?;
-        ensure!(
-            lane.session_id == session_id,
-            "Worker report source does not match its group lane"
-        );
-    }
-    ReportScope::worker_private(binding.worker.id, binding.worker.memory_namespace_id)
-        .map_err(anyhow::Error::msg)
 }
 
 pub(super) fn row_to_report(row: &rusqlite::Row<'_>) -> rusqlite::Result<Report> {

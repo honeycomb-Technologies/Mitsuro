@@ -271,18 +271,6 @@ pub enum AgenticEvent {
     },
     /// Some non-terminal stream events were dropped because the client fell behind.
     Lagged { skipped: usize },
-    /// A durable Hive daemon event that does not have a legacy chat-event mapping.
-    ///
-    /// Keeping the daemon sequence and raw payload makes controller lifecycle
-    /// events replayable without forcing older clients to understand them.
-    HiveControllerEvent {
-        session_id: Option<String>,
-        run_id: Option<String>,
-        sequence: Option<i64>,
-        emitted_at_unix_ms: i64,
-        event_type: String,
-        payload: serde_json::Value,
-    },
     /// Agentic loop finished
     Finish {
         session_id: String,

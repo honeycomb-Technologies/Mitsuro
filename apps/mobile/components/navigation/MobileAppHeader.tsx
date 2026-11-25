@@ -11,7 +11,6 @@ import type { SessionType } from "@mitsuro/api";
 
 import { useThemeContext } from "../../hooks/useTheme";
 import * as Haptics from "../../platform/haptics";
-import { HiveIcon } from "../brand";
 import { AdaptiveMaterial } from "../ui/AdaptiveMaterial";
 
 const MODES: Array<{
@@ -25,7 +24,6 @@ const MODES: Array<{
 }> = [
   { id: "chat", label: "Chat", icon: MessageCircle },
   { id: "code", label: "Code", icon: Code2 },
-  { id: "hive", label: "Hive", icon: HiveIcon },
 ];
 
 interface MobileAppHeaderProps {

@@ -31,11 +31,7 @@ pub(super) fn execute(params: Params, ctx: &ToolContext) -> ToolResult {
 
     let store = ReportStore::new(db);
 
-    match store.get_report_for_memory_reader(
-        report_id,
-        reader.user_id.as_deref(),
-        reader.worker_id.as_deref(),
-    ) {
+    match store.get_report_for_user(report_id, reader.user_id.as_deref()) {
         Ok(Some(report)) => ToolResult::success_data(json!({
             "id": report.id,
             "title": report.title,

@@ -312,33 +312,9 @@ export function createSessionStore(
   }
 
   async function resolveHiveConversationKind(
-    sessionId: string,
+    _sessionId: string,
   ): Promise<"worker_dm" | "primary_hive" | null> {
-    const known = hiveConversationKinds.get(sessionId);
-    if (known) return known;
-    const pending = pendingHiveConversationKinds.get(sessionId);
-    if (pending) return pending;
-
-    const request = (async () => {
-      try {
-        const binding = await client.getHiveWorkerBySession(sessionId);
-        if (binding.session_id !== sessionId) return null;
-        if (binding.kind !== "worker_dm" && binding.kind !== "primary_hive") {
-          return null;
-        }
-        hiveConversationKinds.set(sessionId, binding.kind);
-        return binding.kind;
-      } catch {
-        // An older or temporarily unavailable classifier must not cause an
-        // unkeyed Worker mutation. Unknown Hive requests conservatively use
-        // an idempotency key; ordinary non-Hive Chat remains untouched.
-        return null;
-      } finally {
-        pendingHiveConversationKinds.delete(sessionId);
-      }
-    })();
-    pendingHiveConversationKinds.set(sessionId, request);
-    return request;
+    return null;
   }
 
   function stopPresenceTransport(sessionId?: string | null) {
@@ -460,53 +436,19 @@ export function createSessionStore(
       pendingStoppedWorkerResponse?.sessionId === sessionId &&
       pendingStoppedWorkerResponse.runId === runId;
 
-    // The Stop receipt commits before a running host necessarily reaches its
-    // terminal fence. Rehydrate immediately, but keep the exact run's partial
-    // suppressed until durable Hive runtime state moves to its successor/idle.
     if (isCurrent()) {
       try {
         await getState().loadSession(sessionId, true);
       } catch {
-        // The exact status loop below remains authoritative and retryable.
-      }
-    }
-
-    let retryDelayMs = 250;
-    while (isCurrent()) {
-      try {
-        const status = await client.getHiveSessionStatus(sessionId);
-        if (!isCurrent()) return;
-        const runtime = status.runtime;
-        const stoppedRunSettled = !runtime ||
-          runtime.current_run_id == null ||
-          ["cancelled", "error", "idle"].includes(runtime.status) ||
-          (runId !== null && runtime.current_run_id !== runId);
-        if (stoppedRunSettled) {
+        // loadSession owns the visible error.
+      } finally {
+        if (isCurrent()) {
           getState().stopStatePolling();
-          try {
-            // Keep the stopped-response sentinel installed through the final
-            // canonical reload. A forced host abort can terminalize Hive runtime
-            // before the generic session agent/recovery projection leaves its
-            // stale streaming state; that projection must not resurrect the
-            // discarded Worker draft or retain a recovery poll.
-            await getState().loadSession(sessionId, true);
-          } catch {
-            // loadSession owns the visible error; the untrusted draft is gone.
-          } finally {
-            if (isCurrent()) {
-              getState().stopStatePolling();
-              settlePresentation();
-              pendingStoppedWorkerResponse = null;
-              clearWorkerStopSettlement(sessionId, generation);
-            }
-          }
-          return;
+          settlePresentation();
+          pendingStoppedWorkerResponse = null;
+          clearWorkerStopSettlement(sessionId, generation);
         }
-      } catch {
-        // A transient status failure must not authenticate the stopped draft.
       }
-      await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
-      retryDelayMs = Math.min(retryDelayMs * 2, 2_000);
     }
   }
 
@@ -3069,61 +3011,10 @@ export function createSessionStore(
         return admissionPromise;
       },
 
-      // -- ensureHiveMainSession ----------------------------------------------
+      // -- ensureHiveMainSession (retired with Hive daemon) -------------------
 
       async ensureHiveMainSession() {
-        const originSessionId = get().sessionId;
-        const originSelectionGeneration = sessionSelectionGeneration;
-        const isEnsureOriginCurrent = () =>
-          sessionSelectionGeneration === originSelectionGeneration &&
-          get().sessionId === originSessionId;
-        let resolvedMainId: string | null = null;
-        try {
-          const main = await client.ensureHiveMain();
-          if (!isEnsureOriginCurrent()) return null;
-          const mainId = main.session_id?.trim();
-          if (!mainId) {
-            set({
-              error: "Hive companion session is unavailable.",
-              isLoading: false,
-            });
-            return null;
-          }
-          resolvedMainId = mainId;
-          hiveConversationKinds.set(mainId, "primary_hive");
-
-          if (get().sessionId === mainId && get().sessionType === "hive") {
-            // Already on companion — soft refresh without interrupting a stream.
-            if (!get().isStreaming) {
-              await get().loadSession(mainId, true);
-            }
-            return get().sessionId === mainId ? mainId : null;
-          }
-
-          if (get().isStreaming) {
-            get().stopStreaming();
-          }
-          await get().loadSession(mainId);
-          if (get().sessionId !== mainId) return null;
-          // Guarantee sessionType is hive even if list metadata lags.
-          if (get().sessionId === mainId && get().sessionType !== "hive") {
-            set({ sessionType: "hive" });
-          }
-          return mainId;
-        } catch (err) {
-          const currentSessionId = get().sessionId;
-          if (
-            currentSessionId !== originSessionId &&
-            currentSessionId !== resolvedMainId
-          ) {
-            return null;
-          }
-          set({
-            isLoading: false,
-            error: toErrorMessage(err, "Failed to open Hive companion"),
-          });
-          return null;
-        }
+        return null;
       },
 
       // -- loadSession --------------------------------------------------------

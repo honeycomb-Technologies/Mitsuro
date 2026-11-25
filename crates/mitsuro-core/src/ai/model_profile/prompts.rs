@@ -399,39 +399,4 @@ mod assembly_regressions {
             assert_eq!(sections.combined().matches(marker).count(), 1);
         }
     }
-
-    #[test]
-    fn hosted_hive_keeps_its_explicit_base_without_a_second_coordinator() {
-        let coordinator =
-            crate::agent::autonomy::coordinator_prompt::hive_coordinator_system_prompt();
-        let messages = [ModelMessage {
-            role: Role::System,
-            content: vec![
-                Content::text(coordinator.clone()),
-                Content::text("[HIVE SOUL]\nWarm and precise.".into()),
-            ],
-        }];
-        let hosted = build_system_prompt_sections(
-            ProviderId::Anthropic,
-            ApiFormat::Anthropic,
-            "claude-sonnet-4-5",
-            &messages,
-            Some(&coordinator),
-            &[],
-        );
-        assert_eq!(hosted.base_prompt, coordinator.trim());
-        assert_eq!(hosted.combined().matches("[HIVE COORDINATOR]").count(), 1);
-        assert!(hosted.identity_context.contains("Warm and precise"));
-        let local = build_system_prompt_sections(
-            ProviderId::Anthropic,
-            ApiFormat::Anthropic,
-            "claude-sonnet-4-5",
-            &messages,
-            None,
-            &[],
-        );
-        assert_eq!(local.combined().matches("[HIVE COORDINATOR]").count(), 1);
-        assert!(local.base_prompt.contains("You are Agent inside Mitsuro"));
-        assert!(local.identity_context.contains(&coordinator));
-    }
 }

@@ -2,7 +2,6 @@ import { normalizeCitations } from "./citations";
 import type {
 	AgentMemory,
 	AgentControlState,
-	ApproveHiveWorkerGoalRequest,
 	BrowserAction,
 	BrowserActionResponse,
 	BrowserAgentRequest,
@@ -11,11 +10,8 @@ import type {
 	BrowserSession,
 	BrowserSessionListResponse,
 	ChatRequest,
-	ConfirmHiveWorkerIntroductionRequest,
 	CreateBrowserSessionRequest,
-	CreateHiveGroupRequest,
-	CreateHiveWorkerGoalRequest,
-	CreateHiveWorkerRequest,
+	CreateScheduleInput,
 	DelegatedProgressEvent,
 	DelegationEventResponse,
 	GitBranchesResponse,
@@ -23,48 +19,12 @@ import type {
 	GitFileDiffResponse,
 	GitStatusResponse,
 	GitWorktreesResponse,
-	HiveAttentionResponse,
-	HiveBootstrapResponse,
-	HiveChannelsResponse,
-	HiveCrewDocumentKind,
-	HiveCrewResponse,
-	HiveCurrentResponse,
-	HiveDeliveryStatus,
-	HiveDispatchOptions,
-	HiveDispatchResponse,
-	HiveGlobalSchedule,
-	HiveGroupDetail,
-	HiveGroupEvent,
-	HiveGroupMessagesResponse,
-	HiveGroupsResponse,
-	HiveGroupTurn,
-	HiveHomeDocumentKind,
-	HiveHomeResponse,
-	HiveMainResponse,
-	HiveRecoverDaemonResponse,
-	HiveRunPriority,
-	HiveSchedule,
-	HiveScheduleMutationResponse,
-	HiveScheduleWriteRequest,
-	HiveSessionStatus,
-	HiveSessionSummary,
-	HiveWorker,
-	HiveWorkerDeliveriesResponse,
-	HiveWorkerDetail,
-	HiveWorkerDmResponse,
-	HiveWorkerGoalProjection,
-	HiveWorkerGovernorProjection,
-	HiveWorkerGovernorRecoveryResponse,
-	HiveWorkerSessionBindingResponse,
-	HiveWorkersResponse,
-	KeepTalkingHiveWorkerIntroductionRequest,
 	McpServerResponse,
 	McpToolResponse,
 	MemorySnapshotResponse,
 	MemoryType,
 	ModelKey,
 	ModelsResponse,
-	MutateHiveWorkerGoalRequest,
 	OAuthExchangeResponse,
 	OAuthStartResponse,
 	OAuthStatusResponse,
@@ -76,16 +36,15 @@ import type {
 	ProviderStatus,
 	Report,
 	ReportSummary,
-	ResolveHiveWorkerGoalAcceptanceRequest,
-	SendHiveGroupMessageRequest,
-	SendHiveGroupMessageResponse,
+	RunScheduleResponse,
+	Schedule,
+	ScheduleListResponse,
 	ServerAccessResponse,
 	SessionPresenceResponse,
 	SessionResponse,
 	SessionStateResponse,
 	SessionType,
 	SessionWithMessagesResponse,
-	SetHiveWorkerWorkspaceRequest,
 	SimpleOkResponse,
 	SkillInfo,
 	SteerRequest,
@@ -95,10 +54,8 @@ import type {
 	TakeBrowserControlResponse,
 	TakeAgentControlResponse,
 	ToolResultRequest,
-	TransitionHiveWorkerGoalRequest,
 	TreeEntry,
-	UpdateHiveGroupRequest,
-	UpdateHiveWorkerRequest,
+	UpdateScheduleInput,
 	UsageMetrics,
 	WorkflowCommand,
 	WorkflowMutation,
@@ -183,7 +140,7 @@ function requestDiagnosticName(path: string): string {
 	if (route.startsWith("/ports") || route.startsWith("/settings/preview")) {
 		return "api.ports";
 	}
-	if (route.startsWith("/hive")) return "api.hive";
+	if (route.startsWith("/schedules")) return "api.schedules";
 	if (route.startsWith("/git")) return "api.git";
 	if (route.startsWith("/files")) return "api.files";
 	if (route.startsWith("/push")) {
@@ -421,6 +378,16 @@ export class MitsuroClient {
 				httpStatusClass(response.status),
 			);
 			throw new MitsuroApiError(response.status, message, text);
+		}
+
+		if (response.status === 204 || response.status === 205) {
+			this.observeRequest(
+				diagnosticName,
+				"complete",
+				startedAt,
+				httpStatusClass(response.status),
+			);
+			return undefined as T;
 		}
 
 		try {
@@ -1181,694 +1148,55 @@ export class MitsuroClient {
 		return this.request(`/memories/snapshot${q}`);
 	}
 
-	// Hive
-	async dispatchHive(
-		task: string,
-		options?: HiveDispatchOptions,
-	): Promise<HiveDispatchResponse> {
-		return this.request("/hive/dispatch", {
-			method: "POST",
-			body: JSON.stringify({
-				task,
-				project_dir: options?.projectDir ?? undefined,
-				model: options?.model ?? undefined,
-				model_key: options?.modelKey ?? undefined,
-				start_at: options?.startAt ?? undefined,
-				priority: options?.priority ?? undefined,
-				crew_slug: options?.crewSlug ?? undefined,
-			}),
-		});
-	}
-
-	/** Ensure/get the durable singleton Hive companion chat for this user. */
-	async getHiveMain(): Promise<HiveMainResponse> {
-		return this.request("/hive/main");
-	}
-
-	/** Same as getHiveMain — POST is accepted for ensure semantics. */
-	async ensureHiveMain(): Promise<HiveMainResponse> {
-		return this.request("/hive/main", { method: "POST" });
-	}
-
-	/**
-	 * User-scoped global schedule list for the Hive Schedule secondary surface.
-	 * Ordered by next fire time across all of the caller's controllers.
-	 */
-	async listHiveSchedules(options?: {
-		limit?: number;
-	}): Promise<HiveGlobalSchedule[]> {
-		const params: string[] = [];
-		if (options?.limit != null) {
-			params.push(`limit=${encodeURIComponent(String(options.limit))}`);
-		}
-		const q = params.length > 0 ? `?${params.join("&")}` : "";
-		return this.request(`/hive/schedules${q}`);
-	}
-
-	/** List schedules attached to a specific Hive controller session. */
-	async listHiveSessionSchedules(
-		sessionId: string,
-		options?: { limit?: number },
-	): Promise<HiveSchedule[]> {
-		const params: string[] = [];
-		if (options?.limit != null) {
-			params.push(`limit=${encodeURIComponent(String(options.limit))}`);
-		}
-		const q = params.length > 0 ? `?${params.join("&")}` : "";
-		return this.request(
-			`/hive/sessions/${encodeURIComponent(sessionId)}/schedules${q}`,
-		);
-	}
-
-	async createHiveSchedule(
-		sessionId: string,
-		request: HiveScheduleWriteRequest,
-		options?: { idempotencyKey?: string },
-	): Promise<HiveScheduleMutationResponse> {
-		const headers: Record<string, string> = {};
-		if (options?.idempotencyKey) {
-			headers["Idempotency-Key"] = options.idempotencyKey;
-		}
-		return this.request(
-			`/hive/sessions/${encodeURIComponent(sessionId)}/schedules`,
-			{
-				method: "POST",
-				headers,
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async pauseHiveSchedule(
-		sessionId: string,
-		scheduleId: string,
-		revision: number,
-		options?: { idempotencyKey?: string },
-	): Promise<HiveScheduleMutationResponse> {
-		const headers: Record<string, string> = {
-			"If-Match": `"${revision}"`,
-		};
-		if (options?.idempotencyKey) {
-			headers["Idempotency-Key"] = options.idempotencyKey;
-		}
-		return this.request(
-			`/hive/sessions/${encodeURIComponent(sessionId)}/schedules/${encodeURIComponent(
-				scheduleId,
-			)}/pause`,
-			{ method: "POST", headers },
-		);
-	}
-
-	async resumeHiveSchedule(
-		sessionId: string,
-		scheduleId: string,
-		revision: number,
-		options?: { idempotencyKey?: string },
-	): Promise<HiveScheduleMutationResponse> {
-		const headers: Record<string, string> = {
-			"If-Match": `"${revision}"`,
-		};
-		if (options?.idempotencyKey) {
-			headers["Idempotency-Key"] = options.idempotencyKey;
-		}
-		return this.request(
-			`/hive/sessions/${encodeURIComponent(sessionId)}/schedules/${encodeURIComponent(
-				scheduleId,
-			)}/resume`,
-			{ method: "POST", headers },
-		);
-	}
-
-	async getHiveCurrent(): Promise<HiveCurrentResponse> {
-		return this.request("/hive/current");
-	}
-
-	async getHiveAttention(options?: {
-		threadSessionId?: string | null;
-	}): Promise<HiveAttentionResponse> {
-		const params: string[] = [];
-		if (options?.threadSessionId) {
-			params.push(
-				`thread_session_id=${encodeURIComponent(options.threadSessionId)}`,
-			);
-		}
-		const q = params.length > 0 ? `?${params.join("&")}` : "";
-		return this.request(`/hive/attention${q}`);
-	}
-
-	async setHiveAttentionRead(
-		itemId: string,
-		read: boolean,
-	): Promise<SimpleOkResponse> {
-		return this.request(`/hive/attention/${encodeURIComponent(itemId)}/read`, {
-			method: "POST",
-			body: JSON.stringify({ read }),
-		});
-	}
-
-	async setHiveAttentionCleared(
-		itemId: string,
-		cleared: boolean,
-	): Promise<SimpleOkResponse> {
-		return this.request(`/hive/attention/${encodeURIComponent(itemId)}/clear`, {
-			method: "POST",
-			body: JSON.stringify({ cleared }),
-		});
-	}
-
-	async getHiveHome(): Promise<HiveHomeResponse> {
-		return this.request("/hive/home");
-	}
-
-	async bootstrapHiveHome(): Promise<HiveBootstrapResponse> {
-		return this.request("/hive/home/bootstrap", { method: "POST" });
-	}
-
-	async updateHiveHomeDocument(
-		kind: HiveHomeDocumentKind,
-		content: string,
-	): Promise<HiveHomeResponse> {
-		return this.request(`/hive/home/${encodeURIComponent(kind)}`, {
-			method: "PUT",
-			body: JSON.stringify({ content }),
-		});
-	}
-
-	async updateHiveCrewDocument(
-		slug: string,
-		kind: HiveCrewDocumentKind,
-		content: string,
-	): Promise<HiveHomeResponse> {
-		return this.request(
-			`/hive/home/crew/${encodeURIComponent(slug)}/${encodeURIComponent(kind)}`,
-			{
-				method: "PUT",
-				body: JSON.stringify({ content }),
-			},
-		);
-	}
-
-	async getHiveCrew(): Promise<HiveCrewResponse> {
-		return this.request("/hive/crew");
-	}
-
-	async getHiveChannels(): Promise<HiveChannelsResponse> {
-		return this.request("/hive/channels");
-	}
-
-	async recoverHiveDaemon(): Promise<HiveRecoverDaemonResponse> {
-		return this.request("/hive/daemon/recover", { method: "POST" });
-	}
-
-	async listHiveSessions(): Promise<HiveSessionSummary[]> {
-		return this.request("/hive/sessions");
-	}
-
-	async getHiveSessionStatus(id: string): Promise<HiveSessionStatus> {
-		return this.request(`/hive/sessions/${id}/status`);
-	}
-
-	async sendHiveMessage(
-		id: string,
-		message: string,
-	): Promise<SimpleOkResponse> {
-		return this.request(`/hive/sessions/${id}/message`, {
-			method: "POST",
-			body: JSON.stringify({ message }),
-		});
-	}
-
-	async scheduleHiveSession(
-		id: string,
-		startAt: string,
-	): Promise<SimpleOkResponse> {
-		return this.request(`/hive/sessions/${id}/schedule`, {
-			method: "POST",
-			body: JSON.stringify({ start_at: startAt }),
-		});
-	}
-
-	async setHiveSessionPriority(
-		id: string,
-		priority: HiveRunPriority,
-	): Promise<SimpleOkResponse> {
-		return this.request(`/hive/sessions/${id}/priority`, {
-			method: "POST",
-			body: JSON.stringify({ priority }),
-		});
-	}
-
-	async setHiveSessionCrew(
-		id: string,
-		crewSlug?: string | null,
-	): Promise<SimpleOkResponse> {
-		return this.request(`/hive/sessions/${id}/crew`, {
-			method: "POST",
-			body: JSON.stringify({ crew_slug: crewSlug ?? null }),
-		});
-	}
-
-	async pauseHiveSession(id: string): Promise<SimpleOkResponse> {
-		return this.request(`/hive/sessions/${id}/pause`, { method: "POST" });
-	}
-
-	async resumeHiveSession(id: string): Promise<SimpleOkResponse> {
-		return this.request(`/hive/sessions/${id}/resume`, { method: "POST" });
-	}
-
-	async cancelHiveSession(id: string): Promise<void> {
-		await this.request(`/hive/sessions/${id}`, { method: "DELETE" });
-	}
-
-	async observeHiveSession(
-		id: string,
-		callbacks: StreamCallbacks,
-		signal?: AbortSignal,
-	): Promise<void> {
-		return this.streamSSERequest(
-			`/hive/sessions/${id}/events`,
-			"GET",
-			undefined,
-			callbacks,
-			signal,
-		);
-	}
-
 	// ============================================================================
-	// Hive Workers
+	// Schedules
 	// ============================================================================
 
-	async listHiveWorkers(): Promise<HiveWorkersResponse> {
-		return this.request("/hive/workers");
+	async listSchedules(limit?: number): Promise<ScheduleListResponse> {
+		const q = limit !== undefined ? `?limit=${limit}` : "";
+		return this.request(`/schedules${q}`);
 	}
 
-	async createHiveWorker(
-		request: CreateHiveWorkerRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request("/hive/workers", {
+	async createSchedule(input: CreateScheduleInput): Promise<Schedule> {
+		return this.request("/schedules", {
 			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify(request),
+			body: JSON.stringify(input),
 		});
 	}
 
-	async getHiveWorker(
-		id: string,
-		options?: { signal?: AbortSignal },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}`, { signal: options?.signal });
+	async getSchedule(id: string): Promise<Schedule> {
+		return this.request(`/schedules/${encodeURIComponent(id)}`);
 	}
 
-	async getHiveWorkerBySession(
-		sessionId: string,
-		options?: { signal?: AbortSignal },
-	): Promise<HiveWorkerSessionBindingResponse> {
-		return this.request(
-			`/hive/workers/by-session/${encodeURIComponent(sessionId)}`,
-			{ signal: options?.signal },
-		);
-	}
-
-	async getHiveWorkerGovernor(
-		id: string,
-		options?: { signal?: AbortSignal },
-	): Promise<HiveWorkerGovernorProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/governor`,
-			{ signal: options?.signal },
-		);
-	}
-
-	async grantHiveWorkerGovernorRecovery(
-		id: string,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGovernorRecoveryResponse> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/governor/recovery`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-			},
-		);
-	}
-
-	async getHiveWorkerGoal(
-		id: string,
-		options?: { signal?: AbortSignal },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow`,
-			{ signal: options?.signal },
-		);
-	}
-
-	async approveHiveWorkerGoal(
-		id: string,
-		request: ApproveHiveWorkerGoalRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow/approve`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async createHiveWorkerGoal(
-		id: string,
-		request: CreateHiveWorkerGoalRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async activateHiveWorkerGoal(
-		id: string,
-		request: MutateHiveWorkerGoalRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow/activate`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async pauseHiveWorkerGoal(
-		id: string,
-		request: TransitionHiveWorkerGoalRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow/pause`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async cancelHiveWorkerGoal(
-		id: string,
-		request: TransitionHiveWorkerGoalRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow/cancel`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async resolveHiveWorkerGoalAcceptance(
-		id: string,
-		request: ResolveHiveWorkerGoalAcceptanceRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow/acceptance`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async setHiveWorkerWorkspace(
-		id: string,
-		request: SetHiveWorkerWorkspaceRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workspace`,
-			{
-				method: "PUT",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async retryHiveWorkerIntroduction(
-		id: string,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}/introduction/retry`, {
-			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-		});
-	}
-
-	async skipHiveWorkerIntroduction(
-		id: string,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}/introduction/skip`, {
-			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-		});
-	}
-
-	async confirmHiveWorkerIntroduction(
-		id: string,
-		request: ConfirmHiveWorkerIntroductionRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}/introduction/confirm`, {
-			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify(request),
-		});
-	}
-
-	async keepTalkingHiveWorkerIntroduction(
-		id: string,
-		request: KeepTalkingHiveWorkerIntroductionRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}/introduction/keep-talking`, {
-			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify(request),
-		});
-	}
-
-	async updateHiveWorker(
-		id: string,
-		request: UpdateHiveWorkerRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}`, {
+	async updateSchedule(id: string, input: UpdateScheduleInput): Promise<Schedule> {
+		return this.request(`/schedules/${encodeURIComponent(id)}`, {
 			method: "PATCH",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify(request),
+			body: JSON.stringify(input),
 		});
 	}
 
-	async pauseHiveWorker(
-		id: string,
-		expectedRevision: number,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}/pause`, {
+	async pauseSchedule(id: string): Promise<Schedule> {
+		return this.request(`/schedules/${encodeURIComponent(id)}/pause`, {
 			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify({ expected_revision: expectedRevision }),
 		});
 	}
 
-	async resumeHiveWorker(
-		id: string,
-		expectedRevision: number,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}/resume`, {
+	async resumeSchedule(id: string): Promise<Schedule> {
+		return this.request(`/schedules/${encodeURIComponent(id)}/resume`, {
 			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify({ expected_revision: expectedRevision }),
 		});
 	}
 
-	/** Archive (never hard-delete); the Worker's history and DM survive. */
-	async archiveHiveWorker(
-		id: string,
-		expectedRevision: number,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}`, {
+	async runScheduleNow(id: string): Promise<RunScheduleResponse> {
+		return this.request(`/schedules/${encodeURIComponent(id)}/run`, {
+			method: "POST",
+		});
+	}
+
+	async deleteSchedule(id: string): Promise<void> {
+		await this.request(`/schedules/${encodeURIComponent(id)}`, {
 			method: "DELETE",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify({ expected_revision: expectedRevision }),
 		});
-	}
-
-	/** Ensure the Worker's private DM session exists and return its summary. */
-	async ensureHiveWorkerDm(id: string): Promise<HiveWorkerDmResponse> {
-		return this.request(`/hive/workers/${id}/dm`, { method: "POST" });
-	}
-
-	async listHiveWorkerDeliveries(
-		id: string,
-		query?: { status?: HiveDeliveryStatus; limit?: number },
-	): Promise<HiveWorkerDeliveriesResponse> {
-		const params = new URLSearchParams();
-		if (query?.status) params.set("status", query.status);
-		if (query?.limit != null) params.set("limit", String(query.limit));
-		const encoded = params.toString();
-		const suffix = encoded ? `?${encoded}` : "";
-		return this.request(`/hive/workers/${id}/deliveries${suffix}`);
-	}
-
-	// ============================================================================
-	// Hive Groups
-	// ============================================================================
-
-	async listHiveGroups(): Promise<HiveGroupsResponse> {
-		return this.request("/hive/groups");
-	}
-
-	async createHiveGroup(
-		request: CreateHiveGroupRequest,
-	): Promise<HiveGroupDetail> {
-		return this.request("/hive/groups", {
-			method: "POST",
-			body: JSON.stringify(request),
-		});
-	}
-
-	async getHiveGroup(id: string): Promise<HiveGroupDetail> {
-		return this.request(`/hive/groups/${id}`);
-	}
-
-	async updateHiveGroup(
-		id: string,
-		request: UpdateHiveGroupRequest,
-	): Promise<HiveGroupDetail> {
-		return this.request(`/hive/groups/${id}`, {
-			method: "PATCH",
-			body: JSON.stringify(request),
-		});
-	}
-
-	/** Archive (never hard-delete); the room timeline and Workers survive. */
-	async archiveHiveGroup(id: string): Promise<SimpleOkResponse> {
-		return this.request(`/hive/groups/${id}`, { method: "DELETE" });
-	}
-
-	/** Send one room message; the daemon fans out a durable group turn. */
-	async sendHiveGroupMessage(
-		id: string,
-		request: SendHiveGroupMessageRequest,
-		idempotencyKey?: string,
-	): Promise<SendHiveGroupMessageResponse> {
-		return this.request(`/hive/groups/${id}/messages`, {
-			method: "POST",
-			body: JSON.stringify(request),
-			headers: idempotencyKey
-				? { "Idempotency-Key": idempotencyKey }
-				: undefined,
-		});
-	}
-
-	async listHiveGroupMessages(
-		id: string,
-		options: { afterSeq?: number; limit?: number } = {},
-	): Promise<HiveGroupMessagesResponse> {
-		const query = new URLSearchParams();
-		if (options.afterSeq !== undefined) {
-			query.set("after_seq", String(options.afterSeq));
-		}
-		if (options.limit !== undefined) {
-			query.set("limit", String(options.limit));
-		}
-		const encoded = query.toString();
-		const suffix = encoded ? `?${encoded}` : "";
-		return this.request(`/hive/groups/${id}/messages${suffix}`);
-	}
-
-	async getHiveGroupTurn(id: string, turnId: string): Promise<HiveGroupTurn> {
-		return this.request(`/hive/groups/${id}/turns/${turnId}`);
-	}
-
-	/** Cancel the active turn's in-flight member runs. */
-	async stopHiveGroup(id: string): Promise<SimpleOkResponse> {
-		return this.request(`/hive/groups/${id}/stop`, { method: "POST" });
-	}
-
-	/**
-	 * Tail the room event stream (message appends and turn transitions).
-	 * Passing `afterSeq` replays messages after that cursor; omitting it
-	 * starts live at the current high-water mark.
-	 */
-	async observeHiveGroup(
-		id: string,
-		onEvent: (event: HiveGroupEvent) => void,
-		options: { afterSeq?: number; signal?: AbortSignal } = {},
-	): Promise<void> {
-		const query =
-			options.afterSeq !== undefined ? `?after_seq=${options.afterSeq}` : "";
-		const response = await this.apiFetch(
-			`/hive/groups/${id}/events${query}`,
-			{
-				method: "GET",
-				headers: this.headers(),
-				signal: options.signal,
-			},
-		);
-		if (!response.ok || !response.body) {
-			const text = await response.text().catch(() => "Stream failed");
-			throw new MitsuroApiError(
-				response.status,
-				apiErrorMessage(text, "Group event stream failed"),
-				text,
-			);
-		}
-		const reader = response.body.getReader();
-		const decoder = new TextDecoder();
-		let buffer = "";
-		try {
-			for (;;) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				buffer += decoder.decode(value, { stream: true });
-				const frames = buffer.split("\n\n");
-				buffer = frames.pop() ?? "";
-				for (const frame of frames) {
-					for (const line of frame.split("\n")) {
-						if (!line.startsWith("data:")) continue;
-						const payload = line.slice(5).trim();
-						if (!payload) continue;
-						try {
-							onEvent(JSON.parse(payload) as HiveGroupEvent);
-						} catch {
-							// Skip malformed frames; the durable cursor makes
-							// a reconnect lossless.
-						}
-					}
-				}
-			}
-		} finally {
-			reader.releaseLock();
-		}
 	}
 
 	// ============================================================================

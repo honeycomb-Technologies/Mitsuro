@@ -7,7 +7,7 @@ use axum::{
 use mitsuro_core::agent::LoopInput;
 use mitsuro_core::storage::{Database, DelegationStore};
 
-use super::{current_user_id, load_owned_session, open_session_manager};
+use super::{load_owned_session, open_session_manager};
 use crate::auth::CurrentUser;
 use crate::error::AppError;
 use crate::types::SimpleOkResponse;
@@ -21,15 +21,6 @@ pub(super) async fn cancel_session(
 ) -> Result<Json<SimpleOkResponse>, AppError> {
     let manager = open_session_manager(&state)?;
     let session = load_owned_session(&manager, &session_id, user.as_ref())?;
-
-    if session.session_type == mitsuro_core::storage::SessionType::Hive {
-        state
-            .hive_runtime
-            .cancel_session_for_user(&state, &session_id, current_user_id(user.as_ref()), None)
-            .await
-            .map_err(crate::hive_runtime::control_plane_app_error)?;
-        return Ok(Json(SimpleOkResponse { ok: true }));
-    }
 
     crate::control_leases::authorize_code_agent_mutation(
         &state,

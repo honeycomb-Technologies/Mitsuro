@@ -33,7 +33,6 @@ import { Pressable as GesturePressable } from "react-native-gesture-handler";
 import {
   Archive,
   ArchiveRestore,
-  Bot,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -51,15 +50,11 @@ import {
   Settings,
   SquarePlus,
   Trash2,
-  Users,
   Wifi,
   WifiOff,
 } from "lucide-react-native";
 import type {
   GitChangedFile,
-  HiveGroup,
-  HiveSessionSummary,
-  HiveWorker,
   SessionResponse,
   SessionType,
 } from "@mitsuro/api";
@@ -68,14 +63,6 @@ import { useThemeContext } from "../../hooks/useTheme";
 import { SessionListSkeleton } from "../ui/Skeleton";
 import { useConnection } from "../../hooks/useConnection";
 import * as Haptics from "../../platform/haptics";
-import { HiveGroupRoomView } from "../hive/HiveGroupRoomView";
-import {
-  workerAvatarColor,
-  workerFallbackColor,
-  workerInitials,
-  workerMetaLine,
-} from "../hive/workerAppearance";
-import { createWorkerDmNavigationFence } from "../hive/workerDmNavigationFence";
 import { AppBottomSheet } from "../sheets/AppBottomSheet";
 import {
   applySessionListOverrides,
@@ -91,30 +78,11 @@ import {
   type SessionListOverride,
   sessionModelLabel,
   sessionProjectDirectory,
-  sessionProviderKey,
-  sessionProviderLabel,
   sessionStateLabel,
   type ThreadDensity,
 } from "../navigation/threadSections";
-import { HIVE_PRIMARY_NAV_ITEMS, type HiveDrawerItem } from "./hiveDrawerItems";
-import type { HiveTopLevelView } from "../hive/types";
-import {
-  genericSessionDeleteDisposition,
-  type HiveSessionBindingKind,
-} from "../chat-screen/hiveSessionDeleteFence";
 
 const THREAD_DENSITY_STORAGE_KEY = "mitsuro.thread-list-density.v1";
-const EMPTY_HIVE_SESSION_BINDING_KINDS: Readonly<
-  Record<string, HiveSessionBindingKind>
-> = {};
-
-type ConnectionClient = ReturnType<typeof useConnection>["client"];
-
-interface HiveSessionBindingSnapshot {
-  client: ConnectionClient;
-  scopeKey: string;
-  kinds: Record<string, HiveSessionBindingKind>;
-}
 
 interface ProjectActivity {
   branch: string | null;
@@ -141,32 +109,13 @@ type ChatListItem =
   | { kind: "active-empty"; label: string }
   | ArchiveListItem;
 
-type HiveListItem =
-  | { kind: "management"; destination: HiveDrawerItem }
-  | { kind: "workers-header"; count: number }
-  | { kind: "worker"; worker: HiveWorker }
-  | { kind: "groups-header"; count: number }
-  | { kind: "group"; group: HiveGroup }
-  | { kind: "threads-header" }
-  | {
-    kind: "hive-session";
-    session: SessionResponse;
-    summary?: HiveSessionSummary;
-  }
-  | { kind: "active-empty"; label: string }
-  | ArchiveListItem;
-
 interface SessionDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   sessions: SessionResponse[];
   activeSessionId: string | null;
   onSelectSession: (session: SessionResponse) => void;
-  onSelectHiveSession: (sessionId: string) => void;
-  activeHiveView?: HiveTopLevelView;
-  onSelectHiveView?: (view: HiveTopLevelView) => void;
   onNewSession: (type: "chat" | "code") => void;
-  onNewHiveSession: () => void;
   onNewSessionWithDir: (path: string) => void;
   onDeleteSession: (
     id: string,
@@ -219,34 +168,7 @@ function formatTime(dateStr: string): string {
 
 function modeTitle(mode: SessionType): string {
   if (mode === "chat") return "Chat threads";
-  if (mode === "code") return "Code threads";
-  return "Hive threads";
-}
-
-function hiveRuntimeLabel(
-  summary: HiveSessionSummary | undefined,
-  fallbackState: string | null | undefined,
-): string | null {
-  switch (summary?.runtime?.status ?? fallbackState) {
-    case "running":
-    case "streaming":
-    case "thinking":
-    case "tool_executing":
-      return "Working";
-    case "sleeping":
-      return "Sleeping";
-    case "paused":
-      return "Paused";
-    case "awaiting_input":
-      return "Needs input";
-    case "error":
-    case "failed":
-      return "Error";
-    case "idle":
-      return "Ready";
-    default:
-      return null;
-  }
+  return "Code threads";
 }
 
 export function SessionDrawer({
@@ -255,11 +177,7 @@ export function SessionDrawer({
   sessions,
   activeSessionId,
   onSelectSession,
-  onSelectHiveSession,
-  activeHiveView,
-  onSelectHiveView,
   onNewSession,
-  onNewHiveSession,
   onNewSessionWithDir,
   onDeleteSession,
   onSetSessionPinned,
@@ -308,18 +226,6 @@ export function SessionDrawer({
   const lastAutoExpandedCodeSessionRef = useRef<string | null>(null);
   const lastAutoExpandedRecentDayRef = useRef<string | null>(null);
   const lastAutoExpandedRecentSessionDayRef = useRef<string | null>(null);
-  const [hiveSessions, setHiveSessions] = useState<HiveSessionSummary[]>([]);
-  const [hiveWorkers, setHiveWorkers] = useState<HiveWorker[]>([]);
-  const [hiveGroups, setHiveGroups] = useState<HiveGroup[]>([]);
-  const [hiveSessionBindingSnapshot, setHiveSessionBindingSnapshot] = useState<
-    HiveSessionBindingSnapshot
-  >({ client: null, scopeKey: "", kinds: {} });
-  // The room mounts only while open; closing tears down its event tail.
-  const [openGroupRoomId, setOpenGroupRoomId] = useState<string | null>(null);
-  const openingWorkerIdRef = useRef<string | null>(null);
-  const workerDmNavigationFenceRef = useRef(
-    createWorkerDmNavigationFence(),
-  );
 
   const pickerProgress = useSharedValue(0);
   const [pickerVisible, setPickerVisible] = useState(false);
@@ -342,24 +248,9 @@ export function SessionDrawer({
   const pickerHeight = Math.max(300, Math.round(windowHeight * 0.58));
   const archiveExpanded = archiveExpandedMode === activeMode;
 
-  useEffect(() => {
-    const fence = workerDmNavigationFenceRef.current;
-    fence.mount();
-    return () => fence.unmount();
-  }, []);
-
-  const invalidateWorkerDmNavigation = useCallback(() => {
-    workerDmNavigationFenceRef.current.invalidate();
-  }, []);
-
-  useEffect(() => {
-    invalidateWorkerDmNavigation();
-  }, [activeMode, client, invalidateWorkerDmNavigation, isOpen]);
-
   const closeDrawer = useCallback(() => {
-    invalidateWorkerDmNavigation();
     onClose();
-  }, [invalidateWorkerDmNavigation, onClose]);
+  }, [onClose]);
 
   const displaySessions = useMemo(
     () =>
@@ -419,115 +310,6 @@ export function SessionDrawer({
       ...archiveListItems,
     ],
     [archiveListItems, chatSessions],
-  );
-
-  const hiveSummariesById = useMemo(
-    () => new Map(hiveSessions.map((session) => [session.session_id, session])),
-    [hiveSessions],
-  );
-  const hiveWorkerDmSessionIds = useMemo(
-    () =>
-      new Set(
-        hiveWorkers.flatMap((worker) =>
-          worker.dm_session_id ? [worker.dm_session_id] : []
-        ),
-      ),
-    [hiveWorkers],
-  );
-  const hiveSessionIdsToClassify = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          [...displaySessions, ...archivedThreadSessions]
-            .filter((session) => session.session_type === "hive")
-            .map((session) => session.id),
-        ),
-      ),
-    [archivedThreadSessions, displaySessions],
-  );
-  const hiveSessionBindingScopeKey = useMemo(
-    () =>
-      [
-        ...hiveSessionIdsToClassify,
-        "--worker-dms--",
-        ...Array.from(hiveWorkerDmSessionIds).sort(),
-      ].join("\u0000"),
-    [hiveSessionIdsToClassify, hiveWorkerDmSessionIds],
-  );
-  const hiveSessionBindingKinds =
-    isOpen && activeMode === "hive" && status === "connected" &&
-      hiveSessionBindingSnapshot.client === client &&
-      hiveSessionBindingSnapshot.scopeKey === hiveSessionBindingScopeKey
-      ? hiveSessionBindingSnapshot.kinds
-      : EMPTY_HIVE_SESSION_BINDING_KINDS;
-  const activeHiveSessions = useMemo(
-    () =>
-      chronologicalSessions(displaySessions, "hive").filter((session) =>
-        genericSessionDeleteDisposition({
-          sessionId: session.id,
-          sessionType: session.session_type,
-          workerDmSessionIds: hiveWorkerDmSessionIds,
-          bindingKind: hiveSessionBindingKinds[session.id],
-        }) !== "worker_dm"
-      ),
-    [displaySessions, hiveSessionBindingKinds, hiveWorkerDmSessionIds],
-  );
-  const hiveManagementDestinations = useMemo(
-    () =>
-      HIVE_PRIMARY_NAV_ITEMS.filter((item) =>
-        item.id === "crew" || item.id === "groups"
-      ),
-    [],
-  );
-  const hiveListItems = useMemo<HiveListItem[]>(
-    () => [
-      // Management destinations stay available even before the first Worker
-      // or Group exists, so an empty Hive can be configured from a phone.
-      ...hiveManagementDestinations.map((destination) => ({
-        kind: "management" as const,
-        destination,
-      })),
-      // Workers first: opening one lands in its private DM. Threads keep the
-      // existing companion/run session listing below.
-      ...(hiveWorkers.length > 0
-        ? [
-          { kind: "workers-header" as const, count: hiveWorkers.length },
-          ...hiveWorkers.map((worker) => ({
-            kind: "worker" as const,
-            worker,
-          })),
-        ]
-        : []),
-      // Groups next: opening one lands in its room as a lightweight surface.
-      ...(hiveGroups.length > 0
-        ? [
-          { kind: "groups-header" as const, count: hiveGroups.length },
-          ...hiveGroups.map((group) => ({
-            kind: "group" as const,
-            group,
-          })),
-        ]
-        : []),
-      ...(hiveWorkers.length > 0 || hiveGroups.length > 0
-        ? [{ kind: "threads-header" as const }]
-        : []),
-      ...(activeHiveSessions.length > 0
-        ? activeHiveSessions.map((session) => ({
-          kind: "hive-session" as const,
-          session,
-          summary: hiveSummariesById.get(session.id),
-        }))
-        : [{ kind: "active-empty" as const, label: "No Hive threads yet" }]),
-      ...archiveListItems,
-    ],
-    [
-      activeHiveSessions,
-      archiveListItems,
-      hiveGroups,
-      hiveManagementDestinations,
-      hiveSummariesById,
-      hiveWorkers,
-    ],
   );
 
   const codeListItems = useMemo<CodeListItem[]>(() => {
@@ -756,116 +538,6 @@ export function SessionDrawer({
     expandedDirs,
     isOpen,
     recentCodeSessions,
-  ]);
-
-  useEffect(() => {
-    if (!isOpen || activeMode !== "hive" || !client) {
-      return;
-    }
-    let active = true;
-    void client
-      .listHiveSessions()
-      .then((nextSessions) => {
-        if (active) {
-          setHiveSessions(nextSessions);
-        }
-      })
-      .catch(() => {
-        if (active) {
-          setHiveSessions([]);
-        }
-      });
-    void client
-      .listHiveWorkers()
-      .then((response) => {
-        if (active) {
-          setHiveWorkers(response.workers);
-        }
-      })
-      .catch(() => {
-        if (active) {
-          setHiveWorkers([]);
-        }
-      });
-    void client
-      .listHiveGroups()
-      .then((response) => {
-        if (active) {
-          setHiveGroups(response.groups);
-        }
-      })
-      .catch(() => {
-        if (active) {
-          setHiveGroups([]);
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [activeMode, client, isOpen]);
-
-  useEffect(() => {
-    // Never retain an allow decision across a client/user change or while the
-    // exact binding request is in flight.
-    setHiveSessionBindingSnapshot({ client: null, scopeKey: "", kinds: {} });
-    if (
-      !isOpen ||
-      activeMode !== "hive" ||
-      status !== "connected" ||
-      !client ||
-      hiveSessionIdsToClassify.length === 0
-    ) {
-      return;
-    }
-
-    let active = true;
-    const controller = new AbortController();
-    const resolveBinding = async (
-      sessionId: string,
-    ): Promise<readonly [string, HiveSessionBindingKind] | null> => {
-      if (hiveWorkerDmSessionIds.has(sessionId)) {
-        return [sessionId, "worker_dm"] as const;
-      }
-      try {
-        const binding = await client.getHiveWorkerBySession(sessionId, {
-          signal: controller.signal,
-        });
-        if (controller.signal.aborted || binding.session_id !== sessionId) {
-          return null;
-        }
-        return [sessionId, binding.kind] as const;
-      } catch {
-        return null;
-      }
-    };
-
-    void Promise.all(hiveSessionIdsToClassify.map(resolveBinding)).then(
-      (bindings) => {
-        if (!active || controller.signal.aborted) return;
-        const next: Record<string, HiveSessionBindingKind> = {};
-        for (const binding of bindings) {
-          if (binding) next[binding[0]] = binding[1];
-        }
-        setHiveSessionBindingSnapshot({
-          client,
-          scopeKey: hiveSessionBindingScopeKey,
-          kinds: next,
-        });
-      },
-    );
-
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [
-    activeMode,
-    client,
-    hiveSessionBindingScopeKey,
-    hiveSessionIdsToClassify,
-    hiveWorkerDmSessionIds,
-    isOpen,
-    status,
   ]);
 
   useEffect(() => {
@@ -1233,40 +905,11 @@ export function SessionDrawer({
     </GesturePressable>
   );
 
-  const renderBotAvatar = (session: SessionResponse, active: boolean) => {
-    const provider = sessionProviderKey(session);
-    const label = sessionProviderLabel(session);
-    const color = provider === "openai"
-      ? t.success
-      : provider === "anthropic"
-      ? t.warning
-      : provider === "minimax" || provider === "openrouter"
-      ? t.userMessage
-      : active
-      ? t.userMessage
-      : t.foreground;
-    return (
-      <View
-        accessibilityLabel={`${label} bot`}
-        style={[
-          styles.botAvatar,
-          {
-            backgroundColor: `${color}14`,
-            borderColor: `${color}24`,
-          },
-        ]}
-      >
-        <Bot size={17} color={color} strokeWidth={1.9} />
-      </View>
-    );
-  };
-
   const renderSession = (
     session: SessionResponse,
     options?: {
       directory?: string;
       showProject?: boolean;
-      hiveSummary?: HiveSessionSummary;
     },
   ) => {
     const active = session.id === activeSessionId;
@@ -1276,24 +919,14 @@ export function SessionDrawer({
     const modelLabel = sessionModelLabel(
       session.model_key?.model_id ?? session.model,
     );
-    const isHive = session.session_type === "hive";
-    const stateLabel = isHive
-      ? hiveRuntimeLabel(options?.hiveSummary, session.agent_state)
-      : sessionStateLabel(session.agent_state);
+    const stateLabel = sessionStateLabel(session.agent_state);
     const compact = threadDensity === "compact";
     const projectLabel = options?.showProject
       ? dirDisplayName(directory)
       : null;
-    const primaryMeta = isHive
-      ? [
-        options?.hiveSummary?.runtime?.crew_slug || "Hive Worker",
-        modelLabel ?? sessionProviderLabel(session),
-      ].join(" · ")
-      : [projectLabel, branch, modelLabel].filter(Boolean).join(" · ");
-    const hasActivity = !isHive && activity !== undefined && activity !== null;
-    const activityLabel = isHive
-      ? options?.hiveSummary?.runtime?.sleep_reason ?? null
-      : hasActivity
+    const primaryMeta = [projectLabel, branch, modelLabel].filter(Boolean).join(" · ");
+    const hasActivity = activity !== undefined && activity !== null;
+    const activityLabel = hasActivity
       ? activity.files === 0
         ? "Clean workspace"
         : `${activity.files} ${activity.files === 1 ? "file" : "files"}`
@@ -1307,12 +940,7 @@ export function SessionDrawer({
       : t.mutedForeground;
     const archived = Boolean(session.archived_at);
     const pinned = Boolean(session.pinned_at);
-    const genericDeleteAllowed = genericSessionDeleteDisposition({
-      sessionId: session.id,
-      sessionType: session.session_type,
-      workerDmSessionIds: hiveWorkerDmSessionIds,
-      bindingKind: hiveSessionBindingKinds[session.id],
-    }) === "allowed";
+    const genericDeleteAllowed = true;
     const swipeableRef = createRef<SwipeableMethods>();
     const requestGenericDelete = () => {
       if (!genericDeleteAllowed) return;
@@ -1441,12 +1069,7 @@ export function SessionDrawer({
               return;
             }
             void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            invalidateWorkerDmNavigation();
-            if (isHive) {
-              onSelectHiveSession(session.id);
-            } else {
-              onSelectSession(session);
-            }
+            onSelectSession(session);
           }}
           style={[
             styles.sessionItem,
@@ -1457,7 +1080,6 @@ export function SessionDrawer({
           ]}
         >
           <View style={styles.sessionRow}>
-            {isHive ? renderBotAvatar(session, active) : null}
             <View style={styles.sessionCopy}>
               <View style={styles.sessionTitleRow}>
                 <Text
@@ -1504,9 +1126,7 @@ export function SessionDrawer({
                       {[primaryMeta, activityLabel].filter(Boolean).join(
                         " · ",
                       ) ||
-                        (isHive
-                          ? "Hive Worker"
-                          : session.session_type === "chat"
+                        (session.session_type === "chat"
                           ? "Agent"
                           : "Code task")}
                     </Text>
@@ -1536,9 +1156,7 @@ export function SessionDrawer({
                         }]}
                       >
                         {primaryMeta ||
-                          (isHive
-                            ? "Hive Worker"
-                            : session.session_type === "chat"
+                          (session.session_type === "chat"
                             ? "Agent"
                             : "Code task")}
                       </Text>
@@ -1567,9 +1185,7 @@ export function SessionDrawer({
                               color: t.mutedForeground,
                             }]}
                           >
-                            {isHive
-                              ? "No active schedule"
-                              : directory === "Neutral"
+                            {directory === "Neutral"
                               ? "No workspace"
                               : "Workspace details unavailable"}
                           </Text>
@@ -1689,254 +1305,6 @@ export function SessionDrawer({
 
   const renderChatListItem = ({ item }: { item: ChatListItem }) => {
     if (item.kind === "session") return renderSession(item.session);
-    if (item.kind === "active-empty") {
-      return (
-        <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
-          {item.label}
-        </Text>
-      );
-    }
-    return renderArchiveListItem(item);
-  };
-
-  const openWorkerDm = async (worker: HiveWorker) => {
-    // A bound DM opens instantly; an unbound Worker ensures its DM first.
-    const intent = workerDmNavigationFenceRef.current.beginIntent();
-    if (worker.dm_session_id) {
-      onSelectHiveSession(worker.dm_session_id);
-      return;
-    }
-    if (!client || openingWorkerIdRef.current) {
-      return;
-    }
-    openingWorkerIdRef.current = worker.id;
-    try {
-      const dm = await client.ensureHiveWorkerDm(worker.id);
-      if (!workerDmNavigationFenceRef.current.isCurrent(intent)) {
-        return;
-      }
-      setHiveWorkers((current) =>
-        current.map((candidate) =>
-          candidate.id === worker.id
-            ? { ...candidate, dm_session_id: dm.session_id }
-            : candidate
-        )
-      );
-      onSelectHiveSession(dm.session_id);
-    } catch {
-      // The drawer stays open; the Worker row remains tappable to retry.
-    } finally {
-      if (openingWorkerIdRef.current === worker.id) {
-        openingWorkerIdRef.current = null;
-      }
-    }
-  };
-
-  const renderWorkerRow = (worker: HiveWorker) => {
-    const color = workerAvatarColor(worker);
-    const paused = worker.status === "paused";
-    const working = worker.dm_agent_state === "running";
-    const statusColor = paused
-      ? t.warning
-      : working
-      ? t.success
-      : t.mutedForeground;
-
-    return (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`Open DM with Worker ${worker.display_name}`}
-        onPress={() => {
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          void openWorkerDm(worker);
-        }}
-        style={[styles.sessionItem, { backgroundColor: t.background }]}
-      >
-        <View style={styles.sessionRow}>
-          <View
-            style={[
-              styles.workerAvatar,
-              { backgroundColor: `${color}22`, borderColor: `${color}55` },
-            ]}
-          >
-            <Text style={[styles.workerAvatarText, { color }]}>
-              {workerInitials(worker.display_name)}
-            </Text>
-          </View>
-          <View style={styles.sessionCopy}>
-            <View style={styles.sessionTitleRow}>
-              <Text
-                numberOfLines={1}
-                style={[styles.sessionTitle, { color: t.foreground }]}
-              >
-                {worker.display_name}
-              </Text>
-            </View>
-            <View style={styles.sessionMeta}>
-              <View
-                style={[styles.statusDot, { backgroundColor: statusColor }]}
-              />
-              <Text
-                numberOfLines={1}
-                style={[styles.sessionModel, { color: t.mutedForeground }]}
-              >
-                {paused
-                  ? `Paused · ${workerMetaLine(worker)}`
-                  : workerMetaLine(worker)}
-              </Text>
-            </View>
-          </View>
-        </View>
-      </Pressable>
-    );
-  };
-
-  const renderHiveManagementRow = (destination: HiveDrawerItem) => {
-    const active = activeHiveView === destination.id;
-    const isWorkers = destination.id === "crew";
-    return (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={isWorkers
-          ? "Manage Hive Workers"
-          : "Manage Hive Groups"}
-        accessibilityState={{ selected: active }}
-        onPress={() => {
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          invalidateWorkerDmNavigation();
-          onSelectHiveView?.(destination.id);
-        }}
-        style={[
-          styles.sessionItem,
-          { backgroundColor: active ? `${t.userMessage}12` : t.background },
-        ]}
-      >
-        <View style={styles.sessionRow}>
-          <View
-            style={[
-              styles.workerAvatar,
-              {
-                backgroundColor: `${t.userMessage}14`,
-                borderColor: `${t.userMessage}33`,
-              },
-            ]}
-          >
-            {isWorkers
-              ? <Bot size={15} color={t.userMessage} strokeWidth={1.8} />
-              : <Users size={15} color={t.userMessage} strokeWidth={1.8} />}
-          </View>
-          <View style={styles.sessionCopy}>
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.sessionTitle,
-                { color: active ? t.userMessage : t.foreground },
-              ]}
-            >
-              {destination.label}
-            </Text>
-            <Text
-              numberOfLines={1}
-              style={[styles.sessionModel, { color: t.mutedForeground }]}
-            >
-              {destination.detail}
-            </Text>
-          </View>
-        </View>
-      </Pressable>
-    );
-  };
-
-  const renderGroupRow = (group: HiveGroup) => {
-    const memberCount = group.members.length;
-    const active = Boolean(group.active_turn_id);
-    return (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`Open group ${group.title}`}
-        onPress={() => {
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          invalidateWorkerDmNavigation();
-          setOpenGroupRoomId(group.id);
-        }}
-        style={[styles.sessionItem, { backgroundColor: t.background }]}
-      >
-        <View style={styles.sessionRow}>
-          <View
-            style={[
-              styles.workerAvatar,
-              {
-                backgroundColor: `${t.mutedForeground}14`,
-                borderColor: `${t.mutedForeground}33`,
-              },
-            ]}
-          >
-            <Users size={15} color={t.mutedForeground} strokeWidth={1.8} />
-          </View>
-          <View style={styles.sessionCopy}>
-            <View style={styles.sessionTitleRow}>
-              <Text
-                numberOfLines={1}
-                style={[styles.sessionTitle, { color: t.foreground }]}
-              >
-                {group.title}
-              </Text>
-            </View>
-            <View style={styles.sessionMeta}>
-              <View
-                style={[
-                  styles.statusDot,
-                  { backgroundColor: active ? t.success : t.mutedForeground },
-                ]}
-              />
-              <Text
-                numberOfLines={1}
-                style={[styles.sessionModel, { color: t.mutedForeground }]}
-              >
-                {memberCount} Worker{memberCount === 1 ? "" : "s"}
-                {active ? " · turn running" : ""}
-              </Text>
-            </View>
-          </View>
-        </View>
-      </Pressable>
-    );
-  };
-
-  const renderHiveListItem = ({ item }: { item: HiveListItem }) => {
-    if (item.kind === "management") {
-      return renderHiveManagementRow(item.destination);
-    }
-    if (item.kind === "workers-header") {
-      return (
-        <Text style={[styles.hiveSectionHeader, { color: t.mutedForeground }]}>
-          Workers · {item.count}
-        </Text>
-      );
-    }
-    if (item.kind === "worker") {
-      return renderWorkerRow(item.worker);
-    }
-    if (item.kind === "threads-header") {
-      return (
-        <Text style={[styles.hiveSectionHeader, { color: t.mutedForeground }]}>
-          Threads
-        </Text>
-      );
-    }
-    if (item.kind === "hive-session") {
-      return renderSession(item.session, { hiveSummary: item.summary });
-    }
-    if (item.kind === "groups-header") {
-      return (
-        <Text style={[styles.hiveSectionHeader, { color: t.mutedForeground }]}>
-          Groups · {item.count}
-        </Text>
-      );
-    }
-    if (item.kind === "group") {
-      return renderGroupRow(item.group);
-    }
     if (item.kind === "active-empty") {
       return (
         <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
@@ -2200,7 +1568,6 @@ export function SessionDrawer({
             accessibilityRole="button"
             accessibilityLabel="Open settings"
             onPress={() => {
-              invalidateWorkerDmNavigation();
               onOpenSettings();
             }}
             style={styles.iconButton}
@@ -2229,12 +1596,7 @@ export function SessionDrawer({
         accessibilityLabel={`New ${activeMode} thread`}
         onPress={() => {
           void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-          invalidateWorkerDmNavigation();
-          if (activeMode === "hive") {
-            onNewHiveSession();
-          } else {
-            onNewSession(activeMode);
-          }
+          onNewSession(activeMode === "chat" ? "chat" : "code");
         }}
         style={styles.iconButton}
       >
@@ -2347,49 +1709,6 @@ export function SessionDrawer({
               removeClippedSubviews={false}
               showsVerticalScrollIndicator={false}
             />
-          )
-          : activeMode === "hive"
-          ? (
-            openGroupRoomId
-              ? (
-                <HiveGroupRoomView
-                  groupId={openGroupRoomId}
-                  onBack={() => {
-                    invalidateWorkerDmNavigation();
-                    setOpenGroupRoomId(null);
-                  }}
-                />
-              )
-              : (
-                <FlatList
-                  style={styles.list}
-                  contentContainerStyle={styles.listContent}
-                  data={hiveListItems}
-                  keyExtractor={(item) => {
-                    if (item.kind === "management") {
-                      return `management:${item.destination.id}`;
-                    }
-                    if (item.kind === "worker") {
-                      return `worker:${item.worker.id}`;
-                    }
-                    if (item.kind === "group") return `group:${item.group.id}`;
-                    if (item.kind === "hive-session") {
-                      return `hive:${item.session.id}`;
-                    }
-                    if (item.kind === "archived-session") {
-                      return `archived:${item.session.id}`;
-                    }
-                    return item.kind;
-                  }}
-                  extraData={displaySessions}
-                  renderItem={renderHiveListItem}
-                  windowSize={7}
-                  maxToRenderPerBatch={10}
-                  initialNumToRender={14}
-                  removeClippedSubviews={false}
-                  showsVerticalScrollIndicator={false}
-                />
-              )
           )
           : (
             <FlatList

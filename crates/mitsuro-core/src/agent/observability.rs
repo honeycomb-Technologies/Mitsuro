@@ -8,7 +8,6 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -93,7 +92,6 @@ enum ProviderCallTraceTarget {
 pub struct ProviderCallTraceContext {
     target: ProviderCallTraceTarget,
     turn: usize,
-    provider_governor: Option<Arc<super::WorkerProviderCallGovernor>>,
 }
 
 /// Content-free terminal classification for provider attempts that do not use
@@ -125,7 +123,6 @@ impl ProviderCallTraceContext {
         Self {
             target: ProviderCallTraceTarget::Channel(tx),
             turn,
-            provider_governor: None,
         }
     }
 
@@ -143,8 +140,6 @@ impl ProviderCallTraceContext {
     }
 
     /// Build a one-shot trace writer attributed to a stable caller-owned run.
-    /// Hive uses this for provider calls that intentionally bypass the full
-    /// agent loop but still belong to an exact durable run or review claim.
     pub fn standalone_with_run_id(
         db_path: impl Into<PathBuf>,
         session_id: impl Into<String>,
@@ -158,27 +153,7 @@ impl ProviderCallTraceContext {
                 run_id: run_id.into(),
             },
             turn,
-            provider_governor: None,
         }
-    }
-
-    /// Attach the exact run-scoped Worker provider capability. Clones passed
-    /// into compaction, classifiers, or delegated work inherit this same root
-    /// origin and lease; they still need a distinct deterministic child slot.
-    pub fn with_provider_governor(
-        mut self,
-        provider_governor: Option<Arc<super::WorkerProviderCallGovernor>>,
-    ) -> Self {
-        self.provider_governor = provider_governor;
-        self
-    }
-
-    pub(crate) fn provider_governor(&self) -> Option<&Arc<super::WorkerProviderCallGovernor>> {
-        self.provider_governor.as_ref()
-    }
-
-    pub(crate) const fn turn(&self) -> usize {
-        self.turn
     }
 
     /// The stable runtime-trace run id when this context writes directly.

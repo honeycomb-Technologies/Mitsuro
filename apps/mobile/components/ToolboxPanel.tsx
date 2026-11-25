@@ -7,7 +7,6 @@ import {
 } from "react-native";
 import {
   Archive,
-  CalendarClock,
   Cable,
   FileCode2,
   Globe2,
@@ -26,8 +25,6 @@ import { ToolboxBrowser } from "./toolbox/ToolboxBrowser";
 import { ToolboxChanges } from "./toolbox/ToolboxChanges";
 import { ToolboxConnections } from "./toolbox/ToolboxConnections";
 import { ReportsContent } from "./ReportsViewer";
-import { HiveScheduleView } from "./hive/HiveScheduleView";
-import { useHiveCurrent } from "./hive/hooks/useHiveCurrent";
 
 interface ToolTab {
   label: string;
@@ -45,7 +42,8 @@ const TOOL_TABS: Record<SessionType, ToolTab[]> = {
     { label: "Changes", icon: FileCode2 },
   ],
   hive: [
-    { label: "Calendar", icon: CalendarClock },
+    { label: "Library", icon: Archive },
+    { label: "Connections", icon: Cable },
   ],
 };
 
@@ -65,33 +63,6 @@ interface ToolboxPanelProps {
   variant?: "dock" | "overlay";
 }
 
-function HiveToolboxBody({
-  visible,
-  onOpenHiveRun,
-  onOpenProject,
-}: {
-  visible: boolean;
-  onOpenHiveRun?: (sessionId: string) => void;
-  onOpenProject?: (projectDir: string, targetBranch?: string | null) => void;
-}) {
-  const current = useHiveCurrent(visible);
-  const openRun = (sessionId: string) => onOpenHiveRun?.(sessionId);
-
-  return (
-    <View style={styles.body}>
-      {visible ? (
-        <View style={styles.tabContent}>
-          <HiveScheduleView
-            state={current}
-            onSelectRun={openRun}
-            onOpenProject={onOpenProject}
-          />
-        </View>
-      ) : null}
-    </View>
-  );
-}
-
 export function ToolboxPanel({
   visible,
   onClose,
@@ -100,8 +71,6 @@ export function ToolboxPanel({
   sessionType,
   projectDirectory,
   onOpenSettings,
-  onOpenHiveRun,
-  onOpenProject,
   variant,
 }: ToolboxPanelProps) {
   const { theme } = useThemeContext();
@@ -110,7 +79,7 @@ export function ToolboxPanel({
   const mode = variant ?? (isDesktop ? "dock" : "overlay");
   const isDock = mode === "dock";
   const tabs = TOOL_TABS[sessionType];
-  const showTabRail = sessionType !== "hive";
+  const showTabRail = true;
 
   useEffect(() => {
     if (activeTab >= tabs.length) {
@@ -193,21 +162,7 @@ export function ToolboxPanel({
   );
 
   let body;
-  if (sessionType === "chat") {
-    body = (
-      <View style={styles.body}>
-        <View style={[styles.tabContent, activeTab !== 0 && styles.hidden]}>
-          <ReportsContent visible={visible && activeTab === 0} />
-        </View>
-        <View style={[styles.tabContent, activeTab !== 1 && styles.hidden]}>
-          <ToolboxConnections
-            visible={visible && activeTab === 1}
-            onOpenSettings={onOpenSettings}
-          />
-        </View>
-      </View>
-    );
-  } else if (sessionType === "code") {
+  if (sessionType === "code") {
     // Keep browser/terminal mounted while the toolbox is open so tab switches
     // only hide them. Destroying WebViews on every switch looked like a reopen.
     body = (
@@ -228,11 +183,17 @@ export function ToolboxPanel({
     );
   } else {
     body = (
-      <HiveToolboxBody
-        visible={visible}
-        onOpenHiveRun={onOpenHiveRun}
-        onOpenProject={onOpenProject}
-      />
+      <View style={styles.body}>
+        <View style={[styles.tabContent, activeTab !== 0 && styles.hidden]}>
+          <ReportsContent visible={visible && activeTab === 0} />
+        </View>
+        <View style={[styles.tabContent, activeTab !== 1 && styles.hidden]}>
+          <ToolboxConnections
+            visible={visible && activeTab === 1}
+            onOpenSettings={onOpenSettings}
+          />
+        </View>
+      </View>
     );
   }
 

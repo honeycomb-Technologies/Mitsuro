@@ -7,7 +7,6 @@
 mod acceptance;
 mod manager;
 mod model;
-mod worker;
 
 #[cfg(test)]
 mod tests;
@@ -33,21 +32,11 @@ pub use acceptance::{
     MAX_WORKFLOW_ACCEPTANCE_TOTAL_ARGUMENT_BYTES, WORKFLOW_ACCEPTANCE_SPEC_VERSION,
 };
 
-pub use manager::{pause_worker_goals_for_archive_in_transaction, WorkflowError, WorkflowManager};
+pub use manager::{WorkflowError, WorkflowManager};
 pub use model::{
     AttemptProgressInput, AttemptStatus, CollaborationMode, CompleteStepInput, CreateGoalInput,
     CriterionInput, CriterionStatus, EditGoalInput, ExecutionAttempt, Goal, GoalCriterion,
     GoalStatus, PlanProposalInput, PlanRevision, PlanRevisionStatus, SetCriterionInput,
     StartAttemptInput, StepDependency, StepProposalInput, WorkflowMutation, WorkflowSnapshot,
     WorkflowStep, WorkflowStepStatus,
-};
-pub use worker::{
-    activate_or_resume_worker_workflow_in_transaction,
-    archive_worker_goal_acceptances_in_transaction, cancel_worker_workflow_in_transaction,
-    finalize_worker_workflow_attempt_in_transaction,
-    materialize_due_worker_workflow_rollovers_in_transaction, pause_worker_workflow_in_transaction,
-    reconcile_worker_workflow_run_in_transaction, WorkerWorkflowActivation,
-    WorkerWorkflowActivationDisposition, WorkerWorkflowActivationRequest,
-    WorkerWorkflowActivationSource, WorkerWorkflowLifecycleRequest, WorkerWorkflowLifecycleResult,
-    WorkerWorkflowReconciliation,
 };

@@ -7,7 +7,6 @@ description = "Self-hosted Mitsuro API server library"
 
 [dependencies]
 mitsuro-core = { path = "../mitsuro-core" }
-mitsuro-hive-protocol = { path = "../mitsuro-hive-protocol" }
 
 tokio = { version = "1.40", features = ["full"] }
 

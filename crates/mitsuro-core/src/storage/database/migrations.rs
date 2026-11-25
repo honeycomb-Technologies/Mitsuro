@@ -3593,6 +3593,20 @@ impl Database {
                     }
                 }
                 for (user_id, slug) in &crew_rows {
+                    let mut display_name = String::with_capacity(slug.len());
+                    for word in slug.split(['-', '_']).filter(|word| !word.is_empty()) {
+                        if !display_name.is_empty() {
+                            display_name.push(' ');
+                        }
+                        let mut chars = word.chars();
+                        if let Some(first) = chars.next() {
+                            display_name.extend(first.to_uppercase());
+                            display_name.push_str(chars.as_str());
+                        }
+                    }
+                    if display_name.is_empty() {
+                        display_name = slug.to_string();
+                    }
                     worker_tx.execute(
                         "INSERT OR IGNORE INTO hive_workers (
                              id, user_id, slug, display_name, permission_mode,
@@ -3606,7 +3620,7 @@ impl Database {
                             uuid::Uuid::new_v4().to_string(),
                             user_id,
                             slug,
-                            crate::storage::hive_workers::display_name_from_slug(slug),
+                            display_name,
                             now,
                         ],
                     )?;
@@ -5153,17 +5167,13 @@ impl Database {
             let governor_tx =
                 Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
                     .context("acquiring Hive Worker governor migration lock")?;
-            let default_calls =
-                crate::storage::hive_worker_governor::DEFAULT_WORKER_DAILY_CALL_LIMIT;
-            let default_tokens =
-                crate::storage::hive_worker_governor::DEFAULT_WORKER_DAILY_TOKEN_LIMIT;
-            let default_idle_base =
-                crate::storage::hive_worker_governor::DEFAULT_WORKER_IDLE_BASE_SECS;
-            let default_idle_max =
-                crate::storage::hive_worker_governor::DEFAULT_WORKER_IDLE_MAX_SECS;
-            let max_calls = crate::storage::hive_worker_governor::MAX_WORKER_DAILY_CALL_LIMIT;
-            let max_tokens = crate::storage::hive_worker_governor::MAX_WORKER_DAILY_TOKEN_LIMIT;
-            let max_idle = crate::storage::hive_worker_governor::MAX_WORKER_IDLE_SECS;
+            let default_calls: u64 = 128;
+            let default_tokens: u64 = 1_000_000;
+            let default_idle_base: u64 = 900;
+            let default_idle_max: u64 = 21_600;
+            let max_calls: u64 = 1_000_000;
+            let max_tokens: u64 = 1_000_000_000_000;
+            let max_idle: u64 = 31_536_000;
             let migration_sql = format!(
                 r#"
                 CREATE TABLE IF NOT EXISTS hive_worker_governor_policies (
@@ -9041,6 +9051,46 @@ impl Database {
             resource_tx.commit()?;
         }
 
+        // Migration 81: Lean in-server schedules table (replaces standalone Hive daemon)
+        if current_version < 81 {
+            info!("Running migration 81: in-server schedules table");
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+                .context("acquiring schedules migration lock")?;
+            tx.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS schedules (
+                    id TEXT PRIMARY KEY,
+                    owner_user_id TEXT,
+                    title TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    project_dir TEXT,
+                    recurrence_json TEXT NOT NULL,
+                    timezone TEXT NOT NULL DEFAULT 'UTC',
+                    dst_policy_json TEXT NOT NULL DEFAULT '{"gap":"shift_forward","fold":"first"}',
+                    status TEXT NOT NULL DEFAULT 'enabled'
+                        CHECK (status IN ('enabled', 'paused', 'completed', 'cancelled')),
+                    model TEXT,
+                    next_fire_at TEXT,
+                    last_fired_at TEXT,
+                    last_session_id TEXT,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_schedules_due
+                    ON schedules(status, next_fire_at)
+                    WHERE status = 'enabled' AND next_fire_at IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_schedules_owner
+                    ON schedules(owner_user_id, updated_at DESC);
+                "#,
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_version (version) VALUES (81)",
+                [],
+            )?;
+            tx.commit()?;
+        }
+
         if privacy_cleanup_requested {
             self.restore_normal_locking_after_privacy_migration()?;
         }
@@ -9163,7 +9213,7 @@ mod delegation_event_migration_tests {
         drop(fixture);
 
         let database = Database::new(&db_path).expect("migrate preview database");
-        assert_eq!(database.get_schema_version(), 80);
+        assert_eq!(database.get_schema_version(), SCHEMA_VERSION);
         database
             .conn()
             .execute(
@@ -9244,7 +9294,7 @@ mod delegation_event_migration_tests {
         drop(fixture);
 
         let database = Database::new(&db_path).expect("migrate synthetic database");
-        assert_eq!(database.get_schema_version(), 80);
+        assert_eq!(database.get_schema_version(), SCHEMA_VERSION);
         let create_sql: String = database
             .conn()
             .query_row(

@@ -120,12 +120,6 @@ fn start_chat_run(
     permission_mode: PermissionMode,
     generate_title: bool,
 ) -> Result<StartedChatRun, AppError> {
-    if ctx.session_type == SessionType::Hive {
-        return Err(AppError::BadGateway(
-            "Hive execution is owned by its background service".to_string(),
-        ));
-    }
-
     let delegation_event_cursor =
         delegation_event_cursor_at_run_start(state.db_path.as_ref(), &ctx.session_id);
     let stream_idle_timeout = model_stream_idle_timeout(&ctx.ai_client);
@@ -140,7 +134,6 @@ fn start_chat_run(
         ctx.session_type,
     )
     .project_dir(ctx.project_dir)
-    .hive_crew_slug(ctx.hive_crew_slug.clone())
     .permission_mode(permission_mode)
     .execution_tool_allowlist(ctx.execution_tool_allowlist)
     .user_id(ctx.user_id.clone())

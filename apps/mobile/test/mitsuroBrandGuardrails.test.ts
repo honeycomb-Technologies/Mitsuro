@@ -183,7 +183,6 @@ Deno.test("app chrome uses shared graphite surfaces", async () => {
     source("../components/chat/ImagePreviewModal.tsx"),
     source("../components/chat/MarkdownContent.tsx"),
     source("../components/chat/PlanTracker.tsx"),
-    source("../components/hive/HiveEditorModal.tsx"),
   ]);
   const joined = surfaces.join("\n");
 

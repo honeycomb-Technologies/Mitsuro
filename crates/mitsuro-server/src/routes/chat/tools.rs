@@ -7,15 +7,8 @@ use mitsuro_core::storage::SessionType;
 
 use crate::types::ThinkingLevel;
 
-/// Tools exclusive to Hive sessions -- excluded from Code sessions.
-const HIVE_ONLY_TOOLS: &[&str] = &[
-    "send_user_message",
-    "sleep",
-    "autonomous_task",
-    "report",
-    "post_to_group",
-    "send_to_worker",
-];
+/// Tools excluded from interactive Code sessions.
+const HIVE_ONLY_TOOLS: &[&str] = &["send_user_message"];
 
 /// Return true only when a Code turn is deterministically non-tool-bearing.
 ///
@@ -429,7 +422,7 @@ mod tests {
     #[test]
     fn code_policy_excludes_hive_only_tools() {
         let filtered = filter_tools_inner(
-            vec![tool("bash"), tool("sleep"), tool("report")],
+            vec![tool("bash"), tool("send_user_message")],
             SessionType::Code,
         );
 

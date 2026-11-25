@@ -205,13 +205,6 @@ fn discover_instruction_files(working_dir: &Path, root: &Path) -> Vec<PathBuf> {
     files
 }
 
-pub(super) fn discover_named_file(base_dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
-    candidates
-        .iter()
-        .map(|name| base_dir.join(name))
-        .find(|path| path.is_file())
-}
-
 fn discover_project_root(working_dir: &Path) -> &Path {
     for ancestor in working_dir.ancestors() {
         if ancestor.join(".git").exists() {

@@ -1043,8 +1043,9 @@ pub fn tool_policy(name: &str) -> ToolPolicy {
         | "mcp__list_tools" => ToolPolicy::read_only(),
         "AskUserQuestion" | "PlanConfirm" | "enter_plan_mode" | "memory" | "set_work_mode"
         | "task_start" | "task_complete" | "add_subtask" | "set_dependency"
-        | "workflow_propose" | "workflow_update" | "send_user_message" | "sleep"
-        | "autonomous_task" | "report" => ToolPolicy::interactive(),
+        | "workflow_propose" | "workflow_update" | "send_user_message" | "report" => {
+            ToolPolicy::interactive()
+        }
         "set_workspace_context" => ToolPolicy::interactive_with_supervised_approval(),
         _ => ToolPolicy::write(),
     }
