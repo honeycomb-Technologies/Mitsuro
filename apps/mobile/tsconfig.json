@@ -4,7 +4,7 @@
     "strict": true,
     "allowImportingTsExtensions": true,
     "baseUrl": ".",
-    "moduleSuffixes": [".native", ".web", ""],
+    "moduleSuffixes": [".native", ""],
     "paths": {
       "@mitsuro/api": ["../../packages/api/src"],
       "@mitsuro/state": ["../../packages/state/src"],

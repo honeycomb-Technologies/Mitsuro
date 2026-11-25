@@ -7,20 +7,30 @@ function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
-Deno.test("native Ghostty keeps its required iOS deployment target", async () => {
+Deno.test("Android companion app config stays free of iOS targets", async () => {
   const appConfig = JSON.parse(
     await Deno.readTextFile(
       new URL("../app.json", import.meta.url).pathname,
     ),
   );
-  const deploymentTarget = appConfig.expo?.plugins
-    ?.find((plugin: unknown) =>
-      Array.isArray(plugin) && plugin[0] === "expo-build-properties"
-    )?.[1]?.ios?.deploymentTarget;
-
   assert(
-    deploymentTarget === "16.4",
-    "expo-libghostty requires the generated iOS project to target iOS 16.4 or newer",
+    appConfig.expo?.ios === undefined,
+    "the Android companion must not carry retired iOS app config",
+  );
+  assert(
+    typeof appConfig.expo?.android?.package === "string" &&
+      appConfig.expo.android.package.length > 0,
+    "the Android companion must keep its Android package identifier",
+  );
+  const plugins = Array.isArray(appConfig.expo?.plugins)
+    ? appConfig.expo.plugins
+    : [];
+  const hasIosGhosttyPlugin = plugins.some((plugin: unknown) =>
+    plugin === "./plugins/withGhosttyHostAccessory"
+  );
+  assert(
+    !hasIosGhosttyPlugin,
+    "retired iOS Ghostty host accessory plugin must stay removed",
   );
 });
 

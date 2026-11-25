@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ComponentType, Ref } from 'react';
-import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { AlertCircle, Plus, RefreshCw, TerminalSquare, X } from 'lucide-react-native';
 import type { TerminalInputEvent, TerminalResizeEvent, TerminalViewProps, TerminalViewRef } from 'expo-libghostty';
 
@@ -8,19 +8,16 @@ import * as Haptics from '../../platform/haptics';
 import * as Clipboard from '../../platform/clipboard';
 import { useThemeContext } from '../../hooks/useTheme';
 import { useConnection } from '../../hooks/useConnection';
-import { Terminal } from '../desktop/Terminal';
 import { buildTerminalWebSocketUrl } from '../terminalUrl';
 import { TerminalQuickBar } from './TerminalQuickBar';
 
 type NativeTerminalViewProps = TerminalViewProps & { ref?: Ref<TerminalViewRef> };
 
 let GhosttyTerminalView: ComponentType<NativeTerminalViewProps> | null = null;
-if (Platform.OS !== 'web') {
-  try {
-    GhosttyTerminalView = require('expo-libghostty').TerminalView;
-  } catch {
-    // Expo Go cannot load custom native modules. Mitsuro builds bundle libghostty.
-  }
+try {
+  GhosttyTerminalView = require('expo-libghostty').TerminalView;
+} catch {
+  // Expo Go cannot load custom native modules. Mitsuro builds bundle libghostty.
 }
 
 interface ToolboxTerminalProps { visible: boolean }
@@ -54,9 +51,6 @@ const terminalSession: { tabs: NativeTerminalTab[]; activeTab: string | null } =
 };
 
 export function ToolboxTerminal({ visible }: ToolboxTerminalProps) {
-  if (Platform.OS === 'web') {
-    return <Terminal visible={visible} style={{ flex: 1, height: undefined, borderTopWidth: 0 }} />;
-  }
   return <NativeTerminal visible={visible} />;
 }
 

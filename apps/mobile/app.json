@@ -4,7 +4,7 @@
     "slug": "krusty",
     "version": "0.10.1",
     "orientation": "portrait",
-    "icon": "./assets/icons/ios-light.png",
+    "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
     "scheme": [
       "mitsuro",
@@ -12,29 +12,6 @@
     ],
     "splash": {
       "backgroundColor": "#0e0e11"
-    },
-    "ios": {
-      "supportsTablet": true,
-      "bundleIdentifier": "io.krusty.mobile",
-      "backgroundColor": "#0e0e11",
-      "icon": {
-        "light": "./assets/icons/ios-light.png",
-        "dark": "./assets/icons/ios-dark.png",
-        "tinted": "./assets/icons/ios-tinted.png"
-      },
-      "infoPlist": {
-        "UIBackgroundModes": [
-          "remote-notification",
-          "fetch"
-        ],
-        "NSAppTransportSecurity": {
-          "NSAllowsLocalNetworking": true
-        }
-      },
-      "config": {
-        "usesNonExemptEncryption": false
-      },
-      "buildNumber": "289"
     },
     "android": {
       "package": "io.krusty.mobile",
@@ -76,17 +53,7 @@
           "microphonePermission": "Allow Mitsuro to use the microphone for voice input",
           "speechRecognitionPermission": "Allow Mitsuro to use speech recognition for voice input"
         }
-      ],
-      [
-        "expo-build-properties",
-        {
-          "ios": {
-            "deploymentTarget": "16.4",
-            "buildReactNativeFromSource": true
-          }
-        }
-      ],
-      "./plugins/withGhosttyHostAccessory"
+      ]
     ],
     "experiments": {
       "typedRoutes": true

@@ -46,30 +46,6 @@ Deno.test('Mitsuro line palette stays within the violet spectrum', () => {
   );
 });
 
-Deno.test('web beam lazily loads the native Skia renderer', async () => {
-  const wrapperSource = await Deno.readTextFile(
-    new URL('../components/chat/ChatBarRunningLine.web.tsx', import.meta.url),
-  );
-  const skiaSource = await Deno.readTextFile(
-    new URL('../components/chat/ChatBarRunningLineSkia.web.tsx', import.meta.url),
-  );
-
-  assert(
-    wrapperSource.includes("lazy(")
-      && wrapperSource.includes("import('./ChatBarRunningLineSkia')"),
-    'idle web sessions should code-split the entire Skia loader',
-  );
-  assert(
-    skiaSource.includes('WithSkiaWeb')
-      && skiaSource.includes("import('./ChatBarRunningLine.native')"),
-    'web beam should reuse the production Skia renderer',
-  );
-  assert(
-    wrapperSource.includes('if (!props.active) return null'),
-    'idle sessions must not download or mount CanvasKit',
-  );
-});
-
 Deno.test('line beam is fully visible and centered at the midpoint', () => {
   const frame = lineFrameValues(
     lineSpec.line.keyframes as LineKeyframeTables,
