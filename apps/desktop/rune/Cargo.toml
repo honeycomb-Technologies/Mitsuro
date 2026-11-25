@@ -1,0 +1,28 @@
+[package]
+name = "mitsuro-desktop"
+version = "0.10.1"
+publish = false
+edition = "2021"
+description = "Mitsuro native 120Hz Rune desktop workspace with WGSL Liquid Glass"
+
+[[bin]]
+name = "mitsuro-desktop"
+path = "src/main.rs"
+
+[dependencies]
+mitsuro-protocol = { path = "../../../crates/mitsuro-protocol" }
+mitsuro-ui = { path = "../../../crates/mitsuro-ui" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "e970367bd7d2a51e2e7d58e2978ea32eac7780cb" }
+
+anyhow = "1.0"
+dirs = "6.0"
+futures = "0.3"
+reqwest = { version = "0.12", features = ["json", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints]
+workspace = true
