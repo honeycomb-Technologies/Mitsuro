@@ -49,8 +49,6 @@ import { isCurrentSessionNavigationIntent } from "../../components/navigation/se
 import { displayThreadTitle } from "../../components/navigation/threadTitle";
 import { useSplashState } from "../../hooks/useSplashState";
 import { useEntranceAnimation } from "../../hooks/useEntranceAnimation";
-import { isMitsuroLiquidGlassAvailable } from "../../modules/mitsuro-liquid-glass";
-import { useMobileDiagnosticMode } from "../../diagnostics/MobileDiagnosticsProvider";
 import Animated, { runOnJS } from "react-native-reanimated";
 
 import type { SessionResponse, SessionType } from "@mitsuro/api";
@@ -130,7 +128,6 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
   const { width: windowWidth } = useWindowDimensions();
   const { splashDone } = useSplashState();
   const entrance = useEntranceAnimation(splashDone);
-  const continuousNativeGlass = isMitsuroLiquidGlassAvailable();
 
   const [requestedMode, setRequestedMode] = useState<SessionType>("chat");
   const [activeMode, setActiveMode] = useState<SessionType>("chat");
@@ -168,7 +165,6 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
       scheduler?.cancel();
     };
   }, []);
-  useMobileDiagnosticMode(activeMode);
   const finishToolboxOpenSpanRef = useRef<(() => number | null) | null>(null);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
@@ -975,7 +971,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
   const sharedComposer = (
     <Animated.View
       style={[
-        entrance.settled || continuousNativeGlass
+        entrance.settled
           ? null
           : entrance.bottomBarStyle,
         { overflow: "visible", zIndex: 300 },
@@ -1025,7 +1021,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     <Animated.View
       style={[
         styles.flex,
-        entrance.settled || continuousNativeGlass
+        entrance.settled
           ? null
           : entrance.contentStyle,
       ]}
@@ -1218,7 +1214,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     <Animated.View
       style={[
         styles.flex,
-        entrance.settled || continuousNativeGlass
+        entrance.settled
           ? null
           : entrance.contentStyle,
       ]}

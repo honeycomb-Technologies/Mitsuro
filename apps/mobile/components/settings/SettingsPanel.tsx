@@ -29,7 +29,6 @@ import {
 	AboutSection,
 	AppearanceSection,
 	ConnectionSection,
-	DiagnosticsSection,
 	NotificationsSection,
 	PreviewSection,
 	ProvidersSection,
@@ -46,7 +45,6 @@ import {
 	toErrorMessage,
 } from "./shared";
 import { styles } from "./styles";
-import { useMobileDiagnostics } from "../../diagnostics/MobileDiagnosticsProvider";
 
 interface SettingsPanelProps {
 	active?: boolean;
@@ -100,41 +98,6 @@ function SettingsDisclosure({
 				</View>
 			) : null}
 		</View>
-	);
-}
-
-function DevelopmentDiagnosticsDisclosure({
-	isConnected,
-	expanded,
-	onPress,
-}: {
-	isConnected: boolean;
-	expanded: boolean;
-	onPress: () => void;
-}) {
-	const diagnostics = useMobileDiagnostics();
-
-	return (
-		<SettingsDisclosure
-			title="Diagnostics"
-			summary={diagnostics.mode === "stress" ? "Recording" : "Idle"}
-			expanded={expanded}
-			onPress={onPress}
-		>
-			<DiagnosticsSection
-				mode={diagnostics.mode}
-				runId={diagnostics.runId}
-				eventCount={diagnostics.eventCount}
-				nativePayloadCount={diagnostics.nativePayloadCount}
-				approximateBytes={diagnostics.approximateBytes}
-				uploadState={diagnostics.uploadState}
-				completionPending={diagnostics.completionPending}
-				isConnected={isConnected}
-				onStart={() => diagnostics.startStressRun(10 * 60 * 1000)}
-				onStopAndUpload={() => void diagnostics.stopStressRun()}
-				onUpload={() => void diagnostics.flush(false)}
-			/>
-		</SettingsDisclosure>
 	);
 }
 
@@ -723,14 +686,6 @@ export function SettingsPanel({
 					onSelect={(level) => void changeNotificationLevel(level)}
 				/>
 			</SettingsDisclosure>
-
-			{__DEV__ ? (
-				<DevelopmentDiagnosticsDisclosure
-					isConnected={isConnected}
-					expanded={openSection === "diagnostics"}
-					onPress={() => toggleDisclosure("diagnostics")}
-				/>
-			) : null}
 
 			<SettingsDisclosure
 				title="About"

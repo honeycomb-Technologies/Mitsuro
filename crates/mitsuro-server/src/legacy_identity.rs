@@ -8,7 +8,6 @@ pub(crate) const HIVE_SESSION_TYPE: &str = "mako";
 pub(crate) const HIVE_PUSH_EVENT: &str = "mako_update";
 pub(crate) const HIVE_NOTIFICATION_FOCUS: &str = "mako";
 pub(crate) const HIVE_APNS_CATEGORY: &str = "MAKO_SESSION";
-pub(crate) const APNS_BUNDLE_ID: &str = "io.krusty.mobile";
 pub(crate) const OAUTH_RESULT_STORAGE_KEY: &str = "krusty:oauth-result";
 pub(crate) const OAUTH_RESULT_CHANNEL: &str = "krusty:oauth";
 pub(crate) const OAUTH_COMPLETE_EVENT_TYPE: &str = "krusty-oauth-complete";

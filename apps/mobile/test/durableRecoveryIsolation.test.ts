@@ -644,14 +644,10 @@ Deno.test("discard scrubs recovery payload before session deletion transport", a
 Deno.test("connection intents and every deletion surface retain source-order fences", async () => {
   const [
     connection,
-    sessionsRoute,
     sessionActions,
     deletionAdmission,
   ] = await Promise.all([
     Deno.readTextFile(new URL("../hooks/useConnection.tsx", import.meta.url)),
-    Deno.readTextFile(
-      new URL("../app/(tabs)/sessions.tsx", import.meta.url),
-    ),
     Deno.readTextFile(
       new URL(
         "../components/chat-screen/useSessionActions.ts",
@@ -730,33 +726,6 @@ Deno.test("connection intents and every deletion surface retain source-order fen
       reconnectBoundary.indexOf("setClient(null)") <
         reconnectBoundary.indexOf("readConnectionCredentials"),
     "Disconnect must invalidate stale completions and every migration-capable credential access must remain serialized",
-  );
-
-  const routeDelete = sessionsRoute.slice(
-    sessionsRoute.indexOf("onPress: async () =>"),
-    sessionsRoute.indexOf("const t = theme.colors"),
-  );
-  const routeTransport = routeDelete.indexOf(
-    "const deleted = await expectedStores.sessions",
-  );
-  const routeDetach = routeDelete.indexOf(
-    "clearDeletedSessionFromModeStoreGraphs",
-  );
-  assert(
-    routeDelete.indexOf("await beginAllModeSessionDeletionAdmission") >= 0 &&
-      routeDelete.indexOf("await beginAllModeSessionDeletionAdmission") <
-        routeTransport &&
-      routeDetach > routeTransport &&
-      routeDelete.indexOf("admission.commit()") > routeDetach &&
-      routeDelete.includes("await admission.rollback()") &&
-      sessionsRoute.includes(
-        "activeRecoveryScopeRef.current = recoveryConnectionScope",
-      ) &&
-      sessionsRoute.includes("activeRecoveryScopeRef.current = null") &&
-      sessionsRoute.includes("activeStoresRef.current === expectedStores") &&
-      sessionsRoute.includes("activeStoresRef.current = null") &&
-      routeDelete.includes("activeStoresRef.current?.modes"),
-    "the legacy session route must scrub and retain an exact-scope lifecycle fence before DELETE",
   );
 
   const genericDelete = sessionActions.slice(
@@ -915,7 +884,6 @@ Deno.test("mobile wiring scopes adapters, transport, deletion, and account hando
   const [
     stores,
     transportGuard,
-    sessionsRoute,
     connection,
     layout,
     nativeStorage,
@@ -925,9 +893,6 @@ Deno.test("mobile wiring scopes adapters, transport, deletion, and account hando
     Deno.readTextFile(new URL("../hooks/useStores.tsx", import.meta.url)),
     Deno.readTextFile(
       new URL("../platform/recovery-transport-guard.ts", import.meta.url),
-    ),
-    Deno.readTextFile(
-      new URL("../app/(tabs)/sessions.tsx", import.meta.url),
     ),
     Deno.readTextFile(new URL("../hooks/useConnection.tsx", import.meta.url)),
     Deno.readTextFile(new URL("../app/_layout.tsx", import.meta.url)),
@@ -957,12 +922,7 @@ Deno.test("mobile wiring scopes adapters, transport, deletion, and account hando
       transportGuard.includes('"streamChat"') &&
       transportGuard.includes('"steerSession"') &&
       transportGuard.includes('"deleteSession"') &&
-      stores.includes("createSessionsStore(sessionClient") &&
-      !sessionsRoute.includes("client.deleteSession(") &&
-      sessionsRoute.includes("beginAllModeSessionDeletionAdmission(") &&
-      sessionsRoute.includes(
-        "sessionSnapshot?.recoveryConnectionScope === recoveryConnectionScope",
-      ),
+      stores.includes("createSessionsStore(sessionClient"),
     "session sends must share the owner fence and account switches must synchronously hide stale stores",
   );
   assert(

@@ -61,7 +61,6 @@ impl HiveRunOutcome {
             notify_hive_awaiting_input(
                 state.db_path.as_ref(),
                 &state.push_service,
-                &state.apns_service,
                 user_id,
                 session_id,
             );
@@ -75,7 +74,6 @@ impl HiveRunOutcome {
                 notify_hive_tool_approval(
                     state.db_path.as_ref(),
                     &state.push_service,
-                    &state.apns_service,
                     user_id,
                     session_id,
                     id,
@@ -94,7 +92,6 @@ impl HiveRunOutcome {
             notify_hive_user_message(
                 state.db_path.as_ref(),
                 &state.push_service,
-                &state.apns_service,
                 user_id,
                 session_id,
                 title.as_deref(),
@@ -153,7 +150,6 @@ impl HiveRunOutcome {
                     notify_hive_error(
                         state.db_path.as_ref(),
                         &state.push_service,
-                        &state.apns_service,
                         user_id,
                         session_id,
                     );
@@ -169,7 +165,6 @@ impl HiveRunOutcome {
                     notify_hive_partial(
                         state.db_path.as_ref(),
                         &state.push_service,
-                        &state.apns_service,
                         user_id,
                         session_id,
                     );
@@ -178,7 +173,6 @@ impl HiveRunOutcome {
                     notify_hive_completion(
                         state.db_path.as_ref(),
                         &state.push_service,
-                        &state.apns_service,
                         user_id,
                         session_id,
                     );

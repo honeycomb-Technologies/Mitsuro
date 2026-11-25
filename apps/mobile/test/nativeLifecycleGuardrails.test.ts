@@ -24,65 +24,6 @@ Deno.test("native Ghostty keeps its required iOS deployment target", async () =>
   );
 });
 
-Deno.test("Live Activity replacement keeps an owned handle until exact end", async () => {
-  const source = await Deno.readTextFile(
-    new URL("../hooks/useLiveActivity.ts", import.meta.url).pathname,
-  );
-
-  assert(
-    source.includes("releaseCurrentActivityImmediately"),
-    "session replacement must go through one ownership release path",
-  );
-  assert(
-    source.includes("endInFlightRef.current"),
-    "a replacement start must wait for the owned handle's end",
-  );
-  assert(
-    source.includes("pendingStartRef.current = { sessionId, chatTitle"),
-    "rapid A to B to C requests must coalesce to the latest desired session",
-  );
-  assert(
-    !source.includes("const previousActivity = activityRef.current"),
-    "the old timer-only handle ownership path must not return",
-  );
-  assert(
-    source.includes("activityRef.current === activity") &&
-      source.includes("sessionIdRef.current === activitySessionId"),
-    "an old activity update must not publish state into its replacement session",
-  );
-  assert(
-    source.indexOf("endInFlightRef.current = ending") !==
-      source.lastIndexOf("endInFlightRef.current = ending"),
-    "both replacement and normal completion must serialize the next start",
-  );
-});
-
-Deno.test("native WebView recovery is visible-only and bounded", async () => {
-  const source = await Deno.readTextFile(
-    new URL("../components/toolbox/ToolboxBrowser.tsx", import.meta.url).pathname,
-  );
-  assert(
-    source.includes("MAX_AUTOMATIC_RECOVERIES = 1"),
-    "the browser must cap automatic WebView recovery",
-  );
-  assert(
-    source.includes("!visibleRef.current"),
-    "the browser must not recover while hidden",
-  );
-  assert(
-    source.includes("WEBVIEW_RECOVERY_COOLDOWN_MS"),
-    "the browser must cool down before native recreation",
-  );
-  assert(
-    source.includes("retryWebView"),
-    "the browser must provide explicit manual WebView recovery",
-  );
-  assert(
-    source.includes("WEBVIEW_MOUNT_SETTLE_MS"),
-    "the browser must coalesce frantic tab changes",
-  );
-});
-
 Deno.test("native Ghostty reconnect and mounting stay bounded", async () => {
   const source = await Deno.readTextFile(
     new URL("../components/toolbox/ToolboxTerminal.tsx", import.meta.url).pathname,
@@ -103,27 +44,6 @@ Deno.test("native Ghostty reconnect and mounting stay bounded", async () => {
   assert(
     source.includes("TAB_MOUNT_SETTLE_MS"),
     "the native terminal must coalesce frantic tab changes",
-  );
-});
-
-Deno.test("browser close does not release an unsettled single-flight request", async () => {
-  const source = await Deno.readTextFile(
-    new URL("../components/toolbox/ToolboxBrowser.tsx", import.meta.url)
-      .pathname,
-  );
-  const pollingEffect = source.slice(
-    source.indexOf("const poll = async"),
-    source.indexOf("// Coalesce frantic tab/open transitions"),
-  );
-  assert(
-    !pollingEffect.includes("loadPromiseRef.current = null"),
-    "visibility cleanup must leave the active request joinable until settlement",
-  );
-  assert(
-    source.includes(
-      "if (loadPromiseRef.current) return loadPromiseRef.current",
-    ),
-    "reopen must join the active request",
   );
 });
 
@@ -222,19 +142,10 @@ Deno.test("settings and transcript secondary surfaces stay bounded", async () =>
   const transcript = await Deno.readTextFile(
     new URL("../components/chat/ChatTranscript.tsx", import.meta.url).pathname,
   );
-  const settingsPanel = settings.indexOf("export function SettingsPanel");
-  const diagnosticsMount = settings.indexOf(
-    "<DevelopmentDiagnosticsDisclosure",
-    settingsPanel,
-  );
-
   assert(
     settings.includes("<ScrollView")
       && !settings.includes("<FlatList")
       && settings.includes("<ConnectionSection")
-      && settings.includes("<DiagnosticsSection")
-      && diagnosticsMount >= 0
-      && settings.indexOf("<ConnectionSection", settingsPanel) < diagnosticsMount
       && settings.includes("const [skillPageStart, setSkillPageStart] = useState(0)")
       && settings.includes("pageStart={skillPageStart}")
       && settings.includes("onPageStartChange={setSkillPageStart}"),
@@ -258,28 +169,6 @@ Deno.test("settings and transcript secondary surfaces stay bounded", async () =>
   );
 });
 
-Deno.test("pending diagnostic completion cannot expose an actionable start button", async () => {
-  const provider = await Deno.readTextFile(
-    new URL("../diagnostics/MobileDiagnosticsProvider.tsx", import.meta.url).pathname,
-  );
-  const settings = await Deno.readTextFile(
-    new URL("../components/settings/sections.tsx", import.meta.url).pathname,
-  );
-
-  assert(
-    provider.includes("completionPending: pendingCompletionRef.current"),
-    "the diagnostics context must expose durable completion ownership",
-  );
-  assert(
-    settings.includes('disabled={!runId || completionPending || uploadState === "uploading"}'),
-    "Start capture must be disabled until completion and any prior upload are settled",
-  );
-  assert(
-    provider.includes("pendingCompletionRef.current || uploadingRef.current"),
-    "capture rotation must reject an in-flight old-recorder upload",
-  );
-});
-
 Deno.test("configured users can explicitly reopen server setup", async () => {
   const layout = await Deno.readTextFile(
     new URL("../app/_layout.tsx", import.meta.url).pathname,
@@ -300,9 +189,6 @@ Deno.test("stress controls remain native automation targets", async () => {
   const bottomSheet = await Deno.readTextFile(
     new URL("../components/sheets/AppBottomSheet.tsx", import.meta.url).pathname,
   );
-  const sections = await Deno.readTextFile(
-    new URL("../components/settings/sections.tsx", import.meta.url).pathname,
-  );
 
   assert(
     header.includes('accessibilityLabel={`Switch to ${item.label}`}'),
@@ -322,18 +208,6 @@ Deno.test("stress controls remain native automation targets", async () => {
       && header.includes("numberOfLines={1}"),
     "the mobile mode island must shrink cleanly instead of pushing edge controls off-screen",
   );
-  for (
-    const label of [
-      "Start diagnostic capture",
-      "Stop and upload diagnostic capture",
-      "Upload diagnostic checkpoint",
-    ]
-  ) {
-    assert(
-      sections.includes(label),
-      `diagnostic action ${label} must remain addressable in native automation`,
-    );
-  }
   assert(
     bottomSheet.includes("accessibilityHint=\"Tap or drag down\"")
       && bottomSheet.includes("onPress={close}")

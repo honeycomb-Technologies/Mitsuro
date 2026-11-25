@@ -10,7 +10,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod agent_state;
-pub mod apns_devices;
 pub mod autonomous_tasks;
 mod block_ui;
 mod compaction;
@@ -43,10 +42,8 @@ mod hive_worker_workflows;
 mod hive_workers;
 mod knowledge;
 mod learning_candidates;
-pub mod live_activity_tokens;
 mod memories;
 mod messages;
-pub mod mobile_diagnostics;
 pub mod notification_intents;
 mod plans;
 mod preferences;
@@ -60,7 +57,6 @@ mod sessions;
 mod spatial_canvases;
 
 pub use agent_state::AgentState;
-pub use apns_devices::{ApnsDevice, ApnsDeviceRegistration, ApnsDeviceStore};
 pub use autonomous_tasks::{AutonomousTask, AutonomousTaskStore, TaskStatus};
 pub use block_ui::BlockUiState;
 pub use compaction::{CompactionSegmentRecord, CompactionStore};
@@ -247,9 +243,6 @@ pub use learning_candidates::{
     LearningCandidate, LearningCandidateInput, LearningCandidateStatus, LearningCandidateStore,
     LearningKind, LearningSensitivity, LearningThroughState,
 };
-pub use live_activity_tokens::{
-    LiveActivityToken, LiveActivityTokenRegistration, LiveActivityTokenStore,
-};
 pub use memories::{
     is_compaction_flush_memory, AgentMemory, AgentMemoryRevision, CanonicalMemoryInput,
     HiveMemoryReader, MemoryAclScope, MemoryNamespace, MemoryRevisionEvent, MemorySensitivity,
@@ -259,11 +252,6 @@ pub(crate) use memories::{
     load_canonical_for_provenance_from_connection, save_canonical_in_transaction,
 };
 pub use messages::{MessageStore, StoredMessageRecord};
-pub use mobile_diagnostics::{
-    MobileDiagnosticCategoryCount, MobileDiagnosticEvent, MobileDiagnosticEventInput,
-    MobileDiagnosticNativePayload, MobileDiagnosticNativePayloadInput, MobileDiagnosticReport,
-    MobileDiagnosticRun, MobileDiagnosticRunInput, MobileDiagnosticStore,
-};
 pub use notification_intents::{NotificationIntent, NotificationIntentStore};
 pub use plans::{PlanStore, PlanSummary};
 pub use preferences::Preferences;

@@ -1,17 +1,8 @@
 import {
-  GlassView,
-  type GlassViewProps,
-  isGlassEffectAPIAvailable,
-  isLiquidGlassAvailable,
-} from "expo-glass-effect";
-import {
-  type ComponentType,
   createContext,
   memo,
   type ReactNode,
   useContext,
-  useEffect,
-  useState,
 } from "react";
 import {
   Platform,
@@ -28,21 +19,10 @@ import {
   resolveAdaptiveMaterialBlurIntensity,
   resolveAdaptiveMaterialMode,
   resolveAdaptiveMaterialOverlayColor,
-  resolveLiquidGlassTintColor,
   type AdaptiveMaterialTone,
 } from "./adaptiveMaterialPolicy";
 
 const platform = Platform.OS;
-const glassApiAvailable = isGlassEffectAPIAvailable();
-const liquidGlassAvailable = isLiquidGlassAvailable();
-
-// expo-glass-effect binds a native `borderRadius` prop (setBorderRadius on the
-// effect view) that its public TS types do not declare. Shaping the effect
-// natively keeps the glass sampling correct instead of relying on JS-side
-// overflow clipping alone.
-const NativeGlassView = GlassView as ComponentType<
-  GlassViewProps & { borderRadius?: number }
->;
 
 export type { AdaptiveMaterialTone } from "./adaptiveMaterialPolicy";
 
@@ -103,31 +83,18 @@ function AdaptiveMaterialComponent({
   fallbackColor,
   testID,
   active = true,
-  interactive = false,
   liquidGlassOnly = false,
-  respectMotionGate = false,
 }: AdaptiveMaterialProps) {
   const { theme } = useThemeContext();
   const reduceTransparency = useReduceTransparency();
-  const motionSafe = useAdaptiveMaterialMotionSafe();
-  const [webBlurReady, setWebBlurReady] = useState(platform !== "web");
   const t = theme.colors;
   const materialMode = resolveAdaptiveMaterialMode({
     platform,
     reduceTransparency,
-    glassApiAvailable,
-    liquidGlassAvailable,
+    glassApiAvailable: false,
+    liquidGlassAvailable: false,
   });
-  // A native GlassView must never be sampled through an actively transformed
-  // ancestor. During those bounded transitions, keep an identical solid
-  // endpoint in its place; the gate promotes it only after transforms leave.
-  const glassMotionSafe = !respectMotionGate || motionSafe;
-  const resolvedMaterialMode =
-    materialMode === "liquid-glass" && glassMotionSafe
-      ? materialMode
-      : liquidGlassOnly || materialMode === "liquid-glass"
-      ? "solid"
-      : materialMode;
+  const resolvedMaterialMode = liquidGlassOnly ? "solid" : materialMode;
   const materialSurfaces = {
     glassBackground: t.glass.background,
     glassBackgroundElevated: t.glass.backgroundElevated,
@@ -144,7 +111,6 @@ function AdaptiveMaterialComponent({
     tone,
     materialSurfaces,
   );
-  const glassTintColor = resolveLiquidGlassTintColor(tone, materialSurfaces);
   const solidColor = fallbackColor ??
     (tone === "strong"
       ? t.surfaceStrong
@@ -158,47 +124,13 @@ function AdaptiveMaterialComponent({
     style,
   ];
 
-  useEffect(() => {
-    if (platform !== "web" || webBlurReady) return;
-
-    // Expo BlurView relies on backdrop-filter on web. Mounting that filter in
-    // the same paint as dynamic transcript content can leave mobile browsers
-    // with an uncommitted/black backdrop tile until the first interaction.
-    // Give the underlying frame one committed paint before promoting blur.
-    let promoteFrame = 0;
-    const paintFrame = requestAnimationFrame(() => {
-      promoteFrame = requestAnimationFrame(() => setWebBlurReady(true));
-    });
-
-    return () => {
-      cancelAnimationFrame(paintFrame);
-      if (promoteFrame) cancelAnimationFrame(promoteFrame);
-    };
-  }, [webBlurReady]);
-
   if (!active) return null;
-
-  if (resolvedMaterialMode === "liquid-glass") {
-    // The GlassView is the surface. Never stack a scrim over the native
-    // effect; the tone tint is the only readability layer it needs.
-    return (
-      <NativeGlassView
-        testID={testID}
-        colorScheme={theme.scheme}
-        glassEffectStyle={tone === "strong" ? "regular" : "clear"}
-        tintColor={glassTintColor}
-        isInteractive={interactive}
-        borderRadius={borderRadius}
-        style={materialStyle}
-      />
-    );
-  }
 
   if (resolvedMaterialMode === "blur") {
     return (
       <View testID={testID} style={materialStyle}>
         <BlurView
-          intensity={webBlurReady ? resolvedBlurIntensity : 0}
+          intensity={resolvedBlurIntensity}
           tint={theme.scheme === "dark"
             ? "systemChromeMaterialDark"
             : "systemChromeMaterialLight"}

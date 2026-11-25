@@ -119,15 +119,15 @@ export function HiveChannelsView({ state }: HiveChannelsViewProps) {
         ]}
       >
         <View style={styles.summaryCell}>
-          <Text style={[styles.summaryLabel, { color: t.mutedForeground }]}>APNs</Text>
+          <Text style={[styles.summaryLabel, { color: t.mutedForeground }]}>Push</Text>
           <Text style={[styles.summaryValue, { color: t.foreground }]}>
-            {channelsState.channels?.apns_configured ? "configured" : "offline"}
+            {channelsState.channels?.push_configured ? "configured" : "offline"}
           </Text>
         </View>
         <View style={styles.summaryCell}>
           <Text style={[styles.summaryLabel, { color: t.mutedForeground }]}>Devices</Text>
           <Text style={[styles.summaryValue, { color: t.foreground }]}>
-            {String(channelsState.channels?.apns_device_count ?? 0)}
+            {String(channelsState.channels?.push_device_count ?? 0)}
           </Text>
         </View>
       </View>

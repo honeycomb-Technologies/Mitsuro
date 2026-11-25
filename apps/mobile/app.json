@@ -43,11 +43,6 @@
         "backgroundColor": "#0e0e11"
       }
     },
-    "web": {
-      "bundler": "metro",
-      "output": "single",
-      "favicon": "./assets/favicon.png"
-    },
     "plugins": [
       "expo-router",
       "expo-secure-store",
@@ -80,56 +75,6 @@
         {
           "microphonePermission": "Allow Mitsuro to use the microphone for voice input",
           "speechRecognitionPermission": "Allow Mitsuro to use speech recognition for voice input"
-        }
-      ],
-      [
-        "expo-widgets",
-        {
-          "groupIdentifier": "group.io.krusty.mobile",
-          "enablePushNotifications": true,
-          "frequentUpdates": true,
-          "widgets": [
-            {
-              "name": "HiveWidget",
-              "displayName": "Hive Status",
-              "description": "Daily updates and status from your Hive Workers",
-              "supportedFamilies": [
-                "systemSmall",
-                "systemMedium",
-                "systemLarge",
-                "accessoryCircular",
-                "accessoryRectangular",
-                "accessoryInline"
-              ],
-              "contentMarginsDisabled": false
-            },
-            {
-              "name": "MakoWidget",
-              "displayName": "Hive Status (Compatibility)",
-              "description": "Keeps an existing Hive status widget active during the Mitsuro transition",
-              "supportedFamilies": [
-                "systemSmall",
-                "systemMedium",
-                "systemLarge",
-                "accessoryCircular",
-                "accessoryRectangular",
-                "accessoryInline"
-              ],
-              "contentMarginsDisabled": false
-            },
-            {
-              "name": "ChatWidget",
-              "displayName": "Mitsuro Chat",
-              "description": "Active chat status and quick launch",
-              "supportedFamilies": [
-                "systemSmall",
-                "systemMedium",
-                "accessoryCircular",
-                "accessoryRectangular"
-              ],
-              "contentMarginsDisabled": false
-            }
-          ]
         }
       ],
       [

@@ -2,8 +2,6 @@ import { normalizeCitations } from "./citations";
 import type {
 	AgentMemory,
 	AgentControlState,
-	ApnsRegisterResponse,
-	ApnsStatusResponse,
 	ApproveHiveWorkerGoalRequest,
 	BrowserAction,
 	BrowserActionResponse,
@@ -64,8 +62,6 @@ import type {
 	McpToolResponse,
 	MemorySnapshotResponse,
 	MemoryType,
-	MobileDiagnosticUploadBatch,
-	MobileDiagnosticUploadResponse,
 	ModelKey,
 	ModelsResponse,
 	MutateHiveWorkerGoalRequest,
@@ -198,11 +194,8 @@ function requestDiagnosticName(path: string): string {
 	if (route.startsWith("/hive")) return "api.hive";
 	if (route.startsWith("/git")) return "api.git";
 	if (route.startsWith("/files")) return "api.files";
-	if (route.startsWith("/apns") || route.startsWith("/push")) {
+	if (route.startsWith("/push")) {
 		return "api.notifications";
-	}
-	if (route.startsWith("/mobile-diagnostics")) {
-		return "api.mobile_diagnostics";
 	}
 	if (route.startsWith("/chat")) return "api.stream";
 	return "api.other";
@@ -628,23 +621,6 @@ export class MitsuroClient {
 	}
 
 	// Notifications
-	async registerApnsDevice(
-		deviceToken: string,
-		bundleId?: string,
-		notificationLevel?: import("./types").NotificationDeliveryLevel,
-		environment?: "sandbox" | "production",
-	): Promise<ApnsRegisterResponse> {
-		return this.request("/apns/register", {
-			method: "POST",
-			body: JSON.stringify({
-				device_token: deviceToken,
-				bundle_id: bundleId ?? undefined,
-				notification_level: notificationLevel ?? undefined,
-				environment: environment ?? undefined,
-			}),
-		});
-	}
-
 	async registerExpoPushDevice(
 		expoPushToken: string,
 		platform: import("./types").PushPlatform,
@@ -669,63 +645,6 @@ export class MitsuroClient {
 				expo_push_token: expoPushToken,
 			}),
 		});
-	}
-
-	async uploadMobileDiagnostics(
-		batch: MobileDiagnosticUploadBatch,
-	): Promise<MobileDiagnosticUploadResponse> {
-		return this.request("/mobile-diagnostics/batches", {
-			method: "POST",
-			body: JSON.stringify(batch),
-		});
-	}
-
-	async registerLiveActivity(
-		request: import("./types").LiveActivityRegisterRequest,
-	): Promise<ApnsRegisterResponse> {
-		return this.request("/apns/live-activities/register", {
-			method: "POST",
-			body: JSON.stringify({
-				session_id: request.sessionId,
-				push_token: request.pushToken,
-				content_state: request.contentState,
-				started_at_ms: request.startedAtMs,
-				bundle_id: request.bundleId,
-				environment: request.environment,
-			}),
-		});
-	}
-
-	async updateLiveActivityState(
-		sessionId: string,
-		pushToken: string,
-		contentState: Record<string, unknown>,
-	): Promise<{ updated: boolean }> {
-		return this.request("/apns/live-activities/state", {
-			method: "POST",
-			body: JSON.stringify({
-				session_id: sessionId,
-				push_token: pushToken,
-				content_state: contentState,
-			}),
-		});
-	}
-
-	async unregisterLiveActivity(
-		sessionId: string,
-		pushToken: string,
-	): Promise<{ removed: boolean }> {
-		return this.request("/apns/live-activities/unregister", {
-			method: "POST",
-			body: JSON.stringify({
-				session_id: sessionId,
-				push_token: pushToken,
-			}),
-		});
-	}
-
-	async getApnsStatus(): Promise<ApnsStatusResponse> {
-		return this.request("/apns/status");
 	}
 
 	// Sessions

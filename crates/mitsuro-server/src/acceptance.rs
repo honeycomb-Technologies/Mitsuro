@@ -6,8 +6,8 @@ use axum::{extract::DefaultBodyLimit, middleware, routing::get, Router};
 use tower_http::trace::TraceLayer;
 
 use crate::{
-    auth, build_app_state_with_hive_runtime, health, routes, serve_web_app, AppState,
-    HiveRuntimeMode, ServerConfig, ServerHttpPolicy,
+    auth, build_app_state_with_hive_runtime, health, routes, AppState, HiveRuntimeMode,
+    ServerConfig, ServerHttpPolicy,
 };
 
 /// Explicit authority for a disposable, Hive-enabled acceptance server.
@@ -167,7 +167,6 @@ fn build_hive_acceptance_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .merge(protected_routes)
-        .fallback(serve_web_app)
         .layer(http_policy.cors_layer())
         .layer(TraceLayer::new_for_http())
         .layer(DefaultBodyLimit::max(http_policy.max_request_body_bytes))

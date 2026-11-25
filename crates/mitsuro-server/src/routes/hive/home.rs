@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use mitsuro_core::storage::bootstrap_hive_home;
 use mitsuro_core::storage::{
-    is_valid_crew_slug, summarize_channel_bindings, summarize_crew_runtime, ApnsDeviceStore,
-    AutonomousTaskStore, Database, DelegatedRunStore, HiveChannelBinding, HiveChannelKind,
+    is_valid_crew_slug, summarize_channel_bindings, summarize_crew_runtime, AutonomousTaskStore,
+    Database, DelegatedRunStore, ExpoPushDeviceStore, HiveChannelBinding, HiveChannelKind,
     HiveCrewProfileDocumentKind, HiveCrewRuntimeSummary, HiveHomeDocument, HiveHomeProfile,
     HiveProfileDocument, HiveProfileDocumentKind, HiveProfileOwner, HiveProfileSnapshot,
     HiveProfileStore, HiveProfileStoreError, HiveRuntimeState, SessionInfo, SessionType,
@@ -61,8 +61,8 @@ pub(super) struct HiveChannelSummary {
 #[derive(Debug, Serialize)]
 pub(super) struct HiveChannelsResponse {
     pub(super) items: Vec<HiveChannelSummary>,
-    pub(super) apns_configured: bool,
-    pub(super) apns_device_count: usize,
+    pub(super) push_configured: bool,
+    pub(super) push_device_count: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -251,13 +251,14 @@ pub(super) async fn channels(
 ) -> Result<Json<HiveChannelsResponse>, AppError> {
     let profile = load_or_bootstrap_profile(&state, user.as_ref())?;
     let db = Database::new(&state.db_path)?;
-    let apns_store = ApnsDeviceStore::new(&db);
-    let apns_device_count = apns_store.count_for_user(current_user_id(user.as_ref()))?;
+    let push_device_count = ExpoPushDeviceStore::new(&db)
+        .get_for_user(current_user_id(user.as_ref()))?
+        .len();
 
     Ok(Json(build_hive_channels_response_from_profile(
         &state,
         &profile,
-        apns_device_count,
+        push_device_count,
     )))
 }
 
@@ -502,38 +503,38 @@ fn build_hive_crew_response_from_loaded_profile(
 pub(super) fn build_hive_channels_response_from_dir(
     state: &AppState,
     hive_home: &std::path::Path,
-    apns_device_count: usize,
+    push_device_count: usize,
 ) -> HiveChannelsResponse {
     let profile = HiveHomeProfile::load_from(hive_home);
-    build_hive_channels_response_from_loaded_profile(state, &profile, apns_device_count)
+    build_hive_channels_response_from_loaded_profile(state, &profile, push_device_count)
 }
 
 fn build_hive_channels_response_from_profile(
     state: &AppState,
     profile: &HiveProfileSnapshot,
-    apns_device_count: usize,
+    push_device_count: usize,
 ) -> HiveChannelsResponse {
     build_hive_channels_response_from_loaded_profile(
         state,
         &legacy_profile_from_snapshot(profile),
-        apns_device_count,
+        push_device_count,
     )
 }
 
 fn build_hive_channels_response_from_loaded_profile(
     state: &AppState,
     profile: &HiveHomeProfile,
-    apns_device_count: usize,
+    push_device_count: usize,
 ) -> HiveChannelsResponse {
-    let apns_configured = state.apns_service.is_some();
+    let push_configured = state.push_service.is_some();
 
     HiveChannelsResponse {
         items: summarize_channel_bindings(profile)
             .into_iter()
-            .map(|binding| summarize_hive_channel(binding, apns_configured, apns_device_count))
+            .map(|binding| summarize_hive_channel(binding, push_configured, push_device_count))
             .collect(),
-        apns_configured,
-        apns_device_count,
+        push_configured,
+        push_device_count,
     }
 }
 
@@ -561,8 +562,8 @@ fn summarize_hive_crew_member(
 
 fn summarize_hive_channel(
     binding: HiveChannelBinding,
-    apns_configured: bool,
-    apns_device_count: usize,
+    push_configured: bool,
+    push_device_count: usize,
 ) -> HiveChannelSummary {
     let (status, detail) = match binding.kind {
         HiveChannelKind::MainThread => ("ready", binding.detail),
@@ -576,15 +577,15 @@ fn summarize_hive_channel(
         HiveChannelKind::MobilePush => {
             if !binding.enabled {
                 ("inactive", binding.detail)
-            } else if !apns_configured {
+            } else if !push_configured {
                 (
                     "attention",
-                    format!("{} APNs is not configured on this server.", binding.detail),
+                    format!("{} Push notifications are not configured on this server.", binding.detail),
                 )
-            } else if apns_device_count == 0 {
+            } else if push_device_count == 0 {
                 (
                     "attention",
-                    format!("{} No iPhone devices are registered yet.", binding.detail),
+                    format!("{} No mobile devices are registered yet.", binding.detail),
                 )
             } else {
                 (
@@ -592,8 +593,8 @@ fn summarize_hive_channel(
                     format!(
                         "{} {} device{} ready for push delivery.",
                         binding.detail,
-                        apns_device_count,
-                        if apns_device_count == 1 { "" } else { "s" }
+                        push_device_count,
+                        if push_device_count == 1 { "" } else { "s" }
                     ),
                 )
             }

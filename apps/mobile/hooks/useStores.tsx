@@ -6,14 +6,12 @@ import {
   useState,
 } from "react";
 import {
-  createGitStore,
   createPlanStore,
   createSessionsStore,
   createSessionStore,
   createWorkspaceStore,
 } from "@mitsuro/state";
 import type {
-  GitStoreState,
   MitsuroStorage,
   PlanStoreState,
   SessionsStoreState,
@@ -31,7 +29,6 @@ import { useStore } from "zustand";
 type SessionsStore = ReturnType<typeof createSessionsStore>;
 type SessionStore = ReturnType<typeof createSessionStore>;
 type WorkspaceStore = ReturnType<typeof createWorkspaceStore>;
-type GitStore = ReturnType<typeof createGitStore>;
 type PlanStore = ReturnType<typeof createPlanStore>;
 
 interface StoresContextValue {
@@ -40,7 +37,6 @@ interface StoresContextValue {
   /** Compatibility aliases for shared/non-mode-aware surfaces. */
   session: SessionStore;
   workspace: WorkspaceStore;
-  git: GitStore;
   plan: PlanStore;
 }
 
@@ -117,9 +113,6 @@ function buildStores(client: MitsuroClient, storage: MitsuroStorage) {
     },
     {} as Record<SessionType, ModeStores>,
   );
-  const getDirectory = () => workspaces.code.getState().directory;
-  const git = createGitStore(client, getDirectory);
-
   return {
     sessions,
     modes,
@@ -128,7 +121,6 @@ function buildStores(client: MitsuroClient, storage: MitsuroStorage) {
     session: modes.chat.session,
     workspace: modes.code.workspace,
     plan: modes.chat.plan,
-    git,
   };
 }
 
@@ -283,11 +275,6 @@ export function useWorkspaceStore<T>(
   mode: SessionType = "code",
 ): T {
   const store = useRequiredStoresContext().modes[mode].workspace;
-  return useStore(store, selector);
-}
-
-export function useGitStore<T>(selector: (state: GitStoreState) => T): T {
-  const store = useRequiredStoresContext().git;
   return useStore(store, selector);
 }
 

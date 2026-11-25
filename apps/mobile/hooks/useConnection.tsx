@@ -10,7 +10,6 @@ import {
 import * as SecureStore from "../platform/secure-store";
 import { platformFetch } from "../platform/fetch";
 import { MitsuroClient } from "@mitsuro/api";
-import { recordRequestDiagnostic } from "../diagnostics/mobileDiagnostics";
 import {
   deleteConnectionCredentials,
   honorPendingConnectionLogout,
@@ -115,9 +114,6 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
         ...(platformFetch
           ? { fetchImpl: platformFetch as unknown as typeof fetch }
           : {}),
-        requestObserver: ({ name, outcome, durationMs, code }) => {
-          recordRequestDiagnostic(name, outcome, durationMs, code);
-        },
       });
 
       // Verify connection with health check. Every await is followed by an

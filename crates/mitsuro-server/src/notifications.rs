@@ -7,12 +7,11 @@ use mitsuro_core::agent::loop_events::LoopStopReason;
 use mitsuro_core::storage::Database;
 use mitsuro_core::SessionManager;
 
-use crate::apns::{ApnsEventType, ApnsPayload, ApnsService};
 use crate::push::{PushEventType, PushPayload, PushService};
 
-pub(crate) const APNS_CATEGORY_TOOL_APPROVAL: &str = "TOOL_APPROVAL";
-pub(crate) const APNS_CATEGORY_CHAT_SESSION: &str = "CHAT_SESSION";
-pub(crate) const APNS_CATEGORY_HIVE_SESSION: &str = "HIVE_SESSION";
+pub(crate) const NOTIFICATION_CATEGORY_TOOL_APPROVAL: &str = "TOOL_APPROVAL";
+pub(crate) const NOTIFICATION_CATEGORY_CHAT_SESSION: &str = "CHAT_SESSION";
+pub(crate) const NOTIFICATION_CATEGORY_HIVE_SESSION: &str = "HIVE_SESSION";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NotificationTerminalDisposition {
@@ -194,35 +193,6 @@ pub(crate) fn fire_push(
                 stale_removed = stats.stale_removed,
                 failed = stats.failed,
                 "Push event dispatched"
-            );
-        });
-    }
-}
-
-pub(crate) fn fire_apns(
-    apns_service: &Option<Arc<ApnsService>>,
-    user_id: Option<&str>,
-    payload: ApnsPayload,
-    event_type: ApnsEventType,
-) {
-    if let Some(svc) = apns_service.clone() {
-        let uid = user_id.map(String::from);
-        tokio::spawn(async move {
-            let live_payload = payload.clone();
-            let (stats, live_stats) = tokio::join!(
-                svc.notify_user_durable(uid.as_deref(), payload, event_type),
-                svc.notify_live_activities(uid.as_deref(), &live_payload, event_type),
-            );
-            tracing::info!(
-                event_type = event_type.as_str(),
-                attempted = stats.attempted,
-                sent = stats.sent,
-                stale_removed = stats.stale_removed,
-                failed = stats.failed,
-                live_activity_attempted = live_stats.attempted,
-                live_activity_sent = live_stats.sent,
-                live_activity_failed = live_stats.failed,
-                "APNs event dispatched"
             );
         });
     }

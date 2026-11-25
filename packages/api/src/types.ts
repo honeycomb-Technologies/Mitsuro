@@ -1023,34 +1023,12 @@ export interface SimpleOkResponse {
   ok: boolean;
 }
 
-export interface ApnsRegisterResponse {
-  id: string;
-  registered: boolean;
-}
-
-export interface ApnsStatusResponse {
-  apns_configured: boolean;
-  device_count: number;
-  last_success_at?: string | null;
-  last_failure_at?: string | null;
-  last_failure_reason?: string | null;
-}
-
 export type NotificationDeliveryLevel = "all" | "important" | "silent";
 export type PushPlatform = "ios" | "android";
 
 export interface ExpoPushRegisterResponse {
   id: string;
   registered: boolean;
-}
-
-export interface LiveActivityRegisterRequest {
-  sessionId: string;
-  pushToken: string;
-  contentState: Record<string, unknown>;
-  startedAtMs: number;
-  bundleId?: string;
-  environment?: "sandbox" | "production";
 }
 
 export type MemoryType = "user" | "feedback" | "project" | "reference";
@@ -1332,8 +1310,8 @@ export interface HiveChannelItem {
 
 export interface HiveChannelsResponse {
   items: HiveChannelItem[];
-  apns_configured: boolean;
-  apns_device_count: number;
+  push_configured: boolean;
+  push_device_count: number;
 }
 
 export interface HiveRecoverDaemonResponse {
@@ -1989,48 +1967,6 @@ export interface SendHiveGroupMessageResponse {
 export type HiveGroupEvent =
   | { type: "message"; message: HiveGroupMessage }
   | { type: "turn"; turn: HiveGroupTurn };
-
-// Content-free mobile diagnostics. Keep this contract operational and bounded:
-// never add prompts, responses, credentials, terminal/file contents, or raw URLs.
-export interface MobileDiagnosticUploadBatch {
-  run: {
-    id: string;
-    installation_id: string;
-    app_version: string;
-    build_number: string;
-    platform: "ios" | "android" | "web";
-    os_version: string;
-    device_class: string;
-    capture_level: "baseline" | "stress";
-    started_at_ms: number;
-    ended_at_ms: number | null;
-    dropped_event_count: number;
-  };
-  events: Array<{
-    sequence: number;
-    occurred_at_ms: number;
-    monotonic_ms: number;
-    category: string;
-    name: string;
-    duration_ms: number | null;
-    severity: "info" | "warning" | "error";
-    attributes: Record<string, string | number | boolean>;
-  }>;
-  native_payloads: Array<{
-    payload_id: string;
-    kind: "metric" | "diagnostic";
-    received_at_ms: number;
-    payload_json: string;
-  }>;
-  completed: boolean;
-}
-
-export interface MobileDiagnosticUploadResponse {
-  run_id: string;
-  accepted_events: number;
-  accepted_native_payloads: number;
-  dropped_attributes: number;
-}
 
 export interface HiveRunWakeEvent {
   id: string;

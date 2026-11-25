@@ -4,7 +4,6 @@ use axum::{middleware, Router};
 
 use crate::{auth, AppState};
 
-mod apns;
 pub(crate) mod browser;
 mod canvas_files;
 mod canvas_git;
@@ -20,7 +19,6 @@ mod hive;
 mod hooks;
 mod mcp;
 mod memories;
-mod mobile_diagnostics;
 mod models;
 pub mod oauth;
 mod ports;
@@ -71,14 +69,12 @@ pub fn api_router() -> Router<AppState> {
             hive::legacy_router(),
         )
         .nest("/memories", memories::router())
-        .nest("/mobile-diagnostics", mobile_diagnostics::router())
         .nest("/processes", processes::router())
         .nest("/ports", ports::router())
         .nest("/projects", projects::router())
         .nest("/settings/preview", preview_settings::router())
         .nest("/hooks", hooks::router())
         .nest("/push", push::router())
-        .nest("/apns", apns::router())
         .nest("/reports", reports::router())
         .nest("/server", server::router())
         .nest("/terminals", terminals::router())

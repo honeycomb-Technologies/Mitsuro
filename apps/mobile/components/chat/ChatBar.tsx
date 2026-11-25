@@ -54,9 +54,7 @@ import { ChatBarExpandedEditor } from './ChatBarExpandedEditor';
 import { ChatBarMetaRow } from './ChatBarMetaRow';
 import { ChatBarModelPopover } from './ChatBarModelPopover';
 import { ChatBarRunningLine, RUN_LINE_CORNER_CLIMB } from './ChatBarRunningLine';
-import { FabLiquidGlassHost } from './FabLiquidGlassHost';
 import { useFabGlassMotion } from './fabGlassMotion';
-import { isMitsuroLiquidGlassAvailable } from '../../modules/mitsuro-liquid-glass';
 import { shouldAnimateComposerPulse } from './composerPulsePolicy';
 import {
   COMPOSER_MAX_HEIGHT as SHARED_COMPOSER_MAX_HEIGHT,
@@ -588,8 +586,7 @@ function ChatBarComponent(props: ChatBarProps) {
 
   const { theme } = useThemeContext();
   const materialMotionSafe = useAdaptiveMaterialMotionSafe();
-  const nativeGlassAvailable =
-    Platform.OS === 'ios' && isMitsuroLiquidGlassAvailable();
+  const nativeGlassAvailable = false;
   const { isDesktop } = useBreakpoint();
   const insets = useSafeAreaInsets();
   const { width: viewportWidth, height: viewportHeight } = useWindowDimensions();
@@ -1511,27 +1508,6 @@ function ChatBarComponent(props: ChatBarProps) {
         onHeightChange(reservedHeight);
       }}
     >
-      <FabLiquidGlassHost
-        active={nativeGlassActive}
-        motion={fabGlassMotion}
-        modelProgress={modelPopoverScale}
-        accordionOpen={accordionOpen}
-        verticalCount={accordionPillCount}
-        attachmentOpen={attachPickerOpen && accordionOpen}
-        attachmentSourceIndex={hasWorkMode ? 4 : 3}
-        providerOpen={modelRailOpen && accordionOpen}
-        providerCount={nativeProviderGlassActive ? providerFilterActions.length : 0}
-        providerSourceIndex={accordionPillCount - 1}
-        modelOpen={modelRailOpen}
-        bandWidth={bandWidth}
-        viewportHeight={viewportHeight}
-        inputRowBottom={inputRowBottom}
-        overlayBottom={overlayBottom}
-        modelPopoverHeight={modelPopoverHeight}
-        tintColor={t.glass.background}
-        colorScheme={theme.scheme}
-      />
-
       {/* Attachment previews */}
       {attachments.length > 0 && (
         <View style={styles.attachRow}>

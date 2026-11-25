@@ -1,12 +1,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::apns::{ApnsEventType, ApnsPayload};
 use crate::notifications::{
-    fire_apns, fire_push, hive_session_notification_data, resolve_hive_focus, session_title,
-    tool_approval_notification_data, with_hive_focus_ids, APNS_CATEGORY_HIVE_SESSION,
-    APNS_CATEGORY_TOOL_APPROVAL,
+    fire_push, hive_session_notification_data, resolve_hive_focus, session_title,
+    tool_approval_notification_data, with_hive_focus_ids, NOTIFICATION_CATEGORY_HIVE_SESSION,
+    NOTIFICATION_CATEGORY_TOOL_APPROVAL,
 };
+use crate::push::{PushEventType, PushPayload};
 
 fn hive_update_data(
     db_path: &Path,
@@ -36,7 +36,6 @@ fn hive_approval_data(
         group_id.as_deref(),
     )
 }
-use crate::push::{PushEventType, PushPayload};
 
 pub(super) fn hive_notification_title(title: Option<&str>, session_label: &str) -> String {
     let label = title
@@ -49,7 +48,6 @@ pub(super) fn hive_notification_title(title: Option<&str>, session_label: &str) 
 pub(super) fn notify_hive_user_message(
     db_path: &Path,
     push_service: &Option<Arc<crate::push::PushService>>,
-    apns_service: &Option<Arc<crate::apns::ApnsService>>,
     user_id: Option<&str>,
     session_id: &str,
     title: Option<&str>,
@@ -62,11 +60,11 @@ pub(super) fn notify_hive_user_message(
         push_service,
         user_id,
         PushPayload {
-            title: notification_title.clone(),
+            title: notification_title,
             body: message.to_string(),
             session_id: Some(session_id.to_string()),
             tag: Some(format!("hive-{session_id}")),
-            category: Some(APNS_CATEGORY_HIVE_SESSION.into()),
+            category: Some(NOTIFICATION_CATEGORY_HIVE_SESSION.into()),
             data: Some(hive_update_data(
                 db_path,
                 "user_message",
@@ -77,30 +75,11 @@ pub(super) fn notify_hive_user_message(
         },
         PushEventType::HiveUpdate,
     );
-    fire_apns(
-        apns_service,
-        user_id,
-        ApnsPayload {
-            title: notification_title,
-            body: message.to_string(),
-            session_id: Some(session_id.to_string()),
-            category: Some(APNS_CATEGORY_HIVE_SESSION.into()),
-            data: Some(hive_update_data(
-                db_path,
-                "user_message",
-                session_id,
-                Some(level),
-                title,
-            )),
-        },
-        ApnsEventType::HiveUpdate,
-    );
 }
 
 pub(super) fn notify_hive_awaiting_input(
     db_path: &Path,
     push_service: &Option<Arc<crate::push::PushService>>,
-    apns_service: &Option<Arc<crate::apns::ApnsService>>,
     user_id: Option<&str>,
     session_id: &str,
 ) {
@@ -112,7 +91,7 @@ pub(super) fn notify_hive_awaiting_input(
             body: "Hive needs your input".into(),
             session_id: Some(session_id.to_string()),
             tag: Some(format!("hive-{session_id}")),
-            category: Some(APNS_CATEGORY_HIVE_SESSION.into()),
+            category: Some(NOTIFICATION_CATEGORY_HIVE_SESSION.into()),
             data: Some(hive_update_data(
                 db_path,
                 "awaiting_input",
@@ -123,30 +102,11 @@ pub(super) fn notify_hive_awaiting_input(
         },
         PushEventType::AwaitingInput,
     );
-    fire_apns(
-        apns_service,
-        user_id,
-        ApnsPayload {
-            title: "Hive".into(),
-            body: "Hive needs your input".into(),
-            session_id: Some(session_id.to_string()),
-            category: Some(APNS_CATEGORY_HIVE_SESSION.into()),
-            data: Some(hive_update_data(
-                db_path,
-                "awaiting_input",
-                session_id,
-                Some("warning"),
-                None,
-            )),
-        },
-        ApnsEventType::AwaitingInput,
-    );
 }
 
 pub(super) fn notify_hive_tool_approval(
     db_path: &Path,
     push_service: &Option<Arc<crate::push::PushService>>,
-    apns_service: &Option<Arc<crate::apns::ApnsService>>,
     user_id: Option<&str>,
     session_id: &str,
     request_id: &str,
@@ -161,29 +121,16 @@ pub(super) fn notify_hive_tool_approval(
             body: format!("Hive wants to run \"{tool_name}\"."),
             session_id: Some(session_id.to_string()),
             tag: Some(format!("approval-{request_id}")),
-            category: Some(APNS_CATEGORY_TOOL_APPROVAL.into()),
-            data: Some(data.clone()),
-        },
-        PushEventType::ToolApproval,
-    );
-    fire_apns(
-        apns_service,
-        user_id,
-        ApnsPayload {
-            title: "Tool Approval Required".into(),
-            body: format!("Hive wants to run \"{tool_name}\"."),
-            session_id: Some(session_id.to_string()),
-            category: Some(APNS_CATEGORY_TOOL_APPROVAL.into()),
+            category: Some(NOTIFICATION_CATEGORY_TOOL_APPROVAL.into()),
             data: Some(data),
         },
-        ApnsEventType::ToolApproval,
+        PushEventType::ToolApproval,
     );
 }
 
 pub(super) fn notify_hive_error(
     db_path: &Path,
     push_service: &Option<Arc<crate::push::PushService>>,
-    apns_service: &Option<Arc<crate::apns::ApnsService>>,
     user_id: Option<&str>,
     session_id: &str,
 ) {
@@ -196,7 +143,7 @@ pub(super) fn notify_hive_error(
             body: format!("{session_label} encountered an error"),
             session_id: Some(session_id.to_string()),
             tag: Some(format!("hive-{session_id}")),
-            category: Some(APNS_CATEGORY_HIVE_SESSION.into()),
+            category: Some(NOTIFICATION_CATEGORY_HIVE_SESSION.into()),
             data: Some(hive_update_data(
                 db_path,
                 "error",
@@ -207,41 +154,15 @@ pub(super) fn notify_hive_error(
         },
         PushEventType::Error,
     );
-    fire_apns(
-        apns_service,
-        user_id,
-        ApnsPayload {
-            title: format!(
-                "{} — Attention needed",
-                hive_notification_title(None, &session_label)
-            ),
-            body: "Run encountered an error".into(),
-            session_id: Some(session_id.to_string()),
-            category: Some(APNS_CATEGORY_HIVE_SESSION.into()),
-            data: Some(hive_update_data(
-                db_path,
-                "error",
-                session_id,
-                Some("error"),
-                None,
-            )),
-        },
-        ApnsEventType::Error,
-    );
 }
 
 pub(super) fn notify_hive_completion(
     db_path: &Path,
     push_service: &Option<Arc<crate::push::PushService>>,
-    apns_service: &Option<Arc<crate::apns::ApnsService>>,
     user_id: Option<&str>,
     session_id: &str,
 ) {
     let session_label = session_title(db_path, session_id);
-    let notification_title = format!(
-        "{} — Complete",
-        hive_notification_title(None, &session_label)
-    );
     fire_push(
         push_service,
         user_id,
@@ -250,7 +171,7 @@ pub(super) fn notify_hive_completion(
             body: format!("{session_label} is complete"),
             session_id: Some(session_id.to_string()),
             tag: Some(format!("hive-{session_id}")),
-            category: Some(APNS_CATEGORY_HIVE_SESSION.into()),
+            category: Some(NOTIFICATION_CATEGORY_HIVE_SESSION.into()),
             data: Some(hive_update_data(
                 db_path,
                 "completion",
@@ -261,30 +182,11 @@ pub(super) fn notify_hive_completion(
         },
         PushEventType::HiveUpdate,
     );
-    fire_apns(
-        apns_service,
-        user_id,
-        ApnsPayload {
-            title: notification_title,
-            body: "Run finished".into(),
-            session_id: Some(session_id.to_string()),
-            category: Some(APNS_CATEGORY_HIVE_SESSION.into()),
-            data: Some(hive_update_data(
-                db_path,
-                "completion",
-                session_id,
-                Some("success"),
-                None,
-            )),
-        },
-        ApnsEventType::HiveUpdate,
-    );
 }
 
 pub(super) fn notify_hive_partial(
     db_path: &Path,
     push_service: &Option<Arc<crate::push::PushService>>,
-    apns_service: &Option<Arc<crate::apns::ApnsService>>,
     user_id: Option<&str>,
     session_id: &str,
 ) {
@@ -298,24 +200,9 @@ pub(super) fn notify_hive_partial(
             body: format!("{session_label} finished with partial results"),
             session_id: Some(session_id.to_string()),
             tag: Some(format!("hive-{session_id}")),
-            category: Some(APNS_CATEGORY_HIVE_SESSION.into()),
-            data: Some(data.clone()),
-        },
-        PushEventType::HiveUpdate,
-    );
-    fire_apns(
-        apns_service,
-        user_id,
-        ApnsPayload {
-            title: format!(
-                "{} — Partial",
-                hive_notification_title(None, &session_label)
-            ),
-            body: "Review the remaining work".into(),
-            session_id: Some(session_id.to_string()),
-            category: Some(APNS_CATEGORY_HIVE_SESSION.into()),
+            category: Some(NOTIFICATION_CATEGORY_HIVE_SESSION.into()),
             data: Some(data),
         },
-        ApnsEventType::HiveUpdate,
+        PushEventType::HiveUpdate,
     );
 }

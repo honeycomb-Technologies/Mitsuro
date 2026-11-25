@@ -12,15 +12,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use axum::{
-    body::Body,
     extract::{DefaultBodyLimit, State},
-    http::{header, Method, Response, StatusCode, Uri},
+    http::Method,
     middleware,
-    response::IntoResponse,
     routing::get,
     Json, Router,
 };
-use rust_embed::Embed;
 use serde::Serialize;
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use tower_http::{
@@ -63,7 +60,6 @@ type SessionInputMap =
     HashMap<String, tokio::sync::mpsc::UnboundedSender<mitsuro_core::agent::LoopInput>>;
 type SessionPresenceMap = presence::SessionPresenceMap;
 type DelegatedStateMap = HashMap<String, Vec<types::DelegatedToolStateResponse>>;
-pub mod apns;
 pub mod auth;
 pub mod error;
 pub mod hive_execution_host;
@@ -81,17 +77,6 @@ pub mod ws;
 
 pub use acceptance::{start_hive_acceptance_server, HiveAcceptanceServerConfig};
 
-/// Embedded web frontend assets.
-///
-/// At compile time, rust-embed includes all files from the Expo web build directory.
-/// When the build directory is absent, this will be empty and the server
-/// gracefully falls back to API-only mode.
-#[derive(Embed)]
-#[folder = "../../apps/mobile/dist"]
-#[prefix = ""]
-#[allow_missing = true]
-struct WebAssets;
-
 pub(crate) const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 100 * 1024 * 1024;
 /// Compatibility version for the server's shared HTTP/SSE/WebSocket contract.
 pub const API_PROTOCOL_VERSION: u16 = 1;
@@ -100,8 +85,6 @@ pub const API_PROTOCOL_VERSION: u16 = 1;
 struct ServerHttpPolicy {
     allow_any_browser_origin: bool,
     max_request_body_bytes: usize,
-    immutable_asset_max_age_secs: u64,
-    mutable_asset_max_age_secs: u64,
 }
 
 impl Default for ServerHttpPolicy {
@@ -109,8 +92,6 @@ impl Default for ServerHttpPolicy {
         Self {
             allow_any_browser_origin: false,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
-            immutable_asset_max_age_secs: 31_536_000,
-            mutable_asset_max_age_secs: 3_600,
         }
     }
 }
@@ -136,19 +117,6 @@ impl ServerHttpPolicy {
                     .ok()
                     .is_some_and(crate::auth::is_trusted_local_origin)
             }))
-        }
-    }
-
-    fn cache_control(self, path: &str) -> String {
-        if path.contains("/_app/immutable/") || path.starts_with("_expo/static/") {
-            format!(
-                "public, max-age={}, immutable",
-                self.immutable_asset_max_age_secs
-            )
-        } else if path.ends_with(".html") {
-            "no-cache".to_string()
-        } else {
-            format!("public, max-age={}", self.mutable_asset_max_age_secs)
         }
     }
 }
@@ -209,10 +177,8 @@ pub struct AppState {
     pub peak_rss_bytes: Arc<AtomicU64>,
     /// Peak observed virtual bytes for this server process.
     pub peak_virtual_bytes: Arc<AtomicU64>,
-    /// Web Push notification service (None if VAPID init failed).
+    /// Push notification service (None if VAPID init failed).
     pub push_service: Option<Arc<push::PushService>>,
-    /// APNs (Apple Push Notification service) for iOS devices.
-    pub apns_service: Option<Arc<apns::ApnsService>>,
     /// Active OAuth flows keyed by provider storage key.
     pub oauth_flows: Arc<Mutex<HashMap<String, oauth_flow::OAuthFlowState>>>,
     /// Background runtime owner for autonomous Hive sessions.
@@ -471,20 +437,7 @@ async fn build_app_state_with_hive_runtime(
             }
         }
     };
-    let apns_service = if isolated_evaluation {
-        None
-    } else {
-        apns::ApnsService::from_env(Arc::new(db_path.clone())).map(Arc::new)
-    };
-    if apns_service.is_some() {
-        tracing::info!("APNs service initialized");
-    }
     if let Some(service) = push_service.clone() {
-        tokio::spawn(async move {
-            service.recover_notification_intents().await;
-        });
-    }
-    if let Some(service) = apns_service.clone() {
         tokio::spawn(async move {
             service.recover_notification_intents().await;
         });
@@ -538,7 +491,6 @@ async fn build_app_state_with_hive_runtime(
         peak_rss_bytes: Arc::new(AtomicU64::new(0)),
         peak_virtual_bytes: Arc::new(AtomicU64::new(0)),
         push_service,
-        apns_service,
         oauth_flows: Arc::new(Mutex::new(HashMap::new())),
         hive_runtime,
     };
@@ -609,7 +561,6 @@ async fn build_router_with_runtime_mode(
 
     let app = public_routes
         .merge(protected_routes)
-        .fallback(serve_web_app)
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         // Allow large request bodies for image uploads (up to 100MB)
@@ -799,47 +750,6 @@ async fn start_server_with_listener_mode(
     .await?;
 
     Ok(())
-}
-
-/// Serve embedded web assets with SPA fallback.
-async fn serve_web_app(uri: Uri) -> impl IntoResponse {
-    let http_policy = ServerHttpPolicy::default();
-    let path = uri.path().trim_start_matches('/');
-
-    // Try exact file match first
-    if let Some(file) = WebAssets::get(path) {
-        let mime = mime_guess::from_path(path).first_or_octet_stream();
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, mime.as_ref())
-            .header(header::CACHE_CONTROL, cache_control(path, http_policy))
-            .body(Body::from(file.data.to_vec()))
-            .expect("static response builder");
-    }
-
-    // SPA fallback: serve index.html for all non-file routes
-    match WebAssets::get("index.html") {
-        Some(index) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .header(header::CACHE_CONTROL, "no-cache")
-            .body(Body::from(index.data.to_vec()))
-            .expect("static response builder"),
-        None => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/plain")
-            .body(Body::from(
-                "Mitsuro API server running. Web frontend not embedded in this build.",
-            ))
-            .expect("static response builder"),
-    }
-}
-
-/// Cache-control header value based on file type.
-fn cache_control(path: &str, http_policy: ServerHttpPolicy) -> String {
-    // Bundled immutable assets use content-hashed filenames, so cache policy lives
-    // in the shared HTTP policy rather than as route-local string literals.
-    http_policy.cache_control(path)
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {

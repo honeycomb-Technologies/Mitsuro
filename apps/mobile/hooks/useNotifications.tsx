@@ -670,32 +670,9 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
     const register = async () => {
       if (generation !== registrationGenerationRef.current) return;
       setRegistrationState("registering");
-      let directApnsRegistered = false;
       let expoRegistered = false;
       const errors: string[] = [];
-      if (Platform.OS === "ios" && nativeDeviceToken) {
-        const runtimeBundleId = Application?.applicationId?.trim();
-        if (!runtimeBundleId) {
-          errors.push("Direct APNs registration requires the installed app bundle identifier");
-        } else {
-          try {
-            await client.registerApnsDevice(
-              nativeDeviceToken,
-              runtimeBundleId,
-              notificationLevel,
-              __DEV__ ? "sandbox" : "production",
-            );
-            if (generation !== registrationGenerationRef.current) return;
-            directApnsRegistered = true;
-          } catch (error) {
-            errors.push(
-              error instanceof Error ? error.message : "Direct APNs registration failed",
-            );
-          }
-        }
-      }
-      if (generation !== registrationGenerationRef.current) return;
-      if (pushToken && (Platform.OS !== "ios" || !directApnsRegistered)) {
+      if (pushToken) {
         try {
           await client.registerExpoPushDevice(
             pushToken,
@@ -711,20 +688,7 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
         }
       }
       if (generation !== registrationGenerationRef.current) return;
-      if (pushToken && Platform.OS === "ios" && directApnsRegistered) {
-        try {
-          await client.unregisterExpoPushDevice(pushToken);
-          if (generation !== registrationGenerationRef.current) return;
-        } catch (error) {
-          errors.push(
-            error instanceof Error
-              ? error.message
-              : "Old Expo push registration could not be removed",
-          );
-        }
-      }
-      if (generation !== registrationGenerationRef.current) return;
-      const registered = directApnsRegistered || expoRegistered;
+      const registered = expoRegistered;
       nativeDeliveryRegisteredRef.current = registered;
       if (registered) {
         setRegistrationState("registered");

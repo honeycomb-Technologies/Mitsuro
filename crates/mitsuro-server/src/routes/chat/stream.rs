@@ -222,7 +222,6 @@ async fn launch_chat_run_bridge(
     let session_inputs = Arc::clone(&state.session_inputs);
     let active_agent_streams = Arc::clone(&state.active_agent_streams);
     let push_service = state.push_service.clone();
-    let apns_service = state.apns_service.clone();
     let db_path = Arc::clone(&state.db_path);
     let delegated_state = Arc::clone(&state.delegated_state);
     let delegated_session_id = session_id.clone();
@@ -255,7 +254,6 @@ async fn launch_chat_run_bridge(
             session_id,
             session_inputs,
             push_service,
-            apns_service,
             user_id,
             db_path,
             Some((agent_streams, agent_stream_generation)),
@@ -815,7 +813,6 @@ pub(super) async fn run_orchestrator_event_bridge(
     session_id: String,
     session_inputs: Arc<RwLock<crate::SessionInputMap>>,
     push_service: Option<Arc<crate::push::PushService>>,
-    apns_service: Option<Arc<crate::apns::ApnsService>>,
     user_id: Option<String>,
     db_path: Arc<std::path::PathBuf>,
     agent_stream: Option<(Arc<RwLock<crate::agent_streams::AgentStreamHub>>, u64)>,
@@ -828,7 +825,6 @@ pub(super) async fn run_orchestrator_event_bridge(
     while let Some(loop_event) = event_rx.recv().await {
         outcome.record_event(
             &push_service,
-            &apns_service,
             user_id.as_deref(),
             &session_id,
             &loop_event,
@@ -874,7 +870,6 @@ pub(super) async fn run_orchestrator_event_bridge(
 
     outcome.finalize(
         &push_service,
-        &apns_service,
         user_id.as_deref(),
         &session_id,
         db_path.as_ref(),
