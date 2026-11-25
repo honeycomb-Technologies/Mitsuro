@@ -11,13 +11,13 @@ use serde_json::{json, Value};
 
 use self::summaries::{summarize_tool_result, summarized_result};
 
-const MAX_PREVIEW_CHARS: usize = 2_000;
-const MAX_FULL_RESULT_STRING_CHARS: usize = 16_000;
-const MAX_READ_CONTENT_CHARS: usize = 16_000;
-const MAX_DIFF_CHARS: usize = 6_000;
-const MAX_BASH_OUTPUT_CHARS: usize = 3_000;
-const MAX_LIST_ITEMS: usize = 12;
-const MAX_MATCH_ITEMS: usize = 8;
+const MAX_PREVIEW_CHARS: usize = 12_000;
+const MAX_FULL_RESULT_STRING_CHARS: usize = 24_000;
+const MAX_READ_CONTENT_CHARS: usize = 24_000;
+const MAX_DIFF_CHARS: usize = 12_000;
+const MAX_BASH_OUTPUT_CHARS: usize = 16_000;
+const MAX_LIST_ITEMS: usize = 80;
+const MAX_MATCH_ITEMS: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolRetention {
@@ -491,7 +491,7 @@ mod tests {
             .get("findings")
             .and_then(|value| value.as_str())
             .expect("bounded findings");
-        assert!(retained_findings.len() <= 3_000);
+        assert!(retained_findings.len() <= 10_200);
         assert!(retained_findings.contains("# Plan"));
         assert!(retained_findings.contains("xxxxx"));
         assert!(retained_findings.contains("FINAL-CONCLUSION-SENTINEL"));
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn retains_bounded_read_content_in_history() {
-        let content = "x".repeat(20_000);
+        let content = "x".repeat(30_000);
         let output = json!({
             "ok": true,
             "data": {
@@ -681,7 +681,7 @@ mod tests {
             .and_then(|value| value.get("content"))
             .and_then(|value| value.as_str())
             .unwrap_or("");
-        assert!(rendered.len() < 18_000);
+        assert!(rendered.len() < 26_000);
         assert!(rendered.contains("TRUNCATED FOR HISTORY"));
     }
 

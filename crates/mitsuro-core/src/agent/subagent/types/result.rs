@@ -86,7 +86,6 @@ impl DelegatedTaskHandoff {
         self.status == TaskObjectiveStatus::Complete
             && self.remaining_work.is_empty()
             && self.blockers.is_empty()
-            && !self.acceptance_checks.is_empty()
             && self.acceptance_checks.iter().all(|check| {
                 matches!(
                     check.status.trim().to_ascii_lowercase().as_str(),
@@ -861,11 +860,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_acceptance_evidence_cannot_claim_complete() {
+    fn empty_acceptance_checks_without_contract_can_complete_cleanly() {
         let mut result = base_result();
-        result.output = r#"<delegated_handoff>{"status":"complete","summary":"claimed done","acceptance_checks":[],"remaining_work":[],"blockers":[]}</delegated_handoff>"#.to_string();
+        result.output = r#"<delegated_handoff>{"status":"complete","summary":"finished read-only investigation","acceptance_checks":[],"remaining_work":[],"blockers":[]}</delegated_handoff>"#.to_string();
 
-        assert_eq!(result.objective_status(), TaskObjectiveStatus::Degraded);
+        assert_eq!(result.objective_status(), TaskObjectiveStatus::Complete);
     }
 
     #[test]

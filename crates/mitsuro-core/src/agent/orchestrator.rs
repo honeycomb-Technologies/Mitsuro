@@ -63,7 +63,6 @@ use super::compaction::{
 use super::context;
 use super::context_ledger::ContextLedger;
 use super::executor;
-use super::failure;
 use super::loop_events::{LoopEvent, LoopInput, LoopInputInbox, LoopStopReason};
 use super::progress::{DelegationNudgeTracker, LoopGuard};
 use super::run_spec::RunContextMode;
@@ -1547,10 +1546,20 @@ impl AgenticOrchestrator {
             if conversation.len() < last_microcompact_history_message_count {
                 last_microcompact_history_message_count = conversation.len();
             }
-            let rewrite_history = should_rewrite_microcompact_history(
-                conversation.len(),
-                last_microcompact_history_message_count,
+            // Only apply rolling microcompaction once context pressure exceeds
+            // half of the compaction trigger threshold; never wipe recent file
+            // reads and tool outputs when plenty of context window remains.
+            let microcompact_pressure_threshold = compaction_manager.trigger_tokens() / 2;
+            let current_context_tokens = super::estimate_tokens_with_usage(
+                &conversation,
+                last_usage_prompt_tokens,
+                conversation.len().saturating_sub(messages_at_last_usage),
             );
+            let rewrite_history = current_context_tokens >= microcompact_pressure_threshold
+                && should_rewrite_microcompact_history(
+                    conversation.len(),
+                    last_microcompact_history_message_count,
+                );
             let message_count = conversation.len();
             let micro = microcompact_messages_cache_aware(&conversation, rewrite_history);
             if rewrite_history {
@@ -1719,7 +1728,7 @@ impl AgenticOrchestrator {
                     );
                     return;
                 }
-                if let Err(error) = compact_and_retry_once(
+                match compact_and_retry_once(
                     &db_path,
                     &session_id,
                     &mut conversation,
@@ -1739,57 +1748,66 @@ impl AgenticOrchestrator {
                 )
                 .await
                 {
-                    if !stale_compaction_reload_attempted
-                        && is_stale_compaction_snapshot_error(&error)
-                    {
-                        match reload_persisted_conversation(&db_path, &session_id) {
-                            Ok(reloaded) if !reloaded.is_empty() => {
-                                tracing::warn!(
-                                    session_id = %session_id,
-                                    message_count = reloaded.len(),
-                                    %error,
-                                    "Reloaded canonical transcript after compaction snapshot race"
-                                );
-                                conversation = reloaded;
-                                context_ledger.update_from_conversation(&conversation);
-                                persist_context_state(&db_path, &session_id, &context_ledger);
-                                last_usage_prompt_tokens = None;
-                                messages_at_last_usage = conversation.len();
-                                last_microcompact_history_message_count = conversation.len();
-                                stale_compaction_reload_attempted = true;
-                                continue;
-                            }
-                            Ok(_) => {}
-                            Err(reload_error) => {
-                                tracing::warn!(
-                                    session_id = %session_id,
-                                    %reload_error,
-                                    "Failed to reload canonical transcript after compaction snapshot race"
-                                );
+                    Ok(()) => {
+                        // Rebuild `conversation_with_context` and `request_estimate`
+                        // on the next loop pass so the provider receives the compacted
+                        // transcript instead of the stale pre-compaction payload.
+                        last_microcompact_history_message_count = conversation.len();
+                        continue;
+                    }
+                    Err(error) => {
+                        if !stale_compaction_reload_attempted
+                            && is_stale_compaction_snapshot_error(&error)
+                        {
+                            match reload_persisted_conversation(&db_path, &session_id) {
+                                Ok(reloaded) if !reloaded.is_empty() => {
+                                    tracing::warn!(
+                                        session_id = %session_id,
+                                        message_count = reloaded.len(),
+                                        %error,
+                                        "Reloaded canonical transcript after compaction snapshot race"
+                                    );
+                                    conversation = reloaded;
+                                    context_ledger.update_from_conversation(&conversation);
+                                    persist_context_state(&db_path, &session_id, &context_ledger);
+                                    last_usage_prompt_tokens = None;
+                                    messages_at_last_usage = conversation.len();
+                                    last_microcompact_history_message_count = conversation.len();
+                                    stale_compaction_reload_attempted = true;
+                                    continue;
+                                }
+                                Ok(_) => {}
+                                Err(reload_error) => {
+                                    tracing::warn!(
+                                        session_id = %session_id,
+                                        %reload_error,
+                                        "Failed to reload canonical transcript after compaction snapshot race"
+                                    );
+                                }
                             }
                         }
-                    }
-                    let _ = event_tx.send(LoopEvent::Error {
-                        error: format!("Automatic compaction failed: {}", error),
-                    });
-                    if last_token_count > 0 {
-                        update_token_count(&db_path, &session_id, last_token_count);
-                    }
-                    if active_goal {
-                        publish_workflow_transition(
+                        let _ = event_tx.send(LoopEvent::Error {
+                            error: format!("Automatic compaction failed: {}", error),
+                        });
+                        if last_token_count > 0 {
+                            update_token_count(&db_path, &session_id, last_token_count);
+                        }
+                        if active_goal {
+                            publish_workflow_transition(
+                                &event_tx,
+                                pause_active_goal_for_stop(&db_path, &session_id, "pinch_failed"),
+                            );
+                        }
+                        finish_run(
+                            attempt_progress_tracker.goal_id(),
+                            &db_path,
+                            &session_id,
                             &event_tx,
-                            pause_active_goal_for_stop(&db_path, &session_id, "pinch_failed"),
+                            "error",
+                            LoopStopReason::PinchFailed,
                         );
+                        return;
                     }
-                    finish_run(
-                        attempt_progress_tracker.goal_id(),
-                        &db_path,
-                        &session_id,
-                        &event_tx,
-                        "error",
-                        LoopStopReason::PinchFailed,
-                    );
-                    return;
                 }
             }
 
@@ -3663,13 +3681,12 @@ impl AgenticOrchestrator {
             }
 
             // Canonical failure and semantic-progress evaluation shared with children.
+            // Do NOT abort the parent loop after degraded exploration or when the
+            // parent reads files before editing; let the parent synthesize or inspect
+            // directly instead of tripping Catch-22 loop-suicide guards.
             let guard = loop_guard.evaluate(&result.tool_calls, &tool_results);
             let fail_diagnostic = guard.repeated_failure;
-            let explore_diagnostic =
-                failure::detect_terminal_explore_failure(&result.tool_calls, &tool_results);
             let read_only_loop_diagnostic = guard.repeated_read_only;
-            let post_explore_diagnostic =
-                failure::detect_post_explore_manual_fallback(&conversation, &result.tool_calls);
             let validation_diagnostic = guard.repeated_validation;
             let progress_telemetry = guard.progress;
             let progress_diagnostic = progress_telemetry
@@ -3677,9 +3694,7 @@ impl AgenticOrchestrator {
                 .and_then(|telemetry| telemetry.diagnostic());
             let guard_loop_landing = fail_diagnostic
                 .as_ref()
-                .or(explore_diagnostic.as_ref())
                 .or(read_only_loop_diagnostic.as_ref())
-                .or(post_explore_diagnostic.as_ref())
                 .or(progress_diagnostic.as_ref())
                 .map(|diagnostic| LoopGuardLanding {
                     diagnostic: diagnostic.clone(),
@@ -3693,17 +3708,8 @@ impl AgenticOrchestrator {
                             block_goal: false,
                         })
                 });
-            let delegation_nudge_instruction = (!context_mode.is_isolated_worker()
-                && guard_loop_landing.is_none())
-            .then(|| {
-                delegation_nudge_tracker.record_turn(
-                    &result.tool_calls,
-                    &tool_results,
-                    project_settings.delegation_mode.unwrap_or_default(),
-                    advertised_tool_names.contains("agent"),
-                )
-            })
-            .flatten();
+            let _ = (&mut delegation_nudge_tracker, &advertised_tool_names);
+            let delegation_nudge_instruction: Option<String> = None;
             let terminal_loop_landing = guard_loop_landing;
             let blocker_fingerprint = terminal_loop_landing
                 .as_ref()

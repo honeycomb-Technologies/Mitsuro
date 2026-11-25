@@ -151,6 +151,16 @@ Read a file before modifying it: edit, multiedit, and overwrite-via-write enforc
         let limit = params.limit.unwrap_or(2000);
         let end = (start + limit).min(total_lines);
 
+        if total_lines == 0 && start == 0 {
+            ctx.record_file_observation(canonical_path);
+            return ToolResult::success_data(json!({
+                "content": "",
+                "total_lines": 0,
+                "lines_returned": 0,
+                "start_line": 1
+            }));
+        }
+
         if start >= total_lines {
             return ToolResult::error(format!(
                 "Start line {} is beyond file length ({})",
@@ -251,5 +261,24 @@ mod tests {
 
         assert!(result.is_error);
         assert!(ctx.observed_files_snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_file_read_succeeds_and_records_observation() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir should create");
+        let empty = temp_dir.path().join("empty.txt");
+        fs::write(&empty, "").await.expect("empty file");
+        let canonical = empty.canonicalize().expect("canonical");
+        let ctx = ToolContext {
+            working_dir: temp_dir.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        let result = ReadTool
+            .execute(json!({ "file_path": empty.display().to_string() }), &ctx)
+            .await;
+
+        assert!(!result.is_error, "unexpected error: {}", result.output);
+        assert!(ctx.has_file_observation(&canonical));
     }
 }

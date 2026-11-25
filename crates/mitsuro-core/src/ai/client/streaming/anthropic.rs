@@ -25,7 +25,7 @@ impl AiClient {
         call_start: Instant,
     ) -> Result<mpsc::UnboundedReceiver<StreamPart>> {
         let format_handler = AnthropicFormat::new();
-        let anthropic_messages =
+        let mut anthropic_messages =
             format_handler.convert_messages(&messages, Some(self.provider_id()));
         let prompt_sections = self.system_prompt_sections(
             &self.config().model,
@@ -45,29 +45,6 @@ impl AiClient {
             legacy_thinking,
         );
 
-        // Build request body
-        let mut body = serde_json::json!({
-            "model": self.config().model,
-            "messages": anthropic_messages,
-            "max_tokens": max_tokens,
-            "stream": true,
-        });
-
-        // Build system prompt blocks ordered by stability for optimal caching.
-        //
-        // Prompt caching is prefix-based: the API caches everything from the start
-        // up to each cache_control breakpoint. Static content MUST come first so
-        // that the maximum prefix is shared across requests.
-        //
-        // Order (most stable → least stable):
-        //   1. CC identity (Anthropic OAuth only) — globally stable, cached
-        //   2. Base system prompt (MITSURO_SYSTEM_PROMPT) — globally stable, cached
-        //   3. Frozen Hive coordinator/persona/user identity — stable per run, cached
-        //   4. Project context (CLAUDE.md / KRAB.md) — stable per project, cached
-        //   5. Session context (plan state, skills) — dynamic, NOT cached
-        //
-        // Dynamic session context is appended WITHOUT cache_control so it doesn't
-        // invalidate the cached prefix when plan state changes between turns.
         let is_anthropic_oauth = self.provider_id() == ProviderId::Anthropic
             && crate::auth::is_anthropic_oauth_token(self.api_key());
 
@@ -79,36 +56,34 @@ impl AiClient {
         let cache_control = anthropic_prompt_cache_control(options, self.provider_id());
         let use_caching = cache_control.is_some();
 
-        if let Some(cache_control) = cache_control.as_ref() {
+        // Keep volatile session_context OUT of `body["system"]` when caching is
+        // enabled: Anthropic evaluates prefix caches across `tools -> system -> messages`,
+        // so mutating `system` before `messages[0]` invalidates the entire conversation
+        // history cache on every turn. Place volatile session context at the tail of
+        // `messages` (matching OpenAI Responses/Codex) and place a single cache
+        // breakpoint on the final stable system block to stay well under Anthropic's
+        // 4-breakpoint limit even with OAuth + top-level auto-caching.
+        let system_value = if let Some(cache_control) = cache_control.as_ref() {
             let mut system_blocks: Vec<Value> = Vec::new();
 
-            // Block 1 (optional): Anthropic OAuth compatibility identity. Keep
-            // this exact transport-required prefix; the shared prompt describes
-            // the product role (operating inside Mitsuro) rather than asserting a
-            // second underlying model identity.
             if is_anthropic_oauth {
                 system_blocks.push(serde_json::json!({
                     "type": "text",
-                    "text": "You are Claude Code, Anthropic's official CLI for Claude.",
-                    "cache_control": cache_control.clone()
+                    "text": "You are Claude Code, Anthropic's official CLI for Claude."
                 }));
             }
 
-            // Block 2: Base system prompt — globally cached, never changes
             if !prompt_sections.base_prompt.is_empty() {
                 system_blocks.push(serde_json::json!({
                     "type": "text",
-                    "text": prompt_sections.base_prompt.as_str(),
-                    "cache_control": cache_control.clone()
+                    "text": prompt_sections.base_prompt.as_str()
                 }));
             }
 
-            // Block 3 (optional): frozen identity — cached for the run.
             if !prompt_sections.identity_context.is_empty() {
                 system_blocks.push(serde_json::json!({
                     "type": "text",
-                    "text": prompt_sections.identity_context.as_str(),
-                    "cache_control": cache_control.clone()
+                    "text": prompt_sections.identity_context.as_str()
                 }));
                 debug!(
                     "Hive identity block added ({} chars, cached)",
@@ -116,12 +91,10 @@ impl AiClient {
                 );
             }
 
-            // Block 4 (optional): Project context — cached per project, stable within session
             if !prompt_sections.project_context.is_empty() {
                 system_blocks.push(serde_json::json!({
                     "type": "text",
-                    "text": prompt_sections.project_context.as_str(),
-                    "cache_control": cache_control.clone()
+                    "text": prompt_sections.project_context.as_str()
                 }));
                 debug!(
                     "Project context block added ({} chars, cached)",
@@ -129,30 +102,37 @@ impl AiClient {
                 );
             }
 
-            // Block 5 (optional): Session context — dynamic, NO cache_control
-            // Plan state and skills change frequently. Placing them last without
-            // a cache breakpoint means they don't invalidate the static prefix.
+            if let Some(last_stable) = system_blocks.last_mut().and_then(Value::as_object_mut) {
+                last_stable.insert("cache_control".to_string(), cache_control.clone());
+            }
+
             if !prompt_sections.session_context.is_empty() {
-                system_blocks.push(serde_json::json!({
-                    "type": "text",
-                    "text": prompt_sections.session_context.as_str()
-                }));
+                append_volatile_session_context(
+                    &mut anthropic_messages,
+                    prompt_sections.session_context.as_str(),
+                );
                 debug!(
-                    "Session context block added ({} chars, not cached)",
+                    "Session context appended to trailing user turn ({} chars, preserving prefix cache)",
                     prompt_sections.session_context.len()
                 );
             }
 
-            if !system_blocks.is_empty() {
-                body["system"] = Value::Array(system_blocks);
-            }
             debug!("System prompt split into cache-optimized blocks");
+            (!system_blocks.is_empty()).then_some(Value::Array(system_blocks))
         } else {
-            // No caching: combine everything into a single string
             let system = prompt_sections.combined();
-            if !system.is_empty() {
-                body["system"] = Value::String(system);
-            }
+            (!system.is_empty()).then_some(Value::String(system))
+        };
+
+        // Build request body
+        let mut body = serde_json::json!({
+            "model": self.config().model,
+            "messages": anthropic_messages,
+            "max_tokens": max_tokens,
+            "stream": true,
+        });
+        if let Some(system) = system_value {
+            body["system"] = system;
         }
 
         // Temperature incompatible with reasoning - only add if reasoning is off
@@ -253,4 +233,34 @@ impl AiClient {
             &self.config().model,
         ))
     }
+}
+
+fn append_volatile_session_context(messages: &mut Vec<Value>, session_context: &str) {
+    let block = serde_json::json!({
+        "type": "text",
+        "text": format!("[RUNTIME SESSION CONTEXT]\n{session_context}\n[/RUNTIME SESSION CONTEXT]")
+    });
+    if let Some(last) = messages.last_mut() {
+        if last.get("role").and_then(Value::as_str) == Some("user") {
+            match last.get_mut("content") {
+                Some(Value::Array(blocks)) => {
+                    blocks.push(block);
+                    return;
+                }
+                Some(Value::String(existing)) => {
+                    let prev = std::mem::take(existing);
+                    last["content"] = serde_json::json!([
+                        { "type": "text", "text": prev },
+                        block
+                    ]);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    messages.push(serde_json::json!({
+        "role": "user",
+        "content": [block]
+    }));
 }

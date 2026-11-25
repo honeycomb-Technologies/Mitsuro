@@ -823,7 +823,7 @@ pub(super) async fn run_orchestrator_event_bridge(
 ) {
     let mut outcome = ChatStreamRunOutcome::default();
     let mut skipped_events = 0usize;
-    let mut sse_connected = true;
+    let mut sse_tx = Some(sse_tx);
 
     while let Some(loop_event) = event_rx.recv().await {
         outcome.record_event(
@@ -849,18 +849,19 @@ pub(super) async fn run_orchestrator_event_bridge(
             *delegated_sse_open.lock().await = false;
         }
 
-        let delivered = if !sse_connected {
-            true
-        } else {
-            forward_loop_event(&sse_tx, &session_id, loop_event, &mut skipped_events).await
+        let delivered = match sse_tx.as_ref() {
+            Some(tx) => forward_loop_event(tx, &session_id, loop_event, &mut skipped_events).await,
+            None => true,
         };
-        if sse_connected && !delivered {
-            sse_connected = false;
+        if sse_tx.is_some() && !delivered {
+            // Drop the sender immediately so Axum closes the HTTP SSE stream
+            // instead of emitting 15s keep-alives forever while discarding events.
+            sse_tx = None;
             skipped_events = 0;
             *delegated_sse_open.lock().await = false;
             tracing::info!(
                 session_id = %session_id,
-                "SSE client disconnected; continuing to drain orchestrator events"
+                "SSE client disconnected or timed out; closed SSE stream while draining orchestrator"
             );
         }
 

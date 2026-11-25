@@ -558,7 +558,7 @@ fn microcompact_truncates_unicode_tool_results_safely() {
             is_error: None,
         }],
     });
-    for index in 0..7 {
+    for index in 0..13 {
         conversation.push(text_message(Role::Assistant, &format!("assistant {index}")));
     }
 

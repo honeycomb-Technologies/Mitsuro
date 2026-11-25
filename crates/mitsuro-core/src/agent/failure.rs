@@ -303,7 +303,13 @@ fn validation_signature(call: &AiToolCall) -> String {
     if name == "agent" {
         return "agent:verify".to_string();
     }
-    validation_families(arguments).join("+")
+    let families = validation_families(arguments).join("+");
+    let command = arguments
+        .get("command")
+        .and_then(|value| value.as_str())
+        .map(super::hooks::shell_policy::semantic_bash_signature)
+        .unwrap_or_default();
+    format!("{families}:{command}")
 }
 
 fn validation_families(arguments: &serde_json::Value) -> Vec<&'static str> {
@@ -961,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_semantic_validation_sequence_trips_despite_command_drift() {
+    fn repeated_semantic_validation_sequence_allows_distinct_commands_and_stops_duplicates() {
         let validation = |id: &str, command: &str| AiToolCall {
             id: id.to_string(),
             name: "bash".to_string(),
@@ -974,30 +980,45 @@ mod tests {
         };
         let mut counters = HashMap::new();
 
+        // Distinct passing test commands across different targets must not trip the loop guard.
         assert!(detect_repeated_validation_sequence(
             &mut counters,
-            &[validation("v1", "npm test && node --check app.js")],
+            &[validation("v1", "cargo test -p mitsuro-core")],
             &[success("v1")],
         )
         .is_none());
         assert!(detect_repeated_validation_sequence(
             &mut counters,
-            &[validation(
-                "v2",
-                "npm test -- --runInBand && node --check src/app.js"
-            )],
+            &[validation("v2", "cargo test -p mitsuro-server")],
             &[success("v2")],
+        )
+        .is_none());
+        assert!(detect_repeated_validation_sequence(
+            &mut counters,
+            &[validation("v3", "cargo test -p mitsuro-cli")],
+            &[success("v3")],
+        )
+        .is_none());
+
+        // Repeating the same passing validation command 3 consecutive times still stops.
+        assert!(detect_repeated_validation_sequence(
+            &mut counters,
+            &[validation("d1", "npm test && node --check app.js")],
+            &[success("d1")],
+        )
+        .is_none());
+        assert!(detect_repeated_validation_sequence(
+            &mut counters,
+            &[validation("d2", "npm test && node --check app.js")],
+            &[success("d2")],
         )
         .is_none());
         let diagnostic = detect_repeated_validation_sequence(
             &mut counters,
-            &[validation(
-                "v3",
-                "npm test -- --silent && node --check scripts/deploy.js",
-            )],
-            &[success("v3")],
+            &[validation("d3", "npm test && node --check app.js")],
+            &[success("d3")],
         )
-        .expect("third equivalent validation turn should stop");
+        .expect("third identical validation turn should stop");
 
         assert!(diagnostic.starts_with("Validation completed successfully."));
         assert!(diagnostic.contains("3 consecutive runs"));

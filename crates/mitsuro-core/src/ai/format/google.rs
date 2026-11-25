@@ -2,6 +2,8 @@
 //!
 //! Handles conversion to Google AI API format (contents, parts, functionDeclarations).
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
 use super::{FormatHandler, RequestOptions};
@@ -35,6 +37,15 @@ impl FormatHandler for GoogleFormat {
         messages: &[ModelMessage],
         _provider_id: Option<ProviderId>,
     ) -> Vec<Value> {
+        let mut tool_names_by_id: HashMap<&str, &str> = HashMap::new();
+        for message in messages {
+            for content in &message.content {
+                if let Content::ToolUse { id, name, .. } = content {
+                    tool_names_by_id.insert(id.as_str(), name.as_str());
+                }
+            }
+        }
+
         messages
             .iter()
             .filter(|m| m.role != Role::System) // System handled separately
@@ -48,7 +59,7 @@ impl FormatHandler for GoogleFormat {
                 let parts: Vec<Value> = m
                     .content
                     .iter()
-                    .filter_map(convert_content_to_part)
+                    .filter_map(|content| convert_content_to_part(content, &tool_names_by_id))
                     .collect();
 
                 serde_json::json!({
@@ -120,7 +131,10 @@ impl FormatHandler for GoogleFormat {
 }
 
 /// Convert a single content block to Google parts format
-fn convert_content_to_part(content: &Content) -> Option<Value> {
+fn convert_content_to_part(
+    content: &Content,
+    tool_names_by_id: &HashMap<&str, &str>,
+) -> Option<Value> {
     match content {
         Content::Text { text, citations } => {
             Some(serde_json::json!({"text": crate::ai::format::provider_text(text, citations)}))
@@ -165,10 +179,14 @@ fn convert_content_to_part(content: &Content) -> Option<Value> {
             output,
             ..
         } => {
-            // Function response in user message
+            // Gemini requires the original function name here, not the synthetic call ID.
+            let function_name = tool_names_by_id
+                .get(tool_use_id.as_str())
+                .copied()
+                .unwrap_or(tool_use_id.as_str());
             Some(serde_json::json!({
                 "functionResponse": {
-                    "name": tool_use_id,
+                    "name": function_name,
                     "response": {
                         "content": output
                     }
@@ -176,5 +194,37 @@ fn convert_content_to_part(content: &Content) -> Option<Value> {
             }))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn function_response_uses_original_tool_name_instead_of_synthetic_id() {
+        let format = GoogleFormat::new();
+        let messages = vec![
+            ModelMessage {
+                role: Role::Assistant,
+                content: vec![Content::ToolUse {
+                    id: "google_abc-123".to_string(),
+                    name: "read".to_string(),
+                    input: json!({ "file_path": "src/lib.rs" }),
+                }],
+            },
+            ModelMessage {
+                role: Role::User,
+                content: vec![Content::ToolResult {
+                    tool_use_id: "google_abc-123".to_string(),
+                    output: json!({ "ok": true }),
+                    is_error: None,
+                }],
+            },
+        ];
+
+        let converted = format.convert_messages(&messages, Some(ProviderId::OpenRouter));
+        assert_eq!(converted[1]["parts"][0]["functionResponse"]["name"], "read");
     }
 }

@@ -950,7 +950,7 @@ mod snapshot_tests {
                 is_error: None,
             }],
         }];
-        for index in 0..7 {
+        for index in 0..13 {
             conversation.push(ModelMessage {
                 role: Role::Assistant,
                 content: vec![Content::text(format!("assistant {index}"))],

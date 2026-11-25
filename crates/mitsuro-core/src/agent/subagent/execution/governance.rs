@@ -45,40 +45,24 @@ pub(super) fn build_subagent_tool_context(task: &SubAgentTask, timeout_secs: u64
 }
 
 fn configure_sanitized_command_environment(ctx: &mut ToolContext) {
-    let root = ctx
-        .filesystem_access_root()
-        .unwrap_or_else(|| ctx.working_dir.clone());
-    let home = root.join(".mitsuro/home");
-    let temp = root.join(".mitsuro/tmp");
-    let cache = root.join(".mitsuro/cache");
-    let cargo = root.join(".cargo-home");
-    let npm = root.join(".mitsuro/npm");
-
-    for directory in [&home, &temp, &cache, &cargo, &npm] {
-        if let Err(error) = std::fs::create_dir_all(directory) {
-            tracing::warn!(
-                path = %directory.display(),
-                %error,
-                "Failed to prepare delegated command runtime directory"
-            );
-        }
+    // Isolate only temporary scratch space outside the repository.
+    // Do NOT override HOME, CARGO_HOME, XDG_CACHE_HOME, or npm caches into empty
+    // directories inside the user's repo — doing so breaks cargo/git/ssh/node
+    // toolchains and pollutes the working tree.
+    let temp = std::env::temp_dir().join("mitsuro-subagent-tmp");
+    if let Err(error) = std::fs::create_dir_all(&temp) {
+        tracing::warn!(
+            path = %temp.display(),
+            %error,
+            "Failed to prepare delegated temporary directory"
+        );
     }
 
     let environment = &mut ctx.command_environment;
-    for (key, path) in [
-        ("HOME", &home),
-        ("USERPROFILE", &home),
-        ("TMPDIR", &temp),
-        ("TMP", &temp),
-        ("TEMP", &temp),
-        ("XDG_CACHE_HOME", &cache),
-        ("CARGO_HOME", &cargo),
-        ("npm_config_cache", &npm),
-        ("NPM_CONFIG_CACHE", &npm),
-    ] {
+    for key in ["TMPDIR", "TMP", "TEMP"] {
         environment
             .entry(key.to_string())
-            .or_insert_with(|| path.display().to_string());
+            .or_insert_with(|| temp.display().to_string());
     }
 
     if !environment.contains_key("RUSTUP_HOME") {
@@ -135,9 +119,13 @@ mod tests {
         for (key, value) in environment {
             assert_eq!(context.command_environment.get(&key), Some(&value));
         }
-        assert_eq!(
-            context.command_environment.get("HOME"),
-            Some(&root.join(".mitsuro/home").display().to_string())
+        assert!(
+            !context.command_environment.contains_key("HOME"),
+            "delegated environment must not override host HOME into the repo"
+        );
+        assert!(
+            !root.join(".mitsuro/home").exists(),
+            "delegated environment must not pollute workspace with .mitsuro/home"
         );
         assert_eq!(
             context.command_environment_policy,

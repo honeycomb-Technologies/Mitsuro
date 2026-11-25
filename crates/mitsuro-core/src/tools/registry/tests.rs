@@ -271,7 +271,7 @@ fn default_code_request_surface_is_small_and_deterministic() {
         .collect::<Vec<_>>();
 
     assert!(filtered.len() <= DEFAULT_CODE_TOOL_LIMIT);
-    assert_eq!(filtered.len(), 8);
+    assert_eq!(filtered.len(), 9);
     assert_eq!(
         filtered_names,
         vec![
@@ -283,6 +283,7 @@ fn default_code_request_surface_is_small_and_deterministic() {
             "grep",
             "read",
             "tool_search",
+            "web_search",
         ]
     );
 }
@@ -374,7 +375,7 @@ fn non_gpt_models_receive_edit_and_write_instead_of_apply_patch() {
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
 
-    assert_eq!(names.len(), DEFAULT_CODE_TOOL_LIMIT - 1);
+    assert_eq!(names.len(), 9);
     assert!(names.iter().any(|name| name == "edit"));
     assert!(names.iter().any(|name| name == "write"));
     assert!(names.iter().any(|name| name == "glob"));

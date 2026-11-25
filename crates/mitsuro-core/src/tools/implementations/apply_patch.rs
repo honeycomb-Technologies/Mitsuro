@@ -324,6 +324,7 @@ async fn apply_update(path: &str, chunks: &[Chunk], ctx: &ToolContext) -> Result
 
     // Collect all replacements first, then apply in reverse order
     let mut replacements: Vec<(usize, usize, Vec<String>)> = Vec::new();
+    let mut search_cursor = 0usize;
 
     for chunk in chunks {
         // Extract context/remove lines for seeking and add lines for replacement
@@ -348,16 +349,13 @@ async fn apply_update(path: &str, chunks: &[Chunk], ctx: &ToolContext) -> Result
             continue;
         }
 
-        // Use seek_sequence to find where this chunk applies
+        // Use forward seek_sequence advancing from the previous chunk's end.
+        // Trailing context lines are standard in unified hunks and do NOT imply EOF.
         let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
         let pattern_refs: Vec<&str> = seek_pattern.iter().map(|s| s.as_str()).collect();
-        let is_eof = chunk
-            .context
-            .last()
-            .is_some_and(|cl| matches!(cl, ChunkLine::Context(_)));
 
-        let start =
-            matching::seek_sequence(&line_refs, &pattern_refs, 0, is_eof).ok_or_else(|| {
+        let start = matching::seek_sequence(&line_refs, &pattern_refs, search_cursor, false)
+            .ok_or_else(|| {
                 format!(
                     "Could not find matching location for chunk starting with: {:?}",
                     seek_pattern.first().unwrap_or(&String::new())
@@ -365,6 +363,7 @@ async fn apply_update(path: &str, chunks: &[Chunk], ctx: &ToolContext) -> Result
             })?;
 
         let end = start + seek_pattern.len();
+        search_cursor = end;
         replacements.push((start, end, new_lines));
     }
 

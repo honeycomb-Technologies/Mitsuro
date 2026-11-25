@@ -53,8 +53,9 @@ pub fn truncate_tail(text: &str, max_lines: usize, max_bytes: usize) -> Truncati
     // Join and apply byte limit
     let joined = line_limited.join("\n");
     let (final_text, lines_shown) = if joined.len() > max_bytes {
-        // Take last max_bytes bytes, aligned to line boundary
-        let skip = joined.len() - max_bytes;
+        // Take last max_bytes bytes, aligned to UTF-8 and line boundary
+        let raw_skip = joined.len() - max_bytes;
+        let skip = ceil_char_boundary(&joined, raw_skip);
         // Find next newline after skip point
         let start = joined[skip..]
             .find('\n')
@@ -107,8 +108,9 @@ pub fn truncate_head(text: &str, max_lines: usize, max_bytes: usize) -> Truncati
     // Join and apply byte limit
     let joined = line_limited.join("\n");
     let (final_text, lines_shown) = if joined.len() > max_bytes {
-        // Take first max_bytes bytes, aligned to line boundary
-        let cutoff = joined[..max_bytes].rfind('\n').unwrap_or(max_bytes);
+        // Take first max_bytes bytes, aligned to UTF-8 and line boundary
+        let safe_max = floor_char_boundary(&joined, max_bytes);
+        let cutoff = joined[..safe_max].rfind('\n').unwrap_or(safe_max);
         let trimmed = &joined[..cutoff];
         let shown = trimmed.lines().count();
         (trimmed.to_string(), shown)
@@ -126,6 +128,22 @@ pub fn truncate_head(text: &str, max_lines: usize, max_bytes: usize) -> Truncati
         bytes_shown,
         bytes_total,
     }
+}
+
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut boundary = index.min(text.len());
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    boundary
+}
+
+fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut boundary = index.min(text.len());
+    while boundary < text.len() && !text.is_char_boundary(boundary) {
+        boundary += 1;
+    }
+    boundary
 }
 
 #[cfg(test)]
@@ -177,5 +195,17 @@ mod tests {
         let result = truncate_tail(text, 2, 100_000);
         let notice = result.notice().unwrap();
         assert!(notice.contains("2 of 5 lines"));
+    }
+
+    #[test]
+    fn test_truncate_utf8_boundaries_do_not_panic() {
+        let text = "── error ── 🦀 ".repeat(40);
+        let tail = truncate_tail(&text, 100, 37);
+        assert!(tail.was_truncated);
+        assert!(tail.bytes_shown <= 37);
+
+        let head = truncate_head(&text, 100, 37);
+        assert!(head.was_truncated);
+        assert!(head.bytes_shown <= 37);
     }
 }

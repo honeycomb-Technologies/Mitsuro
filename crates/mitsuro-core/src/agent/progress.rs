@@ -5,6 +5,7 @@
 //! cosmetically different calls cannot keep an agent alive indefinitely.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::ai::types::{AiToolCall, Content, ModelMessage, Role};
+#[cfg(test)]
 use crate::storage::DelegationMode;
 use crate::tools::registry::{
     agent_call_action, agent_call_requests_write, effective_tool_call, tool_policy_for_call,
@@ -221,6 +223,7 @@ impl DelegationNudgeTracker {
         self.reset_sequence();
     }
 
+    #[cfg(test)]
     pub(crate) fn record_turn(
         &mut self,
         tool_calls: &[AiToolCall],
@@ -279,6 +282,7 @@ impl DelegationNudgeTracker {
     }
 }
 
+#[cfg(test)]
 fn observation_areas(call: &AiToolCall) -> HashSet<String> {
     let (name, arguments) = effective_tool_call(&call.name, &call.arguments);
     let mut candidates = Vec::new();
@@ -305,6 +309,7 @@ fn observation_areas(call: &AiToolCall) -> HashSet<String> {
         .collect()
 }
 
+#[cfg(test)]
 fn collect_string_values(value: &Value, values: &mut Vec<String>) {
     match value {
         Value::String(value) => values.push(value.clone()),
@@ -317,6 +322,7 @@ fn collect_string_values(value: &Value, values: &mut Vec<String>) {
     }
 }
 
+#[cfg(test)]
 fn normalize_observation_area(candidate: &str) -> Option<String> {
     let candidate = candidate
         .trim_matches(|character: char| {

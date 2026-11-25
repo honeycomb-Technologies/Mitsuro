@@ -6,7 +6,7 @@
 //! - Handles stream timeout (configurable idle timeout)
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
@@ -18,7 +18,8 @@ use serde_json::Value;
 use super::compaction::is_context_overflow_error;
 use super::loop_events::{LoopEvent, LoopStopReason};
 
-const RECOVERY_CHECKPOINT_CHAR_INTERVAL: usize = 256;
+const RECOVERY_CHECKPOINT_CHAR_INTERVAL: usize = 2_048;
+const RECOVERY_CHECKPOINT_TIME_INTERVAL: Duration = Duration::from_secs(2);
 const TOOL_ARGUMENT_PROGRESS_INTERVAL_BYTES: usize = 4 * 1024;
 
 /// Typed classification of the stream failure that terminated a turn.
@@ -122,6 +123,7 @@ pub(crate) async fn process_stream(
     let mut produced_output = false;
     let mut had_server_tool_activity = false;
     let mut last_checkpoint_text_len = 0usize;
+    let mut last_checkpoint_at = Instant::now();
     let mut tool_argument_progress = HashMap::<String, (String, usize, usize)>::new();
 
     loop {
@@ -180,6 +182,7 @@ pub(crate) async fn process_stream(
                     &thinking_buffer,
                     &recovery_tool_calls,
                     &mut last_checkpoint_text_len,
+                    &mut last_checkpoint_at,
                     &mut on_checkpoint,
                     false,
                 );
@@ -197,6 +200,7 @@ pub(crate) async fn process_stream(
                     &thinking_buffer,
                     &recovery_tool_calls,
                     &mut last_checkpoint_text_len,
+                    &mut last_checkpoint_at,
                     &mut on_checkpoint,
                     false,
                 );
@@ -251,6 +255,7 @@ pub(crate) async fn process_stream(
                     &thinking_buffer,
                     &recovery_tool_calls,
                     &mut last_checkpoint_text_len,
+                    &mut last_checkpoint_at,
                     &mut on_checkpoint,
                     true,
                 );
@@ -283,6 +288,7 @@ pub(crate) async fn process_stream(
                     &thinking_buffer,
                     &recovery_tool_calls,
                     &mut last_checkpoint_text_len,
+                    &mut last_checkpoint_at,
                     &mut on_checkpoint,
                     true,
                 );
@@ -365,6 +371,7 @@ pub(crate) async fn process_stream(
                     &thinking_buffer,
                     &recovery_tool_calls,
                     &mut last_checkpoint_text_len,
+                    &mut last_checkpoint_at,
                     &mut on_checkpoint,
                     text_citations.len() != previous_citation_count,
                 );
@@ -492,16 +499,21 @@ fn maybe_checkpoint(
     thinking: &str,
     tool_calls: &[StreamToolCallSummary],
     last_checkpoint_text_len: &mut usize,
+    last_checkpoint_at: &mut Instant,
     on_checkpoint: &mut impl FnMut(&StreamCheckpoint),
     force: bool,
 ) {
+    let total_streamed_len = text.len().saturating_add(thinking.len());
     if !force
-        && text.len().saturating_sub(*last_checkpoint_text_len) < RECOVERY_CHECKPOINT_CHAR_INTERVAL
+        && (total_streamed_len.saturating_sub(*last_checkpoint_text_len)
+            < RECOVERY_CHECKPOINT_CHAR_INTERVAL
+            || last_checkpoint_at.elapsed() < RECOVERY_CHECKPOINT_TIME_INTERVAL)
     {
         return;
     }
 
-    *last_checkpoint_text_len = text.len();
+    *last_checkpoint_text_len = total_streamed_len;
+    *last_checkpoint_at = Instant::now();
     on_checkpoint(&StreamCheckpoint {
         text: text.to_string(),
         citations: citations.to_vec(),

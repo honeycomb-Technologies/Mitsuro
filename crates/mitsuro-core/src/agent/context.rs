@@ -649,11 +649,9 @@ pub fn inject_context_with_hive_profile_and_group(
     let delegation_mode = project_settings.delegation_mode.unwrap_or(if is_hive {
         DelegationMode::Proactive
     } else {
-        // Code mode is the coordinating parent by product contract. The
-        // Orchestrator prompt still keeps simple and tightly-coupled work in
-        // the parent, while making substantial decomposable work delegate
-        // early instead of relying on a weak best-effort suggestion.
-        DelegationMode::Orchestrator
+        // Default interactive Chat/Code sessions to Balanced so the primary
+        // agent works directly with tools and only delegates when clearly beneficial.
+        DelegationMode::Balanced
     });
     injected.push(ModelMessage {
         role: Role::System,

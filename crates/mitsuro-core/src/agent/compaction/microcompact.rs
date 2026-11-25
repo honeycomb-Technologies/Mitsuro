@@ -6,7 +6,7 @@ use crate::agent::history_policy::ToolRetention;
 use crate::ai::types::{Content, ModelMessage, Role};
 use serde_json::Value;
 
-const KEEP_RECENT_MESSAGES: usize = 6;
+const KEEP_RECENT_MESSAGES: usize = 12;
 const KEEP_RECENT_THINKING_ASSISTANTS: usize = 2;
 const MAX_COMPLETED_TOOL_INPUT_CHARS: usize = 4_000;
 /// Batch rolling history rewrites so a warm prefix is not invalidated on every
@@ -48,12 +48,16 @@ pub(crate) fn microcompact_messages_cache_aware(
 
     let mut messages = conversation.to_vec();
     let mut history_rewritten = false;
+    let mut tool_inputs_rewritten = false;
     if rewrite_history {
         let thinking_changed = strip_old_thinking(&mut messages);
         let tool_results_changed = compact_old_tool_results(&mut messages);
         history_rewritten = thinking_changed || tool_results_changed;
+        // Keep completed ToolUse input pruning inside the cache-aware batch gate
+        // so writing a file does not mutate the prefix and bust prompt caching
+        // on the very next turn.
+        tool_inputs_rewritten = compact_large_tool_inputs(&mut messages);
     }
-    let tool_inputs_rewritten = compact_large_tool_inputs(&mut messages);
     let changed = history_rewritten || tool_inputs_rewritten;
 
     MicrocompactResult {
@@ -219,10 +223,15 @@ fn compact_old_tool_results(messages: &mut [ModelMessage]) -> bool {
                     changed = true;
                 }
                 "drop_after_compaction" => {
+                    const CLEARED_PLACEHOLDER: &str =
+                        "[Old tool result content cleared during microcompact — re-run tool if needed]";
+                    if output.get("result").and_then(Value::as_str) == Some(CLEARED_PLACEHOLDER) {
+                        continue;
+                    }
                     *output = serde_json::json!({
                         "retention": ToolRetention::DropAfterCompaction.as_str(),
                         "summary": summary,
-                        "result": "[Old tool result content cleared during microcompact — re-run tool if needed]",
+                        "result": CLEARED_PLACEHOLDER,
                     });
                     changed = true;
                 }

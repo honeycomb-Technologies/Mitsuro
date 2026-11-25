@@ -63,12 +63,26 @@ pub(super) fn build_memory_context(
         MemoryType::Project,
         MemoryType::Reference,
     ] {
+        // User preferences and behavioral feedback/corrections apply across every
+        // task regardless of lexical token overlap with the latest prompt.
+        // Project and reference memories remain relevance-gated to keep context lean.
+        let always_include = matches!(memory_type, MemoryType::User | MemoryType::Feedback);
         let mut typed = memories
             .iter()
             .filter(|memory| memory.memory_type == *memory_type)
             .filter_map(|memory| {
                 let score = memory_relevance_score(memory, &query_terms);
-                (score > 0.0).then_some((score, memory))
+                if score > 0.0 || always_include {
+                    let rank = if score > 0.0 {
+                        score + 1.0
+                    } else {
+                        recency_multiplier(&memory.updated_at)
+                            * (0.5 + 0.5 * (memory.confidence as f32).clamp(0.05, 1.0))
+                    };
+                    Some((rank, memory))
+                } else {
+                    None
+                }
             })
             .collect::<Vec<_>>();
         typed.sort_by(|left, right| {

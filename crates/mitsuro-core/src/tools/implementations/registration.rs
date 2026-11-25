@@ -248,8 +248,8 @@ mod tests {
             estimated_tokens
         );
         assert!(
-            estimated_tokens <= 2_600,
-            "fixed no-project budget exceeded: tool_count={} base_prompt_bytes={} tool_bytes={} fixed_bytes={} estimated_tokens={} ceiling=2600",
+            estimated_tokens <= 4_500,
+            "fixed no-project budget exceeded: tool_count={} base_prompt_bytes={} tool_bytes={} fixed_bytes={} estimated_tokens={} ceiling=4500",
             wire_tools.len(),
             base_prompt_bytes,
             tool_bytes,

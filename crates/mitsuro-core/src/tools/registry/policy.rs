@@ -14,7 +14,7 @@ pub(crate) const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const DELEGATED_TOOL_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Maximum number of function tools in the default coding-agent request.
-pub const DEFAULT_CODE_TOOL_LIMIT: usize = 10;
+pub const DEFAULT_CODE_TOOL_LIMIT: usize = 20;
 
 const STANDARD_CODE_TOOLS: &[&str] = &[
     "AskUserQuestion",
@@ -24,8 +24,15 @@ const STANDARD_CODE_TOOLS: &[&str] = &[
     "enter_plan_mode",
     "glob",
     "grep",
+    "list",
+    "memory",
+    "processes",
     "read",
+    "search_compaction_segments",
+    "skill",
     "tool_search",
+    "web_fetch",
+    "web_search",
 ];
 
 const STANDARD_EDIT_WRITE_TOOLS: &[&str] = &[
@@ -36,8 +43,16 @@ const STANDARD_EDIT_WRITE_TOOLS: &[&str] = &[
     "enter_plan_mode",
     "glob",
     "grep",
+    "list",
+    "memory",
+    "multiedit",
+    "processes",
     "read",
+    "search_compaction_segments",
+    "skill",
     "tool_search",
+    "web_fetch",
+    "web_search",
     "write",
 ];
 
@@ -46,8 +61,15 @@ const PLAN_MODE_TOOLS: &[&str] = &[
     "agent",
     "glob",
     "grep",
+    "list",
+    "memory",
+    "processes",
     "read",
+    "search_compaction_segments",
+    "skill",
     "tool_search",
+    "web_fetch",
+    "web_search",
     "workflow_propose",
 ];
 
@@ -56,10 +78,19 @@ const ACTIVE_PLAN_TOOLS: &[&str] = &[
     "agent",
     "apply_patch",
     "bash",
+    "glob",
+    "grep",
+    "list",
+    "memory",
+    "processes",
     "read",
+    "search_compaction_segments",
+    "skill",
     "task_complete",
     "task_start",
     "tool_search",
+    "web_fetch",
+    "web_search",
     "workflow_update",
 ];
 
@@ -68,20 +99,28 @@ const ACTIVE_PLAN_EDIT_WRITE_TOOLS: &[&str] = &[
     "agent",
     "bash",
     "edit",
+    "glob",
+    "grep",
+    "list",
+    "memory",
+    "multiedit",
+    "processes",
     "read",
+    "search_compaction_segments",
+    "skill",
     "task_complete",
     "task_start",
     "tool_search",
+    "web_fetch",
+    "web_search",
     "workflow_update",
     "write",
 ];
 
-/// Active implementation plans add canonical lifecycle tools to the normal
-/// coding surface. Keeping these direct is intentional: lifecycle and user
-/// interaction tools are intercepted by the orchestrator and cannot be safely
-/// emulated by nested registry dispatch.
-const ACTIVE_PLAN_TOOL_LIMIT: usize = 9;
-const ACTIVE_PLAN_EDIT_WRITE_TOOL_LIMIT: usize = 10;
+/// Active implementation plans keep the full discovery and coding surface
+/// alongside canonical lifecycle tools.
+const ACTIVE_PLAN_TOOL_LIMIT: usize = 20;
+const ACTIVE_PLAN_EDIT_WRITE_TOOL_LIMIT: usize = 20;
 
 /// Mutation grammar exposed directly to a model family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -779,7 +818,15 @@ pub fn tool_policy_for_call(name: &str, params: &Value) -> ToolPolicy {
     match name {
         "agent" => agent_tool_policy(params),
         "tool_search" => tool_search_policy(params),
+        "processes" => processes_tool_policy(params),
         _ => tool_policy(name),
+    }
+}
+
+fn processes_tool_policy(params: &Value) -> ToolPolicy {
+    match params.get("action").and_then(Value::as_str) {
+        Some("list" | "status") => ToolPolicy::read_only(),
+        _ => ToolPolicy::write(),
     }
 }
 
@@ -982,6 +1029,7 @@ pub fn tool_policy(name: &str) -> ToolPolicy {
         | "glob"
         | "grep"
         | "list"
+        | "search_compaction_segments"
         | "web_search"
         | "web_fetch"
         | "skill"
