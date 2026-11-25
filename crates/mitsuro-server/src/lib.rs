@@ -3,7 +3,7 @@
 //! Self-hosted API server for chat, tools, sessions, and local workspace access.
 //! This is a library crate — the server is started via `start_server()`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -29,12 +29,12 @@ use tower_http::{
 };
 
 use mitsuro_core::agent::{
-    AgentCancellation, LoggingHook, PackageHookConfig, PlanModeHook, SafetyHook, UserHookManager,
-    UserPostToolHook, UserPreToolHook,
+    AgentCancellation, LoggingHook, PlanModeHook, SafetyHook, UserHookManager, UserPostToolHook,
+    UserPreToolHook,
 };
 use mitsuro_core::ai::client::AiClient;
 use mitsuro_core::ai::models::{create_model_registry, SharedModelRegistry};
-use mitsuro_core::mcp::{McpConnectionAuthority, McpManager, McpPackageConfig};
+use mitsuro_core::mcp::McpManager;
 use mitsuro_core::paths;
 use mitsuro_core::process::ProcessRegistry;
 use mitsuro_core::skills::SkillsManager;
@@ -325,7 +325,6 @@ async fn initialize_mcp_manager(
     mode: HiveRuntimeMode,
     working_dir: &std::path::Path,
     tool_registry: &ToolRegistry,
-    package_configs: Vec<McpPackageConfig>,
 ) -> Arc<McpManager> {
     let manager = Arc::new(McpManager::new(working_dir.to_path_buf()));
     if matches!(
@@ -345,7 +344,6 @@ async fn initialize_mcp_manager(
         return manager;
     }
 
-    manager.set_package_configs(package_configs).await;
     if let Err(error) = manager.load_config().await {
         tracing::warn!(error = %error, "Failed to load MCP config");
     } else if let Err(error) = manager.connect_all().await {
@@ -403,94 +401,11 @@ async fn build_app_state_with_hive_runtime(
     let cancellation = AgentCancellation::new();
     // Completion wake is installed after AppState is fully built (see below).
 
-    let plugin_manager = routes::plugins::plugin_manager();
-    let installed_plugins = if isolated_evaluation {
-        tracing::info!("Skipping global plugin contributions for isolated evaluation");
-        Vec::new()
-    } else {
-        match plugin_manager.ensure_layout().await {
-            Ok(()) => match plugin_manager.list_installed_plugins().await {
-                Ok(plugins) => plugins
-                    .into_iter()
-                    .filter(|plugin| plugin.enabled)
-                    .collect::<Vec<_>>(),
-                Err(error) => {
-                    tracing::warn!(error = %error, "Failed to resolve installed plugin contributions");
-                    Vec::new()
-                }
-            },
-            Err(error) => {
-                tracing::warn!(error = %error, "Failed to initialize plugin layout");
-                Vec::new()
-            }
-        }
-    };
-    let mut executable_plugin_ids = HashSet::new();
-    let mut mcp_plugin_authorities = HashMap::new();
-    for plugin in &installed_plugins {
-        if !plugin.agent_extension_paths.is_empty() || !plugin.hook_paths.is_empty() {
-            match plugin_manager
-                .ensure_installed_plugin_permission(
-                    plugin,
-                    mitsuro_core::plugins::PluginPermission::Process,
-                )
-                .await
-            {
-                Ok(()) => {
-                    executable_plugin_ids.insert(plugin.id.clone());
-                }
-                Err(error) => tracing::warn!(
-                    plugin_id = %plugin.id,
-                    error = %error,
-                    "Executable plugin contribution remains disabled until process permission is granted"
-                ),
-            }
-        }
-        if plugin.mcp_servers_path.is_some() {
-            match plugin_manager.permission_status_for_installed(plugin).await {
-                Ok(status) if status.grant_is_current => {
-                    let authority =
-                        McpConnectionAuthority::new(status.granted.process, status.granted.network);
-                    if !authority.is_empty() {
-                        mcp_plugin_authorities.insert(plugin.id.clone(), authority);
-                    }
-                }
-                Ok(_) => tracing::warn!(
-                    plugin_id = %plugin.id,
-                    "Plugin MCP contribution remains disabled until process or network authority is granted"
-                ),
-                Err(error) => {
-                    tracing::warn!(plugin_id = %plugin.id, error = %error, "Failed to resolve plugin MCP permissions")
-                }
-            }
-        }
-    }
-
     // Load user hooks from database
     let mut hook_manager_inner = UserHookManager::new();
     if let Ok(db) = Database::new(&db_path) {
         if let Err(e) = hook_manager_inner.load(&db) {
             tracing::warn!("Failed to load hooks: {}", e);
-        }
-    }
-    let package_hook_configs = installed_plugins
-        .iter()
-        .filter(|plugin| executable_plugin_ids.contains(&plugin.id))
-        .flat_map(|plugin| {
-            plugin.hook_paths.iter().map(|path| {
-                PackageHookConfig::new(plugin.id.clone(), path.clone(), plugin.install_path.clone())
-            })
-        })
-        .collect();
-    match hook_manager_inner.replace_package_hooks(package_hook_configs) {
-        Ok(report) if report.hook_count > 0 => tracing::info!(
-            config_count = report.config_count,
-            hook_count = report.hook_count,
-            "Loaded declarative package hooks"
-        ),
-        Ok(_) => {}
-        Err(error) => {
-            tracing::warn!(error = %error, "Failed to initialize declarative package hooks")
         }
     }
     let hook_manager = Arc::new(RwLock::new(hook_manager_inner));
@@ -513,19 +428,6 @@ async fn build_app_state_with_hive_runtime(
 
     let agent_extensions =
         mitsuro_core::extensions::AgentExtensionManager::new(&config.working_dir);
-    for plugin in &installed_plugins {
-        if !executable_plugin_ids.contains(&plugin.id) {
-            continue;
-        }
-        for path in &plugin.agent_extension_paths {
-            agent_extensions
-                .register_root(mitsuro_core::extensions::AgentExtensionRoot::new(
-                    path,
-                    mitsuro_core::extensions::AgentExtensionScope::Package,
-                ))
-                .await;
-        }
-    }
     tool_registry.set_agent_extension_manager(agent_extensions.clone());
     if let Err(error) = agent_extensions.refresh_and_register(&tool_registry).await {
         tracing::warn!(error = %error, "Failed to initialize agent extensions");
@@ -550,21 +452,8 @@ async fn build_app_state_with_hive_runtime(
         tracing::info!("Registered unified agent sub-agent tool");
     }
 
-    let package_configs = installed_plugins
-        .iter()
-        .filter_map(|plugin| {
-            let path = plugin.mcp_servers_path.clone()?;
-            let authority = mcp_plugin_authorities.get(&plugin.id).copied()?;
-            Some(McpPackageConfig::new(path, authority))
-        })
-        .collect();
-    let mcp_manager = initialize_mcp_manager(
-        hive_mode,
-        &config.working_dir,
-        &tool_registry,
-        package_configs,
-    )
-    .await;
+    let mcp_manager =
+        initialize_mcp_manager(hive_mode, &config.working_dir, &tool_registry).await;
     let tool_count = tool_registry.get_ai_tools_all().await.len();
     tracing::info!("Tool registry initialized with {} tools", tool_count);
 
@@ -621,11 +510,6 @@ async fn build_app_state_with_hive_runtime(
     } else {
         SkillsManager::with_defaults(&config.working_dir)
     };
-    for plugin in &installed_plugins {
-        for path in &plugin.skill_paths {
-            skills.register_package_root(&plugin.id, path.clone());
-        }
-    }
     skills.refresh();
 
     let state = AppState {
@@ -1052,13 +936,8 @@ mod tests {
         .expect("daemon-root MCP config should be written");
         let registry = ToolRegistry::new();
 
-        let manager = initialize_mcp_manager(
-            HiveRuntimeMode::ExecutionHost,
-            temp.path(),
-            &registry,
-            Vec::new(),
-        )
-        .await;
+        let manager =
+            initialize_mcp_manager(HiveRuntimeMode::ExecutionHost, temp.path(), &registry).await;
 
         assert!(manager.list_servers().await.is_empty());
         assert!(registry

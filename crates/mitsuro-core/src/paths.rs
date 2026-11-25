@@ -184,11 +184,6 @@ pub fn extensions_dir() -> PathBuf {
     config_dir().join(ui::EXTENSIONS_DIR_NAME)
 }
 
-/// Get the installable plugins directory (~/.mitsuro/plugins)
-pub fn plugins_dir() -> PathBuf {
-    config_dir().join(ui::PLUGINS_DIR_NAME)
-}
-
 /// Get the logs directory (~/.mitsuro/logs)
 pub fn logs_dir() -> PathBuf {
     config_dir().join("logs")

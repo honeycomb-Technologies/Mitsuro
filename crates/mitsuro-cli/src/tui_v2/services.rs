@@ -918,22 +918,6 @@ impl RuntimeServices {
             enabled: skill.enabled,
             toggleable: true,
         }));
-        if let Some(manager) = &self.services.plugin_manager {
-            if let Ok(plugins) = manager.list_installed_plugins().await {
-                rows.extend(plugins.into_iter().map(|plugin| ExtensionRow {
-                    category: "Plugin".to_owned(),
-                    id: plugin.id,
-                    name: plugin.name,
-                    status: if plugin.enabled {
-                        plugin.version
-                    } else {
-                        "disabled".to_owned()
-                    },
-                    enabled: plugin.enabled,
-                    toggleable: true,
-                }));
-            }
-        }
         let hooks = self.services.user_hook_manager.read().await;
         rows.extend(hooks.hooks().iter().map(|hook| {
             ExtensionRow {
@@ -985,16 +969,6 @@ impl RuntimeServices {
             "Skill" => {
                 futures::executor::block_on(self.services.skills_manager.write())
                     .set_skill_enabled(&extension.id, !extension.enabled)?;
-            }
-            "Plugin" => {
-                let manager = self
-                    .services
-                    .plugin_manager
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("Plugin manager is unavailable."))?;
-                futures::executor::block_on(
-                    manager.set_plugin_enabled(&extension.id, !extension.enabled),
-                )?;
             }
             "Hook" => {
                 let database = Database::new(&paths::config_dir().join("mitsuro.db"))?;

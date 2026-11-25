@@ -23,7 +23,6 @@ mod memories;
 mod mobile_diagnostics;
 mod models;
 pub mod oauth;
-pub(crate) mod plugins;
 mod ports;
 mod preview_settings;
 mod processes;
@@ -45,7 +44,6 @@ pub fn api_router() -> Router<AppState> {
     let shared_extensibility = Router::new()
         .nest("/extensions", extensions::router())
         .nest("/mcp", mcp::router())
-        .nest("/plugins", plugins::router())
         .nest("/skills", skills::router())
         .route_layer(middleware::from_fn(
             auth::shared_extensibility_admin_middleware,
