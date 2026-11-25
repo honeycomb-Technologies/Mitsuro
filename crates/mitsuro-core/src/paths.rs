@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{constants::ui, identity::CONFIG_DIR_NAME};
+use crate::identity::CONFIG_DIR_NAME;
 
 pub const HIVE_SOUL_FILE: &str = "HIVE_SOUL.md";
 pub const HIVE_IDENTITY_FILE: &str = "HIVE_IDENTITY.md";
@@ -177,11 +177,6 @@ pub fn hive_crew_member_file_path_for_home(
     file_name: &str,
 ) -> PathBuf {
     hive_crew_member_dir_for_home(home_dir, member_slug).join(file_name)
-}
-
-/// Get the extensions directory (~/.mitsuro/extensions)
-pub fn extensions_dir() -> PathBuf {
-    config_dir().join(ui::EXTENSIONS_DIR_NAME)
 }
 
 /// Get the logs directory (~/.mitsuro/logs)

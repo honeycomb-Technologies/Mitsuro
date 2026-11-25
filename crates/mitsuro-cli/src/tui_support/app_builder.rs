@@ -39,24 +39,6 @@ pub async fn init_services(
 
     // Tool registry with hooks
     let tool_registry = init_tool_registry(&user_hook_manager).await;
-    let agent_extensions = mitsuro_core::extensions::AgentExtensionManager::new(working_dir);
-    tool_registry.set_agent_extension_manager(agent_extensions.clone());
-    if let Err(error) = agent_extensions.refresh_and_register(&tool_registry).await {
-        tracing::warn!(error = %error, "Failed to initialize agent extensions");
-    } else {
-        let loaded = agent_extensions.loaded_ids().await;
-        if !loaded.is_empty() {
-            tracing::info!(extensions = ?loaded, "Loaded executable agent extensions");
-        }
-        for diagnostic in agent_extensions.diagnostics().await {
-            tracing::warn!(
-                path = %diagnostic.path.display(),
-                extension_id = ?diagnostic.extension_id,
-                message = %diagnostic.message,
-                "Agent extension diagnostic"
-            );
-        }
-    }
     // Cache the complete catalog locally; request-time policy selects the
     // compact wire surface for each turn.
     let cached_ai_tools = tool_registry.get_ai_tools_all().await;

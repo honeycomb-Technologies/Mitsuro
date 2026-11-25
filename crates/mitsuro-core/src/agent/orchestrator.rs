@@ -1094,24 +1094,6 @@ impl AgenticOrchestrator {
         let trace_db_path = self.services.db_path.clone();
         let trace_session_id = self.config.session_id.clone();
         let trace_run_id = super::observability::new_runtime_trace_run_id();
-        let extension_dispatch = if self.config.context_mode.is_isolated_worker() {
-            None
-        } else {
-            self.services
-                .tool_registry
-                .agent_extension_manager()
-                .map(|manager| {
-                    let context = crate::extensions::ExtensionCallContext::for_resolved_turn(
-                        self.config.working_dir.clone(),
-                        self.config.project_dir.clone(),
-                        Some(self.config.session_id.clone()),
-                        self.services.ai_client.resolved_model(),
-                        format!("{:?}", self.config.permission_mode).to_ascii_lowercase(),
-                        matches!(self.config.initial_work_mode, WorkMode::Plan),
-                    );
-                    (manager, context)
-                })
-        };
 
         tokio::spawn(async move {
             super::observability::forward_runtime_traces(
@@ -1121,7 +1103,6 @@ impl AgenticOrchestrator {
                 trace_rx,
                 provider_call_rx,
                 event_tx,
-                extension_dispatch,
             )
             .await;
         });
@@ -1657,30 +1638,6 @@ impl AgenticOrchestrator {
                     user_id.as_deref(),
                 ),
             };
-            if !context_mode.is_isolated_worker() {
-                if let Some(extension_manager) = tool_registry.agent_extension_manager() {
-                    let extension_context =
-                        crate::extensions::ExtensionCallContext::for_resolved_turn(
-                            working_dir.clone(),
-                            project_dir.clone(),
-                            Some(session_id.clone()),
-                            ai_client.resolved_model(),
-                            format!("{:?}", permission_mode).to_ascii_lowercase(),
-                            matches!(work_mode, WorkMode::Plan),
-                        );
-                    let extension_context_additions =
-                        extension_manager.context_for_turn(&extension_context).await;
-                    if !extension_context_additions.is_empty() {
-                        conversation_with_context.push(ModelMessage {
-                            role: Role::System,
-                            content: vec![Content::text(format!(
-                                "[AGENT EXTENSION CONTEXT]\n\n{}\n\n[END AGENT EXTENSION CONTEXT]",
-                                extension_context_additions.join("\n\n")
-                            ))],
-                        });
-                    }
-                }
-            }
             if empty_completion_recovery_pending {
                 conversation_with_context.push(ModelMessage {
                     role: Role::System,

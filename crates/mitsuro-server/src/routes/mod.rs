@@ -5,14 +5,8 @@ use axum::{middleware, Router};
 use crate::{auth, AppState};
 
 pub(crate) mod browser;
-mod canvas_files;
-mod canvas_git;
-pub(crate) mod canvas_presence;
-mod canvas_resources;
-mod canvases;
 pub(crate) mod chat;
 mod credentials;
-mod extensions;
 mod files;
 mod git;
 mod hive;
@@ -24,7 +18,6 @@ pub mod oauth;
 mod ports;
 mod preview_settings;
 mod processes;
-mod projects;
 mod push;
 mod reports;
 mod server;
@@ -40,7 +33,6 @@ mod tools;
 /// Build the API router with all endpoints
 pub fn api_router() -> Router<AppState> {
     let shared_extensibility = Router::new()
-        .nest("/extensions", extensions::router())
         .nest("/mcp", mcp::router())
         .nest("/skills", skills::router())
         .route_layer(middleware::from_fn(
@@ -49,13 +41,6 @@ pub fn api_router() -> Router<AppState> {
 
     Router::new()
         .nest("/browser", browser::router())
-        .nest(
-            "/canvases",
-            canvases::router()
-                .merge(canvas_files::router())
-                .merge(canvas_git::router())
-                .merge(canvas_resources::router()),
-        )
         .nest("/sessions", sessions::router())
         .nest("/chat", chat::router())
         .nest("/models", models::router())
@@ -67,7 +52,6 @@ pub fn api_router() -> Router<AppState> {
         .nest("/memories", memories::router())
         .nest("/processes", processes::router())
         .nest("/ports", ports::router())
-        .nest("/projects", projects::router())
         .nest("/settings/preview", preview_settings::router())
         .nest("/hooks", hooks::router())
         .nest("/push", push::router())

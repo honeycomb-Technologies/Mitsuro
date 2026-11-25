@@ -24,7 +24,6 @@ use mitsuro_core::{
         anthropic_oauth_config, openai_oauth_config, AuthMethod, BrowserOAuthFlow, DeviceCodeFlow,
         OAuthTokenStore, PasteCodeOAuthFlow, PkceVerifier,
     },
-    extensions::ExtensionCallContext,
     process::ProcessRegistry,
     storage::{
         Database, DelegationGroupRecord, DelegationStore, PendingInteractionSnapshot,
@@ -664,41 +663,6 @@ impl RuntimeServices {
         self.open_session(&session_id)
     }
 
-    pub fn begin_extension_command(
-        &self,
-        command: String,
-        arguments: String,
-    ) -> Result<oneshot::Receiver<Result<String, String>>> {
-        let manager = self
-            .services
-            .tool_registry
-            .agent_extension_manager()
-            .ok_or_else(|| anyhow!("Unknown command: /{command}"))?;
-        let context = ExtensionCallContext::for_turn(
-            self.working_dir.clone(),
-            Some(self.working_dir.clone()),
-            self.current_session_id.clone(),
-            Some(self.current_model.clone()),
-            format!("{:?}", self.permission_mode).to_ascii_lowercase(),
-            self.work_mode == WorkMode::Plan,
-        );
-        let (sender, receiver) = oneshot::channel();
-        tokio::spawn(async move {
-            let result = manager
-                .execute_command(&command, &arguments, &context)
-                .await
-                .map(|value| match value {
-                    serde_json::Value::String(output) => output,
-                    output => {
-                        serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string())
-                    }
-                })
-                .map_err(|error| error.to_string());
-            let _ = sender.send(result);
-        });
-        Ok(receiver)
-    }
-
     pub fn home_snapshot(&self) -> HomeSnapshot {
         let working_dir = self.working_dir.to_string_lossy();
         let recent_sessions = self
@@ -877,23 +841,6 @@ impl RuntimeServices {
 
     pub async fn extension_snapshot(&self) -> Vec<ExtensionRow> {
         let mut rows = Vec::new();
-        if let Some(manager) = self.services.tool_registry.agent_extension_manager() {
-            if let Ok(status) = manager.project_trust_status() {
-                rows.push(ExtensionRow {
-                    category: "Agent".to_owned(),
-                    id: "project-agent-extensions".to_owned(),
-                    name: "Project extensions".to_owned(),
-                    status: if status.trusted {
-                        "trusted"
-                    } else {
-                        "not trusted"
-                    }
-                    .to_owned(),
-                    enabled: status.trusted,
-                    toggleable: true,
-                });
-            }
-        }
         for server in self.services.mcp_manager.list_servers().await {
             let connected = matches!(server.status, mitsuro_core::mcp::McpServerStatus::Connected);
             rows.push(ExtensionRow {
@@ -953,19 +900,6 @@ impl RuntimeServices {
             anyhow::bail!("{} is informational in this view.", extension.name);
         }
         match extension.category.as_str() {
-            "Agent" => {
-                let manager = self
-                    .services
-                    .tool_registry
-                    .agent_extension_manager()
-                    .ok_or_else(|| anyhow!("Agent extension host is unavailable."))?;
-                futures::executor::block_on(manager.set_project_trusted_and_refresh(
-                    !extension.enabled,
-                    &self.services.tool_registry,
-                ))?;
-                self.services.cached_ai_tools =
-                    futures::executor::block_on(self.services.tool_registry.get_ai_tools_all());
-            }
             "Skill" => {
                 futures::executor::block_on(self.services.skills_manager.write())
                     .set_skill_enabled(&extension.id, !extension.enabled)?;

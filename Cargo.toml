@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "apps/desktop/canvas"]
+members = ["crates/*"]
 
 # Default to running mitsuro-cli
 default-members = ["crates/mitsuro-cli"]

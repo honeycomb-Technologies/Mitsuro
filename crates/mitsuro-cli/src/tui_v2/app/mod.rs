@@ -95,7 +95,6 @@ pub struct PreviewApp {
     delegated_progress: DelegatedProgressReceivers,
     next_delegated_progress_id: u64,
     compaction: Option<oneshot::Receiver<Result<(), String>>>,
-    extension_command: Option<(String, oneshot::Receiver<Result<String, String>>)>,
     extension_toggle: Option<oneshot::Receiver<Result<(), String>>>,
     auth_events: Option<mpsc::UnboundedReceiver<crate::tui_support::utils::OAuthStatusUpdate>>,
     setup_events: Option<mpsc::UnboundedReceiver<SetupServiceUpdate>>,
@@ -135,7 +134,6 @@ impl PreviewApp {
             delegated_progress: DelegatedProgressReceivers::new(),
             next_delegated_progress_id: 1,
             compaction: None,
-            extension_command: None,
             extension_toggle: None,
             auth_events: None,
             setup_events: None,
@@ -2246,8 +2244,10 @@ impl PreviewApp {
                 self.execute_slash_command(command, arguments);
                 return;
             }
-            SlashInput::Unknown { name, arguments } => {
-                self.start_extension_command(name, arguments);
+            SlashInput::Unknown { name, .. } => {
+                self.conversation.apply_event(LoopEvent::Error {
+                    error: format!("Unknown command: {name}. Open /cmd for available commands."),
+                });
                 return;
             }
         }
@@ -2389,57 +2389,6 @@ impl PreviewApp {
                 is_error: true,
             }),
         }
-    }
-
-    fn start_extension_command(&mut self, name: &str, arguments: &str) {
-        if self.extension_command.is_some() {
-            self.conversation.apply_event(LoopEvent::Error {
-                error: "Wait for the active extension command to finish.".to_owned(),
-            });
-            return;
-        }
-        let command = name.trim_start_matches('/').to_owned();
-        let result = self
-            .runtime
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Unknown command: {name}"))
-            .and_then(|runtime| {
-                runtime.begin_extension_command(command.clone(), arguments.to_owned())
-            });
-        match result {
-            Ok(receiver) => {
-                let id = format!("extension-command-{}", self.next_message_id);
-                self.next_message_id = self.next_message_id.saturating_add(1);
-                self.conversation.apply_event(LoopEvent::ToolExecuting {
-                    id: id.clone(),
-                    name: format!("extension /{command}"),
-                });
-                self.extension_command = Some((id, receiver));
-                self.state.appearance.motion.set_active_regions(1);
-            }
-            Err(error) => self.conversation.apply_event(LoopEvent::Error {
-                error: format!("{error}. Open /cmd for available commands."),
-            }),
-        }
-    }
-
-    fn finish_extension_command(&mut self, id: String, result: Result<String, String>) {
-        self.state
-            .appearance
-            .motion
-            .set_active_regions(u8::from(matches!(
-                self.state.agent_run,
-                state::AgentRunState::Running
-            )));
-        let (output, is_error) = match result {
-            Ok(output) => (output, false),
-            Err(error) => (format!("Extension command failed: {error}"), true),
-        };
-        self.conversation.apply_event(LoopEvent::ToolResult {
-            id,
-            output,
-            is_error,
-        });
     }
 
     fn submit_prompt(&mut self, text: String, display_override: Option<String>) {
@@ -3514,7 +3463,6 @@ pub async fn run() -> Result<crate::tui_v2::TuiOutcome> {
             Auth(Option<crate::tui_support::utils::OAuthStatusUpdate>),
             Setup(Option<SetupServiceUpdate>),
             Compaction(Option<Result<(), String>>),
-            ExtensionCommand(Option<Result<String, String>>),
             ExtensionToggle(Option<Result<(), String>>),
             Update(Option<mitsuro_core::updater::UpdateStatus>),
             Motion(u64),
@@ -3543,7 +3491,6 @@ pub async fn run() -> Result<crate::tui_v2::TuiOutcome> {
             let auth_events = &mut app.auth_events;
             let setup_events = &mut app.setup_events;
             let compaction = &mut app.compaction;
-            let extension_command = &mut app.extension_command;
             let extension_toggle = &mut app.extension_toggle;
             let update_events = &mut app.update_events;
             // Prefer terminal input over motion so splash/spinner ticks cannot
@@ -3582,12 +3529,6 @@ pub async fn run() -> Result<crate::tui_v2::TuiOutcome> {
                         None => std::future::pending::<Option<Result<(), String>>>().await,
                     }
                 } => NextEvent::Compaction(event),
-                event = async {
-                    match extension_command.as_mut() {
-                        Some((_, receiver)) => receiver.await.ok(),
-                        None => std::future::pending::<Option<Result<String, String>>>().await,
-                    }
-                } => NextEvent::ExtensionCommand(event),
                 event = async {
                     match extension_toggle.as_mut() {
                         Some(receiver) => receiver.await.ok(),
@@ -3668,20 +3609,6 @@ pub async fn run() -> Result<crate::tui_v2::TuiOutcome> {
                 app.finish_manual_compaction(Err(
                     "Compaction task ended before returning a result.".to_owned(),
                 ));
-                Redraw::Full
-            }
-            NextEvent::ExtensionCommand(result) => {
-                let id = app
-                    .extension_command
-                    .take()
-                    .map(|(id, _)| id)
-                    .unwrap_or_else(|| "extension-command".to_owned());
-                app.finish_extension_command(
-                    id,
-                    result.unwrap_or_else(|| {
-                        Err("Extension command ended before returning a result.".to_owned())
-                    }),
-                );
                 Redraw::Full
             }
             NextEvent::ExtensionToggle(result) => {
@@ -4194,7 +4121,6 @@ mod tests {
             delegated_progress: DelegatedProgressReceivers::new(),
             next_delegated_progress_id: 1,
             compaction: None,
-            extension_command: None,
             extension_toggle: None,
             auth_events: None,
             setup_events: None,

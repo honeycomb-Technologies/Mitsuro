@@ -25,15 +25,6 @@ use super::super::loop_events::LoopEvent;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Registry dispatch selected after the agent loop has resolved whether
-/// optional extensions belong to this run context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RegistryExtensionDispatch {
-    Standard,
-    Prepared,
-    Disabled,
-}
-
 fn configure_worker_goal_shell_context(ctx: &mut ToolContext) {
     let root = ctx
         .filesystem_access_root()
@@ -107,7 +98,6 @@ pub(super) async fn execute_regular_tool(
     hive_group_run: Option<&crate::storage::HiveGroupRunContext>,
     file_observations: Arc<FileObservationTracker>,
     worker_goal_shell_isolation: bool,
-    extension_dispatch: RegistryExtensionDispatch,
     execution_cancellation: Option<CancellationToken>,
 ) -> ToolResult {
     let (output_tx, mut output_rx) =
@@ -231,26 +221,12 @@ pub(super) async fn execute_regular_tool(
         }
     }
 
-    let result = match extension_dispatch {
-        RegistryExtensionDispatch::Standard => {
-            tool_registry
-                .execute(&call.name, call.arguments.clone(), &ctx)
-                .await
-        }
-        RegistryExtensionDispatch::Prepared => {
-            tool_registry
-                .execute_prepared(&call.name, call.arguments.clone(), &ctx)
-                .await
-        }
-        RegistryExtensionDispatch::Disabled => {
-            tool_registry
-                .execute_without_extensions(&call.name, call.arguments.clone(), &ctx)
-                .await
-        }
-    }
-    .unwrap_or_else(|| {
-        ToolResult::error_with_code("unknown_tool", format!("Unknown tool: {}", call.name))
-    });
+    let result = tool_registry
+        .execute(&call.name, call.arguments.clone(), &ctx)
+        .await
+        .unwrap_or_else(|| {
+            ToolResult::error_with_code("unknown_tool", format!("Unknown tool: {}", call.name))
+        });
 
     drop(ctx);
     if let Some(handle) = delegated_forwarder_handle {

@@ -54,7 +54,6 @@ mod recovery;
 pub mod reports;
 mod runtime_traces;
 mod sessions;
-mod spatial_canvases;
 
 pub use agent_state::AgentState;
 pub use autonomous_tasks::{AutonomousTask, AutonomousTaskStore, TaskStatus};
@@ -255,7 +254,7 @@ pub use messages::{MessageStore, StoredMessageRecord};
 pub use notification_intents::{NotificationIntent, NotificationIntentStore};
 pub use plans::{PlanStore, PlanSummary};
 pub use preferences::Preferences;
-pub use project_settings::{DelegationMode, ProjectAgentExtensionSettings, ProjectSettings};
+pub use project_settings::{DelegationMode, ProjectSettings};
 pub use push_delivery_attempts::{
     PushDeliveryAttempt, PushDeliveryAttemptInput, PushDeliveryAttemptStore, PushDeliverySummary,
 };
@@ -272,14 +271,6 @@ pub use runtime_traces::{
     RuntimeTraceSummary, TraceEventCount, TraceFailureCategory,
 };
 pub use sessions::{SessionInfo, SessionManager, SessionType, WorkMode, WorkspaceMode};
-pub use spatial_canvases::{
-    CanvasEvent, CanvasEventPage, CanvasNode, CanvasNodeBinding, CanvasOperation, CanvasPatchInput,
-    CanvasResourceCleanupClaim, CanvasResourceCreateClaim, CanvasResourceCreateIntent,
-    CanvasResourceCreateStatus, CanvasResourceKind, CanvasState, CreateCanvasInput,
-    CreateCanvasOutcome, PatchCanvasOutcome, ProjectCandidate, ReserveCanvasResourceCreateInput,
-    ReserveCanvasResourceCreateOutcome, SpatialCanvas, SpatialCanvasStore, SpatialCanvasSurface,
-    WorldRect, SPATIAL_CANVAS_SCHEMA_VERSION,
-};
 
 /// Get current Unix timestamp in seconds
 #[inline]

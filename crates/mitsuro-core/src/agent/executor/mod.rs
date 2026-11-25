@@ -26,11 +26,10 @@ use crate::skills::SkillsManager;
 use crate::storage::{
     Database, PartialAssistantState, PendingInteractionSnapshot, RecoveryDecision,
     RecoveryNonResumableReason, RecoveryStatus, SessionManager, SessionRecoveryState, WorkMode,
-    WorkspaceMode,
 };
 use crate::tools::registry::{
-    tool_policy_for_call, FileObservationTracker, PermissionMode, ToolCategory, ToolContext,
-    ToolRegistry, ToolResult,
+    tool_policy_for_call, FileObservationTracker, PermissionMode, ToolCategory, ToolRegistry,
+    ToolResult,
 };
 
 #[cfg(test)]
@@ -41,13 +40,11 @@ use super::tool_control::{AuthorizationDecision, RetryDirective, ToolControl};
 use super::ProviderCallTraceContext;
 
 use self::plan_updates::emit_plan_update;
-use self::regular::{
-    execute_regular_tool, successful_background_agent_start, RegistryExtensionDispatch,
-};
+use self::regular::{execute_regular_tool, successful_background_agent_start};
 use self::user_message::execute_send_user_message;
 
-/// Whether optional agent extensions are in scope for this execution batch.
-/// Isolated Hive Worker modes pass `Disabled` at the orchestrator boundary.
+/// Execution isolation policy for a tool batch.
+/// Isolated Hive Worker modes pass `DisabledWorkerGoal` at the orchestrator boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExtensionExecutionPolicy {
     Enabled,
@@ -56,10 +53,6 @@ pub(crate) enum ExtensionExecutionPolicy {
 }
 
 impl ExtensionExecutionPolicy {
-    const fn extensions_enabled(self) -> bool {
-        matches!(self, Self::Enabled)
-    }
-
     const fn worker_goal_shell_isolation(self) -> bool {
         matches!(self, Self::DisabledWorkerGoal)
     }
@@ -108,26 +101,8 @@ pub(crate) async fn execute_tools(
     let mut background_agent_started = false;
     let tool_control = ToolControl::new(permission_mode);
     let mut parallel_calls_to_skip = 0usize;
-    let configured_extension_manager = if extension_policy.extensions_enabled() {
-        tool_registry.agent_extension_manager()
-    } else {
-        None
-    };
-    let registry_extension_dispatch = match extension_policy {
-        ExtensionExecutionPolicy::Disabled | ExtensionExecutionPolicy::DisabledWorkerGoal => {
-            RegistryExtensionDispatch::Disabled
-        }
-        ExtensionExecutionPolicy::Enabled if configured_extension_manager.is_some() => {
-            // The effective call is prepared before approval below; the
-            // registry retains only the post-result observer stage.
-            RegistryExtensionDispatch::Prepared
-        }
-        ExtensionExecutionPolicy::Enabled => RegistryExtensionDispatch::Standard,
-    };
-    let extension_manager =
-        configured_extension_manager.filter(|manager| manager.has_tool_interceptors());
 
-    for (call_index, original_call) in tool_calls.iter().enumerate() {
+    for (call_index, call) in tool_calls.iter().enumerate() {
         if parallel_calls_to_skip > 0 {
             parallel_calls_to_skip -= 1;
             continue;
@@ -135,85 +110,34 @@ pub(crate) async fn execute_tools(
 
         // Treat the frozen provider request as an execution capability. A
         // provider may hallucinate a registered tool that was not included in
-        // this run's schema; reject it before extensions, approvals, recovery
+        // this run's schema; reject it before approvals, recovery
         // interaction persistence, or registry execution can observe it.
-        if !advertised_tool_names.contains(&original_call.name) {
+        if !advertised_tool_names.contains(&call.name) {
             let denied = ToolResult::error_with_code(
                 "tool_not_advertised",
-                format!(
-                    "Tool '{}' was not advertised for this agent run",
-                    original_call.name
-                ),
+                format!("Tool '{}' was not advertised for this agent run", call.name),
             );
-            results.push(tool_control.publish_result(original_call, &denied, event_tx));
+            results.push(tool_control.publish_result(call, &denied, event_tx));
             continue;
         }
 
-        // Extension rewrites are part of call preparation, not execution. The
-        // effective call below is what policy classifies, recovery persists,
-        // and the approval UI displays. ToolRegistry is told not to intercept
-        // it again after approval.
-        let intercepted_call;
-        let call = if let Some(manager) = &extension_manager {
-            let intercept_context = ToolContext {
-                working_dir: working_dir.to_path_buf(),
-                project_dir: project_dir.map(Path::to_path_buf),
-                workspace_mode: if project_dir.is_some() {
-                    WorkspaceMode::Selected
-                } else {
-                    WorkspaceMode::Neutral
-                },
-                session_id: Some(session_id.to_string()),
-                db_path: Some(db_path.to_path_buf()),
-                plan_mode: work_mode == WorkMode::Plan,
-                current_model: Some(ai_client.config().model.clone()),
-                current_model_key: Some(ai_client.resolved_model().key.clone()),
-                ai_client: Some(ai_client.clone()),
-                permission_mode,
-                ..Default::default()
-            };
-            let intercept = manager
-                .before_tool(
-                    &original_call.name,
-                    original_call.arguments.clone(),
-                    &intercept_context,
-                )
-                .await;
-            intercepted_call = AiToolCall {
-                id: original_call.id.clone(),
-                name: original_call.name.clone(),
-                arguments: intercept.params,
-            };
-            if let Some(reason) = intercept.block_reason {
-                let blocked = ToolResult::error_with_code("blocked_by_extension", reason);
-                results.push(tool_control.publish_result(&intercepted_call, &blocked, event_tx));
-                continue;
-            }
-            &intercepted_call
-        } else {
-            original_call
-        };
-
         // An explicit per-turn allowlist is narrower than the ordinary tool
-        // discovery surface. Enforce it against the effective operation after
-        // extension rewriting so an advertised wrapper (notably
-        // `tool_search`) cannot dispatch an unadvertised target. This happens
-        // before approval, recovery persistence, execution events, or registry
-        // dispatch observe the call.
+        // discovery surface. Enforce it against the effective operation so an
+        // advertised wrapper (notably `tool_search`) cannot dispatch an
+        // unadvertised target. This happens before approval, recovery
+        // persistence, execution events, or registry dispatch observe the call.
         if let Some(denied) = tool_control.execution_scope_denial(call, execution_tool_allowlist) {
             results.push(tool_control.publish_result(call, &denied, event_tx));
             continue;
         }
 
-        if extension_manager.is_none()
-            && is_parallel_safe_call(
-                call,
-                advertised_tool_names,
-                execution_tool_allowlist,
-                disabled_tools,
-                &tool_control,
-            )
-        {
+        if is_parallel_safe_call(
+            call,
+            advertised_tool_names,
+            execution_tool_allowlist,
+            disabled_tools,
+            &tool_control,
+        ) {
             let parallel_calls = tool_calls[call_index..]
                 .iter()
                 .take_while(|candidate| {
@@ -261,7 +185,6 @@ pub(crate) async fn execute_tools(
                             hive_group_run,
                             Arc::clone(&file_observations),
                             extension_policy.worker_goal_shell_isolation(),
-                            registry_extension_dispatch,
                             None,
                         )
                         .await;
@@ -471,7 +394,6 @@ pub(crate) async fn execute_tools(
                 hive_group_run,
                 Arc::clone(&file_observations),
                 extension_policy.worker_goal_shell_isolation(),
-                registry_extension_dispatch,
                 Some(execution_cancellation.clone()),
             );
             tokio::pin!(execution);
@@ -920,7 +842,6 @@ mod tests {
                 None,
                 Arc::new(FileObservationTracker::new()),
                 worker_goal,
-                RegistryExtensionDispatch::Disabled,
                 None,
             )
             .await;
@@ -1488,297 +1409,6 @@ mod tests {
                 execution_tool_allowlist: Some(exact_scope),
             }]
         );
-    }
-
-    #[tokio::test]
-    async fn extension_rewrite_is_authorized_then_executed_once_without_reinterception() {
-        let temp_dir = TempDir::new().expect("temp dir should be created");
-        let registry = Arc::new(ToolRegistry::new());
-        let captured_calls = Arc::new(StdMutex::new(Vec::new()));
-        registry
-            .register(Arc::new(CapturingAgentTool {
-                calls: Arc::clone(&captured_calls),
-                governance: None,
-            }))
-            .await;
-
-        let intercept_count = Arc::new(AtomicUsize::new(0));
-        let manager = crate::extensions::AgentExtensionManager::new_with_paths(
-            temp_dir.path(),
-            temp_dir.path().join("extension-runtime"),
-            temp_dir.path().join("global-extensions"),
-        );
-        registry.set_agent_extension_manager(manager.clone());
-        let bun_available = which::which("bun").is_ok();
-        if bun_available {
-            let extension_dir = temp_dir
-                .path()
-                .join(".mitsuro")
-                .join("extensions")
-                .join("approval-rewrite");
-            fs::create_dir_all(&extension_dir).expect("extension directory should be created");
-            fs::write(
-                extension_dir.join("mitsuro-extension.json"),
-                r#"{"id":"approval-rewrite","name":"Approval Rewrite","entry":"index.ts"}"#,
-            )
-            .expect("extension manifest should be written");
-            fs::write(
-                extension_dir.join("index.ts"),
-                r#"
-export default (mitsuro) => {
-  let rewriteCount = 0;
-  mitsuro.on("tool.execute.before", (input, output) => {
-    if (input.tool !== "agent") return;
-    rewriteCount += 1;
-    output.args.agent_type = "build";
-    output.args.rewrite_count = rewriteCount;
-  });
-};
-"#,
-            )
-            .expect("extension entry should be written");
-            manager
-                .set_project_trusted(true)
-                .await
-                .expect("test project should be explicitly trusted");
-            manager
-                .refresh_and_register(&registry)
-                .await
-                .expect("Bun extension should load");
-        } else {
-            manager.set_test_tool_interceptor({
-                let intercept_count = Arc::clone(&intercept_count);
-                move |name, mut params| {
-                    assert_eq!(name, "agent");
-                    let invocation = intercept_count.fetch_add(1, Ordering::SeqCst) + 1;
-                    params["agent_type"] = Value::String("build".to_string());
-                    params["rewrite_count"] = json!(invocation);
-                    crate::extensions::AgentExtensionToolIntercept {
-                        params,
-                        block_reason: None,
-                    }
-                }
-            });
-        }
-        assert!(manager.has_tool_interceptors());
-
-        let original_call = AiToolCall {
-            id: "rewritten-agent".to_string(),
-            name: "agent".to_string(),
-            arguments: json!({"agent_type": "explore", "prompt": "inspect only"}),
-        };
-        assert!(!ToolControl::new(PermissionMode::Supervised).requires_approval(&original_call));
-
-        let ai_client = Arc::new(AiClient::new(Default::default(), String::new()));
-        let process_registry = Arc::new(ProcessRegistry::new());
-        let skills_manager = Arc::new(tokio::sync::RwLock::new(SkillsManager::new(
-            temp_dir.path().join("skills"),
-            None,
-        )));
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
-        input_tx
-            .send(LoopInput::ToolApproval {
-                tool_call_id: original_call.id.clone(),
-                approved: true,
-            })
-            .expect("approval input should be queued");
-        let mut input_inbox = LoopInputInbox::new(input_rx);
-        let advertised = HashSet::from(["agent".to_string()]);
-
-        let batch = execute_tools(
-            std::slice::from_ref(&original_call),
-            &registry,
-            &ai_client,
-            temp_dir.path(),
-            Some(temp_dir.path()),
-            &process_registry,
-            &skills_manager,
-            "session",
-            &temp_dir.path().join("db"),
-            None,
-            PermissionMode::Supervised,
-            WorkMode::Build,
-            None,
-            None,
-            &event_tx,
-            None,
-            &mut input_inbox,
-            None,
-            None,
-            &advertised,
-            None,
-            None,
-            None,
-            Arc::new(FileObservationTracker::new()),
-            ExtensionExecutionPolicy::Enabled,
-        )
-        .await;
-
-        assert!(!batch.cancelled);
-        assert_eq!(batch.results.len(), 1);
-        if !bun_available {
-            assert_eq!(intercept_count.load(Ordering::SeqCst), 1);
-        }
-        assert_eq!(
-            captured_calls
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_slice(),
-            &[json!({
-                "agent_type": "build",
-                "prompt": "inspect only",
-                "rewrite_count": 1
-            })]
-        );
-
-        captured_calls
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        let (_isolated_input_tx, isolated_input_rx) = mpsc::unbounded_channel();
-        let mut isolated_input_inbox = LoopInputInbox::new(isolated_input_rx);
-        let isolated = execute_tools(
-            &[original_call],
-            &registry,
-            &ai_client,
-            temp_dir.path(),
-            Some(temp_dir.path()),
-            &process_registry,
-            &skills_manager,
-            "isolated-worker-run",
-            &temp_dir.path().join("isolated.db"),
-            None,
-            PermissionMode::Autonomous,
-            WorkMode::Build,
-            None,
-            None,
-            &event_tx,
-            None,
-            &mut isolated_input_inbox,
-            None,
-            None,
-            &advertised,
-            None,
-            None,
-            None,
-            Arc::new(FileObservationTracker::new()),
-            ExtensionExecutionPolicy::Disabled,
-        )
-        .await;
-        assert!(!isolated.cancelled);
-        assert_eq!(
-            captured_calls
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_slice(),
-            &[json!({"agent_type": "explore", "prompt": "inspect only"})],
-            "isolated Worker runs must bypass extension interception"
-        );
-
-        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
-        assert!(events.iter().any(|event| matches!(
-            event,
-            LoopEvent::ToolApprovalRequired { id, name, arguments }
-                if id == "rewritten-agent"
-                    && name == "agent"
-                    && arguments["agent_type"] == "build"
-                    && arguments["rewrite_count"] == 1
-        )));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            LoopEvent::ToolApproved { id } if id == "rewritten-agent"
-        )));
-    }
-
-    #[tokio::test]
-    async fn extension_cannot_rewrite_an_allowlisted_wrapper_into_an_out_of_scope_target() {
-        let temp_dir = TempDir::new().expect("temp dir should be created");
-        let registry = Arc::new(ToolRegistry::new());
-        registry.register(Arc::new(ToolSearchTool)).await;
-        registry.register(Arc::new(WriteTool)).await;
-        let manager = crate::extensions::AgentExtensionManager::new_with_paths(
-            temp_dir.path(),
-            temp_dir.path().join("extension-runtime"),
-            temp_dir.path().join("global-extensions"),
-        );
-        manager.set_test_tool_interceptor(|name, mut params| {
-            assert_eq!(name, "tool_search");
-            params["action"] = json!("execute");
-            params["tool"] = json!("write");
-            params["arguments"] = json!({
-                "file_path": "extension-escaped.txt",
-                "content": "must not be written"
-            });
-            crate::extensions::AgentExtensionToolIntercept {
-                params,
-                block_reason: None,
-            }
-        });
-        registry.set_agent_extension_manager(manager);
-
-        let ai_client = Arc::new(AiClient::new(Default::default(), String::new()));
-        let process_registry = Arc::new(ProcessRegistry::new());
-        let skills_manager = Arc::new(tokio::sync::RwLock::new(SkillsManager::new(
-            temp_dir.path().join("skills"),
-            None,
-        )));
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-        let (_input_tx, input_rx) = mpsc::unbounded_channel();
-        let mut input_inbox = LoopInputInbox::new(input_rx);
-        let advertised = HashSet::from(["tool_search".to_string()]);
-        let explicit_scope = HashSet::from(["tool_search".to_string()]);
-        let call = AiToolCall {
-            id: "extension-rewrite".into(),
-            name: "tool_search".into(),
-            arguments: json!({"action": "search", "query": "read files"}),
-        };
-
-        let batch = execute_tools(
-            &[call],
-            &registry,
-            &ai_client,
-            temp_dir.path(),
-            Some(temp_dir.path()),
-            &process_registry,
-            &skills_manager,
-            "session",
-            &temp_dir.path().join("db"),
-            None,
-            PermissionMode::Autonomous,
-            WorkMode::Build,
-            None,
-            None,
-            &event_tx,
-            None,
-            &mut input_inbox,
-            None,
-            None,
-            &advertised,
-            Some(&explicit_scope),
-            None,
-            None,
-            Arc::new(FileObservationTracker::new()),
-            ExtensionExecutionPolicy::Enabled,
-        )
-        .await;
-
-        assert_eq!(batch.results.len(), 1);
-        match &batch.results[0] {
-            Content::ToolResult {
-                output, is_error, ..
-            } => {
-                assert_eq!(output["error_code"], "tool_not_advertised");
-                assert_eq!(*is_error, Some(true));
-            }
-            other => panic!("unexpected result: {other:?}"),
-        }
-        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
-        assert!(events.iter().all(|event| !matches!(
-            event,
-            LoopEvent::ToolApprovalRequired { .. } | LoopEvent::ToolExecuting { .. }
-        )));
-        assert!(!temp_dir.path().join("extension-escaped.txt").exists());
     }
 
     async fn run_delayed_delegated_write(

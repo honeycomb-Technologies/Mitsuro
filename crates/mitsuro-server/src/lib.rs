@@ -391,26 +391,6 @@ async fn build_app_state_with_hive_runtime(
     register_hive_tools(&tool_registry).await;
     routes::browser::register_tool(&tool_registry).await;
 
-    let agent_extensions =
-        mitsuro_core::extensions::AgentExtensionManager::new(&config.working_dir);
-    tool_registry.set_agent_extension_manager(agent_extensions.clone());
-    if let Err(error) = agent_extensions.refresh_and_register(&tool_registry).await {
-        tracing::warn!(error = %error, "Failed to initialize agent extensions");
-    } else {
-        let loaded = agent_extensions.loaded_ids().await;
-        if !loaded.is_empty() {
-            tracing::info!(extensions = ?loaded, "Loaded executable agent extensions");
-        }
-        for diagnostic in agent_extensions.diagnostics().await {
-            tracing::warn!(
-                path = %diagnostic.path.display(),
-                extension_id = ?diagnostic.extension_id,
-                message = %diagnostic.message,
-                "Agent extension diagnostic"
-            );
-        }
-    }
-
     // Register unified agent tool (explore, plan, verify, build) if AI client is available
     if let Some(ref client) = ai_client {
         register_agent_tool(&tool_registry, client.clone(), cancellation.clone()).await;
@@ -759,7 +739,6 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         capabilities: HashMap::from([
             ("agent_streams".to_string(), 1),
             ("browser_sessions".to_string(), 1),
-            ("desktop_canvases".to_string(), 1),
             ("terminal_sessions".to_string(), 2),
         ]),
         features: HashMap::from([
@@ -819,7 +798,6 @@ mod tests {
         );
         assert_eq!(value["pid"], std::process::id());
         assert_eq!(value["api_protocol"], API_PROTOCOL_VERSION);
-        assert_eq!(value["capabilities"]["desktop_canvases"], 1);
         assert_eq!(value["capabilities"]["terminal_sessions"], 2);
     }
 

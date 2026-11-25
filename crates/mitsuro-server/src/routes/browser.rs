@@ -47,7 +47,6 @@ use crate::{
 };
 
 const MAX_SESSIONS_PER_OWNER: usize = 6;
-const MAX_CANVAS_SESSIONS_PER_OWNER: usize = 4;
 const MAX_ACTIONS: usize = 32;
 const MAX_TEXT_BYTES: usize = 32 * 1024;
 const PRESENCE_TTL: Duration = Duration::from_secs(20);
@@ -281,61 +280,6 @@ struct AtlasRuntime {
     sessions: RwLock<HashMap<String, Arc<SessionRecord>>>,
 }
 
-#[cfg(test)]
-pub(crate) struct CanvasBrowserEnsureTestGate {
-    pub(crate) before_insert: tokio::sync::Semaphore,
-    pub(crate) release_insert: tokio::sync::Semaphore,
-    pub(crate) after_insert: tokio::sync::Semaphore,
-    pub(crate) release_launch: tokio::sync::Semaphore,
-    runtime_executable: PathBuf,
-}
-
-#[cfg(test)]
-fn canvas_browser_ensure_test_gates(
-) -> &'static Mutex<HashMap<String, Arc<CanvasBrowserEnsureTestGate>>> {
-    static GATES: OnceLock<Mutex<HashMap<String, Arc<CanvasBrowserEnsureTestGate>>>> =
-        OnceLock::new();
-    GATES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-#[cfg(test)]
-pub(crate) async fn install_canvas_browser_ensure_test_gate(
-    browser_id: &str,
-    runtime_executable: PathBuf,
-) -> Arc<CanvasBrowserEnsureTestGate> {
-    let gate = Arc::new(CanvasBrowserEnsureTestGate {
-        before_insert: tokio::sync::Semaphore::new(0),
-        release_insert: tokio::sync::Semaphore::new(0),
-        after_insert: tokio::sync::Semaphore::new(0),
-        release_launch: tokio::sync::Semaphore::new(0),
-        runtime_executable,
-    });
-    canvas_browser_ensure_test_gates()
-        .lock()
-        .await
-        .insert(browser_id.to_owned(), Arc::clone(&gate));
-    gate
-}
-
-#[cfg(test)]
-pub(crate) async fn remove_canvas_browser_ensure_test_gate(browser_id: &str) {
-    canvas_browser_ensure_test_gates()
-        .lock()
-        .await
-        .remove(browser_id);
-}
-
-#[cfg(test)]
-async fn canvas_browser_ensure_test_gate(
-    browser_id: &str,
-) -> Option<Arc<CanvasBrowserEnsureTestGate>> {
-    canvas_browser_ensure_test_gates()
-        .lock()
-        .await
-        .get(browser_id)
-        .cloned()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OwnerKey(Option<String>);
 
@@ -464,7 +408,6 @@ struct BrowserCreationSpec {
 enum RuntimeTerminationState {
     NeverStarted,
     MayBeLive,
-    ConfirmedStopped,
 }
 
 enum InsertSessionOutcome {
@@ -712,22 +655,6 @@ async fn create_browser_session_with_id_and_runtime(
         return wait_and_reconcile_browser_create(&existing, &owner, &title, &project_dir).await;
     }
 
-    #[cfg(test)]
-    let mut test_gate = canvas_browser_ensure_test_gate(&id).await;
-    #[cfg(test)]
-    let runtime_executable_override = if let Some(gate) = test_gate.as_ref() {
-        gate.before_insert.add_permits(1);
-        let _permit = gate.release_insert.acquire().await.map_err(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Canvas Browser insertion test gate closed",
-            )
-        })?;
-        Some(gate.runtime_executable.clone())
-    } else {
-        runtime_executable_override
-    };
-
     let runtime_available =
         runtime_executable_override.is_some() || discover_agent_browser().is_some();
     if !runtime_available {
@@ -791,17 +718,6 @@ async fn create_browser_session_with_id_and_runtime(
             )
             .await;
         }
-    }
-
-    #[cfg(test)]
-    if let Some(gate) = test_gate.take() {
-        gate.after_insert.add_permits(1);
-        let _permit = gate.release_launch.acquire().await.map_err(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Canvas Browser launch test gate closed",
-            )
-        })?;
     }
 
     let _completion = BrowserCreationCompletionGuard {
@@ -1249,157 +1165,6 @@ async fn owned_session(id: &str, user_id: Option<&str>) -> ApiResult<Arc<Session
         return Err(api_error(StatusCode::NOT_FOUND, "Browser tab not found"));
     }
     Ok(record)
-}
-
-/// Validate a canvas Browser node against the authoritative live session.
-/// Wrong-owner identifiers collapse to `NotFound`, and the frozen canonical
-/// project directory must exactly match the canvas project.
-pub(crate) async fn validate_browser_canvas_binding(
-    user: &AuthenticatedUser,
-    browser_session_id: &str,
-    canonical_project_dir: &FsPath,
-) -> Result<(), AppError> {
-    let record = runtime()
-        .sessions
-        .read()
-        .await
-        .get(browser_session_id)
-        .cloned()
-        .ok_or_else(browser_binding_not_found)?;
-    if record.owner != OwnerKey::from_user_id(user.user_id.as_deref()) {
-        return Err(browser_binding_not_found());
-    }
-    let project_dir = record.state.read().await.public.project_dir.clone();
-    if FsPath::new(&project_dir) != canonical_project_dir {
-        return Err(AppError::BadRequest(
-            "Browser session belongs to a different canvas project".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) async fn insert_canvas_test_browser(
-    browser_id: &str,
-    user_id: Option<&str>,
-    canonical_project_dir: &FsPath,
-) -> Result<(), AppError> {
-    insert_canvas_test_browser_with_runtime(browser_id, user_id, canonical_project_dir, None).await
-}
-
-#[cfg(test)]
-pub(crate) async fn insert_canvas_test_browser_with_runtime(
-    browser_id: &str,
-    user_id: Option<&str>,
-    canonical_project_dir: &FsPath,
-    runtime_executable_override: Option<PathBuf>,
-) -> Result<(), AppError> {
-    let canonical_project_dir = canonical_project_dir.canonicalize().map_err(|error| {
-        AppError::NotFound(format!(
-            "Canvas Browser test project is unavailable: {error}"
-        ))
-    })?;
-    let now = chrono::Utc::now().to_rfc3339();
-    let owner = OwnerKey::from_user_id(user_id);
-    let project_dir = canonical_project_dir.to_string_lossy().into_owned();
-    let record = Arc::new(SessionRecord {
-        owner: owner.clone(),
-        session_name: format!("canvas-test-{}", browser_id.replace('-', "")),
-        creation_complete: AtomicBool::new(true),
-        creation_notify: Notify::new(),
-        creation_spec: BrowserCreationSpec {
-            owner: owner.clone(),
-            title: "Browser".to_string(),
-            project_dir: project_dir.clone(),
-            kind: BrowserSessionKind::Interactive,
-            initial_url: "about:blank".to_string(),
-        },
-        reserves_capacity: AtomicBool::new(true),
-        runtime_executable_override,
-        state: RwLock::new(SessionState {
-            public: BrowserSession {
-                id: browser_id.to_string(),
-                title: "Browser".to_string(),
-                project_dir,
-                kind: BrowserSessionKind::Interactive,
-                status: BrowserSessionStatus::Ready,
-                url: Some("about:blank".to_string()),
-                cdp_url: None,
-                debug_port: None,
-                stream_url: None,
-                viewers: 0,
-                controllers: 0,
-                controller: None,
-                last_error: None,
-                created_at: now.clone(),
-                updated_at: now,
-                viewport_mode: ViewportMode::Desktop,
-            },
-            termination: RuntimeTerminationState::MayBeLive,
-            stream_port: None,
-            viewers: HashMap::new(),
-            controller: None,
-        }),
-        command_lock: Mutex::new(()),
-    });
-    match insert_bounded_session_with_limit(browser_id, record, MAX_CANVAS_SESSIONS_PER_OWNER)
-        .await
-        .map_err(api_to_app_error)?
-    {
-        InsertSessionOutcome::Inserted => Ok(()),
-        InsertSessionOutcome::Existing(existing) => wait_and_reconcile_browser_create(
-            &existing,
-            &owner,
-            "Browser",
-            &canonical_project_dir.to_string_lossy(),
-        )
-        .await
-        .map(|_| ())
-        .map_err(api_to_app_error),
-    }
-}
-
-#[cfg(test)]
-pub(crate) async fn remove_canvas_test_browser(browser_id: &str, user_id: Option<&str>) {
-    let owner = OwnerKey::from_user_id(user_id);
-    let mut sessions = runtime().sessions.write().await;
-    if sessions
-        .get(browser_id)
-        .is_some_and(|record| record.owner == owner)
-    {
-        sessions.remove(browser_id);
-    }
-}
-
-#[cfg(test)]
-pub(crate) async fn canvas_test_active_browser_count(user_id: Option<&str>) -> usize {
-    let owner = OwnerKey::from_user_id(user_id);
-    runtime()
-        .sessions
-        .read()
-        .await
-        .values()
-        .filter(|record| record.owner == owner && record.reserves_capacity.load(Ordering::Acquire))
-        .count()
-}
-
-#[cfg(test)]
-pub(crate) async fn mark_canvas_test_browser_confirmed_stopped(
-    browser_id: &str,
-    user_id: Option<&str>,
-) -> Result<(), AppError> {
-    let record = owned_session(browser_id, user_id)
-        .await
-        .map_err(api_to_app_error)?;
-    let mut state = record.state.write().await;
-    state.termination = RuntimeTerminationState::ConfirmedStopped;
-    state.public.status = BrowserSessionStatus::Stopped;
-    record.reserves_capacity.store(false, Ordering::Release);
-    Ok(())
-}
-
-fn browser_binding_not_found() -> AppError {
-    AppError::NotFound("Browser session not found".to_string())
 }
 
 async fn public_session(record: &SessionRecord) -> BrowserSession {
@@ -1977,156 +1742,6 @@ fn internal_error(error: serde_json::Error) -> (StatusCode, Json<Value>) {
     )
 }
 
-fn api_to_app_error(error: (StatusCode, Json<Value>)) -> AppError {
-    let (status, Json(value)) = error;
-    let message = value
-        .get("error")
-        .and_then(|value| value.as_str())
-        .unwrap_or("Browser request failed")
-        .to_string();
-    match status {
-        StatusCode::NOT_FOUND => AppError::NotFound(message),
-        StatusCode::BAD_REQUEST => AppError::BadRequest(message),
-        StatusCode::CONFLICT => AppError::Conflict(message),
-        StatusCode::SERVICE_UNAVAILABLE => AppError::ServiceUnavailable(message),
-        StatusCode::BAD_GATEWAY => AppError::BadGateway(message),
-        _ => AppError::Internal(message),
-    }
-}
-
-pub(crate) async fn ensure_browser_for_canvas(
-    user: &AuthenticatedUser,
-    browser_id: &str,
-    canonical_project_dir: &FsPath,
-    title: &str,
-    url: Option<&str>,
-) -> Result<Value, AppError> {
-    if Uuid::parse_str(browser_id).is_err() {
-        return Err(AppError::BadRequest(
-            "Browser resource id must be a UUID".to_string(),
-        ));
-    }
-    let canonical_project_dir = canonical_project_dir.canonicalize().map_err(|_| {
-        AppError::NotFound("Canvas project is unavailable for Browser creation".to_string())
-    })?;
-    let title = bounded_text(title, 120).map_err(api_to_app_error)?;
-    let url = normalize_url(url.unwrap_or("about:blank")).map_err(api_to_app_error)?;
-    let session = create_browser_session_with_id(
-        browser_id.to_string(),
-        OwnerKey::from_user_id(user.user_id.as_deref()),
-        title,
-        canonical_project_dir.to_string_lossy().into_owned(),
-        BrowserSessionKind::Interactive,
-        url,
-        MAX_CANVAS_SESSIONS_PER_OWNER,
-    )
-    .await
-    .map_err(api_to_app_error)?;
-    serde_json::to_value(session)
-        .map_err(|error| AppError::Internal(format!("Could not encode Browser session: {error}")))
-}
-
-pub(crate) async fn cleanup_browser_for_canvas(
-    user: &AuthenticatedUser,
-    browser_id: &str,
-    canonical_project_dir: &FsPath,
-    _title: &str,
-    _url: Option<&str>,
-    absence_is_authoritative: bool,
-) -> Result<(), AppError> {
-    match owned_session(browser_id, user.user_id.as_deref()).await {
-        Ok(record) => {
-            let project_dir = record.state.read().await.public.project_dir.clone();
-            if FsPath::new(&project_dir) != canonical_project_dir {
-                return Err(AppError::Conflict(
-                    "Browser cleanup request does not match the exact Canvas resource spec"
-                        .to_string(),
-                ));
-            }
-            if record.state.read().await.termination == RuntimeTerminationState::ConfirmedStopped
-            {
-                record.reserves_capacity.store(false, Ordering::Release);
-                runtime().sessions.write().await.remove(browser_id);
-                return Ok(());
-            }
-            match stop_owned_record(&record).await {
-                Ok(()) => {
-                    let mut state = record.state.write().await;
-                    state.termination = RuntimeTerminationState::ConfirmedStopped;
-                    record.reserves_capacity.store(false, Ordering::Release);
-                    drop(state);
-                    runtime().sessions.write().await.remove(browser_id);
-                    Ok(())
-                }
-                Err(error) => {
-                    let mut state = record.state.write().await;
-                    state.termination = RuntimeTerminationState::MayBeLive;
-                    state.public.status = BrowserSessionStatus::Error;
-                    state.public.last_error = Some(
-                        error
-                            .1
-                            .0
-                            .get("error")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("Browser termination cannot be confirmed")
-                            .to_string(),
-                    );
-                    Err(AppError::Conflict(
-                        "Browser termination cannot be confirmed after the prior server lifecycle; the cleanup intent remains ambiguous"
-                            .to_string(),
-                    ))
-                }
-            }
-        }
-        Err(_) if absence_is_authoritative => Ok(()),
-        Err(_) => Err(AppError::Conflict(
-            "Browser termination cannot be confirmed after the prior server lifecycle; the cleanup intent remains ambiguous"
-                .to_string(),
-        )),
-    }
-}
-
-pub(crate) async fn classify_browser_cleanup_for_canvas(
-    user: &AuthenticatedUser,
-    browser_id: &str,
-    canonical_project_dir: &FsPath,
-    _title: &str,
-    _url: Option<&str>,
-    _lease_token: Option<&str>,
-    absence_is_authoritative: bool,
-) -> Result<super::canvas_resources::BoundCleanupProof, AppError> {
-    match owned_session(browser_id, user.user_id.as_deref()).await {
-        Ok(record) => {
-            let project_dir = record.state.read().await.public.project_dir.clone();
-            if FsPath::new(&project_dir) != canonical_project_dir {
-                return Err(AppError::Conflict(
-                    "Browser cleanup request does not match the exact Canvas resource spec"
-                        .to_string(),
-                ));
-            }
-            Ok(super::canvas_resources::BoundCleanupProof::LiveLease)
-        }
-        Err(_) if absence_is_authoritative => {
-            Ok(super::canvas_resources::BoundCleanupProof::AuthoritativelyEnded)
-        }
-        Err(error) => Err(api_to_app_error(error)),
-    }
-}
-
-async fn stop_owned_record(record: &Arc<SessionRecord>) -> ApiResult<()> {
-    let confirmed_stopped =
-        record.state.read().await.termination == RuntimeTerminationState::ConfirmedStopped;
-    if !confirmed_stopped {
-        run_cli(record, vec!["close".into()], None, COMMAND_TIMEOUT)
-            .await
-            .map_err(|error| api_error(StatusCode::CONFLICT, error))?;
-    }
-    let mut state = record.state.write().await;
-    state.public.status = BrowserSessionStatus::Stopped;
-    state.public.updated_at = chrono::Utc::now().to_rfc3339();
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2200,45 +1815,6 @@ mod tests {
                 Err(AppError::BadRequest(_))
             ));
         }
-    }
-
-    #[tokio::test]
-    async fn canvas_browser_binding_requires_exact_owner_and_project() {
-        let root = tempfile::tempdir().expect("root");
-        let project = root.path().join("project");
-        let other = root.path().join("other");
-        std::fs::create_dir_all(&project).expect("project");
-        std::fs::create_dir_all(&other).expect("other");
-        let project = project.canonicalize().expect("canonical project");
-        let other = other.canonicalize().expect("canonical other");
-        let id = format!("canvas-browser-{}", Uuid::new_v4());
-        runtime().sessions.write().await.insert(
-            id.clone(),
-            test_browser_record(&id, OwnerKey::from_user_id(None), &project),
-        );
-
-        let local = AuthenticatedUser::local();
-        validate_browser_canvas_binding(&local, &id, &project)
-            .await
-            .expect("exact local owner and project");
-        assert!(matches!(
-            validate_browser_canvas_binding(
-                &AuthenticatedUser {
-                    user_id: Some("local".to_string()),
-                    home_dir: None,
-                },
-                &id,
-                &project,
-            )
-            .await,
-            Err(AppError::NotFound(_))
-        ));
-        assert!(matches!(
-            validate_browser_canvas_binding(&local, &id, &other).await,
-            Err(AppError::BadRequest(_))
-        ));
-
-        runtime().sessions.write().await.remove(&id);
     }
 
     #[test]

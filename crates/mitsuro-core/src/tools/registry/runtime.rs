@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -20,28 +20,6 @@ use super::{tool_policy_for_call, DelegationPolicy, ToolContext, ToolRequestPoli
 // termination/reaping and the final spool flush.
 const BASH_TIMEOUT_CLEANUP_MARGIN: Duration = Duration::from_secs(25);
 const MAX_BASH_REQUESTED_TIMEOUT_MS: u64 = 600_000;
-
-/// Which agent-extension stages may observe one registry execution.
-///
-/// Standard pre/post hooks are deliberately outside this policy: safety,
-/// permission, logging, and lifecycle hooks remain authoritative even when an
-/// isolated Worker run excludes the optional extension subsystem.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AgentExtensionDispatch {
-    BeforeAndAfter,
-    AfterOnly,
-    Disabled,
-}
-
-impl AgentExtensionDispatch {
-    fn runs_before(self) -> bool {
-        matches!(self, Self::BeforeAndAfter)
-    }
-
-    fn runs_after(self) -> bool {
-        matches!(self, Self::BeforeAndAfter | Self::AfterOnly)
-    }
-}
 
 fn requested_bash_timeout(params: &Value) -> Option<Duration> {
     let raw = params.get("timeout")?;
@@ -134,10 +112,6 @@ pub struct ToolRegistry {
     pre_hooks: Vec<Arc<dyn PreToolHook>>,
     /// Post-execution hooks (run after each tool)
     post_hooks: Vec<Arc<dyn PostToolHook>>,
-    /// Executable agent-extension host shared by every caller of this registry.
-    /// A standard lock keeps lookup available from the synchronous orchestrator
-    /// startup boundary; extension work itself remains fully async.
-    agent_extension_manager: StdRwLock<Option<Arc<crate::extensions::AgentExtensionManager>>>,
     /// Live delegated-run control shared across agent tool re-registration.
     agent_runtime_manager: AgentRuntimeManager,
 }
@@ -154,7 +128,6 @@ impl ToolRegistry {
             default_timeout: DEFAULT_TOOL_TIMEOUT,
             pre_hooks: Vec::new(),
             post_hooks: Vec::new(),
-            agent_extension_manager: StdRwLock::new(None),
             agent_runtime_manager: AgentRuntimeManager::default(),
         }
     }
@@ -174,28 +147,10 @@ impl ToolRegistry {
         tools.insert(name, tool);
     }
 
-    /// Remove one exact tool name. Runtime extension and MCP refresh paths use
+    /// Remove one exact tool name. MCP refresh paths use
     /// this to avoid stale registrations without touching unrelated tools.
     pub async fn unregister(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.write().await.remove(name)
-    }
-
-    pub fn set_agent_extension_manager(
-        &self,
-        manager: Arc<crate::extensions::AgentExtensionManager>,
-    ) {
-        let mut current = self
-            .agent_extension_manager
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *current = Some(manager);
-    }
-
-    pub fn agent_extension_manager(&self) -> Option<Arc<crate::extensions::AgentExtensionManager>> {
-        self.agent_extension_manager
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
     }
 
     pub fn agent_runtime_manager(&self) -> AgentRuntimeManager {
@@ -301,60 +256,9 @@ impl ToolRegistry {
         params: Value,
         ctx: &ToolContext,
     ) -> Option<ToolResult> {
-        self.execute_inner(name, params, ctx, AgentExtensionDispatch::BeforeAndAfter)
-            .await
-    }
-
-    /// Execute an agent-loop call whose extension interception already ran
-    /// before the canonical authorization prompt. This prevents a second
-    /// rewrite after the user approved the effective arguments.
-    pub(crate) async fn execute_prepared(
-        &self,
-        name: &str,
-        params: Value,
-        ctx: &ToolContext,
-    ) -> Option<ToolResult> {
-        self.execute_inner(name, params, ctx, AgentExtensionDispatch::AfterOnly)
-            .await
-    }
-
-    /// Execute an isolated Worker call without exposing its arguments or
-    /// result to optional agent extensions. Canonical pre/post hooks still run
-    /// and the ordinary timeout and tool policy remain unchanged.
-    pub(crate) async fn execute_without_extensions(
-        &self,
-        name: &str,
-        params: Value,
-        ctx: &ToolContext,
-    ) -> Option<ToolResult> {
-        self.execute_inner(name, params, ctx, AgentExtensionDispatch::Disabled)
-            .await
-    }
-
-    async fn execute_inner(
-        &self,
-        name: &str,
-        params: Value,
-        ctx: &ToolContext,
-        extension_dispatch: AgentExtensionDispatch,
-    ) -> Option<ToolResult> {
         tracing::info!(tool = name, "ToolRegistry: execute called");
         let tool = self.get(name).await?;
         tracing::info!(tool = name, "ToolRegistry: tool found, executing");
-        let mut params = params;
-        let extension_manager = if extension_dispatch.runs_before() {
-            self.agent_extension_manager()
-        } else {
-            None
-        };
-        if let Some(manager) = extension_manager {
-            let intercept = manager.before_tool(name, params, ctx).await;
-            if let Some(reason) = intercept.block_reason {
-                tracing::info!(tool = name, reason = %reason, "Agent extension blocked execution");
-                return Some(ToolResult::error_with_code("blocked_by_extension", reason));
-            }
-            params = intercept.params;
-        }
         let timeout = execution_timeout_for_call(
             name,
             &params,
@@ -403,12 +307,6 @@ impl ToolRegistry {
             let _ = hook
                 .after_execute(name, &params, &result, duration, ctx)
                 .await;
-        }
-
-        if extension_dispatch.runs_after() {
-            if let Some(manager) = self.agent_extension_manager() {
-                manager.after_tool(name, &params, &result, ctx).await;
-            }
         }
 
         Some(result)
@@ -475,9 +373,8 @@ mod tests {
 
     use async_trait::async_trait;
     use serde_json::{json, Value};
-    use tempfile::TempDir;
 
-    use super::{AgentExtensionDispatch, Tool, ToolRegistry};
+    use super::{Tool, ToolRegistry};
     use crate::agent::hooks::{HookResult, PostToolHook, PreToolHook};
     use crate::tools::registry::{ToolContext, ToolResult};
 
@@ -535,23 +432,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn isolated_dispatch_exposes_neither_extension_stage() {
-        assert!(AgentExtensionDispatch::BeforeAndAfter.runs_before());
-        assert!(AgentExtensionDispatch::BeforeAndAfter.runs_after());
-        assert!(!AgentExtensionDispatch::AfterOnly.runs_before());
-        assert!(AgentExtensionDispatch::AfterOnly.runs_after());
-        assert!(!AgentExtensionDispatch::Disabled.runs_before());
-        assert!(!AgentExtensionDispatch::Disabled.runs_after());
-    }
-
     #[tokio::test]
-    async fn execute_without_extensions_retains_canonical_hooks_and_tool_execution() {
-        let temp_dir = TempDir::new().expect("temp directory should be created");
+    async fn execute_runs_canonical_hooks_and_tool_execution() {
         let tool_calls = Arc::new(AtomicUsize::new(0));
         let pre_hook_calls = Arc::new(AtomicUsize::new(0));
         let post_hook_calls = Arc::new(AtomicUsize::new(0));
-        let extension_calls = Arc::new(AtomicUsize::new(0));
 
         let mut registry = ToolRegistry::new();
         registry.add_pre_hook(Arc::new(CountingPreHook(Arc::clone(&pre_hook_calls))));
@@ -560,25 +445,8 @@ mod tests {
             .register(Arc::new(CountingTool(Arc::clone(&tool_calls))))
             .await;
 
-        let manager = crate::extensions::AgentExtensionManager::new_with_paths(
-            temp_dir.path(),
-            temp_dir.path().join("extension-runtime"),
-            temp_dir.path().join("global-extensions"),
-        );
-        manager.set_test_tool_interceptor({
-            let extension_calls = Arc::clone(&extension_calls);
-            move |_name, params| {
-                extension_calls.fetch_add(1, Ordering::SeqCst);
-                crate::extensions::AgentExtensionToolIntercept {
-                    params,
-                    block_reason: Some("extension must not run".to_string()),
-                }
-            }
-        });
-        registry.set_agent_extension_manager(manager);
-
         let result = registry
-            .execute_without_extensions("counting", json!({}), &ToolContext::default())
+            .execute("counting", json!({}), &ToolContext::default())
             .await
             .expect("registered tool should produce a result");
 
@@ -586,6 +454,5 @@ mod tests {
         assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
         assert_eq!(pre_hook_calls.load(Ordering::SeqCst), 1);
         assert_eq!(post_hook_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(extension_calls.load(Ordering::SeqCst), 0);
     }
 }

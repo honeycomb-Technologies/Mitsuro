@@ -1,7 +1,5 @@
 //! Request and response types for the API
 
-mod canvas_presence;
-mod canvases;
 mod chat;
 mod events;
 mod files;
@@ -11,8 +9,6 @@ mod sessions;
 mod terminal;
 mod tools;
 
-pub use self::canvas_presence::*;
-pub use self::canvases::*;
 pub use self::chat::*;
 pub use self::events::*;
 pub use self::files::*;

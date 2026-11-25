@@ -730,18 +730,6 @@ impl TerminalManager {
             .await
     }
 
-    async fn create_with_id(
-        &self,
-        owner: OwnerKey,
-        working_dir: PathBuf,
-        size: TerminalSize,
-        id: &str,
-    ) -> Result<TerminalDescriptor, AppError> {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        self.create_with_shell_and_id(owner, working_dir, size, &shell, id)
-            .await
-    }
-
     async fn create_with_shell(
         &self,
         owner: OwnerKey,
@@ -769,45 +757,6 @@ impl TerminalManager {
             self.control_lease_ttl,
             shell,
             None,
-        )?;
-        let descriptor = session.descriptor().await;
-        sessions.insert(descriptor.id.clone(), session);
-        Ok(descriptor)
-    }
-
-    async fn create_with_shell_and_id(
-        &self,
-        owner: OwnerKey,
-        working_dir: PathBuf,
-        size: TerminalSize,
-        shell: &str,
-        id: &str,
-    ) -> Result<TerminalDescriptor, AppError> {
-        self.prune_exited_owned(&owner).await;
-        let mut sessions = self.sessions.write().await;
-        if sessions.contains_key(id) {
-            return Err(AppError::Conflict(
-                "Terminal create operation was reused with a different live session".to_string(),
-            ));
-        }
-        let owned_count = sessions
-            .values()
-            .filter(|session| session.owner == owner)
-            .count();
-        if owned_count >= self.max_per_owner {
-            return Err(AppError::Conflict(format!(
-                "Terminal limit reached; close an existing terminal first (maximum {})",
-                self.max_per_owner
-            )));
-        }
-        let session = TerminalSession::spawn(
-            owner,
-            working_dir,
-            size,
-            self.replay_bytes,
-            self.control_lease_ttl,
-            shell,
-            Some(id),
         )?;
         let descriptor = session.descriptor().await;
         sessions.insert(descriptor.id.clone(), session);
@@ -842,21 +791,6 @@ impl TerminalManager {
             .filter(|session| &session.owner == owner)
             .cloned()
             .ok_or_else(|| AppError::NotFound("Terminal not found".to_string()))
-    }
-
-    async fn descriptor_for_canvas_binding(
-        &self,
-        owner: &OwnerKey,
-        id: &str,
-        canonical_project_dir: &Path,
-    ) -> Result<TerminalDescriptor, AppError> {
-        let descriptor = self.owned_session(owner, id).await?.descriptor().await;
-        if Path::new(&descriptor.working_dir) != canonical_project_dir {
-            return Err(AppError::BadRequest(
-                "Terminal belongs to a different canvas project".to_string(),
-            ));
-        }
-        Ok(descriptor)
     }
 
     async fn delete_owned(
@@ -911,103 +845,6 @@ impl TerminalManager {
         {
             sessions.remove(id);
         }
-    }
-}
-
-/// Validate a terminal node binding against the authoritative live terminal
-/// registry. Wrong-owner identifiers deliberately collapse to `NotFound`, and
-/// the terminal's canonical working directory must exactly match the canvas's
-/// canonical project directory.
-pub(crate) async fn validate_terminal_canvas_binding(
-    user: &AuthenticatedUser,
-    terminal_id: &str,
-    canonical_project_dir: &Path,
-) -> Result<TerminalDescriptor, AppError> {
-    manager()
-        .descriptor_for_canvas_binding(
-            &OwnerKey::from_user(user),
-            terminal_id,
-            canonical_project_dir,
-        )
-        .await
-}
-
-pub(crate) async fn ensure_terminal_for_canvas(
-    user: &AuthenticatedUser,
-    terminal_id: &str,
-    canonical_project_dir: &Path,
-    size: TerminalSize,
-) -> Result<TerminalDescriptor, AppError> {
-    match validate_terminal_canvas_binding(user, terminal_id, canonical_project_dir).await {
-        Ok(descriptor) => Ok(descriptor),
-        Err(AppError::NotFound(_)) => {
-            manager()
-                .create_with_id(
-                    OwnerKey::from_user(user),
-                    canonical_project_dir.to_path_buf(),
-                    size,
-                    terminal_id,
-                )
-                .await
-        }
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(test)]
-pub(crate) async fn remove_canvas_test_terminal(
-    user: &AuthenticatedUser,
-    terminal_id: &str,
-) -> Result<(), AppError> {
-    let owner = OwnerKey::from_user(user);
-    let session = manager().owned_session(&owner, terminal_id).await?;
-    let lease = session
-        .take_control("canvas-test-cleanup".to_owned())
-        .await?;
-    manager()
-        .delete_owned(&owner, terminal_id, Some(&lease.lease_token))
-        .await
-        .map(|_| ())
-}
-
-pub(crate) async fn cleanup_terminal_for_canvas(
-    user: &AuthenticatedUser,
-    terminal_id: &str,
-    canonical_project_dir: &Path,
-    _size: TerminalSize,
-    absence_is_authoritative: bool,
-) -> Result<(), AppError> {
-    match validate_terminal_canvas_binding(user, terminal_id, canonical_project_dir).await {
-        Ok(_) => {
-            let owner = OwnerKey::from_user(user);
-            let session = manager().owned_session(&owner, terminal_id).await?;
-            let lease = session
-                .take_control("canvas-resource-cleanup".to_owned())
-                .await?;
-            manager()
-                .delete_owned(&owner, terminal_id, Some(&lease.lease_token))
-                .await
-                .map(|_| ())
-        }
-        Err(AppError::NotFound(_)) if absence_is_authoritative => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-pub(crate) async fn classify_terminal_cleanup_for_canvas(
-    user: &AuthenticatedUser,
-    terminal_id: &str,
-    canonical_project_dir: &Path,
-    _size: TerminalSize,
-    _lease_token: Option<&str>,
-    absence_is_authoritative: bool,
-) -> Result<super::canvas_resources::BoundCleanupProof, AppError> {
-    match validate_terminal_canvas_binding(user, terminal_id, canonical_project_dir).await {
-        Ok(_) => Ok(super::canvas_resources::BoundCleanupProof::LiveLease),
-        Err(AppError::NotFound(_)) if absence_is_authoritative => {
-            Ok(super::canvas_resources::BoundCleanupProof::AuthoritativelyEnded)
-        }
-        Err(error) => Err(error),
     }
 }
 
@@ -1574,36 +1411,6 @@ mod tests {
             .expect("owner should see terminal");
         assert!(manager
             .owned_session(&owner(Some("local")), &descriptor.id)
-            .await
-            .is_err());
-
-        let canonical_project = temp.path().canonicalize().expect("canonical project");
-        assert_eq!(
-            manager
-                .descriptor_for_canvas_binding(&owner(None), &descriptor.id, &canonical_project)
-                .await
-                .expect("matching owner and project should bind")
-                .id,
-            descriptor.id
-        );
-        assert!(manager
-            .descriptor_for_canvas_binding(
-                &owner(Some("local")),
-                &descriptor.id,
-                &canonical_project,
-            )
-            .await
-            .is_err());
-        let other_project = temp.path().join("other-project");
-        std::fs::create_dir(&other_project).expect("other project should exist");
-        assert!(manager
-            .descriptor_for_canvas_binding(
-                &owner(None),
-                &descriptor.id,
-                &other_project
-                    .canonicalize()
-                    .expect("canonical other project"),
-            )
             .await
             .is_err());
 
