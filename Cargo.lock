@@ -2903,6 +2903,7 @@ dependencies = [
  "ignore",
  "image",
  "mitsuro-core",
+ "mitsuro-protocol",
  "mitsuro-server",
  "once_cell",
  "parking_lot",
@@ -2993,6 +2994,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mitsuro-protocol"
+version = "0.10.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mitsuro-server"
 version = "0.10.1"
 dependencies = [
@@ -3008,6 +3017,7 @@ dependencies = [
  "futures",
  "libc",
  "mitsuro-core",
+ "mitsuro-protocol",
  "portable-pty",
  "regex",
  "reqwest 0.12.28",

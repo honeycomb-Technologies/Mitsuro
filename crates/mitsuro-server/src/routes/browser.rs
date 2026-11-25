@@ -10,7 +10,7 @@ use std::{
     process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, OnceLock,
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -55,8 +55,6 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(45);
 const AGENT_TIMEOUT: Duration = Duration::from_secs(180);
 const CONTROL_LEASE_HEADER: &str = "x-mitsuro-control-lease";
 
-static ATLAS: OnceLock<AtlasRuntime> = OnceLock::new();
-
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(list_sessions).post(create_session))
@@ -68,11 +66,15 @@ pub fn router() -> Router<AppState> {
         .route("/:id/stream", get(stream_session))
 }
 
-pub(crate) async fn register_tool(registry: &ToolRegistry) {
-    registry.register(Arc::new(AtlasBrowserTool)).await;
+pub(crate) async fn register_tool(registry: &ToolRegistry, runtime: Arc<AtlasRuntime>) {
+    registry
+        .register(Arc::new(AtlasBrowserTool { runtime }))
+        .await;
 }
 
-struct AtlasBrowserTool;
+struct AtlasBrowserTool {
+    runtime: Arc<AtlasRuntime>,
+}
 
 #[derive(Debug, Deserialize)]
 struct BrowserToolRequest {
@@ -148,7 +150,14 @@ impl Tool for AtlasBrowserTool {
             Err(error) => return ToolResult::invalid_parameters(error),
         };
         let owner = OwnerKey::from_user_id(ctx.user_id.as_deref());
-        let records: Vec<_> = runtime().sessions.read().await.values().cloned().collect();
+        let records: Vec<_> = self
+            .runtime
+            .sessions
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect();
         let mut owned = Vec::new();
         for record in records.into_iter().filter(|record| record.owner == owner) {
             let updated_at = record.state.read().await.public.updated_at.clone();
@@ -271,13 +280,30 @@ impl Tool for AtlasBrowserTool {
     }
 }
 
-fn runtime() -> &'static AtlasRuntime {
-    ATLAS.get_or_init(AtlasRuntime::default)
+#[derive(Default)]
+pub(crate) struct AtlasRuntime {
+    sessions: RwLock<HashMap<String, Arc<SessionRecord>>>,
 }
 
-#[derive(Default)]
-struct AtlasRuntime {
-    sessions: RwLock<HashMap<String, Arc<SessionRecord>>>,
+impl AtlasRuntime {
+    pub(crate) async fn shutdown_all(&self) {
+        let records: Vec<Arc<SessionRecord>> = self
+            .sessions
+            .write()
+            .await
+            .drain()
+            .map(|(_, record)| record)
+            .collect();
+        for record in records {
+            let status = record.state.read().await.public.status;
+            if !matches!(
+                status,
+                BrowserSessionStatus::Error | BrowserSessionStatus::Stopped
+            ) {
+                let _ = run_cli(&record, vec!["close".into()], None, Duration::from_secs(5)).await;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -572,9 +598,19 @@ enum GetProperty {
 
 type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
 
-async fn list_sessions(CurrentUser(user): CurrentUser) -> Json<BrowserListResponse> {
+async fn list_sessions(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> Json<BrowserListResponse> {
     let owner = OwnerKey::from_user_id(user.user_id.as_deref());
-    let records: Vec<_> = runtime().sessions.read().await.values().cloned().collect();
+    let records: Vec<_> = state
+        .browser_runtime
+        .sessions
+        .read()
+        .await
+        .values()
+        .cloned()
+        .collect();
     let mut sessions = Vec::new();
     for record in records {
         if record.owner == owner {
@@ -600,6 +636,7 @@ async fn create_session(
         .map_err(app_error_to_api)?;
 
     let session = create_browser_session_with_id(
+        &state.browser_runtime,
         Uuid::new_v4().to_string(),
         owner,
         title,
@@ -612,7 +649,9 @@ async fn create_session(
     Ok(Json(session))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_browser_session_with_id(
+    runtime: &AtlasRuntime,
     id: String,
     owner: OwnerKey,
     title: String,
@@ -622,6 +661,7 @@ async fn create_browser_session_with_id(
     active_limit: usize,
 ) -> ApiResult<BrowserSession> {
     create_browser_session_with_id_and_runtime(
+        runtime,
         id,
         owner,
         title,
@@ -636,6 +676,7 @@ async fn create_browser_session_with_id(
 
 #[allow(clippy::too_many_arguments)]
 async fn create_browser_session_with_id_and_runtime(
+    runtime: &AtlasRuntime,
     id: String,
     owner: OwnerKey,
     title: String,
@@ -651,7 +692,7 @@ async fn create_browser_session_with_id_and_runtime(
             "Browser resource id must be a UUID",
         ));
     }
-    if let Some(existing) = runtime().sessions.read().await.get(&id).cloned() {
+    if let Some(existing) = runtime.sessions.read().await.get(&id).cloned() {
         return wait_and_reconcile_browser_create(&existing, &owner, &title, &project_dir).await;
     }
 
@@ -706,8 +747,9 @@ async fn create_browser_session_with_id_and_runtime(
         }),
         command_lock: Mutex::new(()),
     });
-    prune_finished_owned(&owner).await;
-    match insert_bounded_session_with_limit(&id, Arc::clone(&record), active_limit).await? {
+    prune_finished_owned(runtime, &owner).await;
+    match insert_bounded_session_with_limit(runtime, &id, Arc::clone(&record), active_limit).await?
+    {
         InsertSessionOutcome::Inserted => {}
         InsertSessionOutcome::Existing(existing) => {
             return wait_and_reconcile_browser_create(
@@ -829,19 +871,30 @@ async fn wait_and_reconcile_browser_create(
 }
 
 async fn get_session(
+    State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<BrowserSession>> {
-    let record = owned_session(&id, user.user_id.as_deref()).await?;
+    let record = owned_session(&state.browser_runtime, &id, user.user_id.as_deref()).await?;
     Ok(Json(public_session(&record).await))
 }
 
 async fn stop_session(
+    State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
     Json(request): Json<StopBrowserSessionRequest>,
 ) -> ApiResult<Json<BrowserSession>> {
-    let record = owned_session(&id, user.user_id.as_deref()).await?;
+    stop_session_in_runtime(&state.browser_runtime, user, id, request).await
+}
+
+async fn stop_session_in_runtime(
+    runtime: &AtlasRuntime,
+    user: AuthenticatedUser,
+    id: String,
+    request: StopBrowserSessionRequest,
+) -> ApiResult<Json<BrowserSession>> {
+    let record = owned_session(runtime, &id, user.user_id.as_deref()).await?;
     let cleanup_only = matches!(
         record.state.read().await.public.status,
         BrowserSessionStatus::Error | BrowserSessionStatus::Stopped
@@ -874,16 +927,17 @@ async fn stop_session(
     }
     let response = state.public.clone();
     drop(state);
-    runtime().sessions.write().await.remove(&id);
+    runtime.sessions.write().await.remove(&id);
     Ok(Json(response))
 }
 
 async fn heartbeat(
+    State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
     Json(request): Json<HeartbeatRequest>,
 ) -> ApiResult<Json<BrowserSession>> {
-    let record = owned_session(&id, user.user_id.as_deref()).await?;
+    let record = owned_session(&state.browser_runtime, &id, user.user_id.as_deref()).await?;
     match request.capability {
         PresenceCapability::Viewer => {
             claim_viewer(
@@ -902,17 +956,19 @@ async fn heartbeat(
 }
 
 async fn take_control(
+    State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
     Json(request): Json<TakeBrowserControlRequest>,
 ) -> ApiResult<Json<TakeBrowserControlResponse>> {
-    let record = owned_session(&id, user.user_id.as_deref()).await?;
+    let record = owned_session(&state.browser_runtime, &id, user.user_id.as_deref()).await?;
     ensure_runnable(&record).await?;
     let lease = issue_control_lease(&record, &request.client_id).await?;
     Ok(Json(TakeBrowserControlResponse { lease }))
 }
 
 async fn run_actions(
+    State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
     Json(request): Json<ActionBatch>,
@@ -923,7 +979,7 @@ async fn run_actions(
             "actions must contain between 1 and 32 entries",
         ));
     }
-    let record = owned_session(&id, user.user_id.as_deref()).await?;
+    let record = owned_session(&state.browser_runtime, &id, user.user_id.as_deref()).await?;
     let lease_token = require_control_token(request.lease_token.as_deref())?;
     authorize_control(&record, lease_token, None).await?;
     ensure_runnable(&record).await?;
@@ -956,13 +1012,14 @@ async fn run_actions(
 }
 
 async fn stream_session(
+    State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
     Query(query): Query<StreamQuery>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> ApiResult<impl IntoResponse> {
-    let record = owned_session(&id, user.user_id.as_deref()).await?;
+    let record = owned_session(&state.browser_runtime, &id, user.user_id.as_deref()).await?;
     let header_lease = headers
         .get(CONTROL_LEASE_HEADER)
         .map(|value| {
@@ -1093,18 +1150,23 @@ async fn stream_binary_input_allowed(record: &SessionRecord, control_token: Opti
 }
 
 #[cfg(test)]
-async fn insert_bounded_session(id: &str, record: Arc<SessionRecord>) -> ApiResult<()> {
-    match insert_bounded_session_with_limit(id, record, MAX_SESSIONS_PER_OWNER).await? {
+async fn insert_bounded_session(
+    runtime: &AtlasRuntime,
+    id: &str,
+    record: Arc<SessionRecord>,
+) -> ApiResult<()> {
+    match insert_bounded_session_with_limit(runtime, id, record, MAX_SESSIONS_PER_OWNER).await? {
         InsertSessionOutcome::Inserted | InsertSessionOutcome::Existing(_) => Ok(()),
     }
 }
 
 async fn insert_bounded_session_with_limit(
+    runtime: &AtlasRuntime,
     id: &str,
     record: Arc<SessionRecord>,
     active_limit: usize,
 ) -> ApiResult<InsertSessionOutcome> {
-    let mut sessions = runtime().sessions.write().await;
+    let mut sessions = runtime.sessions.write().await;
     if let Some(existing) = sessions.get(id).cloned() {
         return Ok(InsertSessionOutcome::Existing(existing));
     }
@@ -1124,8 +1186,8 @@ async fn insert_bounded_session_with_limit(
     Ok(InsertSessionOutcome::Inserted)
 }
 
-async fn prune_finished_owned(owner: &OwnerKey) {
-    let candidates = runtime()
+async fn prune_finished_owned(runtime: &AtlasRuntime, owner: &OwnerKey) {
+    let candidates = runtime
         .sessions
         .read()
         .await
@@ -1142,7 +1204,7 @@ async fn prune_finished_owned(owner: &OwnerKey) {
             finished.push((id, record));
         }
     }
-    let mut sessions = runtime().sessions.write().await;
+    let mut sessions = runtime.sessions.write().await;
     for (id, record) in finished {
         if sessions
             .get(&id)
@@ -1153,8 +1215,12 @@ async fn prune_finished_owned(owner: &OwnerKey) {
     }
 }
 
-async fn owned_session(id: &str, user_id: Option<&str>) -> ApiResult<Arc<SessionRecord>> {
-    let record = runtime()
+async fn owned_session(
+    runtime: &AtlasRuntime,
+    id: &str,
+    user_id: Option<&str>,
+) -> ApiResult<Arc<SessionRecord>> {
+    let record = runtime
         .sessions
         .read()
         .await
@@ -1927,28 +1993,29 @@ mod tests {
 
     #[tokio::test]
     async fn observer_cannot_stop_a_browser_session() {
+        let runtime = AtlasRuntime::default();
         let root = tempfile::tempdir().expect("project");
         let id = format!("observer-stop-{}", Uuid::new_v4());
-        runtime().sessions.write().await.insert(
+        runtime.sessions.write().await.insert(
             id.clone(),
             test_browser_record(&id, OwnerKey::from_user_id(None), root.path()),
         );
 
-        let error = stop_session(
-            CurrentUser(AuthenticatedUser::local()),
-            Path(id.clone()),
-            Json(StopBrowserSessionRequest { lease_token: None }),
+        let error = stop_session_in_runtime(
+            &runtime,
+            AuthenticatedUser::local(),
+            id.clone(),
+            StopBrowserSessionRequest { lease_token: None },
         )
         .await
         .expect_err("observer stop must be rejected");
         assert_eq!(error.0, StatusCode::CONFLICT);
-        assert!(runtime().sessions.read().await.contains_key(&id));
-
-        runtime().sessions.write().await.remove(&id);
+        assert!(runtime.sessions.read().await.contains_key(&id));
     }
 
     #[tokio::test]
     async fn exact_owner_can_remove_failed_session_without_a_control_lease() {
+        let runtime = AtlasRuntime::default();
         let root = tempfile::tempdir().expect("project");
         let owner_id = format!("failed-owner-{}", Uuid::new_v4());
         let owner = OwnerKey::from_user_id(Some(&owner_id));
@@ -1959,24 +2026,26 @@ mod tests {
             state.public.status = BrowserSessionStatus::Error;
             state.public.last_error = Some("launch failed".to_string());
         }
-        runtime().sessions.write().await.insert(id.clone(), record);
+        runtime.sessions.write().await.insert(id.clone(), record);
 
-        let response = stop_session(
-            CurrentUser(AuthenticatedUser {
+        let response = stop_session_in_runtime(
+            &runtime,
+            AuthenticatedUser {
                 user_id: Some(owner_id),
                 home_dir: None,
-            }),
-            Path(id.clone()),
-            Json(StopBrowserSessionRequest { lease_token: None }),
+            },
+            id.clone(),
+            StopBrowserSessionRequest { lease_token: None },
         )
         .await
         .expect("exact owner may clean a failed session without impossible control");
         assert_eq!(response.0.status, BrowserSessionStatus::Stopped);
-        assert!(!runtime().sessions.read().await.contains_key(&id));
+        assert!(!runtime.sessions.read().await.contains_key(&id));
     }
 
     #[tokio::test]
     async fn concurrent_browser_reservations_never_exceed_owner_cap() {
+        let runtime = Arc::new(AtlasRuntime::default());
         let root = tempfile::tempdir().expect("project");
         let owner_id = format!("capacity-owner-{}", Uuid::new_v4());
         let owner = OwnerKey::from_user_id(Some(&owner_id));
@@ -1984,7 +2053,8 @@ mod tests {
             .map(|index| {
                 let id = format!("capacity-{owner_id}-{index}");
                 let record = test_browser_record(&id, owner.clone(), root.path());
-                async move { (id.clone(), insert_bounded_session(&id, record).await) }
+                let runtime = Arc::clone(&runtime);
+                async move { (id.clone(), insert_bounded_session(&runtime, &id, record).await) }
             })
             .collect::<Vec<_>>();
         let results = futures::future::join_all(candidates).await;
@@ -1993,7 +2063,7 @@ mod tests {
             MAX_SESSIONS_PER_OWNER
         );
         assert_eq!(
-            runtime()
+            runtime
                 .sessions
                 .read()
                 .await
@@ -2002,11 +2072,6 @@ mod tests {
                 .count(),
             MAX_SESSIONS_PER_OWNER
         );
-        runtime()
-            .sessions
-            .write()
-            .await
-            .retain(|_, record| record.owner != owner);
     }
 
     #[tokio::test]
@@ -2038,22 +2103,22 @@ mod tests {
 
     #[tokio::test]
     async fn wrong_owner_cannot_resolve_browser_for_control() {
+        let runtime = AtlasRuntime::default();
         let root = tempfile::tempdir().expect("project");
         let id = format!("browser-owner-{}", Uuid::new_v4());
-        runtime().sessions.write().await.insert(
+        runtime.sessions.write().await.insert(
             id.clone(),
             test_browser_record(&id, OwnerKey::from_user_id(Some("owner-a")), root.path()),
         );
 
         assert_eq!(
-            owned_session(&id, Some("owner-b"))
+            owned_session(&runtime, &id, Some("owner-b"))
                 .await
                 .err()
                 .expect("wrong owner must be hidden")
                 .0,
             StatusCode::NOT_FOUND
         );
-        runtime().sessions.write().await.remove(&id);
     }
 
     #[tokio::test]

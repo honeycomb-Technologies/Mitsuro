@@ -7,6 +7,7 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use crate::storage::database::Database;
 use crate::storage::episodes::EpisodeStore;
 
+use super::fts::{delete_session_fts_on_conn, upsert_message_fts_on_conn};
 use super::model::StoredMessageRecord;
 
 const CHILD_WAKE_PENDING_PREFIX: &str = "child-wake-";
@@ -42,6 +43,21 @@ impl<'a> MessageStore<'a> {
                 message_id,
                 error = %error,
                 "Canonical message saved but episodic recall indexing failed"
+            );
+        }
+        if let Err(error) = upsert_message_fts_on_conn(
+            self.db.conn(),
+            message_id,
+            session_id,
+            role,
+            content_json,
+            &now,
+        ) {
+            tracing::warn!(
+                session_id,
+                message_id,
+                error = %error,
+                "Canonical message saved but messages_fts indexing failed"
             );
         }
 
@@ -123,6 +139,21 @@ impl<'a> MessageStore<'a> {
                 message_id = canonical.0,
                 error = %error,
                 "Idempotent canonical message saved but episodic recall indexing failed"
+            );
+        }
+        if let Err(error) = upsert_message_fts_on_conn(
+            self.db.conn(),
+            canonical.0,
+            session_id,
+            &canonical.1,
+            &canonical.2,
+            &canonical.3,
+        ) {
+            tracing::warn!(
+                session_id,
+                message_id = canonical.0,
+                error = %error,
+                "Idempotent canonical message saved but messages_fts indexing failed"
             );
         }
 
@@ -223,6 +254,21 @@ impl<'a> MessageStore<'a> {
                 message_id = canonical.0,
                 error = %error,
                 "First assistant message saved but episodic recall indexing failed"
+            );
+        }
+        if let Err(error) = upsert_message_fts_on_conn(
+            self.db.conn(),
+            canonical.0,
+            session_id,
+            &canonical.1,
+            &canonical.2,
+            &canonical.3,
+        ) {
+            tracing::warn!(
+                session_id,
+                message_id = canonical.0,
+                error = %error,
+                "First assistant message saved but messages_fts indexing failed"
             );
         }
 
@@ -466,6 +512,21 @@ impl<'a> MessageStore<'a> {
                 "Promoted steering saved but episodic recall indexing failed"
             );
         }
+        if let Err(error) = upsert_message_fts_on_conn(
+            self.db.conn(),
+            promoted_message_id,
+            session_id,
+            "user",
+            &content,
+            &now,
+        ) {
+            tracing::warn!(
+                session_id,
+                message_id = promoted_message_id,
+                error = %error,
+                "Promoted steering saved but messages_fts indexing failed"
+            );
+        }
 
         Ok(Some(content))
     }
@@ -532,6 +593,21 @@ impl<'a> MessageStore<'a> {
                     "Recovered steering saved but episodic recall indexing failed"
                 );
             }
+            if let Err(error) = upsert_message_fts_on_conn(
+                self.db.conn(),
+                message_id,
+                session_id,
+                "user",
+                &content,
+                &now,
+            ) {
+                tracing::warn!(
+                    session_id,
+                    message_id,
+                    error = %error,
+                    "Recovered steering saved but messages_fts indexing failed"
+                );
+            }
         }
 
         Ok(pending.len())
@@ -565,13 +641,16 @@ impl<'a> MessageStore<'a> {
         };
 
         tx.execute("DELETE FROM messages WHERE session_id = ?1", [session_id])?;
+        let _ = delete_session_fts_on_conn(&tx, session_id);
 
+        let mut inserted_for_fts = Vec::with_capacity(messages.len());
         for (role, content_json) in messages {
             tx.execute(
                 "INSERT INTO messages (session_id, role, content, created_at)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![session_id, role, content_json, now],
             )?;
+            inserted_for_fts.push((tx.last_insert_rowid(), role.clone(), content_json.clone()));
         }
 
         // Staged steering remains non-canonical and follows the replaced
@@ -590,6 +669,24 @@ impl<'a> MessageStore<'a> {
             params![now, session_id],
         )?;
         tx.commit()?;
+
+        for (message_id, role, content_json) in inserted_for_fts {
+            if let Err(error) = upsert_message_fts_on_conn(
+                self.db.conn(),
+                message_id,
+                session_id,
+                &role,
+                &content_json,
+                &now,
+            ) {
+                tracing::warn!(
+                    session_id,
+                    message_id,
+                    error = %error,
+                    "Replaced message saved but messages_fts indexing failed"
+                );
+            }
+        }
 
         Ok(())
     }
@@ -703,6 +800,21 @@ impl<'a> MessageStore<'a> {
                 message_id,
                 error = %error,
                 "Edited canonical message saved but episodic recall indexing failed"
+            );
+        }
+        if let Err(error) = upsert_message_fts_on_conn(
+            self.db.conn(),
+            message_id,
+            session_id,
+            role,
+            content_json,
+            &created_at,
+        ) {
+            tracing::warn!(
+                session_id,
+                message_id,
+                error = %error,
+                "Edited canonical message saved but messages_fts indexing failed"
             );
         }
         Ok(())

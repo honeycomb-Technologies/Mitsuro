@@ -298,10 +298,11 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn delegation_guidance_budgets_child_finalization() {
+    fn delegation_guidance_describes_spawn_agent_contract() {
         let contract = DelegationMode::Orchestrator.prompt_contract();
-        assert!(contract.contains("final tool-free handoff turn"));
-        assert!(contract.contains("reserved by the runtime"));
+        assert!(contract.contains("spawn_agent"));
+        assert!(contract.contains(r#"mode: "read""#));
+        assert!(contract.contains(r#"mode: "write""#));
     }
 
     #[test]

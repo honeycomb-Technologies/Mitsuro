@@ -9,6 +9,7 @@ default-run = "mitsuro"
 [dependencies]
 # Core library
 mitsuro-core = { path = "../mitsuro-core" }
+mitsuro-protocol = { path = "../mitsuro-protocol" }
 mitsuro-server = { path = "../mitsuro-server" }
 
 # Async Runtime

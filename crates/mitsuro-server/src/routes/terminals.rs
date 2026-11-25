@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex as StdMutex, OnceLock,
+        Arc, Mutex as StdMutex,
     },
     time::{Duration, Instant},
 };
@@ -59,18 +59,12 @@ const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const CONTROL_LEASE_TTL: Duration = Duration::from_secs(15);
 const CONTROL_LEASE_HEADER: &str = "x-mitsuro-control-lease";
 
-static TERMINAL_MANAGER: OnceLock<TerminalManager> = OnceLock::new();
-
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(list_terminals).post(create_terminal))
         .route("/:id", get(get_terminal).delete(delete_terminal))
         .route("/:id/control", axum::routing::post(take_terminal_control))
         .route("/:id/stream", get(stream_terminal))
-}
-
-fn manager() -> &'static TerminalManager {
-    TERMINAL_MANAGER.get_or_init(TerminalManager::production)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -694,7 +688,7 @@ struct ReplayDelivery {
     terminal: bool,
 }
 
-struct TerminalManager {
+pub(crate) struct TerminalManager {
     sessions: RwLock<HashMap<String, Arc<TerminalSession>>>,
     max_per_owner: usize,
     replay_bytes: usize,
@@ -702,12 +696,25 @@ struct TerminalManager {
 }
 
 impl TerminalManager {
-    fn production() -> Self {
+    pub(crate) fn production() -> Self {
         Self::new(
             MAX_TERMINALS_PER_OWNER,
             DEFAULT_REPLAY_BYTES,
             CONTROL_LEASE_TTL,
         )
+    }
+
+    pub(crate) async fn shutdown_all(&self) {
+        let sessions: Vec<Arc<TerminalSession>> = self
+            .sessions
+            .write()
+            .await
+            .drain()
+            .map(|(_, session)| session)
+            .collect();
+        for session in sessions {
+            let _ = session.terminate().await;
+        }
     }
 
     fn new(max_per_owner: usize, replay_bytes: usize, control_lease_ttl: Duration) -> Self {
@@ -862,35 +869,46 @@ async fn create_terminal(
 ) -> Result<Json<TerminalDescriptor>, AppError> {
     let working_dir =
         resolve_terminal_working_dir(&user, &state.working_dir, spec.working_dir.as_deref())?;
-    manager()
+    state
+        .terminal_manager
         .create(OwnerKey::from_user(&user), working_dir, spec.size)
         .await
         .map(Json)
 }
 
-async fn list_terminals(CurrentUser(user): CurrentUser) -> Json<TerminalListResponse> {
+async fn list_terminals(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> Json<TerminalListResponse> {
     Json(TerminalListResponse {
-        terminals: manager().list_owned(&OwnerKey::from_user(&user)).await,
+        terminals: state
+            .terminal_manager
+            .list_owned(&OwnerKey::from_user(&user))
+            .await,
         max_sessions: MAX_TERMINALS_PER_OWNER,
     })
 }
 
 async fn get_terminal(
+    State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<TerminalDescriptor>, AppError> {
-    let session = manager()
+    let session = state
+        .terminal_manager
         .owned_session(&OwnerKey::from_user(&user), &id)
         .await?;
     Ok(Json(session.descriptor().await))
 }
 
 async fn take_terminal_control(
+    State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     AxumPath(id): AxumPath<String>,
     Json(request): Json<TakeTerminalControlRequest>,
 ) -> Result<Json<TakeTerminalControlResponse>, AppError> {
-    let session = manager()
+    let session = state
+        .terminal_manager
         .owned_session(&OwnerKey::from_user(&user), &id)
         .await?;
     let lease = session.take_control(request.client_id).await?;
@@ -898,12 +916,14 @@ async fn take_terminal_control(
 }
 
 async fn delete_terminal(
+    State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Json<TerminalDescriptor>, AppError> {
     let lease_token = optional_control_lease_header(&headers)?;
-    manager()
+    state
+        .terminal_manager
         .delete_owned(&OwnerKey::from_user(&user), &id, lease_token)
         .await
         .map(Json)
@@ -921,21 +941,26 @@ fn optional_control_lease_header(headers: &HeaderMap) -> Result<Option<&str>, Ap
 }
 
 async fn stream_terminal(
+    State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<AttachQuery>,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
-    let session = manager()
+    let manager = Arc::clone(&state.terminal_manager);
+    let session = manager
         .owned_session(&OwnerKey::from_user(&user), &id)
         .await?;
     Ok(upgrade
-        .on_upgrade(move |socket| handle_terminal_socket(socket, session, query.after_offset))
+        .on_upgrade(move |socket| {
+            handle_terminal_socket(socket, manager, session, query.after_offset)
+        })
         .into_response())
 }
 
 async fn handle_terminal_socket(
     socket: WebSocket,
+    manager: Arc<TerminalManager>,
     session: Arc<TerminalSession>,
     after_offset: Option<u64>,
 ) {
@@ -1087,7 +1112,7 @@ async fn handle_terminal_socket(
                                     if send_command_error(&mut sink, error).await.is_err() { break; }
                                 } else {
                                     let id = session.descriptor().await.id;
-                                    manager().remove_if_same(&id, &session).await;
+                                    manager.remove_if_same(&id, &session).await;
                                 }
                             }
                         }

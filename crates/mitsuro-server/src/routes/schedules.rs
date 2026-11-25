@@ -27,14 +27,14 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(list_schedules).post(create_schedule))
         .route(
-            "/{id}",
+            "/:id",
             get(get_schedule)
                 .patch(update_schedule)
                 .delete(delete_schedule),
         )
-        .route("/{id}/pause", post(pause_schedule))
-        .route("/{id}/resume", post(resume_schedule))
-        .route("/{id}/run", post(run_schedule_now))
+        .route("/:id/pause", post(pause_schedule))
+        .route("/:id/resume", post(resume_schedule))
+        .route("/:id/run", post(run_schedule_now))
 }
 
 #[derive(Debug, Deserialize)]
@@ -222,6 +222,7 @@ mod tests {
 
         let state = AppState {
             server_port: 3000,
+            db_pool: mitsuro_core::storage::DatabasePool::new(&db_path).expect("db pool"),
             db_path: Arc::new(db_path),
             working_dir: Arc::new(working_dir.clone()),
             ai_client: None,
@@ -250,6 +251,8 @@ mod tests {
             push_service: None,
             oauth_flows: Arc::new(Mutex::new(HashMap::new())),
             scheduler: crate::scheduler::SchedulerService::new(),
+            terminal_manager: Arc::new(crate::routes::terminals::TerminalManager::production()),
+            browser_runtime: Arc::new(crate::routes::browser::AtlasRuntime::default()),
         };
         (state, temp_dir)
     }

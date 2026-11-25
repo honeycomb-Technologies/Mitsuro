@@ -45,6 +45,11 @@ fn fresh_database_has_current_schema_and_runtime_contracts() {
         "delegation_capacity_domains",
         "delegation_capacity_waiters",
         "delegation_capacity_leases",
+        "schedules",
+        "projects",
+        "messages_fts",
+        "queued_inputs",
+        "thread_tasks",
     ] {
         let exists: i64 = conn
             .query_row(

@@ -35,7 +35,7 @@ use mitsuro_core::paths;
 use mitsuro_core::process::ProcessRegistry;
 use mitsuro_core::skills::SkillsManager;
 use mitsuro_core::storage::credentials::CredentialStore;
-use mitsuro_core::storage::Database;
+use mitsuro_core::storage::{Database, DatabasePool};
 use mitsuro_core::tools::{register_agent_tool, register_all_tools, ToolRegistry};
 
 use self::ai_bootstrap::{
@@ -138,6 +138,8 @@ impl Default for ServerConfig {
 pub struct AppState {
     pub server_port: u16,
     pub db_path: Arc<PathBuf>,
+    /// Shared SQLite connection pool (avoids per-request migration/WAL overhead).
+    pub db_pool: DatabasePool,
     pub working_dir: Arc<PathBuf>,
     pub ai_client: Option<Arc<AiClient>>,
     pub tool_registry: Arc<ToolRegistry>,
@@ -172,9 +174,18 @@ pub struct AppState {
     pub oauth_flows: Arc<Mutex<HashMap<String, oauth_flow::OAuthFlowState>>>,
     /// In-process background scheduler for recurring/scheduled threads.
     pub scheduler: Arc<scheduler::SchedulerService>,
+    /// Server-owned persistent PTY terminal manager (consolidated off process globals).
+    pub(crate) terminal_manager: Arc<routes::terminals::TerminalManager>,
+    /// Server-owned Atlas Chromium browser runtime (consolidated off process globals).
+    pub(crate) browser_runtime: Arc<routes::browser::AtlasRuntime>,
 }
 
 impl AppState {
+    /// Gracefully tear down live runtime handles owned by this server instance.
+    pub async fn shutdown(&self) {
+        self.terminal_manager.shutdown_all().await;
+        self.browser_runtime.shutdown_all().await;
+    }
     async fn session_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.session_locks.write().await;
         if locks.len() > SESSION_LOCK_MAX_ENTRIES {
@@ -306,7 +317,7 @@ pub(crate) async fn build_app_state(
 ) -> anyhow::Result<AppState> {
     let isolated_evaluation = matches!(mode, ServerRuntimeMode::IsolatedEvaluation);
     let db_path = database_path.unwrap_or_else(|| paths::config_dir().join("mitsuro.db"));
-    let _db = Database::new(&db_path)?;
+    let db_pool = DatabasePool::new(&db_path)?;
     if matches!(mode, ServerRuntimeMode::Standard | ServerRuntimeMode::DesktopManaged) {
         reconcile_transient_agent_states(&db_path)?;
     }
@@ -339,9 +350,12 @@ pub(crate) async fn build_app_state(
     tool_registry_inner.add_post_hook(Arc::new(LoggingHook::new()));
     tool_registry_inner.add_pre_hook(Arc::new(UserPreToolHook::new(hook_manager.clone())));
     tool_registry_inner.add_post_hook(Arc::new(UserPostToolHook::new(hook_manager.clone())));
+    let terminal_manager = Arc::new(routes::terminals::TerminalManager::production());
+    let browser_runtime = Arc::new(routes::browser::AtlasRuntime::default());
+
     let tool_registry = Arc::new(tool_registry_inner);
     register_all_tools(&tool_registry).await;
-    routes::browser::register_tool(&tool_registry).await;
+    routes::browser::register_tool(&tool_registry, Arc::clone(&browser_runtime)).await;
 
     // Register unified agent tool (explore, plan, verify, build) if AI client is available
     if let Some(ref client) = ai_client {
@@ -386,6 +400,7 @@ pub(crate) async fn build_app_state(
     let state = AppState {
         server_port: config.port,
         db_path: Arc::new(db_path),
+        db_pool,
         working_dir: Arc::new(config.working_dir.clone()),
         ai_client,
         tool_registry,
@@ -410,6 +425,8 @@ pub(crate) async fn build_app_state(
         push_service,
         oauth_flows: Arc::new(Mutex::new(HashMap::new())),
         scheduler,
+        terminal_manager,
+        browser_runtime,
     };
 
     // Detached bash jobs wake their parent session on terminal status so the
@@ -577,7 +594,7 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let local_addr = listener.local_addr()?;
-    let (app, _state) =
+    let (app, state) =
         build_router_with_runtime_mode(&config, ServerRuntimeMode::Standard).await?;
 
     tracing::info!(
@@ -592,6 +609,7 @@ where
     )
     .with_graceful_shutdown(shutdown)
     .await?;
+    state.shutdown().await;
 
     Ok(())
 }
@@ -607,7 +625,7 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let local_addr = listener.local_addr()?;
-    let (app, _state) =
+    let (app, state) =
         build_router_with_runtime_mode(&config, ServerRuntimeMode::DesktopManaged).await?;
 
     tracing::info!(
@@ -622,6 +640,7 @@ where
     )
     .with_graceful_shutdown(shutdown)
     .await?;
+    state.shutdown().await;
 
     Ok(())
 }

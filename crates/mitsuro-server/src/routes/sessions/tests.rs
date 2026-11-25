@@ -54,6 +54,7 @@ fn create_test_state() -> (AppState, PathBuf) {
     (
         AppState {
             server_port: 3000,
+            db_pool: mitsuro_core::storage::DatabasePool::new(&db_path).expect("db pool"),
             db_path: Arc::new(db_path),
             working_dir: Arc::new(working_dir.clone()),
             ai_client: None,
@@ -82,6 +83,8 @@ fn create_test_state() -> (AppState, PathBuf) {
             push_service: None,
             oauth_flows: Arc::new(Mutex::new(HashMap::new())),
             scheduler: crate::scheduler::SchedulerService::new(),
+            terminal_manager: Arc::new(crate::routes::terminals::TerminalManager::production()),
+            browser_runtime: Arc::new(crate::routes::browser::AtlasRuntime::default()),
         },
         temp_dir,
     )

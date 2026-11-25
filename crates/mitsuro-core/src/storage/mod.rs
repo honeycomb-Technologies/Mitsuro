@@ -26,19 +26,22 @@ pub mod notification_intents;
 mod plans;
 mod preferences;
 mod project_settings;
+pub(crate) mod projects;
 pub mod push_delivery_attempts;
 pub mod push_subscriptions;
+mod queued_inputs;
 mod recovery;
 pub mod reports;
 mod runtime_traces;
 pub mod schedules;
 mod sessions;
+mod thread_tasks;
 
 pub use agent_state::AgentState;
 pub use block_ui::BlockUiState;
 pub use compaction::{CompactionSegmentRecord, CompactionStore};
 pub use credentials::CredentialStore;
-pub use database::{Database, SharedDatabase};
+pub use database::{Database, DatabasePool, PooledDatabase, SharedDatabase};
 pub use episodes::{ConversationEpisode, EpisodeSearch, EpisodeStore};
 pub use expo_push_devices::{ExpoPushDevice, ExpoPushDeviceRegistration, ExpoPushDeviceStore};
 pub use file_activity::{FileActivityTracker, RankedFile};
@@ -51,15 +54,21 @@ pub use memories::{
     MemoryAclScope, MemoryNamespace, MemoryRevisionEvent, MemorySensitivity, MemorySource,
     MemoryStatus, MemoryStore, MemoryType, COMPACTION_FLUSH_TITLE_PREFIX,
 };
-pub use messages::{MessageStore, StoredMessageRecord};
+pub use messages::{
+    search_threads_fts, MessageStore, StoredMessageRecord, ThreadSearchHit, ThreadSearchQuery,
+};
 pub use notification_intents::{NotificationIntent, NotificationIntentStore};
 pub use plans::{PlanStore, PlanSummary};
 pub use preferences::Preferences;
 pub use project_settings::{DelegationMode, ProjectSettings};
+pub use projects::{
+    CreateProjectInput, Project, ProjectStore, UpdateProjectInput, SYSTEM_PROJECT_ID,
+};
 pub use push_delivery_attempts::{
     PushDeliveryAttempt, PushDeliveryAttemptInput, PushDeliveryAttemptStore, PushDeliverySummary,
 };
 pub use push_subscriptions::{PushSubscription, PushSubscriptionStore};
+pub use queued_inputs::{QueuedInput, QueuedInputStatus, QueuedInputStore};
 pub use recovery::{
     ContinuationClaimSnapshot, PartialAssistantState, PendingInteractionSnapshot,
     PendingPlanTaskSnapshot, PendingQuestionOptionSnapshot, PendingQuestionSnapshot,
@@ -75,6 +84,9 @@ pub use schedules::{
     CreateScheduleInput, Schedule, ScheduleStatus, ScheduleStore, UpdateScheduleInput,
 };
 pub use sessions::{SessionInfo, SessionManager, SessionType, WorkMode, WorkspaceMode};
+pub use thread_tasks::{
+    CreateThreadTaskInput, ThreadTask, ThreadTaskStatus, ThreadTaskStore, UpdateThreadTaskInput,
+};
 
 /// Get current Unix timestamp in seconds
 #[inline]

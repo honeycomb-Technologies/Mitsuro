@@ -17,6 +17,7 @@ pub mod oauth;
 mod ports;
 mod preview_settings;
 mod processes;
+mod projects;
 mod push;
 mod reports;
 mod schedules;
@@ -25,9 +26,10 @@ mod session_access;
 mod sessions;
 mod skills;
 mod sse;
-mod terminals;
+pub(crate) mod terminals;
 #[cfg(test)]
 pub(crate) mod test_support;
+mod threads;
 mod tools;
 
 /// Build the API router with all endpoints
@@ -41,6 +43,8 @@ pub fn api_router() -> Router<AppState> {
 
     Router::new()
         .nest("/browser", browser::router())
+        .nest("/projects", projects::router())
+        .nest("/threads", threads::router())
         .nest("/sessions", sessions::router())
         .nest("/chat", chat::router())
         .nest("/models", models::router())

@@ -1,6 +1,7 @@
 //! SQLite database wrapper with versioned migrations
 
 mod migrations;
+mod pool;
 
 use anyhow::Result;
 use rusqlite::{Connection, ErrorCode};
@@ -8,8 +9,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use pool::{DatabasePool, PooledDatabase};
+
 /// Current schema version
-pub(crate) const SCHEMA_VERSION: i32 = 81;
+pub(crate) const SCHEMA_VERSION: i32 = 82;
 
 /// Shared database handle for connection reuse
 ///
@@ -50,6 +53,16 @@ impl Database {
         let db = Self { conn };
         db.run_migrations()?;
         Ok(db)
+    }
+
+    /// Open an already-migrated database connection configured with Mitsuro's
+    /// busy timeout and foreign-key enforcement, skipping migration checks.
+    /// Used by `DatabasePool` after initial startup migration completes.
+    pub(crate) fn open_configured(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(30))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Ok(Self { conn })
     }
 
     /// Open an existing database for inspection without creating directories,
