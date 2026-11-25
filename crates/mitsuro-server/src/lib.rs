@@ -64,7 +64,6 @@ pub mod auth;
 pub mod error;
 pub mod hive_execution_host;
 pub mod hive_runtime;
-pub(crate) mod legacy_identity;
 pub mod notifications;
 pub(crate) mod oauth_flow;
 pub mod presence;
@@ -520,13 +519,8 @@ async fn build_app_state_with_hive_runtime(
     Ok(state)
 }
 
-/// Build the Axum router with all routes and embedded web assets.
+/// Build the Axum router with all API routes.
 pub async fn build_router(config: &ServerConfig) -> anyhow::Result<(Router, AppState)> {
-    mitsuro_core::identity::import_legacy_environment();
-    if config.database_path.is_none() {
-        mitsuro_core::identity::require_startup_identity()
-            .context("validating Mitsuro configuration authority")?;
-    }
     build_router_with_runtime_mode(config, HiveRuntimeMode::DaemonProxy).await
 }
 

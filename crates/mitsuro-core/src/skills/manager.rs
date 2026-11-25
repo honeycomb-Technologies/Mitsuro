@@ -232,12 +232,6 @@ impl SkillsManager {
                 )
                 .with_direct_markdown(true),
                 SkillRoot::new(
-                    crate::identity::legacy_project_state_dir(directory).join("skills"),
-                    SkillSource::Project,
-                    "mitsuro-deprecated-path",
-                    base + 55,
-                ),
-                SkillRoot::new(
                     crate::paths::project_state_dir(directory).join("skills"),
                     SkillSource::Project,
                     "mitsuro",
@@ -271,10 +265,6 @@ impl SkillsManager {
             .join(POLICY_FILE_NAME);
         let mut policy_files = vec![global_policy];
         for directory in &ancestors {
-            // The policy loader walks this list in reverse, so append the
-            // canonical file after its deprecated fallback.
-            policy_files
-                .push(crate::identity::legacy_project_state_dir(directory).join(POLICY_FILE_NAME));
             policy_files.push(crate::paths::project_state_dir(directory).join(POLICY_FILE_NAME));
         }
         let mut seen_policy_paths = HashSet::new();
@@ -1004,44 +994,6 @@ mod tests {
             "nearest"
         );
         assert!(manager.skill_exists("pi-skill"));
-    }
-
-    #[test]
-    fn deprecated_project_skill_root_is_read_but_canonical_root_wins() {
-        let temp = tempdir().unwrap();
-        fs::create_dir(temp.path().join(".git")).unwrap();
-        let nested = temp.path().join("nested");
-        fs::create_dir_all(&nested).unwrap();
-        let deprecated = crate::identity::legacy_project_state_dir(temp.path()).join("skills");
-        let canonical = crate::paths::project_state_dir(temp.path()).join("skills");
-
-        write_skill(
-            &deprecated,
-            "identity-bridge-project-skill",
-            "deprecated path",
-        );
-        let mut fallback_manager = SkillsManager::with_defaults(&nested);
-        assert_eq!(
-            fallback_manager
-                .get_skill("identity-bridge-project-skill")
-                .unwrap()
-                .description,
-            "deprecated path"
-        );
-
-        write_skill(
-            &canonical,
-            "identity-bridge-project-skill",
-            "canonical path",
-        );
-        let mut canonical_manager = SkillsManager::with_defaults(&nested);
-        assert_eq!(
-            canonical_manager
-                .get_skill("identity-bridge-project-skill")
-                .unwrap()
-                .description,
-            "canonical path"
-        );
     }
 
     #[test]

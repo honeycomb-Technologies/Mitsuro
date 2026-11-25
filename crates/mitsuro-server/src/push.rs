@@ -115,7 +115,6 @@ impl PushEventType {
             "completion" => Self::Completion,
             "awaiting_input" => Self::AwaitingInput,
             "hive_update" => Self::HiveUpdate,
-            value if value == crate::legacy_identity::HIVE_PUSH_EVENT => Self::HiveUpdate,
             "error" => Self::Error,
             "test" => Self::Test,
             _ => return None,
@@ -476,7 +475,7 @@ impl PushService {
         payload: PushPayload,
         event_type: PushEventType,
     ) -> PushNotifyStats {
-        let delivery_payload = bridge_delivery_payload(&payload);
+        let delivery_payload = &payload;
         let db = match Database::new(&self.db_path) {
             Ok(db) => db,
             Err(e) => {
@@ -711,12 +710,6 @@ impl PushService {
     }
 }
 
-fn bridge_delivery_payload(payload: &PushPayload) -> PushPayload {
-    let mut delivery = payload.clone();
-    crate::legacy_identity::bridge_hive_notification(&mut delivery.category, &mut delivery.data);
-    delivery
-}
-
 fn push_ttl_seconds(event_type: PushEventType) -> u64 {
     match event_type {
         PushEventType::ToolApproval => 15 * 60,
@@ -865,43 +858,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{bridge_delivery_payload, PushEventType, PushPayload, PushService};
-
-    #[test]
-    fn legacy_hive_event_is_read_but_canonical_value_is_emitted() {
-        let parsed = PushEventType::from_str(crate::legacy_identity::HIVE_PUSH_EVENT).unwrap();
-        assert_eq!(parsed.as_str(), "hive_update");
-    }
-
-    #[test]
-    fn hive_push_bridge_changes_delivery_copy_not_canonical_intent_payload() {
-        let canonical = PushPayload {
-            title: "Hive".into(),
-            body: "Updated".into(),
-            session_id: Some("session-1".into()),
-            tag: None,
-            category: Some("HIVE_SESSION".into()),
-            data: Some(serde_json::json!({
-                "type": "hive_update",
-                "focus": "hive",
-            })),
-        };
-        let delivery = bridge_delivery_payload(&canonical);
-
-        assert_eq!(
-            canonical.data.as_ref().expect("canonical data")["type"],
-            "hive_update"
-        );
-        assert_eq!(delivery.category.as_deref(), Some("MAKO_SESSION"));
-        assert_eq!(
-            delivery.data.as_ref().expect("delivery data")["type"],
-            "mako_update"
-        );
-        assert_eq!(
-            delivery.data.as_ref().expect("delivery data")["focus"],
-            "mako"
-        );
-    }
+    use super::PushService;
 
     #[test]
     fn concurrent_vapid_initializers_converge_on_one_private_key() {

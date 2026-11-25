@@ -82,7 +82,7 @@ impl FromStr for SessionType {
         match s {
             "chat" => Ok(SessionType::Chat),
             "code" => Ok(SessionType::Code),
-            "hive" | crate::identity::legacy::SESSION_TYPE => Ok(SessionType::Hive),
+            "hive" | "mako" => Ok(SessionType::Hive),
             other => Err(format!("Unknown session type: {}", other)),
         }
     }

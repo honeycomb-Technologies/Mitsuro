@@ -30,8 +30,8 @@ const SYSTEMD_UNITS: &[&str] = &[
     "mitsuro-hive.service",
     "mitsuro-serve.service",
 ];
-const REQUIRED_BINARIES: &[&str] = &["mitsuro", "krusty"];
-const OPTIONAL_BINARIES: &[&str] = &["mitsuro-hive", "krusty-mako", "agent-browser"];
+const REQUIRED_BINARIES: &[&str] = &["mitsuro"];
+const OPTIONAL_BINARIES: &[&str] = &["mitsuro-hive", "agent-browser"];
 
 pub async fn apply_managed_release_update(
     version: &str,
@@ -140,9 +140,7 @@ pub async fn apply_managed_release_update_to(
 
 struct ExtractedRelease {
     mitsuro: Vec<u8>,
-    krusty: Vec<u8>,
     hive: Option<Vec<u8>>,
-    krusty_mako: Option<Vec<u8>>,
     agent_browser: Option<Vec<u8>>,
     systemd: Vec<(String, Vec<u8>)>,
 }
@@ -151,9 +149,7 @@ fn extract_unix_release(bytes: &[u8]) -> Result<ExtractedRelease> {
     let decoder = GzDecoder::new(bytes);
     let mut archive = Archive::new(decoder);
     let mut mitsuro = None;
-    let mut krusty = None;
     let mut hive = None;
-    let mut krusty_mako = None;
     let mut agent_browser = None;
     let mut systemd = Vec::new();
 
@@ -182,9 +178,7 @@ fn extract_unix_release(bytes: &[u8]) -> Result<ExtractedRelease> {
 
         match name.as_str() {
             "mitsuro" => mitsuro = Some(contents),
-            "krusty" => krusty = Some(contents),
             "mitsuro-hive" => hive = Some(contents),
-            "krusty-mako" => krusty_mako = Some(contents),
             "agent-browser" => agent_browser = Some(contents),
             name if name.starts_with("systemd/") => {
                 let unit = name.trim_start_matches("systemd/");
@@ -198,7 +192,6 @@ fn extract_unix_release(bytes: &[u8]) -> Result<ExtractedRelease> {
     }
 
     let mitsuro = mitsuro.ok_or_else(|| anyhow!("Release archive is missing mitsuro"))?;
-    let krusty = krusty.ok_or_else(|| anyhow!("Release archive is missing krusty"))?;
     if hive.is_some() && systemd.len() != SYSTEMD_UNITS.len() {
         return Err(anyhow!(
             "A release must ship mitsuro-hive and its complete systemd unit set together."
@@ -213,9 +206,7 @@ fn extract_unix_release(bytes: &[u8]) -> Result<ExtractedRelease> {
     let _ = (REQUIRED_BINARIES, OPTIONAL_BINARIES);
     Ok(ExtractedRelease {
         mitsuro,
-        krusty,
         hive,
-        krusty_mako,
         agent_browser,
         systemd,
     })
@@ -265,12 +256,8 @@ fn stage_release(
     }
     fs::create_dir_all(&stage)?;
     write_mode(&stage.join("mitsuro"), &extracted.mitsuro, 0o555)?;
-    write_mode(&stage.join("krusty"), &extracted.krusty, 0o555)?;
     if let Some(hive) = &extracted.hive {
         write_mode(&stage.join("mitsuro-hive"), hive, 0o555)?;
-    }
-    if let Some(compat) = &extracted.krusty_mako {
-        write_mode(&stage.join("krusty-mako"), compat, 0o555)?;
     }
     if let Some(browser) = &extracted.agent_browser {
         write_mode(&stage.join("agent-browser"), browser, 0o555)?;
@@ -337,7 +324,7 @@ fn activate_release(
 }
 
 fn publish_command_links(install: &ManagedInstall) -> Result<()> {
-    for name in ["mitsuro", "krusty", "mitsuro-hive", "krusty-mako"] {
+    for name in ["mitsuro", "mitsuro-hive"] {
         let dest = install.install_dir.join(name);
         let target = format!(".mitsuro-current/{name}");
         if dest.exists() || dest.symlink_metadata().is_ok() {
@@ -348,7 +335,7 @@ fn publish_command_links(install: &ManagedInstall) -> Result<()> {
             {
                 atomic_symlink(&target, &dest)?;
             }
-        } else if name == "mitsuro" || name == "krusty" {
+        } else if name == "mitsuro" {
             atomic_symlink(&target, &dest)?;
         }
     }
@@ -597,9 +584,7 @@ mod tests {
     fn sample_release() -> ExtractedRelease {
         ExtractedRelease {
             mitsuro: b"mitsuro-bin".to_vec(),
-            krusty: b"krusty-bin".to_vec(),
             hive: Some(b"hive-bin".to_vec()),
-            krusty_mako: Some(b"mako-bin".to_vec()),
             agent_browser: None,
             systemd: SYSTEMD_UNITS
                 .iter()
@@ -664,7 +649,6 @@ mod tests {
     fn refuses_hive_less_payload_over_hive_install() {
         let extracted = ExtractedRelease {
             hive: None,
-            krusty_mako: None,
             systemd: Vec::new(),
             ..sample_release()
         };

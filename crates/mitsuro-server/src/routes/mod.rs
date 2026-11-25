@@ -64,10 +64,6 @@ pub fn api_router() -> Router<AppState> {
         .nest("/files", files::router())
         .nest("/credentials", credentials::router())
         .nest("/hive", hive::router())
-        .nest(
-            crate::legacy_identity::HIVE_API_PREFIX,
-            hive::legacy_router(),
-        )
         .nest("/memories", memories::router())
         .nest("/processes", processes::router())
         .nest("/ports", ports::router())

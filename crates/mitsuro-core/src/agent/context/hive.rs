@@ -13,12 +13,7 @@ use crate::storage::{
 use super::project::discover_named_file;
 use super::{open_context_database, truncate_utf8_bytes};
 
-const HIVE_FILES: &[&str] = &[
-    "HIVE.md",
-    "hive.md",
-    crate::identity::legacy::HIVE_PROJECT_OVERLAY_FILE_NAME,
-    crate::identity::legacy::HIVE_PROJECT_OVERLAY_FILE_NAME_LOWERCASE,
-];
+const HIVE_FILES: &[&str] = &["HIVE.md", "hive.md"];
 const MAX_HIVE_CONTEXT_BYTES: usize = 24 * 1024;
 /// Independent budget for the [GROUP ROOM] block so a chatty room cannot
 /// displace persona or project context.

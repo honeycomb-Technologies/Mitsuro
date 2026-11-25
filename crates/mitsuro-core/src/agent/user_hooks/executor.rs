@@ -179,19 +179,10 @@ impl UserHookExecutor {
         {
             command
                 .env("MITSURO_PLUGIN_ID", plugin_id)
-                .env("MITSURO_HOOK_CONFIG", config_path)
-                .env(crate::identity::legacy::PACKAGE_PLUGIN_ID_ENV, plugin_id)
-                .env(
-                    crate::identity::legacy::PACKAGE_HOOK_CONFIG_ENV,
-                    config_path,
-                );
+                .env("MITSURO_HOOK_CONFIG", config_path);
             if let Some(package_root) = hook.working_dir() {
                 command
                     .env("MITSURO_PLUGIN_ROOT", package_root)
-                    .env(
-                        crate::identity::legacy::PACKAGE_PLUGIN_ROOT_ENV,
-                        package_root,
-                    )
                     // Claude plugin command hooks conventionally resolve
                     // bundled scripts through this variable.
                     .env("CLAUDE_PLUGIN_ROOT", package_root);

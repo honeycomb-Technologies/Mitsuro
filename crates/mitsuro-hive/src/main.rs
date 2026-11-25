@@ -21,9 +21,6 @@ use mitsuro_server::hive_execution_host::{HiveExecutionHost, HiveExecutionHostCo
 #[cfg(unix)]
 #[tokio::main]
 async fn main() -> Result<()> {
-    mitsuro_core::identity::import_legacy_environment();
-    mitsuro_core::identity::require_startup_identity()
-        .context("validating Mitsuro configuration authority")?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

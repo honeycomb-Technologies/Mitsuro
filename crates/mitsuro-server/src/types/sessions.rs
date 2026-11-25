@@ -66,7 +66,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::SessionTypeResponse;
-    use crate::legacy_identity::SessionWireFormat;
     use mitsuro_core::storage::SessionType;
 
     use serde_json::json;
@@ -111,20 +110,13 @@ mod tests {
     }
 
     #[test]
-    fn generic_session_type_projection_is_typed_and_negotiated() {
-        let legacy = SessionTypeResponse::new(SessionType::Hive, SessionWireFormat::Legacy);
-        let canonical = SessionTypeResponse::new(SessionType::Hive, SessionWireFormat::Canonical);
-        assert_eq!(serde_json::to_value(legacy).expect("legacy wire"), "mako");
+    fn session_type_response_serializes_canonical_names() {
         assert_eq!(
-            serde_json::to_value(canonical).expect("canonical wire"),
+            serde_json::to_value(SessionTypeResponse::new(SessionType::Hive)).expect("hive wire"),
             "hive"
         );
         assert_eq!(
-            serde_json::to_value(SessionTypeResponse::new(
-                SessionType::Code,
-                SessionWireFormat::Legacy
-            ))
-            .expect("code wire"),
+            serde_json::to_value(SessionTypeResponse::new(SessionType::Code)).expect("code wire"),
             "code"
         );
     }
@@ -186,12 +178,11 @@ pub struct SessionResponse {
 #[derive(Debug, Clone, Copy)]
 pub struct SessionTypeResponse {
     value: SessionType,
-    wire_format: crate::legacy_identity::SessionWireFormat,
 }
 
 impl SessionTypeResponse {
-    fn new(value: SessionType, wire_format: crate::legacy_identity::SessionWireFormat) -> Self {
-        Self { value, wire_format }
+    fn new(value: SessionType) -> Self {
+        Self { value }
     }
 }
 
@@ -200,13 +191,10 @@ impl Serialize for SessionTypeResponse {
     where
         S: Serializer,
     {
-        let value = match (self.value, self.wire_format) {
-            (SessionType::Hive, crate::legacy_identity::SessionWireFormat::Legacy) => {
-                crate::legacy_identity::HIVE_SESSION_TYPE
-            }
-            (SessionType::Hive, crate::legacy_identity::SessionWireFormat::Canonical) => "hive",
-            (SessionType::Chat, _) => "chat",
-            (SessionType::Code, _) => "code",
+        let value = match self.value {
+            SessionType::Hive => "hive",
+            SessionType::Chat => "chat",
+            SessionType::Code => "code",
         };
         serializer.serialize_str(value)
     }
@@ -218,11 +206,8 @@ impl PartialEq<SessionType> for SessionTypeResponse {
     }
 }
 
-impl SessionResponse {
-    pub(crate) fn from_session(
-        s: SessionInfo,
-        wire_format: crate::legacy_identity::SessionWireFormat,
-    ) -> Self {
+impl From<SessionInfo> for SessionResponse {
+    fn from(s: SessionInfo) -> Self {
         Self {
             id: s.id,
             title: s.title,
@@ -233,7 +218,7 @@ impl SessionResponse {
             working_dir: s.working_dir,
             project_dir: s.project_dir,
             workspace_mode: s.workspace_mode,
-            session_type: SessionTypeResponse::new(s.session_type, wire_format),
+            session_type: SessionTypeResponse::new(s.session_type),
             mode: s.work_mode,
             model: s.model,
             model_key: s.model_key,
@@ -243,12 +228,6 @@ impl SessionResponse {
             pinned_at: s.pinned_at.map(|value| value.to_rfc3339()),
             archived_at: s.archived_at.map(|value| value.to_rfc3339()),
         }
-    }
-}
-
-impl From<SessionInfo> for SessionResponse {
-    fn from(s: SessionInfo) -> Self {
-        Self::from_session(s, crate::legacy_identity::SessionWireFormat::Canonical)
     }
 }
 

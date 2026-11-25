@@ -131,13 +131,6 @@ pub(super) async fn main_session(
     main_session_with_wire_identity(state, user, CANONICAL_HIVE_SESSION_TYPE).await
 }
 
-pub(super) async fn legacy_main_session(
-    State(state): State<AppState>,
-    user: Option<CurrentUser>,
-) -> Result<Json<HiveMainResponse>, AppError> {
-    main_session_with_wire_identity(state, user, crate::legacy_identity::HIVE_SESSION_TYPE).await
-}
-
 async fn main_session_with_wire_identity(
     state: AppState,
     user: Option<CurrentUser>,
@@ -420,15 +413,6 @@ pub(super) async fn session_status(
     Path(id): Path<String>,
 ) -> Result<Json<HiveSessionStatus>, AppError> {
     session_status_with_wire_identity(state, user, id, CANONICAL_HIVE_SESSION_TYPE).await
-}
-
-pub(super) async fn legacy_session_status(
-    State(state): State<AppState>,
-    user: Option<CurrentUser>,
-    Path(id): Path<String>,
-) -> Result<Json<HiveSessionStatus>, AppError> {
-    session_status_with_wire_identity(state, user, id, crate::legacy_identity::HIVE_SESSION_TYPE)
-        .await
 }
 
 async fn session_status_with_wire_identity(

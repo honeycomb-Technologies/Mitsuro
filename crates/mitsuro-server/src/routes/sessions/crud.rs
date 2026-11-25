@@ -2,7 +2,7 @@ use std::path::Path as StdPath;
 
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     Json,
 };
 use serde::Deserialize;
@@ -121,7 +121,6 @@ async fn resolve_requested_model_selection(
 pub(super) async fn list_sessions(
     State(state): State<AppState>,
     user: Option<CurrentUser>,
-    headers: HeaderMap,
     Query(query): Query<ListSessionsQuery>,
 ) -> Result<Json<Vec<SessionResponse>>, AppError> {
     let session_manager = open_session_manager(&state)?;
@@ -139,11 +138,7 @@ pub(super) async fn list_sessions(
     } else {
         session_manager.list_sessions_for_user(working_dir_filter.as_deref(), user_id)?
     };
-    let wire_format = crate::legacy_identity::SessionWireFormat::from_headers(&headers);
-    let response: Vec<SessionResponse> = sessions
-        .into_iter()
-        .map(|session| SessionResponse::from_session(session, wire_format))
-        .collect();
+    let response: Vec<SessionResponse> = sessions.into_iter().map(SessionResponse::from).collect();
 
     Ok(Json(response))
 }
@@ -165,7 +160,6 @@ pub(super) async fn list_directories(
 pub(super) async fn create_session(
     State(state): State<AppState>,
     user: Option<CurrentUser>,
-    headers: HeaderMap,
     Json(req): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<SessionResponse>), AppError> {
     let session_type = req.session_type.unwrap_or(SessionType::Code);
@@ -251,20 +245,13 @@ pub(super) async fn create_session(
         .get_session(&session_id)?
         .ok_or_else(|| AppError::Internal("Failed to fetch created session".to_string()))?;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(SessionResponse::from_session(
-            session,
-            crate::legacy_identity::SessionWireFormat::from_headers(&headers),
-        )),
-    ))
+    Ok((StatusCode::CREATED, Json(SessionResponse::from(session))))
 }
 
 /// Get a session with its messages, with optional pagination
 pub(super) async fn get_session(
     State(state): State<AppState>,
     user: Option<CurrentUser>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<GetSessionQuery>,
 ) -> Result<Json<SessionWithMessagesResponse>, AppError> {
@@ -295,10 +282,7 @@ pub(super) async fn get_session(
         .collect();
 
     Ok(Json(SessionWithMessagesResponse {
-        session: SessionResponse::from_session(
-            session,
-            crate::legacy_identity::SessionWireFormat::from_headers(&headers),
-        ),
+        session: SessionResponse::from(session),
         messages,
     }))
 }
@@ -307,7 +291,6 @@ pub(super) async fn get_session(
 pub(super) async fn update_session(
     State(state): State<AppState>,
     user: Option<CurrentUser>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<UpdateSessionRequest>,
 ) -> Result<Json<SessionResponse>, AppError> {
@@ -441,10 +424,7 @@ pub(super) async fn update_session(
         .get_session(&id)?
         .ok_or_else(|| AppError::Internal("Failed to fetch updated session".to_string()))?;
 
-    Ok(Json(SessionResponse::from_session(
-        session,
-        crate::legacy_identity::SessionWireFormat::from_headers(&headers),
-    )))
+    Ok(Json(SessionResponse::from(session)))
 }
 
 /// Delete a session

@@ -958,7 +958,6 @@ async fn generic_session_routes_preserve_hive_ownership_but_allow_user_organizat
     let create = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Orphan Mako".into()),
             model: Some("test:model".into()),
@@ -995,7 +994,6 @@ async fn generic_session_routes_preserve_hive_ownership_but_allow_user_organizat
     let Json(organized) = update_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Path(session_id.clone()),
         Json(UpdateSessionRequest {
             title: None,
@@ -1019,7 +1017,6 @@ async fn generic_session_routes_preserve_hive_ownership_but_allow_user_organizat
     let update = update_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Path(session_id.clone()),
         Json(UpdateSessionRequest {
             title: Some("Bypassed title".into()),
@@ -1041,7 +1038,6 @@ async fn generic_session_routes_preserve_hive_ownership_but_allow_user_organizat
     let pinch = pinch_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Path(session_id.clone()),
         Json(PinchRequest {
             preservation_hints: None,
@@ -1072,7 +1068,6 @@ async fn session_create_persists_full_continuation_contract() {
     let (_, Json(created)) = create_session(
         State(state.clone()),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Continuation Contract".to_string()),
             model: Some("openai/gpt-5.5".to_string()),
@@ -1130,7 +1125,6 @@ async fn create_session_persists_user_ownership() {
     let result = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Owned Session".to_string()),
             model: None,
@@ -1169,7 +1163,6 @@ async fn create_session_resolves_relative_workspace_paths_within_user_root() {
     let (_, Json(created)) = create_session(
         State(state),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Relative Workspace".to_string()),
             model: None,
@@ -1203,7 +1196,6 @@ async fn create_session_accepts_fresh_absolute_workspace_path_with_existing_ance
     let (_, Json(created)) = create_session(
         State(state),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Fresh Workspace".to_string()),
             model: None,
@@ -1234,7 +1226,6 @@ async fn create_session_rejects_invalid_workspace_payloads() {
     let missing_project_dir = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Invalid Selected Workspace".to_string()),
             model: None,
@@ -1263,7 +1254,6 @@ async fn create_session_rejects_invalid_workspace_payloads() {
     let neutral_with_project = create_session(
         State(state),
         Some(current_user("alice", std::path::Path::new("/tmp"))),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Invalid Neutral Workspace".to_string()),
             model: None,
@@ -1308,7 +1298,6 @@ async fn get_session_rejects_foreign_owner() {
     let result = get_session(
         State(state),
         Some(current_user("bob", std::path::Path::new("/tmp"))),
-        HeaderMap::new(),
         Path(session_id),
         Query(GetSessionQuery {
             limit: None,
@@ -1716,7 +1705,6 @@ async fn internal_group_worker_lanes_are_hidden_from_generic_session_surfaces() 
     let Json(sessions) = list_sessions(
         State(state),
         Some(user),
-        HeaderMap::new(),
         Query(ListSessionsQuery {
             working_dir: None,
             include_archived: true,
@@ -1767,7 +1755,6 @@ async fn list_sessions_resolves_relative_working_dir_filter_within_user_root() {
     let Json(response) = list_sessions(
         State(state),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Query(ListSessionsQuery {
             working_dir: Some("repo".to_string()),
             include_archived: false,
@@ -2482,7 +2469,6 @@ Status: in_progress
     let Json(response) = pinch_session(
         State(state.clone()),
         Some(current_user("alice", workspace)),
-        HeaderMap::new(),
         Path(session_id.clone()),
         Json(PinchRequest {
             preservation_hints: Some("Keep the route semantics intact.".to_string()),
@@ -2547,7 +2533,6 @@ async fn pinch_session_rejects_an_active_session_writer() {
     let result = pinch_session(
         State(state.clone()),
         Some(current_user("alice", workspace)),
-        HeaderMap::new(),
         Path(session_id.clone()),
         Json(PinchRequest {
             preservation_hints: None,
@@ -2596,7 +2581,6 @@ async fn pinch_session_resolves_legacy_relative_working_dir_against_user_home() 
     let Json(response) = pinch_session(
         State(state),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Path(session_id.clone()),
         Json(PinchRequest {
             preservation_hints: None,
@@ -2664,7 +2648,6 @@ async fn create_session_persists_exact_model_key_and_catalog_revision() {
     let (_, Json(created)) = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Exact model".to_string()),
             model: Some("shared-model".to_string()),
@@ -2706,7 +2689,6 @@ async fn session_routes_normalize_blank_model_input_to_none() {
     let (_, Json(created)) = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Whitespace Model".to_string()),
             model: Some("   ".to_string()),
@@ -2727,7 +2709,6 @@ async fn session_routes_normalize_blank_model_input_to_none() {
     let Json(updated) = update_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Path(created.id.clone()),
         Json(UpdateSessionRequest {
             title: None,
@@ -2751,7 +2732,6 @@ async fn session_routes_normalize_blank_model_input_to_none() {
     let Json(cleared) = update_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Path(created.id),
         Json(UpdateSessionRequest {
             title: None,
@@ -2783,7 +2763,6 @@ async fn session_routes_apply_workspace_updates() {
     let (_, Json(created)) = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Workspace Update".to_string()),
             model: None,
@@ -2802,7 +2781,6 @@ async fn session_routes_apply_workspace_updates() {
     let Json(updated) = update_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Path(created.id.clone()),
         Json(UpdateSessionRequest {
             title: None,
@@ -2834,7 +2812,6 @@ async fn session_routes_apply_workspace_updates() {
     let Json(neutral) = update_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Path(created.id),
         Json(UpdateSessionRequest {
             title: None,
@@ -2866,7 +2843,6 @@ async fn session_routes_reject_invalid_workspace_payloads() {
     let (_, Json(created)) = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Workspace Validation".to_string()),
             model: None,
@@ -2885,7 +2861,6 @@ async fn session_routes_reject_invalid_workspace_payloads() {
     let result = update_session(
         State(state),
         Some(current_user("alice", std::path::Path::new("/tmp"))),
-        HeaderMap::new(),
         Path(created.id),
         Json(UpdateSessionRequest {
             title: None,
@@ -2927,7 +2902,6 @@ async fn session_routes_reject_working_dir_updates_outside_user_root() {
     let (_, Json(created)) = create_session(
         State(state.clone()),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Workspace Validation".to_string()),
             model: None,
@@ -2946,7 +2920,6 @@ async fn session_routes_reject_working_dir_updates_outside_user_root() {
     let result = update_session(
         State(state),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Path(created.id),
         Json(UpdateSessionRequest {
             title: None,

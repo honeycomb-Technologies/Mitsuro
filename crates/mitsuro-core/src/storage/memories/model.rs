@@ -114,7 +114,7 @@ impl FromStr for MemoryNamespace {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "shared" => Ok(Self::Shared),
-            "hive" | crate::identity::legacy::MEMORY_NAMESPACE => Ok(Self::Hive),
+            "hive" | "mako" => Ok(Self::Hive),
             "crew" => Ok(Self::Crew),
             _ => Err(format!("Unknown memory namespace: {value}")),
         }

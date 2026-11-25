@@ -11,10 +11,6 @@ mod stream;
 mod workflow;
 
 use axum::{
-    extract::Request,
-    http::{header::VARY, HeaderValue},
-    middleware::{self, Next},
-    response::Response,
     routing::{get, post},
     Router,
 };
@@ -74,16 +70,6 @@ pub fn router() -> Router<AppState> {
         )
         .route("/:id/pinch", post(pinch_session))
         .route("/:id/tool-approval", post(tool_approval_for_session))
-        .layer(middleware::from_fn(add_session_wire_vary))
-}
-
-async fn add_session_wire_vary(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    response.headers_mut().append(
-        VARY,
-        HeaderValue::from_static(crate::legacy_identity::SESSION_WIRE_VERSION_HEADER),
-    );
-    response
 }
 
 fn open_session_manager(state: &AppState) -> Result<SessionManager, AppError> {

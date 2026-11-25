@@ -578,29 +578,19 @@ fn apply_baseline_environment(
     state_dir: &Path,
     working_dir: &Path,
 ) {
-    for (canonical, deprecated, value) in [
+    for (canonical, value) in [
         (
             crate::identity::EXTENSION_ID_ENV,
-            crate::identity::legacy::EXTENSION_ID_ENV,
             std::ffi::OsStr::new(extension_id),
         ),
-        (
-            crate::identity::EXTENSION_DIR_ENV,
-            crate::identity::legacy::EXTENSION_DIR_ENV,
-            extension_dir.as_os_str(),
-        ),
+        (crate::identity::EXTENSION_DIR_ENV, extension_dir.as_os_str()),
         (
             crate::identity::EXTENSION_STATE_DIR_ENV,
-            crate::identity::legacy::EXTENSION_STATE_DIR_ENV,
             state_dir.as_os_str(),
         ),
-        (
-            crate::identity::WORKING_DIR_ENV,
-            crate::identity::legacy::WORKING_DIR_ENV,
-            working_dir.as_os_str(),
-        ),
+        (crate::identity::WORKING_DIR_ENV, working_dir.as_os_str()),
     ] {
-        command.env(canonical, value).env(deprecated, value);
+        command.env(canonical, value);
     }
 }
 
@@ -864,7 +854,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn deprecated_manifest_worker_receives_identical_baseline_environment_aliases() {
+    async fn worker_receives_canonical_baseline_environment() {
         let temp = TempDir::new().expect("temp dir");
         let extension_dir = temp.path().join("extension");
         let state_dir = temp.path().join("state");
@@ -873,7 +863,7 @@ mod tests {
         command.env_clear();
         apply_baseline_environment(
             &mut command,
-            "deprecated-extension",
+            "canonical-extension",
             &extension_dir,
             &state_dir,
             &working_dir,
@@ -881,10 +871,10 @@ mod tests {
         let status = command
             .arg("-c")
             .arg(
-                r#"test "$MITSURO_EXTENSION_ID" = "$KRUSTY_EXTENSION_ID" &&
-test "$MITSURO_EXTENSION_DIR" = "$KRUSTY_EXTENSION_DIR" &&
-test "$MITSURO_EXTENSION_STATE_DIR" = "$KRUSTY_EXTENSION_STATE_DIR" &&
-test "$MITSURO_WORKING_DIR" = "$KRUSTY_WORKING_DIR""#,
+                r#"test "$MITSURO_EXTENSION_ID" = "canonical-extension" &&
+test -n "$MITSURO_EXTENSION_DIR" &&
+test -n "$MITSURO_EXTENSION_STATE_DIR" &&
+test -n "$MITSURO_WORKING_DIR""#,
             )
             .status()
             .await

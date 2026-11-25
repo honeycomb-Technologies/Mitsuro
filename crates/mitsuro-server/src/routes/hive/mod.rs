@@ -37,24 +37,8 @@ mod worker_goals;
 mod workers;
 
 pub fn router() -> Router<AppState> {
-    router_with_wire_identity(false)
-}
-
-pub fn legacy_router() -> Router<AppState> {
-    router_with_wire_identity(true)
-}
-
-fn router_with_wire_identity(legacy_wire: bool) -> Router<AppState> {
-    let main_route = if legacy_wire {
-        get(sessions::legacy_main_session).post(sessions::legacy_main_session)
-    } else {
-        get(sessions::main_session).post(sessions::main_session)
-    };
-    let status_route = if legacy_wire {
-        get(sessions::legacy_session_status)
-    } else {
-        get(sessions::session_status)
-    };
+    let main_route = get(sessions::main_session).post(sessions::main_session);
+    let status_route = get(sessions::session_status);
 
     Router::new()
         .route("/capabilities", get(capabilities::capabilities))

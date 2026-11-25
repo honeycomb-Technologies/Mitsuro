@@ -52,7 +52,7 @@ use super::home::{
     update_crew_document, update_home_document, DocumentWriteRequest,
 };
 use super::sessions::{
-    cancel_session, dispatch, legacy_main_session, list_sessions, main_session,
+    cancel_session, dispatch, list_sessions, main_session,
     map_runtime_trace_event, pause_session, recover_daemon, resume_session, schedule_session,
     session_status, set_priority, DispatchRequest, PriorityRequest, ScheduleRequest,
 };
@@ -181,15 +181,6 @@ async fn main_session_is_reused_and_isolated_by_owner() {
     assert_eq!(first.session_id, second.session_id);
     assert_ne!(first.session_id, other.session_id);
     assert_eq!(first.session_type, "hive");
-
-    let Json(legacy) = legacy_main_session(
-        State(state.clone()),
-        Some(current_user("alice", state.working_dir.as_ref())),
-    )
-    .await
-    .expect("old route companion should reuse");
-    assert_eq!(legacy.session_id, first.session_id);
-    assert_eq!(legacy.session_type, "mako");
 
     let manager = SessionManager::new(Database::new(&state.db_path).expect("database should open"));
     assert!(manager
@@ -2257,22 +2248,12 @@ fn create_worker_request(slug: &str) -> CreateWorkerRequest {
 
 #[tokio::test]
 async fn every_public_worker_create_route_requires_assistant_first_idempotency() {
-    for (label, legacy_wire, path) in [
-        ("canonical collection", false, "/workers"),
-        (
-            "canonical introductions alias",
-            false,
-            "/workers/introductions",
-        ),
-        ("legacy collection", true, "/workers"),
-        ("legacy introductions alias", true, "/workers/introductions"),
+    for (label, path) in [
+        ("canonical collection", "/workers"),
+        ("canonical introductions alias", "/workers/introductions"),
     ] {
         let (state, _temp_dir) = create_test_state();
-        let router = if legacy_wire {
-            super::legacy_router()
-        } else {
-            super::router()
-        };
+        let router = super::router();
         let request = Request::builder()
             .method("POST")
             .uri(path)

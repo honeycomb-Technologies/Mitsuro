@@ -30,9 +30,5 @@ tempfile = "3"
 name = "mitsuro-hive"
 path = "src/main.rs"
 
-[[bin]]
-name = "krusty-mako"
-path = "src/bin/krusty-mako.rs"
-
 [lints]
 workspace = true

@@ -213,12 +213,9 @@ impl ProjectSettings {
     /// matching the graceful-degradation pattern used by MCP config loading.
     pub fn load(project_dir: &Path) -> Self {
         let path = project_dir.join(".mitsuro").join("settings.json");
-        let legacy_path =
-            crate::identity::legacy_project_state_dir(project_dir).join("settings.json");
-        let read_path = if path.is_file() { &path } else { &legacy_path };
-        match std::fs::read_to_string(read_path) {
+        match std::fs::read_to_string(&path) {
             Ok(content) => serde_json::from_str(&content).unwrap_or_else(|e| {
-                tracing::warn!("Failed to parse {}: {}", read_path.display(), e);
+                tracing::warn!("Failed to parse {}: {}", path.display(), e);
                 Self::default()
             }),
             Err(_) => Self::default(),

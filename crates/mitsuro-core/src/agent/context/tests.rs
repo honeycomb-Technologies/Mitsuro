@@ -222,30 +222,6 @@ fn build_hive_context_falls_back_to_project_overlay_when_global_home_is_empty() 
 }
 
 #[test]
-fn build_hive_context_reads_deprecated_project_overlay_but_prefers_canonical_name() {
-    let temp = TempDir::new().unwrap();
-    let repo = temp.path().join("repo");
-    let hive_home = temp.path().join("hive-home");
-    fs::create_dir_all(&repo).unwrap();
-    fs::create_dir_all(&hive_home).unwrap();
-    fs::write(
-        repo.join(crate::identity::legacy::HIVE_PROJECT_OVERLAY_FILE_NAME),
-        "Deprecated overlay.",
-    )
-    .unwrap();
-
-    let deprecated =
-        build_hive_context_sections_with_home(&repo, &hive_home, None, &[]).join("\n\n");
-    assert!(deprecated.contains("Deprecated overlay."));
-
-    fs::write(repo.join("HIVE.md"), "Canonical overlay.").unwrap();
-    let canonical =
-        build_hive_context_sections_with_home(&repo, &hive_home, None, &[]).join("\n\n");
-    assert!(canonical.contains("Canonical overlay."));
-    assert!(!canonical.contains("Deprecated overlay."));
-}
-
-#[test]
 fn build_hive_context_accepts_legacy_generic_home_file_names() {
     let temp = TempDir::new().unwrap();
     let repo = temp.path().join("repo");

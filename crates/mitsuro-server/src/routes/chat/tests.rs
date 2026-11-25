@@ -729,7 +729,7 @@ async fn new_empty_session_uses_project_model_before_user_preference_and_persist
     create_test_user(&state, "alice");
     let user_root = temp_dir.join("alice-home");
     let project_dir = user_root.join("project");
-    std::fs::create_dir_all(project_dir.join(".krusty"))
+    std::fs::create_dir_all(project_dir.join(".mitsuro"))
         .expect("project settings directory should exist");
 
     let mut preferred = model(
@@ -764,7 +764,7 @@ async fn new_empty_session_uses_project_model_before_user_preference_and_persist
     .set_current_model_key(&preferred_key)
     .expect("preference should persist");
     std::fs::write(
-        project_dir.join(".krusty/settings.json"),
+        project_dir.join(".mitsuro/settings.json"),
         serde_json::to_vec_pretty(&serde_json::json!({ "model": project_key.clone() }))
             .expect("settings should serialize"),
     )
@@ -809,7 +809,7 @@ async fn explicit_then_persisted_session_model_precede_project_model() {
     create_test_user(&state, "alice");
     let user_root = temp_dir.join("alice-home");
     let project_dir = user_root.join("project");
-    std::fs::create_dir_all(project_dir.join(".krusty"))
+    std::fs::create_dir_all(project_dir.join(".mitsuro"))
         .expect("project settings directory should exist");
 
     let persisted = model(
@@ -847,7 +847,7 @@ async fn explicit_then_persisted_session_model_precede_project_model() {
         credentials.set(ProviderId::OpenRouter, "router-test-key".to_string());
     }
     std::fs::write(
-        project_dir.join(".krusty/settings.json"),
+        project_dir.join(".mitsuro/settings.json"),
         serde_json::to_vec_pretty(&serde_json::json!({ "model": project_key.clone() }))
             .expect("settings should serialize"),
     )

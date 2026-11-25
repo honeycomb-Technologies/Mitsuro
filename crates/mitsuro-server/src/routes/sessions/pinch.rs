@@ -1,6 +1,5 @@
 use axum::{
     extract::{Path, State},
-    http::HeaderMap,
     Json,
 };
 
@@ -24,7 +23,6 @@ use crate::AppState;
 pub(super) async fn pinch_session(
     State(state): State<AppState>,
     user: Option<CurrentUser>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<PinchRequest>,
 ) -> Result<Json<PinchResponse>, AppError> {
@@ -197,10 +195,7 @@ pub(super) async fn pinch_session(
         .ok_or_else(|| AppError::Internal("Failed to fetch compacted session".to_string()))?;
 
     Ok(Json(PinchResponse {
-        session: crate::types::SessionResponse::from_session(
-            session,
-            crate::legacy_identity::SessionWireFormat::from_headers(&headers),
-        ),
+        session: crate::types::SessionResponse::from(session),
         summary: compaction_result.summary.work_summary,
         key_decisions: compaction_result.summary.key_decisions,
         pending_tasks: compaction_result.summary.pending_tasks,

@@ -227,10 +227,6 @@ impl AgentExtensionManager {
         let roots = vec![
             AgentExtensionRoot::new(global_root, AgentExtensionScope::Global),
             AgentExtensionRoot::new(
-                crate::identity::legacy_project_state_dir(&working_dir).join("extensions"),
-                AgentExtensionScope::Project,
-            ),
-            AgentExtensionRoot::new(
                 crate::paths::project_state_dir(&working_dir).join("extensions"),
                 AgentExtensionScope::Project,
             ),
@@ -1072,11 +1068,7 @@ async fn discover_path(
 
 fn extension_manifest_path(directory: &Path) -> Option<PathBuf> {
     let canonical = directory.join(crate::identity::AGENT_EXTENSION_MANIFEST_FILE_NAME);
-    if canonical.is_file() {
-        return Some(canonical);
-    }
-    let deprecated = directory.join(crate::identity::legacy::AGENT_EXTENSION_MANIFEST_FILE_NAME);
-    deprecated.is_file().then_some(deprecated)
+    canonical.is_file().then_some(canonical)
 }
 
 fn is_script(path: &Path) -> bool {
@@ -1288,56 +1280,6 @@ mod tests {
         assert_eq!(
             ids,
             BTreeSet::from(["manifested".to_string(), "standalone".to_string()])
-        );
-    }
-
-    #[tokio::test]
-    async fn discovers_deprecated_agent_extension_manifest_name() {
-        let temp = TempDir::new().expect("temp dir");
-        let root = temp.path().join("extensions");
-        fs::create_dir_all(root.join("manifested")).expect("extension root");
-        fs::write(root.join("manifested/index.ts"), "export default () => {}")
-            .expect("manifest entry");
-        fs::write(
-            root.join("manifested")
-                .join(crate::identity::legacy::AGENT_EXTENSION_MANIFEST_FILE_NAME),
-            r#"{"id":"deprecated-manifest","name":"Deprecated Manifest","entry":"index.ts"}"#,
-        )
-        .expect("manifest");
-
-        let (found, issues) = discover_root(&AgentExtensionRoot::new(
-            &root,
-            AgentExtensionScope::Project,
-        ))
-        .await
-        .expect("discovery");
-        assert!(issues.is_empty());
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].manifest.id, "deprecated-manifest");
-    }
-
-    #[test]
-    fn canonical_agent_extension_manifest_wins_over_deprecated_name() {
-        let temp = TempDir::new().expect("temp dir");
-        fs::write(
-            temp.path()
-                .join(crate::identity::AGENT_EXTENSION_MANIFEST_FILE_NAME),
-            "{}",
-        )
-        .expect("canonical manifest");
-        fs::write(
-            temp.path()
-                .join(crate::identity::legacy::AGENT_EXTENSION_MANIFEST_FILE_NAME),
-            "{}",
-        )
-        .expect("deprecated manifest");
-
-        let expected = temp
-            .path()
-            .join(crate::identity::AGENT_EXTENSION_MANIFEST_FILE_NAME);
-        assert_eq!(
-            extension_manifest_path(temp.path()).as_deref(),
-            Some(expected.as_path())
         );
     }
 

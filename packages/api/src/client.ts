@@ -105,12 +105,6 @@ import type {
 	WorkflowSnapshot,
 	WorkspaceMode,
 } from "./types";
-import {
-	encodeLegacyRequestIdentity,
-	isLegacyRouteFallbackStatus,
-	legacyHiveApiPath,
-	normalizeLegacyResponseIdentity,
-} from "./legacy-wire";
 
 type UsageStreamEvent = Extract<StreamEvent, { type: "usage" }>;
 
@@ -138,8 +132,6 @@ export function normalizeUsageMetrics(event: UsageStreamEvent): UsageMetrics {
 }
 
 const STREAM_ACTIVITY_TIMEOUT = 240_000;
-const MITSURO_WIRE_VERSION_HEADER = "X-Mitsuro-Wire-Version";
-const MITSURO_WIRE_VERSION = "2";
 const MITSURO_CONTROL_LEASE_HEADER = "X-Mitsuro-Control-Lease";
 const MAX_COMPATIBILITY_AGENT_LEASES = 512;
 
@@ -224,11 +216,7 @@ export interface MitsuroClientConfig {
 	fetchImpl?: typeof fetch;
 	/** Content-free request lifecycle observer for app-owned diagnostics. */
 	requestObserver?: (event: MitsuroRequestDiagnostic) => void;
-	/** Route generation for mixed-version Hive servers. Defaults to safe auto-detection. */
-	hiveTransport?: HiveTransportMode;
 }
-
-export type HiveTransportMode = "auto" | "canonical" | "legacy";
 
 export type MitsuroRequestDiagnosticOutcome =
 	"start" | "complete" | "cancel" | "error";
@@ -256,10 +244,6 @@ export class MitsuroClient {
 	private token: string | undefined;
 	private fetchFn: typeof fetch;
 	private requestObserver: MitsuroClientConfig["requestObserver"];
-	private resolvedHiveTransport: Exclude<HiveTransportMode, "auto"> | null;
-	private hiveTransportProbe: Promise<
-		Exclude<HiveTransportMode, "auto">
-	> | null = null;
 	private delegationEventListeners = new Set<
 		(event: DelegationEventResponse) => void
 	>();
@@ -275,10 +259,6 @@ export class MitsuroClient {
 		this.token = config.token;
 		this.fetchFn = config.fetchImpl ?? globalThis.fetch.bind(globalThis);
 		this.requestObserver = config.requestObserver;
-		this.resolvedHiveTransport =
-			config.hiveTransport === "legacy" || config.hiveTransport === "canonical"
-				? config.hiveTransport
-				: null;
 	}
 
 	/**
@@ -296,12 +276,15 @@ export class MitsuroClient {
 	private headers(): Record<string, string> {
 		const h: Record<string, string> = {
 			"Content-Type": "application/json",
-			[MITSURO_WIRE_VERSION_HEADER]: MITSURO_WIRE_VERSION,
 		};
 		if (this.token) {
 			h["Authorization"] = `Bearer ${this.token}`;
 		}
 		return h;
+	}
+
+	private apiFetch(path: string, options: RequestInit): Promise<Response> {
+		return this.fetchFn(`${this.baseUrl}/api${path}`, options);
 	}
 
 	private ensureAgentControl(sessionId: string): Promise<string | null> {
@@ -318,7 +301,7 @@ export class MitsuroClient {
 
 	private async resolveAgentControl(sessionId: string): Promise<string | null> {
 		const path = `/sessions/${encodeURIComponent(sessionId)}/control`;
-		const summaryResponse = await this.fetchWithHiveCompatibility(path, {
+		const summaryResponse = await this.apiFetch(path, {
 			method: "GET",
 			headers: this.headers(),
 		});
@@ -368,7 +351,7 @@ export class MitsuroClient {
 			if (cached) return cached;
 		}
 
-		const takeResponse = await this.fetchWithHiveCompatibility(path, {
+		const takeResponse = await this.apiFetch(path, {
 			method: "POST",
 			headers: this.headers(),
 			body: JSON.stringify({
@@ -417,7 +400,7 @@ export class MitsuroClient {
 					...(options.headers as Record<string, string>),
 				},
 			};
-			response = await this.fetchWithHiveCompatibility(path, requestOptions);
+			response = await this.apiFetch(path, requestOptions);
 		} catch (error) {
 			this.observeRequest(
 				diagnosticName,
@@ -441,10 +424,7 @@ export class MitsuroClient {
 		}
 
 		try {
-			const result = normalizeLegacyResponseIdentity(
-				path,
-				await response.json(),
-			) as T;
+			const result = (await response.json()) as T;
 			this.observeRequest(
 				diagnosticName,
 				"complete",
@@ -456,114 +436,6 @@ export class MitsuroClient {
 			this.observeRequest(diagnosticName, "error", startedAt, "decode.error");
 			throw error;
 		}
-	}
-
-	private async fetchWithHiveCompatibility(
-		path: string,
-		options: RequestInit,
-	): Promise<Response> {
-		const legacyPath = legacyHiveApiPath(path);
-		if (!legacyPath) {
-			return this.fetchFn(`${this.baseUrl}/api${path}`, options);
-		}
-		if (this.resolvedHiveTransport === "legacy") {
-			return this.fetchFn(`${this.baseUrl}/api${legacyPath}`, options);
-		}
-		if (this.resolvedHiveTransport === "canonical") {
-			return this.fetchFn(`${this.baseUrl}/api${path}`, options);
-		}
-
-		const method = (options.method ?? "GET").toUpperCase();
-		const canRetryWithoutReplayingMutation =
-			method === "GET" || method === "HEAD";
-		if (!canRetryWithoutReplayingMutation) {
-			const transport = await this.detectHiveTransport(options.signal);
-			const selectedPath = transport === "legacy" ? legacyPath : path;
-			return this.fetchFn(`${this.baseUrl}/api${selectedPath}`, options);
-		}
-
-		const canonicalResponse = await this.fetchFn(
-			`${this.baseUrl}/api${path}`,
-			options,
-		);
-		if (!isLegacyRouteFallbackStatus(canonicalResponse.status)) {
-			this.resolvedHiveTransport = "canonical";
-			return canonicalResponse;
-		}
-		const legacyResponse = await this.fetchFn(
-			`${this.baseUrl}/api${legacyPath}`,
-			options,
-		);
-		if (!isLegacyRouteFallbackStatus(legacyResponse.status)) {
-			this.resolvedHiveTransport = "legacy";
-			return legacyResponse;
-		}
-		return canonicalResponse;
-	}
-
-	private detectHiveTransport(
-		signal?: AbortSignal | null,
-	): Promise<Exclude<HiveTransportMode, "auto">> {
-		if (this.resolvedHiveTransport) {
-			return Promise.resolve(this.resolvedHiveTransport);
-		}
-		if (this.hiveTransportProbe) return this.hiveTransportProbe;
-
-		const probe = (async (): Promise<"canonical" | "legacy"> => {
-			const headers = this.headers();
-			const canonicalCapability = await this.fetchFn(
-				`${this.baseUrl}/api/hive/capabilities`,
-				{ method: "GET", headers, signal },
-			);
-			if (!isLegacyRouteFallbackStatus(canonicalCapability.status)) {
-				return "canonical";
-			}
-			const legacyCapability = await this.fetchFn(
-				`${this.baseUrl}/api/mako/capabilities`,
-				{ method: "GET", headers, signal },
-			);
-			if (!isLegacyRouteFallbackStatus(legacyCapability.status)) {
-				return "legacy";
-			}
-
-			// Pre-bridge servers do not expose a capability route. Fall back to
-			// read-only session lists rather than the state-creating `/main` route.
-			const canonicalSessions = await this.fetchFn(
-				`${this.baseUrl}/api/hive/sessions`,
-				{ method: "GET", headers, signal },
-			);
-			if (!isLegacyRouteFallbackStatus(canonicalSessions.status)) {
-				return "canonical";
-			}
-			const legacySessions = await this.fetchFn(
-				`${this.baseUrl}/api/mako/sessions`,
-				{ method: "GET", headers, signal },
-			);
-			return isLegacyRouteFallbackStatus(legacySessions.status)
-				? "canonical"
-				: "legacy";
-		})();
-		this.hiveTransportProbe = probe;
-		return probe
-			.then((transport) => {
-				this.resolvedHiveTransport = transport;
-				return transport;
-			})
-			.finally(() => {
-				if (this.hiveTransportProbe === probe) this.hiveTransportProbe = null;
-			});
-	}
-
-	private async encodeRequestIdentityForServer<
-		T extends Record<string, unknown>,
-	>(
-		body: T,
-		sessionType: SessionType | undefined,
-		signal?: AbortSignal,
-	): Promise<T> {
-		if (sessionType !== "hive") return body;
-		const transport = await this.detectHiveTransport(signal);
-		return transport === "legacy" ? encodeLegacyRequestIdentity(body) : body;
 	}
 
 	private observeRequest(
@@ -669,20 +541,16 @@ export class MitsuroClient {
 		sessionType?: SessionType,
 		permissionMode?: PermissionMode,
 	): Promise<SessionResponse> {
-		const body = await this.encodeRequestIdentityForServer(
-			{
+		return this.request("/sessions", {
+			method: "POST",
+			body: JSON.stringify({
 				title: title ?? undefined,
 				project_dir: projectDir ?? undefined,
 				target_branch: targetBranch ?? undefined,
 				workspace_mode: workspaceMode ?? undefined,
 				session_type: sessionType ?? undefined,
 				permission_mode: permissionMode ?? undefined,
-			},
-			sessionType,
-		);
-		return this.request("/sessions", {
-			method: "POST",
-			body: JSON.stringify(body),
+			}),
 		});
 	}
 
@@ -1958,7 +1826,7 @@ export class MitsuroClient {
 	): Promise<void> {
 		const query =
 			options.afterSeq !== undefined ? `?after_seq=${options.afterSeq}` : "";
-		const response = await this.fetchWithHiveCompatibility(
+		const response = await this.apiFetch(
 			`/hive/groups/${id}/events${query}`,
 			{
 				method: "GET",
@@ -2018,15 +1886,10 @@ export class MitsuroClient {
 			(request.session_type === undefined || request.session_type === "code")
 				? await this.agentMutationHeaders(request.session_id)
 				: {};
-		const body = await this.encodeRequestIdentityForServer(
-			request as ChatRequest & Record<string, unknown>,
-			request.session_type,
-			signal,
-		);
 		return this.streamSSERequest(
 			"/chat",
 			"POST",
-			body,
+			request,
 			callbacks,
 			signal,
 			{ ...options, headers: controlHeaders },
@@ -2078,7 +1941,7 @@ export class MitsuroClient {
 				body: body ? JSON.stringify(body) : undefined,
 				signal,
 			};
-			response = await this.fetchWithHiveCompatibility(path, requestOptions);
+			response = await this.apiFetch(path, requestOptions);
 		} catch (error) {
 			this.observeRequest(
 				diagnosticName,

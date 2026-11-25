@@ -40,14 +40,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Copy legacy state into the canonical Mitsuro root while offline
-    #[command(hide = true)]
-    MigrateIdentity {
-        /// Confirm that every CLI, TUI, desktop, server, and Hive process is stopped
-        #[arg(long)]
-        confirm_offline: bool,
-    },
-
     /// Run as ACP (Agent Client Protocol) server
     ///
     /// Mitsuro runs as an ACP-compatible Agent that communicates
@@ -1122,26 +1114,7 @@ fn restore_terminal() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    mitsuro_core::identity::import_legacy_environment();
     let cli = Cli::parse();
-
-    if let Some(Commands::MigrateIdentity { confirm_offline }) = &cli.command {
-        if !confirm_offline {
-            anyhow::bail!(
-                "stop every Mitsuro CLI, TUI, desktop, server, and Hive process, take a backup, then rerun with --confirm-offline"
-            );
-        }
-        let receipt = mitsuro_core::identity::migrate_config_root_offline()
-            .context("copying legacy Mitsuro configuration into the canonical root")?;
-        println!("Mitsuro identity migration completed");
-        println!("  Canonical: {}", receipt.canonical_root.display());
-        println!("  Rollback:  {}", receipt.rollback_root.display());
-        println!("  Receipt:   {}", receipt.receipt_path.display());
-        eprintln!(
-            "Rollback state is recovery-only. After cutover, never launch any previous-generation app or binary except through a coordinated rollback, even when canonical Mitsuro is stopped: directly invoked archived binaries are not continuously locked out, can mutate the preserved authority, and can cause split authority or make the next canonical start fail. Stop every Mitsuro process and use the coordinated installer/manual rollback procedure."
-        );
-        return Ok(());
-    }
 
     if let Some(Commands::Update { apply, version }) = &cli.command {
         return update_cmd::run(*apply, version.clone()).await;
@@ -1154,8 +1127,6 @@ async fn main() -> Result<()> {
             desktop_managed,
         }) = cli.command
         {
-            mitsuro_core::identity::require_startup_identity()
-                .context("validating Mitsuro configuration authority")?;
             return serve::run(port, desktop_managed).await;
         }
     }
@@ -1181,9 +1152,6 @@ async fn main() -> Result<()> {
         };
         return run_hive_command(command).await;
     }
-
-    mitsuro_core::identity::require_startup_identity()
-        .context("validating Mitsuro configuration authority")?;
 
     // Set up panic hook to restore terminal state (TUI/ACP modes)
     let original_hook = std::panic::take_hook();
@@ -1246,10 +1214,7 @@ async fn main() -> Result<()> {
             server.run().await?;
         }
         Some(
-            Commands::Serve { .. }
-            | Commands::Hive { .. }
-            | Commands::MigrateIdentity { .. }
-            | Commands::Update { .. },
+            Commands::Serve { .. } | Commands::Hive { .. } | Commands::Update { .. },
         ) => {
             unreachable!()
         }

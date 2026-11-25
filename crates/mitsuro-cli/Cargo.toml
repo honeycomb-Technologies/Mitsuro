@@ -79,9 +79,5 @@ tempfile = "3.14"
 name = "mitsuro"
 path = "src/main.rs"
 
-[[bin]]
-name = "krusty"
-path = "src/bin/krusty.rs"
-
 [lints]
 workspace = true
