@@ -106,8 +106,12 @@ pub struct PreviewApp {
     /// Key (path or clipboard id) currently loaded into `attachment_image`.
     attachment_image_key: Option<String>,
     graphics: crate::tui_support::graphics::GraphicsContext,
-    /// Throttle for git status polling (context-bar diff chrome).
+    /// Throttle for background git status polling (context-bar diff chrome).
     last_git_poll: std::time::Instant,
+    /// In-flight off-thread git status poll (never blocks `render()`).
+    git_poll_rx: Option<oneshot::Receiver<Option<mitsuro_core::git::GitStatusSummary>>>,
+    /// Timestamp of last idle Ctrl+C press for double-Ctrl+C quit.
+    last_ctrl_c_at: Option<Instant>,
 }
 
 impl PreviewApp {
@@ -146,6 +150,8 @@ impl PreviewApp {
             last_git_poll: std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(60))
                 .unwrap_or_else(std::time::Instant::now),
+            git_poll_rx: None,
+            last_ctrl_c_at: None,
         }
     }
 
@@ -297,6 +303,35 @@ impl PreviewApp {
                     && self.state.update.as_ref().is_some_and(|notice| notice.can_apply)
         ) {
             self.dispatch(UiAction::Invoke(ActionId::ApplyUpdate));
+            return Redraw::Full;
+        }
+        // Ctrl+C ergonomics:
+        // 1. Non-empty composer -> clear input (preserves ComposerClear)
+        // 2. Empty composer + agent actively running -> interrupt active run
+        // 3. Empty composer + idle -> double Ctrl+C within 1.5s quits cleanly
+        if matches!(
+            &event,
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+                    && self.state.composer.text().is_empty()
+                    && !matches!(self.state.route, AppRoute::Setup)
+        ) {
+            if matches!(self.state.agent_run, state::AgentRunState::Running) {
+                self.last_ctrl_c_at = None;
+                self.send_loop_input(LoopInput::Cancel);
+                return Redraw::Full;
+            }
+            const DOUBLE_PRESS_WINDOW: Duration = Duration::from_millis(1500);
+            if self
+                .last_ctrl_c_at
+                .is_some_and(|prev| prev.elapsed() <= DOUBLE_PRESS_WINDOW)
+            {
+                self.dispatch(UiAction::Invoke(ActionId::Quit));
+            } else {
+                self.last_ctrl_c_at = Some(Instant::now());
+            }
             return Redraw::Full;
         }
         // Ctrl+V: system clipboard (text or image), legacy input-bar parity.
@@ -937,6 +972,20 @@ impl PreviewApp {
             .copied()
         {
             self.dispatch(UiAction::MotionPreferenceChanged(preference));
+        }
+    }
+
+    fn open_session_by_id(&mut self, session_id: &str) {
+        let result = self
+            .runtime
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Runtime services are unavailable."))
+            .and_then(|runtime| runtime.open_session(session_id));
+        match result {
+            Ok(loaded) => self.apply_loaded_session(loaded),
+            Err(error) => {
+                tracing::warn!(%error, session_id, "Failed to resume requested TUI session");
+            }
         }
     }
 
@@ -1638,9 +1687,33 @@ impl PreviewApp {
         self.state.workspace.context_used = used;
         self.state.workspace.context_max = max;
 
-        // Throttle git status (can be relatively expensive on large trees).
+        // Drain any completed off-thread git status poll without blocking render().
+        if let Some(rx) = self.git_poll_rx.as_mut() {
+            match rx.try_recv() {
+                Ok(Some(status)) => {
+                    self.state.workspace.git_additions =
+                        u32::try_from(status.worktree_additions).unwrap_or(u32::MAX);
+                    self.state.workspace.git_deletions =
+                        u32::try_from(status.worktree_deletions).unwrap_or(u32::MAX);
+                    if let Some(home) = self.home.as_mut() {
+                        if home.branch.as_deref() != status.branch.as_deref() {
+                            home.branch = status.branch;
+                        }
+                    }
+                    self.git_poll_rx = None;
+                }
+                Ok(None) | Err(oneshot::error::TryRecvError::Closed) => {
+                    self.state.workspace.git_additions = 0;
+                    self.state.workspace.git_deletions = 0;
+                    self.git_poll_rx = None;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Kick off a background git status poll at most once every 2s when idle.
         const GIT_POLL: std::time::Duration = std::time::Duration::from_secs(2);
-        if self.last_git_poll.elapsed() < GIT_POLL {
+        if self.git_poll_rx.is_some() || self.last_git_poll.elapsed() < GIT_POLL {
             return;
         }
         self.last_git_poll = std::time::Instant::now();
@@ -1652,22 +1725,13 @@ impl PreviewApp {
         let Some(cwd) = cwd else {
             return;
         };
-        match mitsuro_core::git::status(&cwd) {
-            Ok(Some(status)) => {
-                self.state.workspace.git_additions =
-                    u32::try_from(status.worktree_additions).unwrap_or(u32::MAX);
-                self.state.workspace.git_deletions =
-                    u32::try_from(status.worktree_deletions).unwrap_or(u32::MAX);
-                if let Some(home) = self.home.as_mut() {
-                    if home.branch.as_deref() != status.branch.as_deref() {
-                        home.branch = status.branch;
-                    }
-                }
-            }
-            Ok(None) | Err(_) => {
-                self.state.workspace.git_additions = 0;
-                self.state.workspace.git_deletions = 0;
-            }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let (tx, rx) = oneshot::channel();
+            self.git_poll_rx = Some(rx);
+            handle.spawn_blocking(move || {
+                let status = mitsuro_core::git::status(&cwd).ok().flatten();
+                let _ = tx.send(status);
+            });
         }
     }
 
@@ -3181,8 +3245,12 @@ impl PreviewApp {
             self.state.appearance.theme,
             self.state.capability.color_depth,
         );
-        let inspector_requested =
-            self.state.sidebar_visible && matches!(self.state.route, AppRoute::Conversation { .. });
+        let has_sidebar_content = self.plan.is_some()
+            || !self.extensions.is_empty()
+            || self.processes.iter().any(|process| process.active);
+        let inspector_requested = self.state.sidebar_visible
+            && has_sidebar_content
+            && matches!(self.state.route, AppRoute::Conversation { .. });
         let wrap_width = usize::from(frame.area().width.saturating_sub(4).max(1));
         let composer_total_rows = self
             .state
@@ -3379,8 +3447,30 @@ impl PreviewApp {
     }
 }
 
-pub async fn run() -> Result<crate::tui_v2::TuiOutcome> {
+pub async fn run_with_options(
+    options: crate::tui_v2::TuiLaunchOptions,
+) -> Result<crate::tui_v2::TuiOutcome> {
+    if let Some(ref cwd) = options.cwd {
+        std::env::set_current_dir(cwd)?;
+    }
     let mut app = PreviewApp::initialize().await?;
+    if let Some(runtime) = app.runtime.as_mut() {
+        if options.yolo {
+            app.controls =
+                runtime.set_permission_mode(mitsuro_core::tools::registry::PermissionMode::Autonomous);
+        }
+        if let Some(ref model_slug) = options.model {
+            if let Err(error) = runtime.select_model_by_slug(model_slug).await {
+                tracing::warn!(%error, model = %model_slug, "Ignoring unknown --model override");
+            } else {
+                app.controls = runtime.controls_snapshot();
+                app.home = Some(runtime.home_snapshot());
+            }
+        }
+    }
+    if let Some(ref session_id) = options.resume_session_id {
+        app.open_session_by_id(session_id);
+    }
     let mut terminal = TerminalSession::enter()?;
     let mut events = EventStream::new();
     let motion_started = std::time::Instant::now();
@@ -4065,6 +4155,8 @@ mod tests {
             last_git_poll: std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(60))
                 .unwrap_or_else(std::time::Instant::now),
+            git_poll_rx: None,
+            last_ctrl_c_at: None,
         };
 
         assert!(app

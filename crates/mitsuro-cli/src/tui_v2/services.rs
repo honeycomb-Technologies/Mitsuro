@@ -1384,10 +1384,15 @@ impl RuntimeServices {
     }
 
     pub fn toggle_permission_mode(&mut self) -> ControlSnapshot {
-        self.permission_mode = match self.permission_mode {
+        let next = match self.permission_mode {
             PermissionMode::Supervised => PermissionMode::Autonomous,
             PermissionMode::Autonomous => PermissionMode::Supervised,
         };
+        self.set_permission_mode(next)
+    }
+
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) -> ControlSnapshot {
+        self.permission_mode = mode;
         if let (Some(manager), Some(session_id)) = (
             self.services.session_manager.as_ref(),
             self.current_session_id.as_deref(),
@@ -1399,6 +1404,16 @@ impl RuntimeServices {
             }
         }
         self.controls_snapshot()
+    }
+
+    pub async fn select_model_by_slug(&mut self, slug: &str) -> Result<()> {
+        let key = self
+            .services
+            .model_registry
+            .resolve_legacy_key(slug)
+            .await
+            .map_err(|err| anyhow!("Could not resolve model '{slug}': {err:?}"))?;
+        self.select_model(&key)
     }
 
     pub fn toggle_work_mode(&mut self) -> WorkMode {

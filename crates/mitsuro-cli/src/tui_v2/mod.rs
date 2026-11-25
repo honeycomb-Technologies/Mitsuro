@@ -17,7 +17,18 @@ mod terminal;
 #[cfg(test)]
 mod test_support;
 
+use std::path::PathBuf;
+
 use anyhow::Result;
+
+/// Startup options passed from CLI flags into the interactive TUI.
+#[derive(Debug, Clone, Default)]
+pub struct TuiLaunchOptions {
+    pub cwd: Option<PathBuf>,
+    pub resume_session_id: Option<String>,
+    pub model: Option<String>,
+    pub yolo: bool,
+}
 
 /// How the TUI finished.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +37,13 @@ pub enum TuiOutcome {
     ApplyUpdate { version: String },
 }
 
-/// Run the terminal interface.
+/// Run the terminal interface with default startup options.
+#[allow(dead_code)]
 pub async fn run() -> Result<TuiOutcome> {
-    app::run().await
+    run_with_options(TuiLaunchOptions::default()).await
+}
+
+/// Run the terminal interface with explicit CLI startup options.
+pub async fn run_with_options(options: TuiLaunchOptions) -> Result<TuiOutcome> {
+    app::run_with_options(options).await
 }

@@ -6,6 +6,8 @@
 //! - `mitsuro serve` — unified local/remote API server with built-in scheduler
 //! - `mitsuro schedules` — manage recurring background tasks
 
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde::{de::DeserializeOwned, Deserialize};
@@ -14,6 +16,7 @@ use serde::{de::DeserializeOwned, Deserialize};
 // Crate-root re-exports so terminal modules can use `crate::agent`, etc.
 pub(crate) use mitsuro_core::{acp, agent, ai, paths, plan, process, storage, tools};
 
+mod oneshot;
 mod serve;
 mod tui_support;
 mod tui_v2;
@@ -28,6 +31,51 @@ mod update_cmd;
     version
 )]
 struct Cli {
+    /// Optional one-shot prompt (runs non-interactively and streams the reply)
+    #[arg(value_name = "PROMPT")]
+    prompt: Option<String>,
+
+    /// Non-interactive print mode (reads prompt arg and/or piped stdin)
+    #[arg(short = 'p', long = "print")]
+    print_mode: bool,
+
+    /// Working directory for this session or one-shot run
+    #[arg(short = 'C', long = "cwd")]
+    cwd: Option<PathBuf>,
+
+    /// Select a project by name or ID
+    #[arg(long = "project")]
+    project: Option<String>,
+
+    /// Resume a previous thread (pass an ID, or omit to resume the latest thread)
+    #[arg(
+        short = 'r',
+        long = "resume",
+        num_args = 0..=1,
+        default_missing_value = oneshot::RESUME_LATEST_SENTINEL
+    )]
+    resume: Option<String>,
+
+    /// Override the AI model for this run
+    #[arg(short = 'm', long = "model")]
+    model: Option<String>,
+
+    /// Run in autonomous permission mode (skip interactive tool approvals)
+    #[arg(long = "yolo")]
+    yolo: bool,
+
+    /// Force local in-process execution without attaching to a persistent server
+    #[arg(long = "local")]
+    local: bool,
+
+    /// Explicit Mitsuro server URL (overrides MITSURO_SERVER_URL)
+    #[arg(long = "server")]
+    server: Option<String>,
+
+    /// Emit machine-readable NDJSON events in one-shot mode
+    #[arg(long = "json")]
+    json: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -69,6 +117,47 @@ enum Commands {
     Schedules {
         #[command(subcommand)]
         command: SchedulesCommand,
+    },
+
+    /// Manage projects on the running Mitsuro server
+    Projects {
+        #[command(subcommand)]
+        command: ProjectsCommand,
+    },
+
+    /// Search and inspect threads across projects
+    Threads {
+        #[command(subcommand)]
+        command: ThreadsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectsCommand {
+    /// List configured projects
+    List,
+    /// Register a new project
+    Add {
+        /// Project display name
+        name: String,
+        /// Optional root path (defaults to current working directory)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Optional default git branch
+        #[arg(long)]
+        branch: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ThreadsCommand {
+    /// Full-text search across past threads (FTS5)
+    Search {
+        /// Search query
+        query: String,
+        /// Optional maximum hits (default 20)
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
     },
 }
 
@@ -236,6 +325,88 @@ fn restore_terminal() {
     let _ = std::io::stdout().flush();
 }
 
+async fn run_projects_command(command: ProjectsCommand, server_override: Option<&str>) -> Result<()> {
+    let base = server_override
+        .map(|u| u.trim_end_matches('/').to_string())
+        .unwrap_or_else(server_url);
+    let client = reqwest::Client::new();
+    match command {
+        ProjectsCommand::List => {
+            let response: mitsuro_protocol::ProjectListResponse = request_json(
+                client.get(format!("{base}/api/projects")),
+                "Failed to list projects",
+            )
+            .await?;
+            if response.projects.is_empty() {
+                println!("No projects configured.");
+                return Ok(());
+            }
+            println!(
+                "{:<38} {:<20} {:<8} {}",
+                "PROJECT ID", "NAME", "THREADS", "ROOT PATH"
+            );
+            println!("{}", "-".repeat(100));
+            for project in response.projects {
+                println!(
+                    "{:<38} {:<20} {:<8} {}",
+                    truncate(&project.id, 38),
+                    truncate(&project.name, 20),
+                    project.thread_count,
+                    project.root_path.as_deref().unwrap_or("(system)"),
+                );
+            }
+        }
+        ProjectsCommand::Add { name, path, branch } => {
+            let root_path = path
+                .or_else(|| std::env::current_dir().ok())
+                .map(|p| p.to_string_lossy().to_string());
+            let body = mitsuro_protocol::CreateProjectRequest {
+                name,
+                root_path,
+                default_branch: branch,
+                settings: None,
+            };
+            let created: mitsuro_protocol::ProjectDto = request_json(
+                client.post(format!("{base}/api/projects")).json(&body),
+                "Failed to create project",
+            )
+            .await?;
+            println!("Project created: {} ({})", created.name, created.id);
+        }
+    }
+    Ok(())
+}
+
+async fn run_threads_command(command: ThreadsCommand, server_override: Option<&str>) -> Result<()> {
+    let base = server_override
+        .map(|u| u.trim_end_matches('/').to_string())
+        .unwrap_or_else(server_url);
+    let client = reqwest::Client::new();
+    match command {
+        ThreadsCommand::Search { query, limit } => {
+            let response: mitsuro_protocol::ThreadSearchResponse = request_json(
+                client
+                    .get(format!("{base}/api/threads/search"))
+                    .query(&[("q", query.as_str()), ("limit", &limit.to_string())]),
+                "Failed to search threads",
+            )
+            .await?;
+            if response.hits.is_empty() {
+                println!("No matches for '{}'.", response.query);
+                return Ok(());
+            }
+            for hit in response.hits {
+                println!(
+                    "{}  [{}]  ({})",
+                    hit.session_id, hit.session_title, hit.role
+                );
+                println!("  {}", truncate(&hit.snippet.replace('\n', " "), 120));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -254,6 +425,35 @@ async fn main() -> Result<()> {
 
     if let Some(Commands::Schedules { command }) = cli.command {
         return run_schedules_command(command).await;
+    }
+
+    if let Some(Commands::Projects { command }) = cli.command {
+        return run_projects_command(command, cli.server.as_deref()).await;
+    }
+
+    if let Some(Commands::Threads { command }) = cli.command {
+        return run_threads_command(command, cli.server.as_deref()).await;
+    }
+
+    if cli.command.is_none() {
+        if let Some(prompt) = oneshot::resolve_prompt(cli.prompt.clone(), cli.print_mode)? {
+            let working_dir = match cli.cwd {
+                Some(path) => path,
+                None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            };
+            return oneshot::run(oneshot::OneShotOptions {
+                prompt,
+                working_dir,
+                project: cli.project,
+                resume_session_id: cli.resume,
+                model: cli.model,
+                yolo: cli.yolo,
+                local_only: cli.local,
+                server_url: cli.server,
+                json_output: cli.json,
+            })
+            .await;
+        }
     }
 
     // Set up panic hook to restore terminal state (TUI/ACP modes)
@@ -317,16 +517,36 @@ async fn main() -> Result<()> {
             server.run().await?;
         }
         Some(
-            Commands::Serve { .. } | Commands::Schedules { .. } | Commands::Update { .. },
+            Commands::Serve { .. }
+            | Commands::Schedules { .. }
+            | Commands::Projects { .. }
+            | Commands::Threads { .. }
+            | Commands::Update { .. },
         ) => {
             unreachable!()
         }
-        None => match tui_v2::run().await? {
-            tui_v2::TuiOutcome::Quit => {}
-            tui_v2::TuiOutcome::ApplyUpdate { version } => {
-                update_cmd::apply_and_relaunch(Some(&version)).await?;
+        None => {
+            let working_dir = cli
+                .cwd
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let resume_session_id = cli
+                .resume
+                .as_deref()
+                .and_then(|arg| oneshot::resolve_local_resume_session(arg, &working_dir));
+            let options = tui_v2::TuiLaunchOptions {
+                cwd: cli.cwd,
+                resume_session_id,
+                model: cli.model,
+                yolo: cli.yolo,
+            };
+            match tui_v2::run_with_options(options).await? {
+                tui_v2::TuiOutcome::Quit => {}
+                tui_v2::TuiOutcome::ApplyUpdate { version } => {
+                    update_cmd::apply_and_relaunch(Some(&version)).await?;
+                }
             }
-        },
+        }
     }
 
     Ok(())
@@ -381,6 +601,57 @@ mod cli_contract_tests {
             Some(Commands::Schedules {
                 command: SchedulesCommand::Run { id }
             }) if id == "sched-1"
+        ));
+    }
+
+    #[test]
+    fn oneshot_and_resume_flags_parse_cleanly() {
+        let parsed = Cli::try_parse_from([
+            "mitsuro",
+            "-p",
+            "--cwd",
+            "/tmp/repo",
+            "--project",
+            "mitsuro",
+            "--resume",
+            "--model",
+            "claude-sonnet-4-6",
+            "--yolo",
+            "--local",
+            "--json",
+            "summarize recent changes",
+        ])
+        .expect("one-shot flags");
+
+        assert_eq!(parsed.prompt.as_deref(), Some("summarize recent changes"));
+        assert!(parsed.print_mode);
+        assert_eq!(parsed.cwd, Some(PathBuf::from("/tmp/repo")));
+        assert_eq!(parsed.project.as_deref(), Some("mitsuro"));
+        assert_eq!(
+            parsed.resume.as_deref(),
+            Some(oneshot::RESUME_LATEST_SENTINEL)
+        );
+        assert_eq!(parsed.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert!(parsed.yolo);
+        assert!(parsed.local);
+        assert!(parsed.json);
+
+        let projects =
+            Cli::try_parse_from(["mitsuro", "projects", "list"]).expect("projects list");
+        assert!(matches!(
+            projects.command,
+            Some(Commands::Projects {
+                command: ProjectsCommand::List
+            })
+        ));
+
+        let search = Cli::try_parse_from(["mitsuro", "threads", "search", "Liquid Glass"])
+            .expect("threads search");
+        assert!(matches!(
+            search.command,
+            Some(Commands::Threads {
+                command: ThreadsCommand::Search { query, .. }
+            }) if query == "Liquid Glass"
         ));
     }
 }
