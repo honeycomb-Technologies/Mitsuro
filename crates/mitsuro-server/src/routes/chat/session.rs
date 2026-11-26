@@ -683,7 +683,19 @@ pub(super) async fn setup_chat_session_with_guard(
             )
             .await
     }
-    .ok_or_else(|| AppError::BadRequest("No AI credentials configured".to_string()))?;
+    .ok_or_else(|| {
+        if let Some(key) = effective_selection
+            .as_ref()
+            .and_then(ChatModelSelection::key)
+        {
+            AppError::BadRequest(format!(
+                "Credentials for {} are missing or expired. Re-authenticate or save an API key in Settings → Providers.",
+                key.provider
+            ))
+        } else {
+            AppError::BadRequest("No AI credentials configured".to_string())
+        }
+    })?;
     let resolved_model = ai_client.config().model.clone();
     let resolved_key = ai_client.resolved_model().key.clone();
 
@@ -761,10 +773,16 @@ pub(super) async fn setup_chat_session_with_guard(
             .filter(|tool| !disabled_tool_names.iter().any(|name| name == &tool.name))
             .collect()
     };
-    // Unified Code agent stream inherits hosted provider web_search and
-    // web_fetch (canonicalized per provider by CallOptions::canonicalized_for).
-    let hosted_web_search = !disabled_tool_names.iter().any(|name| name == "web_search");
-    let hosted_web_fetch = !disabled_tool_names.iter().any(|name| name == "web_fetch");
+    // Only enable provider-hosted web_search / web_fetch when the unified Code
+    // tool surface does not already supply local `web_search` / `web_fetch`
+    // tools; sending both causes duplicate tool names or provider 400s (e.g.
+    // OpenRouter rejecting `openrouter:web_search` alongside local tools).
+    let has_local_web_search = ai_tools.iter().any(|tool| tool.name == "web_search");
+    let has_local_web_fetch = ai_tools.iter().any(|tool| tool.name == "web_fetch");
+    let hosted_web_search =
+        !has_local_web_search && !disabled_tool_names.iter().any(|name| name == "web_search");
+    let hosted_web_fetch =
+        !has_local_web_fetch && !disabled_tool_names.iter().any(|name| name == "web_fetch");
     let model_metadata = state.model_registry.get_model_by_key(&resolved_key).await;
     let effective_thinking_level =
         normalize_thinking_level_for_model(thinking_level, model_metadata.as_ref());

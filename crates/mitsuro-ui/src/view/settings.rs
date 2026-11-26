@@ -872,6 +872,7 @@ fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El 
     } else {
         for prov in &s.providers {
             let pid = prov.id.clone();
+            let pid_oauth = prov.id.clone();
             let pid_edit = prov.id.clone();
             let pid_save = prov.id.clone();
             let pid_del = prov.id.clone();
@@ -885,64 +886,87 @@ fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El 
                 "Not configured"
             };
 
+            let mut header_row = row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    el().size(8.0, 8.0)
+                        .radius(4.0)
+                        .fill(if prov.configured {
+                            m.success
+                        } else {
+                            m.muted_foreground.alpha(0.45)
+                        }),
+                )
+                .child(
+                    text(prov.name.clone())
+                        .font(k.ty.ui_medium)
+                        .color(m.foreground),
+                )
+                .child(
+                    Badge::new(status_text)
+                        .variant(if prov.configured {
+                            BadgeVariant::Accent
+                        } else {
+                            BadgeVariant::Subtle
+                        })
+                        .build(k),
+                )
+                .child(spacer());
+
+            if prov.supports_oauth {
+                header_row = header_row.child(
+                    Button::new(if prov.has_oauth {
+                        "Re-sign in"
+                    } else {
+                        "Sign in"
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |s: &mut MitsuroUiState| {
+                        s.settings_notice = Some(format!(
+                            "Starting browser sign-in for {}…",
+                            pid_oauth
+                        ));
+                        s.emit(UiCommand::StartProviderOAuth {
+                            provider_id: pid_oauth.clone(),
+                        });
+                    })
+                    .build(k),
+                );
+            }
+
+            header_row = header_row.child(
+                Button::new(if is_editing {
+                    "Close"
+                } else if prov.configured {
+                    "Update key"
+                } else {
+                    "Configure"
+                })
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut MitsuroUiState| {
+                    if s.editing_provider_id.as_deref() == Some(pid.as_str()) {
+                        s.editing_provider_id = None;
+                    } else {
+                        s.provider_key_inputs
+                            .entry(pid.clone())
+                            .or_insert_with(|| TextEdit::new(""));
+                        s.editing_provider_id = Some(pid.clone());
+                    }
+                })
+                .build(k),
+            );
+
             let mut item = col()
                 .key(format!("provider-row-{}", prov.id))
                 .w_full()
                 .px(18.0)
                 .py(14.0)
                 .gap(12.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(12.0)
-                        .center_y()
-                        .child(
-                            el().size(8.0, 8.0)
-                                .radius(4.0)
-                                .fill(if prov.configured {
-                                    m.success
-                                } else {
-                                    m.muted_foreground.alpha(0.45)
-                                }),
-                        )
-                        .child(
-                            text(prov.name.clone())
-                                .font(k.ty.ui_medium)
-                                .color(m.foreground),
-                        )
-                        .child(
-                            Badge::new(status_text)
-                                .variant(if prov.configured {
-                                    BadgeVariant::Accent
-                                } else {
-                                    BadgeVariant::Subtle
-                                })
-                                .build(k),
-                        )
-                        .child(spacer())
-                        .child(
-                            Button::new(if is_editing {
-                                "Close"
-                            } else if prov.configured {
-                                "Update key"
-                            } else {
-                                "Configure"
-                            })
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Regular)
-                            .on_press(move |s: &mut MitsuroUiState| {
-                                if s.editing_provider_id.as_deref() == Some(pid.as_str()) {
-                                    s.editing_provider_id = None;
-                                } else {
-                                    s.provider_key_inputs
-                                        .entry(pid.clone())
-                                        .or_insert_with(|| TextEdit::new(""));
-                                    s.editing_provider_id = Some(pid.clone());
-                                }
-                            })
-                            .build(k),
-                        ),
-                );
+                .child(header_row);
 
             if is_editing {
                 let draft = s

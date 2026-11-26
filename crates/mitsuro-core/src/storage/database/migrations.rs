@@ -9327,6 +9327,269 @@ impl Database {
             tx.commit()?;
         }
 
+        // Migration 88: Idempotent repair/upgrade for databases that already had
+        // schema_version 81..87 from prior Hive-line builds before `schedules`,
+        // `projects`, `messages_fts`, `queued_inputs`, and `thread_tasks` landed.
+        if current_version < 88 {
+            info!("Running migration 88: ensuring unified workspace tables (projects, schedules, queued_inputs, thread_tasks, messages_fts)");
+            let now = chrono::Utc::now().to_rfc3339();
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+                .context("acquiring migration 88 lock")?;
+            tx.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS schedules (
+                    id TEXT PRIMARY KEY,
+                    owner_user_id TEXT,
+                    title TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    project_dir TEXT,
+                    recurrence_json TEXT NOT NULL,
+                    timezone TEXT NOT NULL DEFAULT 'UTC',
+                    dst_policy_json TEXT NOT NULL DEFAULT '{"gap":"shift_forward","fold":"first"}',
+                    status TEXT NOT NULL DEFAULT 'enabled'
+                        CHECK (status IN ('enabled', 'paused', 'completed', 'cancelled')),
+                    model TEXT,
+                    next_fire_at TEXT,
+                    last_fired_at TEXT,
+                    last_session_id TEXT,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_schedules_due
+                    ON schedules(status, next_fire_at)
+                    WHERE status = 'enabled' AND next_fire_at IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_schedules_owner
+                    ON schedules(owner_user_id, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    root_path TEXT,
+                    default_branch TEXT,
+                    settings_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(settings_json)),
+                    owner_user_id TEXT,
+                    is_system INTEGER NOT NULL DEFAULT 0 CHECK (is_system IN (0, 1)),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_owner_root_path
+                    ON projects(COALESCE(owner_user_id, ''), root_path)
+                    WHERE root_path IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_projects_owner_updated
+                    ON projects(owner_user_id, updated_at DESC);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                    message_id UNINDEXED,
+                    session_id UNINDEXED,
+                    role UNINDEXED,
+                    content_text,
+                    created_at UNINDEXED,
+                    tokenize = 'unicode61 remove_diacritics 2'
+                );
+
+                CREATE TABLE IF NOT EXISTS queued_inputs (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    client_turn_id TEXT,
+                    content_json TEXT NOT NULL CHECK (json_valid(content_json)),
+                    status TEXT NOT NULL DEFAULT 'queued'
+                        CHECK (status IN ('queued', 'processing', 'completed', 'cancelled')),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_queued_inputs_session_client_turn
+                    ON queued_inputs(session_id, client_turn_id)
+                    WHERE client_turn_id IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_queued_inputs_session_status
+                    ON queued_inputs(session_id, status, created_at ASC);
+
+                CREATE TABLE IF NOT EXISTS thread_tasks (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'in_progress', 'completed', 'skipped')),
+                    notes TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_thread_tasks_session_pos
+                    ON thread_tasks(session_id, position ASC, created_at ASC);
+                "#,
+            )?;
+
+            tx.execute(
+                "INSERT OR IGNORE INTO projects (
+                    id, name, root_path, default_branch, settings_json,
+                    owner_user_id, is_system, created_at, updated_at
+                 ) VALUES ('system', 'System', NULL, NULL, '{}', NULL, 1, ?1, ?1)",
+                [&now],
+            )?;
+
+            let sessions_exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sessions'",
+                [],
+                |row| row.get(0),
+            )?;
+            if sessions_exists > 0 {
+                let has_project_id: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'project_id'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_project_id == 0 {
+                    tx.execute(
+                        "ALTER TABLE sessions ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE SET NULL",
+                        [],
+                    )?;
+                }
+                let has_updated_at: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'updated_at'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_updated_at > 0 {
+                    tx.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_sessions_project_id ON sessions(project_id, updated_at DESC)",
+                        [],
+                    )?;
+                } else {
+                    tx.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_sessions_project_id ON sessions(project_id)",
+                        [],
+                    )?;
+                }
+
+                let canonical_cols: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('sessions')
+                      WHERE name IN ('project_dir', 'working_dir', 'user_id')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if canonical_cols == 3 {
+                    let distinct_paths: Vec<(String, Option<String>)> = {
+                        let mut stmt = tx.prepare(
+                            "SELECT DISTINCT COALESCE(NULLIF(TRIM(project_dir), ''), NULLIF(TRIM(working_dir), '')) AS root,
+                                    user_id
+                               FROM sessions
+                              WHERE project_id IS NULL
+                                AND COALESCE(NULLIF(TRIM(project_dir), ''), NULLIF(TRIM(working_dir), '')) IS NOT NULL",
+                        )?;
+                        let rows = stmt.query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                        })?;
+                        rows.collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+
+                    for (root_path, owner_user_id) in distinct_paths {
+                        let existing_id: Option<String> = tx
+                            .query_row(
+                                "SELECT id FROM projects
+                                  WHERE COALESCE(owner_user_id, '') = COALESCE(?1, '')
+                                    AND root_path = ?2
+                                  LIMIT 1",
+                                params![owner_user_id, root_path],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        let project_id = match existing_id {
+                            Some(id) => id,
+                            None => {
+                                let id = uuid::Uuid::new_v4().to_string();
+                                let name = crate::storage::projects::derive_project_name(&root_path);
+                                tx.execute(
+                                    "INSERT INTO projects (
+                                        id, name, root_path, default_branch, settings_json,
+                                        owner_user_id, is_system, created_at, updated_at
+                                     ) VALUES (?1, ?2, ?3, NULL, '{}', ?4, 0, ?5, ?5)",
+                                    params![id, name, root_path, owner_user_id, now],
+                                )?;
+                                id
+                            }
+                        };
+                        tx.execute(
+                            "UPDATE sessions
+                                SET project_id = ?1
+                              WHERE project_id IS NULL
+                                AND COALESCE(user_id, '') = COALESCE(?2, '')
+                                AND COALESCE(NULLIF(TRIM(project_dir), ''), NULLIF(TRIM(working_dir), '')) = ?3",
+                            params![project_id, owner_user_id, root_path],
+                        )?;
+                    }
+                    tx.execute(
+                        "UPDATE sessions SET project_id = 'system' WHERE project_id IS NULL",
+                        [],
+                    )?;
+                }
+            }
+
+            let messages_exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
+                [],
+                |row| row.get(0),
+            )?;
+            if messages_exists > 0 {
+                tx.execute_batch(
+                    r#"
+                    CREATE TRIGGER IF NOT EXISTS trg_messages_fts_delete
+                    AFTER DELETE ON messages
+                    BEGIN
+                        DELETE FROM messages_fts WHERE message_id = OLD.id;
+                    END;
+                    "#,
+                )?;
+                let fts_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM messages_fts",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let message_cols: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('messages')
+                      WHERE name IN ('id', 'session_id', 'role', 'content', 'created_at')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if fts_count == 0 && message_cols == 5 {
+                    let rows: Vec<(i64, String, String, String, String)> = {
+                        let mut stmt = tx.prepare(
+                            "SELECT id, session_id, role, content, created_at
+                               FROM messages
+                              WHERE role IN ('user', 'assistant')
+                              ORDER BY id ASC",
+                        )?;
+                        let mapped = stmt.query_map([], |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, String>(4)?,
+                            ))
+                        })?;
+                        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+                    for (message_id, session_id, role, content, created_at) in rows {
+                        crate::storage::messages::upsert_message_fts_on_conn(
+                            &tx,
+                            message_id,
+                            &session_id,
+                            &role,
+                            &content,
+                            &created_at,
+                        )?;
+                    }
+                }
+            }
+
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_version (version) VALUES (88)",
+                [],
+            )?;
+            tx.commit()?;
+        }
+
         if privacy_cleanup_requested {
             self.restore_normal_locking_after_privacy_migration()?;
         }
@@ -9651,5 +9914,69 @@ mod delegation_event_migration_tests {
         )
         .expect("fts search after cascade delete");
         assert!(after.is_empty());
+    }
+
+    #[test]
+    fn migration_88_upgrades_existing_v87_database_without_data_loss() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let db_path = temp_dir.path().join("migration-88-from-87.db");
+        let fixture = Connection::open(&db_path).expect("open v87 fixture");
+        fixture
+            .execute_batch(
+                r#"
+                CREATE TABLE schema_version (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                INSERT INTO schema_version (version) VALUES (87);
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    working_dir TEXT,
+                    project_dir TEXT,
+                    user_id TEXT,
+                    archived_at TEXT
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO sessions (id, title, created_at, updated_at, working_dir, project_dir, user_id)
+                VALUES ('s-old', 'Existing Thread', '2026-10-25T00:00:00Z', '2026-10-25T00:00:00Z', '/home/user/Work/Mitsuro', '/home/user/Work/Mitsuro', NULL);
+                INSERT INTO messages (session_id, role, content, created_at)
+                VALUES ('s-old', 'user', '[{"type":"text","text":"Preserved history"}]', '2026-10-25T00:00:01Z');
+                "#,
+            )
+            .expect("seed v87 db");
+        drop(fixture);
+
+        let db = Database::new(&db_path).expect("upgrade v87 db to 88");
+        assert_eq!(db.get_schema_version(), SCHEMA_VERSION);
+
+        let projects = crate::storage::ProjectStore::new(&db)
+            .list_for_owner(None)
+            .expect("list projects after v88 upgrade");
+        assert!(projects.iter().any(|p| p.id == "system" && p.is_system));
+        assert!(projects
+            .iter()
+            .any(|p| p.root_path.as_deref() == Some("/home/user/Work/Mitsuro") && p.thread_count == 1));
+
+        let hits = crate::storage::search_threads_fts(
+            &db,
+            &crate::storage::ThreadSearchQuery {
+                query: "Preserved history",
+                owner_user_id: None,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .expect("fts search on upgraded v87 db");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "s-old");
     }
 }

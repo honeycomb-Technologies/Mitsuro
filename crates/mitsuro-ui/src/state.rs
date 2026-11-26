@@ -97,6 +97,9 @@ pub enum UiCommand {
     DeleteProviderKey {
         provider_id: String,
     },
+    StartProviderOAuth {
+        provider_id: String,
+    },
     RefreshSkills,
     RefreshGit,
 }

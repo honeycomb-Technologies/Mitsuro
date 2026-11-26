@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 pub use pool::{DatabasePool, PooledDatabase};
 
 /// Current schema version
-pub(crate) const SCHEMA_VERSION: i32 = 82;
+pub(crate) const SCHEMA_VERSION: i32 = 88;
 
 /// Shared database handle for connection reuse
 ///

@@ -681,6 +681,63 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                 &mut current_model_key,
                             );
                         }
+                        UiCommand::StartProviderOAuth { provider_id } => {
+                            let mut payload = json!({ "provider": provider_id });
+                            if provider_id == "openai" {
+                                payload["flow_type"] = json!("browser");
+                            }
+                            match client
+                                .post(format!("{url}/api/oauth/start"))
+                                .json(&payload)
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    let body = resp.json::<Value>().await.ok();
+                                    let auth_url = body
+                                        .as_ref()
+                                        .and_then(|v| v.get("auth_url"))
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|u| !u.is_empty())
+                                        .map(ToOwned::to_owned);
+                                    if let Some(ref open_url) = auth_url {
+                                        let _ = std::process::Command::new("xdg-open")
+                                            .arg(open_url)
+                                            .spawn();
+                                    }
+                                    let msg = match auth_url {
+                                        Some(u) => format!(
+                                            "Opened browser sign-in for {provider_id} ({u}). Complete login then click Refresh."
+                                        ),
+                                        None => format!(
+                                            "Started browser sign-in for {provider_id}. Complete login in your browser, then click Refresh."
+                                        ),
+                                    };
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(msg);
+                                        s.status_banner = None;
+                                    });
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "OAuth sign-in failed for {provider_id} ({status}): {err}"
+                                        ));
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "OAuth sign-in request failed for {provider_id}: {msg}"
+                                        ));
+                                    });
+                                }
+                            }
+                        }
                         UiCommand::RefreshSkills => {
                             let _ = client
                                 .post(format!("{url}/api/skills/refresh"))
