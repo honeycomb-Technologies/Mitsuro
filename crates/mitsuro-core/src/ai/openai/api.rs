@@ -13,7 +13,7 @@ const CHATGPT_ACCOUNT_ID_HEADER: &str = "ChatGPT-Account-ID";
 // This is a Codex catalog protocol compatibility version, not Mitsuro's package
 // version. Keep it aligned with a stable official Codex release; operators can
 // override it if the catalog raises its minimum before Mitsuro's next release.
-const DEFAULT_CODEX_CLIENT_VERSION: &str = "0.144.4";
+const DEFAULT_CODEX_CLIENT_VERSION: &str = "0.172.0";
 const CODEX_CLIENT_VERSION_ENV: &str = "MITSURO_CODEX_CLIENT_VERSION";
 
 /// Fetch available OpenAI models for the authenticated account.
