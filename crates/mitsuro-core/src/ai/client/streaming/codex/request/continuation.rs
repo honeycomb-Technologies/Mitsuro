@@ -1,6 +1,10 @@
+use std::collections::HashSet;
+
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::build_codex_input_messages_with_prior_calls;
+#[cfg(test)]
 use super::build_codex_input_messages;
 use crate::ai::client::streaming::codex::session::CodexContinuation;
 use crate::ai::types::{Content, ModelMessage, Role};
@@ -70,7 +74,19 @@ pub(in crate::ai::client::streaming::codex) fn prepare_codex_ws_request(
             let context_changed =
                 previous.volatile_context_fingerprint != volatile_context_fingerprint;
             let delta_context = context_changed.then_some(volatile_context).flatten();
-            let delta_input = build_codex_input_messages(&new_messages[1..], delta_context);
+            let prior_tool_use_ids: HashSet<&str> = conversation_messages
+                .iter()
+                .flat_map(|m| m.content.iter())
+                .filter_map(|c| match c {
+                    Content::ToolUse { id, .. } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let delta_input = build_codex_input_messages_with_prior_calls(
+                &new_messages[1..],
+                delta_context,
+                Some(&prior_tool_use_ids),
+            );
 
             if !delta_input.is_empty() {
                 websocket_body["input"] = Value::Array(delta_input);

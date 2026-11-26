@@ -4,8 +4,10 @@ mod shared;
 
 pub(super) use continuation::{assistant_fingerprint_from_response, prepare_codex_ws_request};
 
+use std::collections::HashSet;
+
 use serde_json::Value;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::super::super::config::{
     apply_parallel_tool_call_policy, normalized_prompt_cache_key, CallOptions,
@@ -21,6 +23,54 @@ fn build_codex_input_messages(
     messages: &[ModelMessage],
     volatile_context: Option<&str>,
 ) -> Vec<Value> {
+    build_codex_input_messages_with_prior_calls(messages, volatile_context, None)
+}
+
+fn build_codex_input_messages_with_prior_calls(
+    messages: &[ModelMessage],
+    volatile_context: Option<&str>,
+    prior_tool_use_ids: Option<&HashSet<&str>>,
+) -> Vec<Value> {
+    // OpenAI Responses / ChatGPT Codex WebSocket strictly requires every
+    // `function_call` to have a matching `function_call_output` (and vice versa).
+    // Interrupted turns (e.g. server restart mid-tool-approval) can leave orphaned
+    // `ToolUse` blocks in history; synthesize interrupted placeholder outputs and
+    // drop orphaned `ToolResult` blocks so resumed threads never fail with 400 /
+    // `invalid_request_error`. For warm `previous_response_id` deltas, callers pass
+    // `prior_tool_use_ids` from the full history so valid delta tool outputs are kept.
+    let mut tool_use_ids: HashSet<&str> = prior_tool_use_ids.cloned().unwrap_or_default();
+    let mut tool_result_ids: HashSet<&str> = HashSet::new();
+    for msg in messages.iter().filter(|m| m.role != Role::System) {
+        for content in &msg.content {
+            match content {
+                Content::ToolUse { id, .. } => {
+                    tool_use_ids.insert(id.as_str());
+                }
+                Content::ToolResult { tool_use_id, .. } => {
+                    tool_result_ids.insert(tool_use_id.as_str());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let orphaned_use_count = messages
+        .iter()
+        .filter(|m| m.role != Role::System)
+        .flat_map(|m| m.content.iter())
+        .filter(|c| {
+            matches!(c, Content::ToolUse { id, .. } if !tool_result_ids.contains(id.as_str()))
+        })
+        .count();
+    let orphaned_result_count = tool_result_ids.difference(&tool_use_ids).count();
+    if orphaned_use_count > 0 || orphaned_result_count > 0 {
+        warn!(
+            orphaned_tool_uses = orphaned_use_count,
+            orphaned_tool_results = orphaned_result_count,
+            "Sanitizing orphaned tool call/result pairs for Codex Responses input"
+        );
+    }
+
     let mut input_messages: Vec<Value> = Vec::new();
 
     for msg in messages.iter().filter(|m| m.role != Role::System) {
@@ -44,6 +94,9 @@ fn build_codex_input_messages(
                     ..
                 } = content
                 {
+                    if !tool_use_ids.contains(tool_use_id.as_str()) {
+                        continue;
+                    }
                     let output_str = match output {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
@@ -77,6 +130,7 @@ fn build_codex_input_messages(
                 }));
             }
 
+            let mut orphaned_call_ids: Vec<&str> = Vec::new();
             for content in &msg.content {
                 if let Content::ToolUse { id, name, input } = content {
                     input_messages.push(serde_json::json!({
@@ -85,7 +139,17 @@ fn build_codex_input_messages(
                         "name": name,
                         "arguments": input.to_string()
                     }));
+                    if !tool_result_ids.contains(id.as_str()) {
+                        orphaned_call_ids.push(id.as_str());
+                    }
                 }
+            }
+            for orphan_id in orphaned_call_ids {
+                input_messages.push(serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": orphan_id,
+                    "output": "[Tool execution was interrupted - session resumed]"
+                }));
             }
             continue;
         }
@@ -454,5 +518,65 @@ mod tests {
 
         assert!(body.get("prompt_cache_key").is_none());
         assert!(body.get("prompt_cache_options").is_none());
+    }
+
+    #[test]
+    fn codex_input_synthesizes_missing_outputs_for_orphaned_tool_calls_and_drops_stray_results() {
+        let messages = vec![
+            ModelMessage {
+                role: Role::User,
+                content: vec![Content::text("analyze codebase".to_string())],
+            },
+            ModelMessage {
+                role: Role::Assistant,
+                content: vec![
+                    Content::ToolUse {
+                        id: "call_interrupted_1".to_string(),
+                        name: "bash".to_string(),
+                        input: serde_json::json!({"command": "git status"}),
+                    },
+                    Content::ToolUse {
+                        id: "call_interrupted_2".to_string(),
+                        name: "list".to_string(),
+                        input: serde_json::json!({"path": "."}),
+                    },
+                ],
+            },
+            ModelMessage {
+                role: Role::Tool,
+                content: vec![Content::ToolResult {
+                    tool_use_id: "call_nonexistent".to_string(),
+                    output: serde_json::json!("orphan output"),
+                    is_error: None,
+                }],
+            },
+            ModelMessage {
+                role: Role::User,
+                content: vec![Content::text("try again".to_string())],
+            },
+        ];
+
+        let items = super::build_codex_input_messages(&messages, None);
+        let types_and_ids: Vec<(&str, Option<&str>)> = items
+            .iter()
+            .map(|item| {
+                (
+                    item["type"].as_str().unwrap_or(""),
+                    item.get("call_id").and_then(serde_json::Value::as_str),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            types_and_ids,
+            vec![
+                ("message", None),
+                ("function_call", Some("call_interrupted_1")),
+                ("function_call", Some("call_interrupted_2")),
+                ("function_call_output", Some("call_interrupted_1")),
+                ("function_call_output", Some("call_interrupted_2")),
+                ("message", None),
+            ]
+        );
     }
 }
