@@ -1,0 +1,300 @@
+//! Right-hand collapsible Inspector rail with Tasks, Schedules, and Git tabs.
+
+use mitsuro_protocol::ThreadTaskStatusDto;
+use rune::{El, ScrollSpec, col, el, icon, row, spacer, text};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, Card, ControlSize, Divider, IconButton,
+    IconButtonVariant, Kit,
+};
+
+use crate::brand::{ICON_CLOCK, ICON_GIT, ICON_REFRESH, ICON_TASKS};
+use crate::state::{ConnectionStatus, InspectorTab, MitsuroUiState, UiCommand};
+use crate::tokens::MitsuroTokens;
+
+pub(super) fn build_inspector(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+    let tab_bar = row()
+        .key("inspector-tabs")
+        .w_full()
+        .gap(6.0)
+        .child(tab_button(
+            "Tasks",
+            &ICON_TASKS,
+            s.inspector_tab == InspectorTab::Tasks,
+            InspectorTab::Tasks,
+            k,
+        ))
+        .child(tab_button(
+            "Schedules",
+            &ICON_CLOCK,
+            s.inspector_tab == InspectorTab::Schedules,
+            InspectorTab::Schedules,
+            k,
+        ))
+        .child(tab_button(
+            "Git",
+            &ICON_GIT,
+            s.inspector_tab == InspectorTab::Git,
+            InspectorTab::Git,
+            k,
+        ));
+
+    let body = match s.inspector_tab {
+        InspectorTab::Tasks => build_tasks_tab(s, k, m),
+        InspectorTab::Schedules => build_schedules_tab(s, k, m),
+        InspectorTab::Git => build_git_tab(s, k, m),
+    };
+
+    let endpoint_label = match &s.connection {
+        ConnectionStatus::Connected { server_url } => server_url.clone(),
+        ConnectionStatus::Connecting => "Discovering local mitsuro serve…".to_string(),
+        ConnectionStatus::Disconnected { reason } => reason.clone(),
+    };
+
+    col()
+        .key("inspector-rail")
+        .w_full()
+        .h_full()
+        .px(14.0)
+        .py(14.0)
+        .gap(14.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(tab_bar)
+        .child(body)
+        .child(Divider::horizontal().build(k))
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text("Server Authority")
+                        .font(k.ty.small_medium)
+                        .color(m.muted_foreground),
+                )
+                .child(
+                    text(endpoint_label)
+                        .font(k.ty.mono)
+                        .color(m.foreground)
+                        .wrap(),
+                ),
+        )
+}
+
+fn tab_button(
+    label: &'static str,
+    glyph: &'static rune::Icon,
+    active: bool,
+    tab: InspectorTab,
+    k: &Kit,
+) -> El {
+    Button::new(label)
+        .icon(glyph)
+        .variant(if active {
+            ButtonVariant::Neutral
+        } else {
+            ButtonVariant::GhostMuted
+        })
+        .control_size(ControlSize::Regular)
+        .on_press(move |s: &mut MitsuroUiState| {
+            s.inspector_tab = tab;
+            if tab == InspectorTab::Git {
+                s.emit(UiCommand::RefreshGit);
+            }
+        })
+        .build(k)
+        .key(format!("inspector-tab-{label}"))
+}
+
+fn build_tasks_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+    let mut card = Card::new()
+        .title("Thread Tasks", Some(&ICON_TASKS))
+        .accent(m.pulse);
+
+    if s.tasks.is_empty() {
+        card = card.description("No active checklist items on this thread.");
+    } else {
+        let mut rows = col().w_full().gap(8.0);
+        for task in &s.tasks {
+            let (dot_color, badge_label, badge_var) = match task.status {
+                ThreadTaskStatusDto::Completed => (m.success, "done", BadgeVariant::Subtle),
+                ThreadTaskStatusDto::InProgress => (m.pulse, "active", BadgeVariant::Accent),
+                ThreadTaskStatusDto::Skipped => (m.muted_foreground, "skip", BadgeVariant::Subtle),
+                ThreadTaskStatusDto::Pending => (m.brass, "todo", BadgeVariant::Neutral),
+            };
+            rows = rows.child(
+                row()
+                    .key(format!("task-{}", task.id))
+                    .w_full()
+                    .gap(10.0)
+                    .center_y()
+                    .child(el().size(7.0, 7.0).radius(4.0).fill(dot_color))
+                    .child(
+                        text(task.title.clone())
+                            .font(k.ty.ui)
+                            .color(m.foreground)
+                            .wrap()
+                            .grow(1.0),
+                    )
+                    .child(Badge::new(badge_label).variant(badge_var).build(k)),
+            );
+        }
+        card = card.child(rows);
+    }
+    card.build(k)
+}
+
+fn build_schedules_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+    let mut card = Card::new()
+        .title("Schedules", Some(&ICON_CLOCK))
+        .accent(m.brass);
+
+    if s.schedules.is_empty() {
+        card = card.description("No scheduled background runs configured.");
+    } else {
+        let mut rows = col().w_full().gap(10.0);
+        for sched in &s.schedules {
+            let run_id = sched.id.clone();
+            let toggle_id = sched.id.clone();
+            let is_paused = sched.status.eq_ignore_ascii_case("paused");
+            rows = rows.child(
+                col()
+                    .key(format!("sched-{}", sched.id))
+                    .w_full()
+                    .padding(10.0)
+                    .radius(12.0)
+                    .fill(m.surface)
+                    .border(1.0, m.border)
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(8.0)
+                            .child(
+                                text(sched.name.clone())
+                                    .font(k.ty.ui_medium)
+                                    .color(m.foreground)
+                                    .truncate()
+                                    .grow(1.0),
+                            )
+                            .child(
+                                Badge::new(sched.status.clone())
+                                    .variant(if is_paused {
+                                        BadgeVariant::Neutral
+                                    } else {
+                                        BadgeVariant::Accent
+                                    })
+                                    .build(k),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .child(
+                                Button::new("Run now")
+                                    .variant(ButtonVariant::Neutral)
+                                    .control_size(ControlSize::Regular)
+                                    .on_press(move |s: &mut MitsuroUiState| {
+                                        s.emit(UiCommand::RunSchedule {
+                                            schedule_id: run_id.clone(),
+                                        });
+                                    })
+                                    .build(k),
+                            )
+                            .child(
+                                Button::new(if is_paused { "Resume" } else { "Pause" })
+                                    .variant(ButtonVariant::GhostMuted)
+                                    .control_size(ControlSize::Regular)
+                                    .on_press(move |s: &mut MitsuroUiState| {
+                                        s.emit(UiCommand::ToggleSchedulePause {
+                                            schedule_id: toggle_id.clone(),
+                                            pause: !is_paused,
+                                        });
+                                    })
+                                    .build(k),
+                            ),
+                    ),
+            );
+        }
+        card = card.child(rows);
+    }
+    card.build(k)
+}
+
+fn build_git_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+    let refresh_btn = IconButton::new(&ICON_REFRESH)
+        .label("Refresh git status")
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .on_press(|s: &mut MitsuroUiState| s.emit(UiCommand::RefreshGit))
+        .build(k);
+
+    let mut card = Card::new()
+        .title("Git Status", Some(&ICON_GIT))
+        .accent(m.success)
+        .action(refresh_btn);
+
+    if !s.git.in_repo {
+        card = card.description("Select a workspace project to inspect git changes.");
+    } else {
+        let mut content = col().w_full().gap(10.0);
+        if let Some(ref branch) = s.git.branch {
+            content = content.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(&ICON_GIT, 15.0).color(m.pulse))
+                    .child(text(branch.clone()).font(k.ty.mono).color(m.foreground))
+                    .child(spacer())
+                    .child(
+                        Badge::new(format!("{} files", s.git.files.len()))
+                            .variant(BadgeVariant::Subtle)
+                            .build(k),
+                    ),
+            );
+        }
+        if s.git.files.is_empty() {
+            content = content.child(
+                text("Working tree clean.")
+                    .font(k.ty.ui)
+                    .color(m.muted_foreground),
+            );
+        } else {
+            for f in &s.git.files {
+                content = content.child(
+                    row()
+                        .key(format!("git-file-{}", f.path))
+                        .w_full()
+                        .px(10.0)
+                        .py(7.0)
+                        .radius(10.0)
+                        .fill(m.surface)
+                        .border(1.0, m.border)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            Badge::new(f.status.clone())
+                                .variant(BadgeVariant::Neutral)
+                                .build(k),
+                        )
+                        .child(
+                            text(f.path.clone())
+                                .font(k.ty.mono)
+                                .color(m.foreground)
+                                .truncate()
+                                .grow(1.0),
+                        )
+                        .child(
+                            text(format!("+{} -{}", f.additions, f.deletions))
+                                .font(k.ty.small)
+                                .color(m.muted_foreground),
+                        ),
+                );
+            }
+        }
+        card = card.child(content);
+    }
+
+    card.build(k)
+}

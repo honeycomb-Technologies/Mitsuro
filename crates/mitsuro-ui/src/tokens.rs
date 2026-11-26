@@ -9,6 +9,41 @@ use rune::color::srgb_decode;
 use rune::{Color, Shadow, Spring, TextStyle};
 use rune_kit::{Elevation, Kit, Motion, Palette, Radius, StateColors, Type};
 
+/// User-selectable UI density/scale preset (defaults to Comfortable for crisp desktop readability).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UiScale {
+    Standard,
+    #[default]
+    Comfortable,
+    Large,
+}
+
+impl UiScale {
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::Standard => 1.0,
+            Self::Comfortable => 1.12,
+            Self::Large => 1.24,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Comfortable => "Comfortable",
+            Self::Large => "Large",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Standard => 0,
+            Self::Comfortable => 1,
+            Self::Large => 2,
+        }
+    }
+}
+
 /// Decode a 24-bit sRGB hex color (`0xRRGGBB`) into Rune's linear sRGB `Color`.
 pub fn rgb_hex(hex: u32) -> Color {
     rgba_hex(hex, 1.0)
@@ -80,6 +115,7 @@ pub struct MitsuroTokens {
     pub thinking: Color,
     pub thinking_bg: Color,
     pub brass: Color,
+    pub brass_bg: Color,
     pub success: Color,
     pub error: Color,
     pub border: Color,
@@ -112,6 +148,7 @@ impl MitsuroTokens {
                 thinking: rgb_hex(hex::THINKING),
                 thinking_bg: rgba_hex(hex::THINKING, 0.14),
                 brass: rgb_hex(hex::BRASS_WARNING),
+                brass_bg: rgba_hex(hex::BRASS_WARNING, 0.16),
                 success: rgb_hex(hex::SUCCESS),
                 error: rgb_hex(hex::ERROR),
                 border: rgba_hex(hex::DARK_FOREGROUND, 0.10),
@@ -119,7 +156,7 @@ impl MitsuroTokens {
                 assistant_card_bg: rgba_hex(hex::DARK_FOREGROUND, 0.045),
                 // Dark platform clear glass — tinted with graphite foundation, never gray frost.
                 glass_bg: rgba_hex(hex::DARK_BACKGROUND, 0.36),
-                glass_bg_elevated: rgba_hex(hex::DARK_BACKGROUND, 0.50),
+                glass_bg_elevated: rgba_hex(hex::DARK_BACKGROUND, 0.56),
                 glass_border: rgba_hex(hex::THINKING, 0.16),
                 glass_border_light: rgba_hex(hex::THINKING, 0.26),
                 glass_blur_sigma: 20.0,
@@ -142,13 +179,14 @@ impl MitsuroTokens {
                 thinking: rgb_hex(hex::THINKING),
                 thinking_bg: rgba_hex(hex::THINKING, 0.14),
                 brass: rgb_hex(hex::BRASS_WARNING),
+                brass_bg: rgba_hex(hex::BRASS_WARNING, 0.16),
                 success: rgb_hex(hex::SUCCESS),
                 error: rgb_hex(hex::ERROR),
                 border: rgba_hex(hex::LIGHT_FOREGROUND, 0.11),
                 user_bubble_bg: rgba_hex(hex::ACCENT, 0.16),
                 assistant_card_bg: rgba_hex(hex::LIGHT_FOREGROUND, 0.04),
                 glass_bg: rgba_hex(hex::LIGHT_SURFACE_ELEVATED, 0.62),
-                glass_bg_elevated: rgba_hex(hex::LIGHT_SURFACE_ELEVATED, 0.78),
+                glass_bg_elevated: rgba_hex(hex::LIGHT_SURFACE_ELEVATED, 0.82),
                 glass_border: rgba_hex(hex::LIGHT_FOREGROUND, 0.10),
                 glass_border_light: rgba_hex(hex::LIGHT_FOREGROUND, 0.15),
                 glass_blur_sigma: 20.0,
@@ -157,15 +195,18 @@ impl MitsuroTokens {
     }
 }
 
-/// Build the cached Graphite Brass `rune_kit::Kit` for dark or light mode.
+/// Build the cached Graphite Brass `rune_kit::Kit` using the default Comfortable scale.
 pub fn kit(dark: bool) -> &'static Kit {
-    static DARK: OnceLock<Kit> = OnceLock::new();
-    static LIGHT: OnceLock<Kit> = OnceLock::new();
-    if dark {
-        DARK.get_or_init(|| build_kit(true))
-    } else {
-        LIGHT.get_or_init(|| build_kit(false))
-    }
+    kit_scaled(dark, UiScale::Comfortable)
+}
+
+/// Build the cached Graphite Brass `rune_kit::Kit` for a given appearance and UI scale.
+pub fn kit_scaled(dark: bool, scale: UiScale) -> &'static Kit {
+    static KITS: [[OnceLock<Kit>; 3]; 2] = [
+        [const { OnceLock::new() }, const { OnceLock::new() }, const { OnceLock::new() }],
+        [const { OnceLock::new() }, const { OnceLock::new() }, const { OnceLock::new() }],
+    ];
+    KITS[dark as usize][scale.index()].get_or_init(|| build_kit(dark, scale))
 }
 
 fn ring(color: Color) -> Shadow {
@@ -185,8 +226,9 @@ fn drop_shadow(y: f32, blur: f32, color: Color) -> Shadow {
     }
 }
 
-fn build_kit(dark: bool) -> Kit {
+fn build_kit(dark: bool, scale: UiScale) -> Kit {
     let m = MitsuroTokens::for_appearance(dark);
+    let s = scale.factor();
     let hover = if dark {
         rgba_hex(hex::DARK_FOREGROUND, 0.06)
     } else {
@@ -229,14 +271,14 @@ fn build_kit(dark: bool) -> Kit {
 
         text_base: m.foreground,
         text_muted: m.muted_foreground,
-        text_faint: m.muted_foreground.alpha(0.72),
+        text_faint: m.muted_foreground.alpha(0.75),
         text_inverse: m.background,
         text_contrast: m.on_accent,
         text_accent: m.pulse,
 
         icon_base: m.foreground,
         icon_muted: m.muted_foreground,
-        icon_faint: m.muted_foreground.alpha(0.68),
+        icon_faint: m.muted_foreground.alpha(0.72),
         icon_inverse: m.background,
         icon_contrast: m.on_accent,
         icon_accent: m.pulse,
@@ -306,7 +348,16 @@ fn build_kit(dark: bool) -> Kit {
     elevation.md = vec![drop_shadow(6.0, 14.0, shadow_color)];
     elevation.knob = vec![drop_shadow(1.0, 3.0, shadow_color)];
 
-    let ui = TextStyle::new(13.5, 430.0).lh(20.0);
+    // Generous, comfortable desktop type scale (scaled cleanly by UiScale).
+    let ui = TextStyle::new((14.0 * s).round(), 440.0).lh((21.0 * s).round());
+    let body = TextStyle::new((15.0 * s).round(), 420.0).lh((23.0 * s).round());
+    let small = TextStyle::new((12.0 * s).round(), 460.0).lh((16.0 * s).round());
+    let text_small = TextStyle::new((13.5 * s).round(), 430.0).lh((20.0 * s).round());
+    let text_xsmall = TextStyle::new((12.5 * s).round(), 450.0).lh((18.0 * s).round());
+    let mono = TextStyle::new((13.0 * s).round(), 430.0)
+        .mono()
+        .lh((20.0 * s).round());
+
     Kit {
         dark,
         c: palette,
@@ -314,17 +365,29 @@ fn build_kit(dark: bool) -> Kit {
         glyph: rune_kit::glyphs::DEFAULT,
         ty: Type {
             ui,
-            ui_medium: TextStyle { weight: 560.0, ..ui },
-            ui_compact: ui.lh(17.0),
-            small: TextStyle::new(11.5, 450.0).lh(14.0),
-            small_medium: TextStyle::new(11.5, 580.0).lh(14.0),
-            body: TextStyle::new(14.5, 420.0).lh(22.0),
-            body_medium: TextStyle::new(14.5, 560.0).lh(22.0),
-            text_small: TextStyle::new(13.0, 420.0).lh(19.5),
-            text_small_medium: TextStyle::new(13.0, 560.0).lh(19.5),
-            text_xsmall: TextStyle::new(12.0, 440.0).lh(17.0),
-            text_xsmall_medium: TextStyle::new(12.0, 560.0).lh(17.0),
-            mono: TextStyle::new(12.5, 430.0).mono().lh(18.5),
+            ui_medium: TextStyle { weight: 580.0, ..ui },
+            ui_compact: ui.lh((18.0 * s).round()),
+            small,
+            small_medium: TextStyle {
+                weight: 600.0,
+                ..small
+            },
+            body,
+            body_medium: TextStyle {
+                weight: 580.0,
+                ..body
+            },
+            text_small,
+            text_small_medium: TextStyle {
+                weight: 580.0,
+                ..text_small
+            },
+            text_xsmall,
+            text_xsmall_medium: TextStyle {
+                weight: 580.0,
+                ..text_xsmall
+            },
+            mono,
         },
         radius: Radius {
             xs: 4.0,
@@ -355,17 +418,16 @@ mod tests {
 
         assert!(dark.dark);
         assert!(!light.dark);
-        // Dark background must be significantly darker than light background.
         assert!(dark.background.luminance() < 0.02);
         assert!(light.background.luminance() > 0.70);
-        // Dark glass stays translucent graphite clear (0.36 alpha), light glass 0.62 alpha.
         assert!((dark.glass_bg.a - 0.36).abs() < 1e-4);
         assert!((light.glass_bg.a - 0.62).abs() < 1e-4);
         assert!((dark.glass_blur_sigma - 20.0).abs() < 1e-4);
 
-        // Both Kit instances construct cleanly with matching appearance flags.
-        assert!(kit(true).dark);
-        assert!(!kit(false).dark);
-        assert_eq!(kit(true).radius.lg, 16.0);
+        let std_kit = kit_scaled(true, UiScale::Standard);
+        let comf_kit = kit_scaled(true, UiScale::Comfortable);
+        let large_kit = kit_scaled(true, UiScale::Large);
+        assert!(comf_kit.ty.body.size > std_kit.ty.body.size);
+        assert!(large_kit.ty.body.size > comf_kit.ty.body.size);
     }
 }

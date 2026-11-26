@@ -5,16 +5,19 @@
 //!
 //! Built-in headless & screenshot scenes (for visual inspection with `--snap out.png`):
 //! - `mitsuro-desktop --scene demo --snap mitsuro-dark.png --scale 2`
+//! - `mitsuro-desktop --scene models --snap mitsuro-models.png --scale 2`
+//! - `mitsuro-desktop --scene settings --snap mitsuro-settings.png --scale 2`
 //! - `mitsuro-desktop --scene streaming --snap mitsuro-pulse.png --scale 2`
 //! - `mitsuro-desktop --scene light --snap mitsuro-light.png --scale 2 --theme light`
-//! - `mitsuro-desktop --scene compact --size 420x840 --snap mitsuro-compact.png --scale 2`
 
 mod client;
 mod server;
 
 use std::sync::{Arc, OnceLock};
 
-use mitsuro_ui::{MitsuroCompositor, MitsuroUiState, UiCommand, view};
+use mitsuro_ui::{
+    ActiveSurface, MitsuroCompositor, MitsuroUiState, SettingsSection, UiCommand, view,
+};
 use rune::{App, AppSpec, Key, KeyEvent, Tx};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -30,8 +33,22 @@ fn dispatch_global_key(s: &mut MitsuroUiState, ev: &KeyEvent, _tx: &mut Tx) -> b
             s.inspector.toggle();
             return true;
         }
+        Key::Command(',') => {
+            if s.active_surface == ActiveSurface::Settings {
+                s.active_surface = ActiveSurface::Workspace;
+            } else {
+                s.open_settings(None);
+            }
+            return true;
+        }
+        Key::Command('m') => {
+            s.active_surface = ActiveSurface::Workspace;
+            s.model_picker_open = !s.model_picker_open;
+            return true;
+        }
         Key::Command('n') => {
             let project_id = s.selected_project_id.clone();
+            s.active_surface = ActiveSurface::Workspace;
             s.active_thread_id = None;
             s.turns.clear();
             s.tasks.clear();
@@ -40,10 +57,20 @@ fn dispatch_global_key(s: &mut MitsuroUiState, ev: &KeyEvent, _tx: &mut Tx) -> b
             s.emit(UiCommand::NewThread { project_id });
             return true;
         }
-        Key::Escape if s.is_streaming => {
-            if let Some(sid) = s.active_thread_id.clone() {
-                s.emit(UiCommand::CancelStream { session_id: sid });
+        Key::Escape => {
+            if s.model_picker_open {
+                s.model_picker_open = false;
                 return true;
+            }
+            if s.active_surface == ActiveSurface::Settings {
+                s.active_surface = ActiveSurface::Workspace;
+                return true;
+            }
+            if s.is_streaming {
+                if let Some(sid) = s.active_thread_id.clone() {
+                    s.emit(UiCommand::CancelStream { session_id: sid });
+                    return true;
+                }
             }
         }
         _ => {}
@@ -68,6 +95,15 @@ fn main() {
     let app = App::new(AppSpec::<MitsuroUiState> {
         scenes: &[
             ("demo", |s| *s = MitsuroUiState::demo(false)),
+            ("models", |s| {
+                *s = MitsuroUiState::demo(false);
+                s.model_picker_open = true;
+            }),
+            ("settings", |s| {
+                *s = MitsuroUiState::demo(false);
+                s.active_surface = ActiveSurface::Settings;
+                s.settings_section = SettingsSection::Providers;
+            }),
             ("streaming", |s| *s = MitsuroUiState::demo(true)),
             ("light", |s| {
                 *s = MitsuroUiState::demo(false);
@@ -87,7 +123,7 @@ fn main() {
                 false
             }
         }),
-        ..AppSpec::new("Mitsuro", (1280.0, 820.0), MitsuroUiState::new, view)
+        ..AppSpec::new("Mitsuro", (1400.0, 900.0), MitsuroUiState::new, view)
     })
     .compositor(MitsuroCompositor::default());
 

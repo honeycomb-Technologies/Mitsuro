@@ -4,6 +4,7 @@
 //! Rune mobile targets, and deterministic headless tests share the exact same state
 //! machine and view tree.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mitsuro_protocol::{
@@ -11,6 +12,9 @@ use mitsuro_protocol::{
 };
 use rune::TextEdit;
 use rune_kit::PaneState;
+use serde_json::Value;
+
+use crate::tokens::UiScale;
 
 /// Callback invoked synchronously when the user triggers an action in the UI.
 pub type CommandSink = Arc<dyn Fn(UiCommand) + Send + Sync>;
@@ -19,14 +23,28 @@ pub type CommandSink = Arc<dyn Fn(UiCommand) + Send + Sync>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiCommand {
     RefreshWorkspace,
+    ConnectServer {
+        server_url: String,
+    },
     SelectProject {
         project_id: Option<String>,
+    },
+    CreateProject {
+        name: String,
+        root_path: Option<String>,
     },
     SelectThread {
         session_id: String,
     },
+    DeleteThread {
+        session_id: String,
+    },
     NewThread {
         project_id: Option<String>,
+    },
+    SelectModel {
+        model_id: String,
+        model_key: Option<Value>,
     },
     SendMessage {
         prompt: String,
@@ -52,6 +70,28 @@ pub enum UiCommand {
     SetPermissionMode {
         mode: PermissionModeUi,
     },
+    SetWorkMode {
+        mode: WorkModeUi,
+    },
+    SetSessionSurface {
+        surface: SessionSurfaceUi,
+    },
+    SetThinkingLevel {
+        level: ThinkingLevelUi,
+    },
+    SetFastMode {
+        enabled: bool,
+    },
+    RefreshSettingsData,
+    SaveProviderKey {
+        provider_id: String,
+        api_key: String,
+    },
+    DeleteProviderKey {
+        provider_id: String,
+    },
+    RefreshSkills,
+    RefreshGit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,6 +124,170 @@ impl PermissionModeUi {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkModeUi {
+    #[default]
+    Build,
+    Plan,
+}
+
+impl WorkModeUi {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Plan => "plan",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Build => "Build",
+            Self::Plan => "Plan",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Build => Self::Plan,
+            Self::Plan => Self::Build,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionSurfaceUi {
+    #[default]
+    Code,
+    Chat,
+}
+
+impl SessionSurfaceUi {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Chat => "chat",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Code => "Code",
+            Self::Chat => "Chat",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThinkingLevelUi {
+    Off,
+    Low,
+    #[default]
+    Medium,
+    High,
+    XHigh,
+}
+
+impl ThinkingLevelUi {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::Medium => "Med",
+            Self::High => "High",
+            Self::XHigh => "XHigh",
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "max" => Some(Self::XHigh),
+            _ => None,
+        }
+    }
+
+    pub fn next_in(self, allowed: &[Self]) -> Self {
+        if allowed.is_empty() {
+            return match self {
+                Self::Off => Self::Low,
+                Self::Low => Self::Medium,
+                Self::Medium => Self::High,
+                Self::High => Self::XHigh,
+                Self::XHigh => Self::Off,
+            };
+        }
+        if let Some(pos) = allowed.iter().position(|level| *level == self) {
+            allowed[(pos + 1) % allowed.len()]
+        } else {
+            allowed[0]
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveSurface {
+    #[default]
+    Workspace,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Connection,
+    Providers,
+    Skills,
+    Memory,
+    Mcp,
+    About,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 7] = [
+        Self::Appearance,
+        Self::Connection,
+        Self::Providers,
+        Self::Skills,
+        Self::Memory,
+        Self::Mcp,
+        Self::About,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Connection => "Connection",
+            Self::Providers => "Providers",
+            Self::Skills => "Skills",
+            Self::Memory => "Memory",
+            Self::Mcp => "MCP Servers",
+            Self::About => "About & Keys",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    #[default]
+    Tasks,
+    Schedules,
+    Git,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
     Connecting,
@@ -98,6 +302,70 @@ impl Default for ConnectionStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelOption {
+    pub id: String,
+    pub display_name: String,
+    pub provider: String,
+    pub provider_id: String,
+    pub key: Option<Value>,
+    pub context_window: usize,
+    pub supports_thinking: bool,
+    pub supported_reasoning_levels: Vec<ThinkingLevelUi>,
+    pub supports_fast_mode: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderStatusView {
+    pub id: String,
+    pub name: String,
+    pub configured: bool,
+    pub has_oauth: bool,
+    pub supports_oauth: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillSummaryView {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemorySummaryView {
+    pub id: String,
+    pub memory_type: String,
+    pub title: String,
+    pub preview: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerView {
+    pub name: String,
+    pub server_type: String,
+    pub status: String,
+    pub connected: bool,
+    pub tool_count: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitChangedFileView {
+    pub path: String,
+    pub status: String,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitStatusView {
+    pub in_repo: bool,
+    pub branch: Option<String>,
+    pub files: Vec<GitChangedFileView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadSummary {
     pub id: String,
     pub title: String,
@@ -106,6 +374,7 @@ pub struct ThreadSummary {
     pub agent_state: String,
     pub updated_at: String,
     pub model: Option<String>,
+    pub token_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +428,10 @@ pub struct ScheduleSummary {
 /// Complete reactive state tree rendered by [`crate::view::view`].
 pub struct MitsuroUiState {
     pub connection: ConnectionStatus,
+    pub active_surface: ActiveSurface,
+    pub settings_section: SettingsSection,
+    pub inspector_tab: InspectorTab,
+
     pub projects: Vec<ProjectDto>,
     pub selected_project_id: Option<String>,
     pub threads: Vec<ThreadSummary>,
@@ -169,17 +442,48 @@ pub struct MitsuroUiState {
     pub schedules: Vec<ScheduleSummary>,
     pub search_hits: Vec<ThreadSearchHitDto>,
     pub pending_approval: Option<PendingApprovalView>,
+    pub git: GitStatusView,
 
+    // Model catalog & composer controls (live inside the Liquid Glass message bar)
+    pub models: Vec<ModelOption>,
+    pub active_model: Option<String>,
+    pub active_model_key: Option<Value>,
+    pub model_picker_open: bool,
+    pub model_provider_filter: Option<String>,
+    pub model_search_input: TextEdit,
+    pub thinking_level: ThinkingLevelUi,
+    pub fast_mode: bool,
+    pub work_mode: WorkModeUi,
+    pub permission_mode: PermissionModeUi,
+    pub session_surface: SessionSurfaceUi,
+    pub token_count: usize,
+
+    // Settings data & forms
+    pub providers: Vec<ProviderStatusView>,
+    pub provider_key_inputs: BTreeMap<String, TextEdit>,
+    pub editing_provider_id: Option<String>,
+    pub skills: Vec<SkillSummaryView>,
+    pub memories: Vec<MemorySummaryView>,
+    pub mcp_servers: Vec<McpServerView>,
+    pub server_url_input: TextEdit,
+    pub settings_notice: Option<String>,
+
+    // Sidebar inline project add form
+    pub adding_project: bool,
+    pub new_project_name: TextEdit,
+    pub new_project_path: TextEdit,
+
+    // Composer, search, panes & appearance
     pub composer: TextEdit,
     pub search_input: TextEdit,
     pub sidebar: PaneState,
     pub inspector: PaneState,
     pub compact_drawer_open: bool,
-
     pub dark_override: Option<bool>,
-    pub permission_mode: PermissionModeUi,
+    pub ui_scale: UiScale,
+    pub liquid_glass_enabled: bool,
+
     pub is_streaming: bool,
-    pub active_model: Option<String>,
     pub status_banner: Option<String>,
     pub t: f64,
 
@@ -197,6 +501,9 @@ impl MitsuroUiState {
     pub fn new() -> Self {
         Self {
             connection: ConnectionStatus::Connecting,
+            active_surface: ActiveSurface::Workspace,
+            settings_section: SettingsSection::Appearance,
+            inspector_tab: InspectorTab::Tasks,
             projects: Vec::new(),
             selected_project_id: None,
             threads: Vec::new(),
@@ -207,15 +514,39 @@ impl MitsuroUiState {
             schedules: Vec::new(),
             search_hits: Vec::new(),
             pending_approval: None,
+            git: GitStatusView::default(),
+            models: Vec::new(),
+            active_model: None,
+            active_model_key: None,
+            model_picker_open: false,
+            model_provider_filter: None,
+            model_search_input: TextEdit::new(""),
+            thinking_level: ThinkingLevelUi::Medium,
+            fast_mode: false,
+            work_mode: WorkModeUi::Build,
+            permission_mode: PermissionModeUi::Supervised,
+            session_surface: SessionSurfaceUi::Code,
+            token_count: 0,
+            providers: Vec::new(),
+            provider_key_inputs: BTreeMap::new(),
+            editing_provider_id: None,
+            skills: Vec::new(),
+            memories: Vec::new(),
+            mcp_servers: Vec::new(),
+            server_url_input: TextEdit::new(""),
+            settings_notice: None,
+            adding_project: false,
+            new_project_name: TextEdit::new(""),
+            new_project_path: TextEdit::new(""),
             composer: TextEdit::new(""),
             search_input: TextEdit::new(""),
-            sidebar: PaneState::new(268.0).range(210.0, 380.0),
-            inspector: PaneState::new(284.0).range(220.0, 420.0).collapsed(),
+            sidebar: PaneState::new(300.0).range(240.0, 420.0),
+            inspector: PaneState::new(320.0).range(250.0, 440.0).collapsed(),
             compact_drawer_open: false,
             dark_override: None,
-            permission_mode: PermissionModeUi::Supervised,
+            ui_scale: UiScale::Comfortable,
+            liquid_glass_enabled: true,
             is_streaming: false,
-            active_model: None,
             status_banner: None,
             t: 0.0,
             pending_commands: Vec::new(),
@@ -237,6 +568,86 @@ impl MitsuroUiState {
         }
     }
 
+    /// Open Settings and trigger a fresh load of providers, skills, memories, and MCP servers.
+    pub fn open_settings(&mut self, section: Option<SettingsSection>) {
+        if let Some(sec) = section {
+            self.settings_section = sec;
+        }
+        self.active_surface = ActiveSurface::Settings;
+        self.model_picker_open = false;
+        self.compact_drawer_open = false;
+        self.emit(UiCommand::RefreshSettingsData);
+    }
+
+    /// Look up the currently active `ModelOption`, if loaded in the catalog.
+    pub fn selected_model_option(&self) -> Option<&ModelOption> {
+        if let Some(ref key) = self.active_model_key {
+            if let Some(found) = self
+                .models
+                .iter()
+                .find(|m| m.key.as_ref() == Some(key))
+            {
+                return Some(found);
+            }
+        }
+        let id = self.active_model.as_deref()?;
+        self.models.iter().find(|m| m.id == id)
+    }
+
+    /// Human-readable label for the selected model shown in the Liquid Glass composer bar.
+    pub fn active_model_label(&self) -> String {
+        if let Some(opt) = self.selected_model_option() {
+            return opt.display_name.clone();
+        }
+        self.active_model
+            .clone()
+            .unwrap_or_else(|| "Select model".to_string())
+    }
+
+    /// Unique provider names available in the loaded model catalog.
+    pub fn model_providers(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for m in &self.models {
+            if !out.iter().any(|p| p == &m.provider) {
+                out.push(m.provider.clone());
+            }
+        }
+        out
+    }
+
+    /// Models matching the active provider pill and search query inside the popover.
+    pub fn filtered_models(&self) -> Vec<&ModelOption> {
+        let needle = self.model_search_input.text.trim().to_ascii_lowercase();
+        self.models
+            .iter()
+            .filter(|m| {
+                if let Some(ref prov) = self.model_provider_filter {
+                    if &m.provider != prov {
+                        return false;
+                    }
+                }
+                if !needle.is_empty() {
+                    let hay = format!("{} {} {}", m.display_name, m.id, m.provider).to_ascii_lowercase();
+                    if !hay.contains(&needle) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// Cycle reasoning effort through the active model's supported levels.
+    pub fn cycle_thinking_level(&mut self) {
+        let allowed = self
+            .selected_model_option()
+            .map(|m| m.supported_reasoning_levels.clone())
+            .unwrap_or_default();
+        let next = self.thinking_level.next_in(&allowed);
+        self.thinking_level = next;
+        self.emit(UiCommand::SetThinkingLevel { level: next });
+    }
+
     /// Submit the current composer text, optimistically appending the user turn
     /// when idle (or enqueueing a follow-up when streaming).
     pub fn submit_composer(&mut self) {
@@ -245,6 +656,7 @@ impl MitsuroUiState {
             return;
         }
         self.composer = TextEdit::new("");
+        self.model_picker_open = false;
         self.status_banner = None;
 
         if !self.is_streaming {
@@ -297,7 +709,13 @@ impl MitsuroUiState {
     }
 
     /// Record a tool call start or completion on the active assistant turn.
-    pub fn upsert_tool_call(&mut self, id: String, name: String, status: ToolCallStatus, summary: String) {
+    pub fn upsert_tool_call(
+        &mut self,
+        id: String,
+        name: String,
+        status: ToolCallStatus,
+        summary: String,
+    ) {
         if self.turns.last().is_none_or(|t| t.role != TurnRole::Assistant) {
             self.turns.push(ChatTurn {
                 id: format!("stream-assistant-{}", self.turns.len() + 1),
@@ -370,13 +788,154 @@ impl MitsuroUiState {
     }
 
     /// Build a populated showcase state for `--scene demo`, `--scene streaming`,
-    /// `--scene light`, and headless visual regression tests.
+    /// `--scene models`, `--scene settings`, `--scene light`, and headless tests.
     pub fn demo(streaming: bool) -> Self {
         let mut state = Self::new();
         state.connection = ConnectionStatus::Connected {
             server_url: "http://127.0.0.1:4193".to_string(),
         };
-        state.active_model = Some("claude-sonnet-4-6".to_string());
+        state.server_url_input = TextEdit::new("http://127.0.0.1:4193");
+        state.models = vec![
+            ModelOption {
+                id: "claude-sonnet-4-6".to_string(),
+                display_name: "Claude Sonnet 4.6".to_string(),
+                provider: "Anthropic".to_string(),
+                provider_id: "anthropic".to_string(),
+                key: None,
+                context_window: 200_000,
+                supports_thinking: true,
+                supported_reasoning_levels: vec![
+                    ThinkingLevelUi::Off,
+                    ThinkingLevelUi::Low,
+                    ThinkingLevelUi::Medium,
+                    ThinkingLevelUi::High,
+                ],
+                supports_fast_mode: false,
+            },
+            ModelOption {
+                id: "claude-opus-4-6".to_string(),
+                display_name: "Claude Opus 4.6".to_string(),
+                provider: "Anthropic".to_string(),
+                provider_id: "anthropic".to_string(),
+                key: None,
+                context_window: 200_000,
+                supports_thinking: true,
+                supported_reasoning_levels: vec![
+                    ThinkingLevelUi::Off,
+                    ThinkingLevelUi::Low,
+                    ThinkingLevelUi::Medium,
+                    ThinkingLevelUi::High,
+                    ThinkingLevelUi::XHigh,
+                ],
+                supports_fast_mode: true,
+            },
+            ModelOption {
+                id: "gpt-5.4".to_string(),
+                display_name: "GPT-5.4".to_string(),
+                provider: "OpenAI".to_string(),
+                provider_id: "openai".to_string(),
+                key: None,
+                context_window: 272_000,
+                supports_thinking: true,
+                supported_reasoning_levels: vec![
+                    ThinkingLevelUi::Off,
+                    ThinkingLevelUi::Low,
+                    ThinkingLevelUi::Medium,
+                    ThinkingLevelUi::High,
+                ],
+                supports_fast_mode: true,
+            },
+            ModelOption {
+                id: "gemini-3.1-pro".to_string(),
+                display_name: "Gemini 3.1 Pro".to_string(),
+                provider: "Google".to_string(),
+                provider_id: "google".to_string(),
+                key: None,
+                context_window: 1_000_000,
+                supports_thinking: true,
+                supported_reasoning_levels: vec![
+                    ThinkingLevelUi::Low,
+                    ThinkingLevelUi::Medium,
+                    ThinkingLevelUi::High,
+                ],
+                supports_fast_mode: false,
+            },
+        ];
+        state.active_model = Some("claude-opus-4-6".to_string());
+        state.thinking_level = ThinkingLevelUi::High;
+        state.token_count = 24_800;
+
+        state.providers = vec![
+            ProviderStatusView {
+                id: "anthropic".to_string(),
+                name: "Anthropic".to_string(),
+                configured: true,
+                has_oauth: true,
+                supports_oauth: true,
+            },
+            ProviderStatusView {
+                id: "openai".to_string(),
+                name: "OpenAI".to_string(),
+                configured: true,
+                has_oauth: false,
+                supports_oauth: true,
+            },
+            ProviderStatusView {
+                id: "google".to_string(),
+                name: "Google".to_string(),
+                configured: false,
+                has_oauth: false,
+                supports_oauth: false,
+            },
+        ];
+        state.skills = vec![
+            SkillSummaryView {
+                name: "rust-diagnostics".to_string(),
+                description: "Run structured cargo checks and summarize warnings".to_string(),
+                source: "global".to_string(),
+                enabled: true,
+            },
+            SkillSummaryView {
+                name: "quality-improve".to_string(),
+                description: "Focused architecture and modularity review loop".to_string(),
+                source: "project".to_string(),
+                enabled: true,
+            },
+        ];
+        state.memories = vec![MemorySummaryView {
+            id: "mem-1".to_string(),
+            memory_type: "project".to_string(),
+            title: "Rune Desktop Design Tokens".to_string(),
+            preview: "Graphite Brass dark clear glass (#0e0e11 @ 0.36) + Violet Pulse (#9d73ff).".to_string(),
+            updated_at: "Today".to_string(),
+        }];
+        state.mcp_servers = vec![McpServerView {
+            name: "filesystem".to_string(),
+            server_type: "stdio".to_string(),
+            status: "connected".to_string(),
+            connected: true,
+            tool_count: 6,
+            error: None,
+        }];
+        state.git = GitStatusView {
+            in_repo: true,
+            branch: Some("redesign/hermes-amp".to_string()),
+            files: vec![
+                GitChangedFileView {
+                    path: "crates/mitsuro-ui/src/view/composer.rs".to_string(),
+                    status: "M".to_string(),
+                    additions: 142,
+                    deletions: 18,
+                },
+                GitChangedFileView {
+                    path: "crates/mitsuro-ui/src/view/settings.rs".to_string(),
+                    status: "A".to_string(),
+                    additions: 210,
+                    deletions: 0,
+                },
+            ],
+        };
+
         state.projects = vec![
             ProjectDto {
                 id: "system".to_string(),
@@ -414,7 +973,8 @@ impl MitsuroUiState {
                     "idle".to_string()
                 },
                 updated_at: "Just now".to_string(),
-                model: Some("claude-sonnet-4-6".to_string()),
+                model: Some("claude-opus-4-6".to_string()),
+                token_count: Some(24_800),
             },
             ThreadSummary {
                 id: "thread-hermes-mem".to_string(),
@@ -424,6 +984,7 @@ impl MitsuroUiState {
                 agent_state: "idle".to_string(),
                 updated_at: "14m ago".to_string(),
                 model: Some("claude-sonnet-4-6".to_string()),
+                token_count: Some(9_200),
             },
         ];
         state.active_thread_id = Some("thread-liquid-glass".to_string());
@@ -431,7 +992,7 @@ impl MitsuroUiState {
             ChatTurn {
                 id: "t1".to_string(),
                 role: TurnRole::User,
-                markdown: "Build the Rune desktop app with Graphite Brass tokens and WGSL Liquid Glass over our Mitsuro server.".to_string(),
+                markdown: "Move model selection, thinking level, work mode, and permission toggles into the Liquid Glass message bar, scale everything up comfortably, and add a full Settings screen.".to_string(),
                 thinking: None,
                 tools: Vec::new(),
                 is_streaming: false,
@@ -439,8 +1000,8 @@ impl MitsuroUiState {
             ChatTurn {
                 id: "t2".to_string(),
                 role: TurnRole::Assistant,
-                markdown: "## Rune Desktop + Liquid Glass Ready\n\nWired `crates/mitsuro-ui` and `apps/desktop/rune` against `mitsuro-server`:\n\n- **Graphite Brass tokens** (`#0e0e11` foundation, `#75617e` mineral violet, `#9d73ff` Pulse beam, `#b89a61` brass)\n- **WGSL Liquid Glass** via `rune-fx` superellipse refraction, chromatic dispersion, frosted dual-filter pyramid, and smooth metaball merge\n- **Streaming Markdown** with syntax highlighting, diffs, and native Mermaid diagrams\n\n```rust\nlet lens = mitsuro_lens_params(dark, LiquidGlassKind::Bar, 0.42, None);\n```".to_string(),
-                thinking: Some("Verified Rune compositor backdrop pass and exact token parity with packages/ui/src/tokens.ts.".to_string()),
+                markdown: "## Upgraded Mitsuro Rune Workspace\n\nAll composer controls now live inside the floating Liquid Glass message bar, with comfortable desktop typography and a full **Settings** surface:\n\n- **Model & Provider Popover** right above the message bar (`GET /api/models`, `PUT /api/models/current`)\n- **Thinking Effort, Fast Mode, Build/Plan, and Supervised/YOLO** controls in the message bar footer\n- **Settings** (`Ctrl+,`) for Appearance & Scale, Server Connection, AI Provider API Keys, Skills, Memory, and MCP Servers".to_string(),
+                thinking: Some("Aligned desktop layout proportions and control placement with Mitsuro's iOS/Expo ChatBar and SettingsPanel.".to_string()),
                 tools: vec![
                     ToolCallView {
                         id: "call-1".to_string(),
@@ -471,7 +1032,7 @@ impl MitsuroUiState {
                 id: "task-1".to_string(),
                 session_id: "thread-liquid-glass".to_string(),
                 position: 0,
-                title: "Port Graphite Brass & Violet Motion tokens".to_string(),
+                title: "Move model & mode controls into message bar".to_string(),
                 status: ThreadTaskStatusDto::Completed,
                 notes: None,
                 created_at: "2026-11-25T15:00:00Z".to_string(),
@@ -481,13 +1042,13 @@ impl MitsuroUiState {
                 id: "task-2".to_string(),
                 session_id: "thread-liquid-glass".to_string(),
                 position: 1,
-                title: "Wire WGSL Liquid Glass & Pulse beam".to_string(),
+                title: "Add Settings view (Appearance, Providers, Skills, Memory, MCP)".to_string(),
                 status: if streaming {
                     ThreadTaskStatusDto::InProgress
                 } else {
                     ThreadTaskStatusDto::Completed
                 },
-                notes: Some("120Hz idle-free compositor".to_string()),
+                notes: Some("Wired to live mitsuro-server routes".to_string()),
                 created_at: "2026-11-25T15:05:00Z".to_string(),
                 updated_at: "2026-11-25T15:10:00Z".to_string(),
             },
