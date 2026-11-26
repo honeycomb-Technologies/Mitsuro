@@ -1,17 +1,20 @@
-//! Full Settings surface for Mitsuro Rune desktop (Appearance & Scale, Server Connection,
-//! AI Providers & API Keys, Skills, Hermes Memory, MCP Servers, and Shortcuts/About).
+//! Dedicated full-window Settings view styled in T3 Code / Linear / macOS discipline:
+//! - Single left navigation rail (`← Back to workspace` + clean section list + status footer)
+//! - Airy centered content column (`max_w(720.0)`) with grouped key-value setting containers
+//!   separated by hairline `1px` dividers and right-aligned segmented controls.
 
-use rune::{El, ScrollSpec, TextEdit, TextStyle, col, el, icon, row, spacer, text};
+use rune::{Color, El, ScrollSpec, TextEdit, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Card, ControlSize, Divider, Kit, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, TextInput,
 };
 
 use crate::brand::{
-    ICON_BACK, ICON_MEMORY, ICON_MODEL, ICON_PLUG, ICON_REFRESH, ICON_SETTINGS, ICON_SHIELD,
-    ICON_SKILLS, ICON_THEME, MITSURO_HEX_MARK,
+    ICON_BACK, ICON_CHAT, ICON_MEMORY, ICON_MODEL, ICON_PLUG, ICON_REFRESH, ICON_SETTINGS,
+    ICON_SHIELD, ICON_SKILLS, ICON_THEME, MITSURO_HEX_MARK,
 };
 use crate::state::{
-    ActiveSurface, ConnectionStatus, MitsuroUiState, SettingsSection, UiCommand,
+    ActiveSurface, ConnectionStatus, FollowUpMode, MitsuroUiState, PermissionModeUi,
+    SettingsSection, ToolVisibilityMode, UiCommand, WorkModeUi,
 };
 use crate::tokens::{MitsuroTokens, UiScale};
 
@@ -21,123 +24,28 @@ pub(super) fn build_settings_surface(
     m: MitsuroTokens,
     compact: bool,
 ) -> El {
-    let top_bar = row()
-        .key("settings-header")
-        .w_full()
-        .px(24.0)
-        .py(16.0)
-        .gap(12.0)
-        .center_y()
-        .border(1.0, m.border)
-        .fill(m.surface)
-        .child(
-            Button::new("Back to Thread")
-                .icon(&ICON_BACK)
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut MitsuroUiState| {
-                    s.active_surface = ActiveSurface::Workspace;
-                })
-                .build(k)
-                .key("settings-back-btn"),
-        )
-        .child(
-            text("Settings")
-                .font(TextStyle::new(20.0, 640.0))
-                .color(m.foreground),
-        )
-        .child(spacer())
-        .child(
-            Button::new("Refresh")
-                .icon(&ICON_REFRESH)
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut MitsuroUiState| {
-                    s.emit(UiCommand::RefreshSettingsData);
-                })
-                .build(k)
-                .key("settings-refresh-btn"),
-        );
-
-    let mut nav_items = if compact {
-        row().key("settings-nav-compact").w_full().px(16.0).py(10.0).gap(6.0).flex_wrap()
-    } else {
-        col().key("settings-nav").w(220.0).h_full().padding(14.0).gap(6.0).fill(m.surface)
-    };
-
-    for section in SettingsSection::ALL {
-        let active = s.settings_section == section;
-        let glyph = section_icon(section);
-        let btn = row()
-            .key(format!("settings-tab-{}", section.label()))
-            .role("button")
-            .label(section.label())
-            .h(38.0)
-            .px(12.0)
-            .radius(10.0)
-            .gap(10.0)
-            .center_y()
-            .fill(if active {
-                m.accent_surface
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .border(
-                1.0,
-                if active {
-                    m.pulse.alpha(0.45)
-                } else {
-                    rune::Color::TRANSPARENT
-                },
-            )
-            .hover(k.c.hover)
-            .hit()
-            .on_press(move |s: &mut MitsuroUiState| {
-                s.settings_section = section;
-            })
-            .child(icon(glyph, 16.0).color(if active {
-                m.pulse
-            } else {
-                m.muted_foreground
-            }))
-            .child(
-                text(section.label())
-                    .font(if active { k.ty.ui_medium } else { k.ty.ui })
-                    .color(if active {
-                        m.foreground
-                    } else {
-                        m.muted_foreground
-                    }),
-            );
-        nav_items = nav_items.child(if compact { btn } else { btn.w_full() });
-    }
-
-    let detail_inner = match s.settings_section {
-        SettingsSection::Appearance => build_appearance_section(s, k, m),
-        SettingsSection::Connection => build_connection_section(s, k, m),
-        SettingsSection::Providers => build_providers_section(s, k, m),
-        SettingsSection::Skills => build_skills_section(s, k, m),
-        SettingsSection::Memory => build_memory_section(s, k, m),
-        SettingsSection::Mcp => build_mcp_section(s, k, m),
-        SettingsSection::About => build_about_section(k, m),
-    };
+    let content = build_section_content(s, k, m);
 
     let mut detail_col = col()
         .key("settings-detail-inner")
         .w_full()
-        .max_w(760.0)
-        .padding(24.0)
-        .gap(18.0);
+        .max_w(720.0)
+        .px(if compact { 18.0 } else { 44.0 })
+        .py(if compact { 20.0 } else { 36.0 })
+        .gap(24.0);
 
     if let Some(ref notice) = s.settings_notice {
         detail_col = detail_col.child(
             row()
+                .key("settings-notice")
                 .w_full()
                 .px(14.0)
                 .py(10.0)
                 .radius(12.0)
                 .fill(m.accent_surface)
-                .border(1.0, m.pulse.alpha(0.4))
+                .border(1.0, m.pulse.alpha(0.35))
+                .gap(10.0)
+                .center_y()
                 .child(text(notice.clone()).font(k.ty.ui).color(m.foreground).grow(1.0))
                 .child(
                     Button::new("Dismiss")
@@ -149,7 +57,7 @@ pub(super) fn build_settings_surface(
         );
     }
 
-    detail_col = detail_col.child(detail_inner);
+    detail_col = detail_col.child(content);
 
     let detail_scroll = col()
         .key("settings-detail-scroll")
@@ -160,36 +68,203 @@ pub(super) fn build_settings_surface(
         .scroll(ScrollSpec { stick_bottom: false })
         .child(detail_col);
 
-    let body = if compact {
-        col()
+    if compact {
+        let top_bar = row()
+            .key("settings-compact-header")
             .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(nav_items)
-            .child(Divider::horizontal().build(k))
+            .px(16.0)
+            .py(12.0)
+            .gap(10.0)
+            .center_y()
+            .fill(m.surface)
+            .child(build_back_button(k, m, false))
+            .child(spacer())
+            .child(
+                text("Settings")
+                    .font(k.ty.body_medium)
+                    .color(m.foreground),
+            );
+
+        let mut tabs = row()
+            .key("settings-nav-compact")
+            .w_full()
+            .px(14.0)
+            .py(10.0)
+            .gap(6.0)
+            .flex_wrap()
+            .fill(m.surface);
+        for section in SettingsSection::ALL {
+            tabs = tabs.child(build_nav_item(section, s.settings_section == section, k, m, false));
+        }
+
+        col()
+            .key("settings-surface")
+            .w_full()
+            .h_full()
+            .fill(m.background)
+            .child(top_bar)
+            .child(el().w_full().h(1.0).fill(m.border))
+            .child(tabs)
+            .child(el().w_full().h(1.0).fill(m.border))
             .child(detail_scroll)
     } else {
+        let nav_rail = build_desktop_nav_rail(s, k, m);
         row()
+            .key("settings-surface")
             .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(nav_items)
-            .child(Divider::vertical().build(k))
+            .h_full()
+            .fill(m.background)
+            .child(nav_rail)
+            .child(el().w(1.0).h_full().fill(m.border))
             .child(detail_scroll)
+    }
+}
+
+fn build_back_button(k: &Kit, m: MitsuroTokens, full_width: bool) -> El {
+    let btn = row()
+        .key("settings-back-btn")
+        .role("button")
+        .label("Back to workspace")
+        .h(34.0)
+        .px(10.0)
+        .radius(9.0)
+        .gap(8.0)
+        .center_y()
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .hit()
+        .on_press(|s: &mut MitsuroUiState| {
+            s.active_surface = ActiveSurface::Workspace;
+        })
+        .child(icon(&ICON_BACK, 15.0).color(m.muted_foreground))
+        .child(
+            text("Back to workspace")
+                .font(k.ty.ui_medium)
+                .color(m.foreground),
+        );
+    if full_width { btn.w_full() } else { btn }
+}
+
+fn build_desktop_nav_rail(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+    let (status_color, status_label) = match &s.connection {
+        ConnectionStatus::Connected { .. } => (m.success, "Server connected"),
+        ConnectionStatus::Connecting => (m.brass, "Connecting…"),
+        ConnectionStatus::Disconnected { .. } => (m.error, "Server offline"),
     };
 
+    let mut list = col().w_full().gap(3.0);
+    for section in SettingsSection::ALL {
+        list = list.child(build_nav_item(
+            section,
+            s.settings_section == section,
+            k,
+            m,
+            true,
+        ));
+    }
+
     col()
-        .key("settings-surface")
-        .w_full()
+        .key("settings-nav")
+        .w(248.0)
         .h_full()
-        .fill(m.background)
-        .child(top_bar)
-        .child(body)
+        .fill(m.surface)
+        .px(14.0)
+        .py(18.0)
+        .gap(16.0)
+        .child(build_back_button(k, m, true))
+        .child(el().w_full().h(1.0).fill(m.border))
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    text("SETTINGS")
+                        .font(TextStyle::new(11.0, 620.0))
+                        .color(m.muted_foreground)
+                        .px(10.0),
+                )
+                .child(list),
+        )
+        .child(spacer())
+        .child(el().w_full().h(1.0).fill(m.border))
+        .child(
+            row()
+                .w_full()
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(&MITSURO_HEX_MARK, 14.0).color(m.brass))
+                .child(
+                    text("Mitsuro")
+                        .font(k.ty.small_medium)
+                        .color(m.foreground),
+                )
+                .child(spacer())
+                .child(el().size(7.0, 7.0).radius(4.0).fill(status_color))
+                .child(
+                    text(status_label)
+                        .font(k.ty.small)
+                        .color(m.muted_foreground),
+                ),
+        )
+}
+
+fn build_nav_item(
+    section: SettingsSection,
+    active: bool,
+    k: &Kit,
+    m: MitsuroTokens,
+    full_width: bool,
+) -> El {
+    let glyph = section_icon(section);
+    let item = row()
+        .key(format!("settings-tab-{}", section.label()))
+        .role("button")
+        .label(section.label())
+        .h(34.0)
+        .px(10.0)
+        .radius(9.0)
+        .gap(10.0)
+        .center_y()
+        .fill(if active {
+            m.surface_elevated
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active {
+                m.border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover(k.c.hover)
+        .hit()
+        .on_press(move |s: &mut MitsuroUiState| {
+            s.settings_section = section;
+        })
+        .child(icon(glyph, 15.0).color(if active {
+            m.pulse
+        } else {
+            m.muted_foreground
+        }))
+        .child(
+            text(section.label())
+                .font(if active { k.ty.ui_medium } else { k.ty.ui })
+                .color(if active {
+                    m.foreground
+                } else {
+                    m.muted_foreground
+                }),
+        );
+    if full_width { item.w_full() } else { item }
 }
 
 fn section_icon(section: SettingsSection) -> &'static rune::Icon {
     match section {
         SettingsSection::Appearance => &ICON_THEME,
+        SettingsSection::Chat => &ICON_CHAT,
         SettingsSection::Connection => &ICON_SHIELD,
         SettingsSection::Providers => &ICON_MODEL,
         SettingsSection::Skills => &ICON_SKILLS,
@@ -199,193 +274,600 @@ fn section_icon(section: SettingsSection) -> &'static rune::Icon {
     }
 }
 
-fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
-    let theme_row = row()
+fn build_section_content(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+    match s.settings_section {
+        SettingsSection::Appearance => build_appearance_section(s, k, m),
+        SettingsSection::Chat => build_chat_section(s, k, m),
+        SettingsSection::Connection => build_connection_section(s, k, m),
+        SettingsSection::Providers => build_providers_section(s, k, m),
+        SettingsSection::Skills => build_skills_section(s, k, m),
+        SettingsSection::Memory => build_memory_section(s, k, m),
+        SettingsSection::Mcp => build_mcp_section(s, k, m),
+        SettingsSection::About => build_about_section(k, m),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable clean T3 / Linear settings primitives
+// ---------------------------------------------------------------------------
+
+fn section_header(
+    title: &'static str,
+    subtitle: &'static str,
+    action: Option<El>,
+    k: &Kit,
+    m: MitsuroTokens,
+) -> El {
+    let mut top = row()
         .w_full()
-        .gap(10.0)
-        .flex_wrap()
+        .gap(12.0)
+        .center_y()
         .child(
-            Button::new("Dark")
-                .variant(if s.dark_override == Some(true) {
-                    ButtonVariant::Contrast
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(title)
+                        .font(TextStyle::new(22.0, 620.0))
+                        .color(m.foreground),
+                )
+                .child(
+                    text(subtitle)
+                        .font(k.ty.ui)
+                        .color(m.muted_foreground)
+                        .wrap(),
+                ),
+        );
+    if let Some(act) = action {
+        top = top.child(act);
+    }
+    top
+}
+
+fn group_label(label: &'static str, m: MitsuroTokens) -> El {
+    text(label)
+        .font(TextStyle::new(12.0, 600.0))
+        .color(m.muted_foreground)
+        .px(4.0)
+}
+
+fn setting_group(rows: Vec<El>, m: MitsuroTokens) -> El {
+    let mut container = col()
+        .w_full()
+        .radius(14.0)
+        .fill(m.surface)
+        .border(1.0, m.border);
+
+    let count = rows.len();
+    for (idx, item) in rows.into_iter().enumerate() {
+        container = container.child(item);
+        if idx + 1 < count {
+            container = container.child(el().w_full().h(1.0).fill(m.border));
+        }
+    }
+    container
+}
+
+fn setting_row(
+    title: &'static str,
+    description: &'static str,
+    control: El,
+    k: &Kit,
+    m: MitsuroTokens,
+) -> El {
+    row()
+        .w_full()
+        .px(18.0)
+        .py(15.0)
+        .gap(20.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(text(title).font(k.ty.ui_medium).color(m.foreground))
+                .child(
+                    text(description)
+                        .font(k.ty.text_small)
+                        .color(m.muted_foreground)
+                        .wrap(),
+                ),
+        )
+        .child(control)
+}
+
+fn segmented_track(items: Vec<El>, m: MitsuroTokens) -> El {
+    let mut track = row()
+        .px(3.0)
+        .py(3.0)
+        .radius(10.0)
+        .fill(m.background)
+        .border(1.0, m.border)
+        .gap(2.0)
+        .center_y();
+    for item in items {
+        track = track.child(item);
+    }
+    track
+}
+
+fn segment_btn(
+    key: impl Into<String>,
+    label: &'static str,
+    active: bool,
+    k: &Kit,
+    m: MitsuroTokens,
+    on_press: impl Fn(&mut MitsuroUiState) + 'static,
+) -> El {
+    row()
+        .key(key.into())
+        .role("button")
+        .label(label)
+        .h(28.0)
+        .px(11.0)
+        .radius(7.0)
+        .center()
+        .fill(if active {
+            m.surface_strong
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active {
+                m.glass_border_light
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover(k.c.hover)
+        .hit()
+        .on_press(on_press)
+        .child(
+            text(label)
+                .font(if active {
+                    k.ty.text_small_medium
                 } else {
-                    ButtonVariant::Neutral
+                    k.ty.text_small
                 })
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut MitsuroUiState| s.dark_override = Some(true))
-                .build(k)
-                .key("settings-theme-dark"),
+                .color(if active {
+                    m.foreground
+                } else {
+                    m.muted_foreground
+                }),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Sections
+// ---------------------------------------------------------------------------
+
+fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+    let theme_seg = segmented_track(
+        vec![
+            segment_btn(
+                "settings-theme-dark",
+                "Dark",
+                s.dark_override == Some(true),
+                k,
+                m,
+                |s| s.dark_override = Some(true),
+            ),
+            segment_btn(
+                "settings-theme-light",
+                "Light",
+                s.dark_override == Some(false),
+                k,
+                m,
+                |s| s.dark_override = Some(false),
+            ),
+            segment_btn(
+                "settings-theme-system",
+                "System",
+                s.dark_override.is_none(),
+                k,
+                m,
+                |s| s.dark_override = None,
+            ),
+        ],
+        m,
+    );
+
+    let scale_seg = segmented_track(
+        vec![
+            segment_btn(
+                "settings-scale-Standard",
+                "Standard",
+                s.ui_scale == UiScale::Standard,
+                k,
+                m,
+                |s| s.ui_scale = UiScale::Standard,
+            ),
+            segment_btn(
+                "settings-scale-Comfortable",
+                "Comfortable",
+                s.ui_scale == UiScale::Comfortable,
+                k,
+                m,
+                |s| s.ui_scale = UiScale::Comfortable,
+            ),
+            segment_btn(
+                "settings-scale-Large",
+                "Large",
+                s.ui_scale == UiScale::Large,
+                k,
+                m,
+                |s| s.ui_scale = UiScale::Large,
+            ),
+        ],
+        m,
+    );
+
+    let glass_seg = segmented_track(
+        vec![
+            segment_btn(
+                "settings-glass-on",
+                "Liquid Glass",
+                s.liquid_glass_enabled,
+                k,
+                m,
+                |s| s.liquid_glass_enabled = true,
+            ),
+            segment_btn(
+                "settings-glass-off",
+                "Solid",
+                !s.liquid_glass_enabled,
+                k,
+                m,
+                |s| s.liquid_glass_enabled = false,
+            ),
+        ],
+        m,
+    );
+
+    col()
+        .w_full()
+        .gap(18.0)
+        .child(section_header(
+            "Appearance",
+            "Customize theme, interface density, and Mitsuro WGSL glass rendering.",
+            None,
+            k,
+            m,
+        ))
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(group_label("DISPLAY & OPTICS", m))
+                .child(setting_group(
+                    vec![
+                        setting_row(
+                            "Theme",
+                            "Graphite Brass dark mode or warm alabaster light mode.",
+                            theme_seg,
+                            k,
+                            m,
+                        ),
+                        setting_row(
+                            "Interface scale",
+                            "Adjust text and control density across the workspace.",
+                            scale_seg,
+                            k,
+                            m,
+                        ),
+                        setting_row(
+                            "Surface material",
+                            "WGSL superellipse refraction and dual-filter frosted backdrop.",
+                            glass_seg,
+                            k,
+                            m,
+                        ),
+                    ],
+                    m,
+                )),
+        )
+}
+
+fn build_chat_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+    let tools_seg = segmented_track(
+        vec![
+            segment_btn(
+                "settings-tools-Compact",
+                "Compact",
+                s.tool_visibility == ToolVisibilityMode::Compact,
+                k,
+                m,
+                |s| s.tool_visibility = ToolVisibilityMode::Compact,
+            ),
+            segment_btn(
+                "settings-tools-Expanded",
+                "Expanded",
+                s.tool_visibility == ToolVisibilityMode::Expanded,
+                k,
+                m,
+                |s| s.tool_visibility = ToolVisibilityMode::Expanded,
+            ),
+            segment_btn(
+                "settings-tools-Zen",
+                "Zen",
+                s.tool_visibility == ToolVisibilityMode::Zen,
+                k,
+                m,
+                |s| s.tool_visibility = ToolVisibilityMode::Zen,
+            ),
+        ],
+        m,
+    );
+
+    let followup_seg = segmented_track(
+        vec![
+            segment_btn(
+                "settings-followup-Queue",
+                "Queue",
+                s.follow_up_mode == FollowUpMode::Queue,
+                k,
+                m,
+                |s| s.follow_up_mode = FollowUpMode::Queue,
+            ),
+            segment_btn(
+                "settings-followup-Steer",
+                "Steer",
+                s.follow_up_mode == FollowUpMode::Steer,
+                k,
+                m,
+                |s| s.follow_up_mode = FollowUpMode::Steer,
+            ),
+        ],
+        m,
+    );
+
+    let work_seg = segmented_track(
+        vec![
+            segment_btn(
+                "settings-work-Build",
+                "Build",
+                s.work_mode == WorkModeUi::Build,
+                k,
+                m,
+                |s| {
+                    s.work_mode = WorkModeUi::Build;
+                    s.emit(UiCommand::SetWorkMode {
+                        mode: WorkModeUi::Build,
+                    });
+                },
+            ),
+            segment_btn(
+                "settings-work-Plan",
+                "Plan",
+                s.work_mode == WorkModeUi::Plan,
+                k,
+                m,
+                |s| {
+                    s.work_mode = WorkModeUi::Plan;
+                    s.emit(UiCommand::SetWorkMode {
+                        mode: WorkModeUi::Plan,
+                    });
+                },
+            ),
+        ],
+        m,
+    );
+
+    let perm_seg = segmented_track(
+        vec![
+            segment_btn(
+                "settings-perm-Supervised",
+                "Supervised",
+                s.permission_mode == PermissionModeUi::Supervised,
+                k,
+                m,
+                |s| {
+                    s.permission_mode = PermissionModeUi::Supervised;
+                    s.emit(UiCommand::SetPermissionMode {
+                        mode: PermissionModeUi::Supervised,
+                    });
+                },
+            ),
+            segment_btn(
+                "settings-perm-YOLO",
+                "YOLO",
+                s.permission_mode == PermissionModeUi::Autonomous,
+                k,
+                m,
+                |s| {
+                    s.permission_mode = PermissionModeUi::Autonomous;
+                    s.emit(UiCommand::SetPermissionMode {
+                        mode: PermissionModeUi::Autonomous,
+                    });
+                },
+            ),
+        ],
+        m,
+    );
+
+    col()
+        .w_full()
+        .gap(18.0)
+        .child(section_header(
+            "Chat & Tools",
+            "Control how tool executions, thinking steps, and follow-up turns appear in threads.",
+            None,
+            k,
+            m,
+        ))
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(group_label("TRANSCRIPT", m))
+                .child(setting_group(
+                    vec![
+                        setting_row(
+                            "Tool calls in chat",
+                            "Compact folds tools into an expandable accordion; Zen hides completed steps.",
+                            tools_seg,
+                            k,
+                            m,
+                        ),
+                        setting_row(
+                            "Follow-up behavior",
+                            "Queue messages after the active turn finishes, or steer mid-turn.",
+                            followup_seg,
+                            k,
+                            m,
+                        ),
+                    ],
+                    m,
+                )),
         )
         .child(
-            Button::new("Light")
-                .variant(if s.dark_override == Some(false) {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut MitsuroUiState| s.dark_override = Some(false))
-                .build(k)
-                .key("settings-theme-light"),
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(group_label("AGENT DEFAULTS", m))
+                .child(setting_group(
+                    vec![
+                        setting_row(
+                            "Work mode",
+                            "Build edits files and runs commands; Plan focuses on read-only design.",
+                            work_seg,
+                            k,
+                            m,
+                        ),
+                        setting_row(
+                            "Approval policy",
+                            "Supervised asks before sensitive tool calls; YOLO runs autonomously.",
+                            perm_seg,
+                            k,
+                            m,
+                        ),
+                    ],
+                    m,
+                )),
+        )
+}
+
+fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+    let (status_color, status_badge, status_detail) = match &s.connection {
+        ConnectionStatus::Connected { server_url } => (m.success, "Connected", server_url.clone()),
+        ConnectionStatus::Connecting => {
+            (m.brass, "Connecting", "Probing local mitsuro serve…".to_string())
+        }
+        ConnectionStatus::Disconnected { reason } => (m.error, "Disconnected", reason.clone()),
+    };
+
+    let status_row = row()
+        .w_full()
+        .px(18.0)
+        .py(15.0)
+        .gap(14.0)
+        .center_y()
+        .child(el().size(8.0, 8.0).radius(4.0).fill(status_color))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Active authority").font(k.ty.ui_medium).color(m.foreground))
+                .child(
+                    text(status_detail)
+                        .font(k.ty.mono)
+                        .color(m.muted_foreground)
+                        .truncate(),
+                ),
         )
         .child(
-            Button::new("System")
-                .variant(if s.dark_override.is_none() {
-                    ButtonVariant::Contrast
+            Badge::new(status_badge)
+                .variant(if matches!(s.connection, ConnectionStatus::Connected { .. }) {
+                    BadgeVariant::Accent
                 } else {
-                    ButtonVariant::Neutral
+                    BadgeVariant::Neutral
                 })
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut MitsuroUiState| s.dark_override = None)
-                .build(k)
-                .key("settings-theme-system"),
+                .build(k),
         );
 
-    let scale_row = row()
+    let endpoint_row = col()
         .w_full()
-        .gap(10.0)
-        .flex_wrap()
-        .child(scale_button(UiScale::Standard, s.ui_scale, k))
-        .child(scale_button(UiScale::Comfortable, s.ui_scale, k))
-        .child(scale_button(UiScale::Large, s.ui_scale, k));
-
-    let glass_row = row()
-        .w_full()
+        .px(18.0)
+        .py(15.0)
         .gap(10.0)
         .child(
-            Button::new("Full WGSL Liquid Glass")
-                .variant(if s.liquid_glass_enabled {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut MitsuroUiState| s.liquid_glass_enabled = true)
-                .build(k),
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(text("Server URL").font(k.ty.ui_medium).color(m.foreground))
+                .child(
+                    text("Point Mitsuro Desktop at your local daemon or remote Honey server.")
+                        .font(k.ty.text_small)
+                        .color(m.muted_foreground),
+                ),
         )
         .child(
-            Button::new("Solid Graphite Surfaces")
-                .variant(if !s.liquid_glass_enabled {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut MitsuroUiState| s.liquid_glass_enabled = false)
-                .build(k),
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    el().grow(1.0).min_w(0.0).child(
+                        TextInput::new(&s.server_url_input)
+                            .placeholder("http://127.0.0.1:4193")
+                            .width(None)
+                            .large()
+                            .on_edit(|s: &mut MitsuroUiState| &mut s.server_url_input)
+                            .build(k)
+                            .key("settings-server-url-input"),
+                    ),
+                )
+                .child(
+                    Button::new("Connect")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Large)
+                        .on_press(|s: &mut MitsuroUiState| {
+                            let url = s.server_url_input.text.trim().to_string();
+                            if !url.is_empty() {
+                                s.emit(UiCommand::ConnectServer { server_url: url });
+                            }
+                        })
+                        .build(k),
+                ),
         );
 
     col()
         .w_full()
-        .gap(16.0)
-        .child(
-            Card::new()
-                .title("Theme", Some(&ICON_THEME))
-                .description("Graphite Brass dark clear foundation or warm alabaster light mode.")
-                .accent(m.pulse)
-                .child(theme_row)
-                .build(k),
-        )
-        .child(
-            Card::new()
-                .title("Interface Scale", Some(&ICON_SETTINGS))
-                .description("Adjust typography and workspace density for your display.")
-                .accent(m.brass)
-                .child(scale_row)
-                .build(k),
-        )
-        .child(
-            Card::new()
-                .title("Liquid Glass Optics", Some(&MITSURO_HEX_MARK))
-                .description("GPU superellipse refraction, chromatic dispersion, and frosted dual-filter backdrop.")
-                .accent(m.thinking)
-                .child(glass_row)
-                .build(k),
-        )
-}
-
-fn scale_button(target: UiScale, current: UiScale, k: &Kit) -> El {
-    Button::new(target.label())
-        .variant(if current == target {
-            ButtonVariant::Contrast
-        } else {
-            ButtonVariant::Neutral
-        })
-        .control_size(ControlSize::Large)
-        .on_press(move |s: &mut MitsuroUiState| s.ui_scale = target)
-        .build(k)
-        .key(format!("settings-scale-{}", target.label()))
-}
-
-fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
-    let (status_badge, status_detail) = match &s.connection {
-        ConnectionStatus::Connected { server_url } => ("Connected", server_url.clone()),
-        ConnectionStatus::Connecting => ("Connecting", "Probing local mitsuro serve…".to_string()),
-        ConnectionStatus::Disconnected { reason } => ("Disconnected", reason.clone()),
-    };
-
-    Card::new()
-        .title("Server Connection", Some(&ICON_SHIELD))
-        .description("Mitsuro desktop connects directly to your local or remote mitsuro-server instance.")
-        .accent(m.success)
-        .child(
-            col()
-                .w_full()
-                .gap(12.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(10.0)
-                        .center_y()
-                        .child(Badge::new(status_badge).variant(BadgeVariant::Accent).build(k))
-                        .child(text(status_detail).font(k.ty.mono).color(m.foreground).wrap()),
-                )
-                .child(
-                    TextInput::new(&s.server_url_input)
-                        .placeholder("http://127.0.0.1:4193")
-                        .large()
-                        .on_edit(|s: &mut MitsuroUiState| &mut s.server_url_input)
-                        .build(k)
-                        .key("settings-server-url-input"),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(10.0)
-                        .child(
-                            Button::new("Connect")
-                                .variant(ButtonVariant::Submit)
-                                .control_size(ControlSize::Large)
-                                .on_press(|s: &mut MitsuroUiState| {
-                                    let url = s.server_url_input.text.trim().to_string();
-                                    if !url.is_empty() {
-                                        s.emit(UiCommand::ConnectServer { server_url: url });
-                                    }
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            Button::new("Refresh Workspace")
-                                .icon(&ICON_REFRESH)
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Large)
-                                .on_press(|s: &mut MitsuroUiState| {
-                                    s.emit(UiCommand::RefreshWorkspace);
-                                })
-                                .build(k),
-                        ),
-                ),
-        )
-        .build(k)
+        .gap(18.0)
+        .child(section_header(
+            "Connection",
+            "Manage the live mitsuro-server runtime behind projects, threads, and tools.",
+            Some(
+                Button::new("Refresh")
+                    .icon(&ICON_REFRESH)
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut MitsuroUiState| s.emit(UiCommand::RefreshWorkspace))
+                    .build(k),
+            ),
+            k,
+            m,
+        ))
+        .child(setting_group(vec![status_row, endpoint_row], m))
 }
 
 fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
-    let mut list = col().w_full().gap(10.0);
+    let mut rows: Vec<El> = Vec::new();
     if s.providers.is_empty() {
-        list = list.child(
-            text("No providers loaded yet. Connect to mitsuro-server and click Refresh.")
-                .font(k.ty.ui)
-                .color(m.muted_foreground),
+        rows.push(
+            row()
+                .w_full()
+                .px(18.0)
+                .py(18.0)
+                .child(
+                    text("No providers loaded yet. Connect to mitsuro-server and click Refresh.")
+                        .font(k.ty.ui)
+                        .color(m.muted_foreground),
+                ),
         );
     } else {
         for prov in &s.providers {
@@ -400,21 +882,19 @@ fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El 
             } else if prov.configured {
                 "API Key"
             } else {
-                "Not set"
+                "Not configured"
             };
 
             let mut item = col()
-                .key(format!("provider-card-{}", prov.id))
+                .key(format!("provider-row-{}", prov.id))
                 .w_full()
-                .padding(14.0)
-                .radius(12.0)
-                .fill(m.surface)
-                .border(1.0, m.border)
-                .gap(10.0)
+                .px(18.0)
+                .py(14.0)
+                .gap(12.0)
                 .child(
                     row()
                         .w_full()
-                        .gap(10.0)
+                        .gap(12.0)
                         .center_y()
                         .child(
                             el().size(8.0, 8.0)
@@ -422,12 +902,12 @@ fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El 
                                 .fill(if prov.configured {
                                     m.success
                                 } else {
-                                    m.muted_foreground.alpha(0.5)
+                                    m.muted_foreground.alpha(0.45)
                                 }),
                         )
                         .child(
                             text(prov.name.clone())
-                                .font(k.ty.body_medium)
+                                .font(k.ty.ui_medium)
                                 .color(m.foreground),
                         )
                         .child(
@@ -444,9 +924,9 @@ fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El 
                             Button::new(if is_editing {
                                 "Close"
                             } else if prov.configured {
-                                "Update Key"
+                                "Update key"
                             } else {
-                                "Set API Key"
+                                "Configure"
                             })
                             .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Regular)
@@ -471,9 +951,24 @@ fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El 
                     .cloned()
                     .unwrap_or_else(|| TextEdit::new(""));
                 let mut actions = row().w_full().gap(8.0).child(
-                    Button::new("Save Key")
+                    el().grow(1.0).min_w(0.0).child(
+                        TextInput::new(&draft)
+                            .placeholder("Paste provider API key…")
+                            .width(None)
+                            .secure()
+                            .large()
+                            .on_edit(move |s: &mut MitsuroUiState| {
+                                s.provider_key_inputs
+                                    .entry(pid_edit.clone())
+                                    .or_insert_with(|| TextEdit::new(""))
+                            })
+                            .build(k),
+                    ),
+                );
+                actions = actions.child(
+                    Button::new("Save")
                         .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Regular)
+                        .control_size(ControlSize::Large)
                         .on_press(move |s: &mut MitsuroUiState| {
                             let key = s
                                 .provider_key_inputs
@@ -481,7 +976,8 @@ fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El 
                                 .map(|e| e.text.trim().to_string())
                                 .unwrap_or_default();
                             if !key.is_empty() {
-                                s.provider_key_inputs.insert(pid_save.clone(), TextEdit::new(""));
+                                s.provider_key_inputs
+                                    .insert(pid_save.clone(), TextEdit::new(""));
                                 s.editing_provider_id = None;
                                 s.emit(UiCommand::SaveProviderKey {
                                     provider_id: pid_save.clone(),
@@ -493,9 +989,9 @@ fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El 
                 );
                 if prov.configured {
                     actions = actions.child(
-                        Button::new("Remove Key")
+                        Button::new("Remove")
                             .variant(ButtonVariant::Danger)
-                            .control_size(ControlSize::Regular)
+                            .control_size(ControlSize::Large)
                             .on_press(move |s: &mut MitsuroUiState| {
                                 s.editing_provider_id = None;
                                 s.emit(UiCommand::DeleteProviderKey {
@@ -505,61 +1001,71 @@ fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El 
                             .build(k),
                     );
                 }
-
-                item = item
-                    .child(
-                        TextInput::new(&draft)
-                            .placeholder("Paste provider API key…")
-                            .secure()
-                            .large()
-                            .on_edit(move |s: &mut MitsuroUiState| {
-                                s.provider_key_inputs
-                                    .entry(pid_edit.clone())
-                                    .or_insert_with(|| TextEdit::new(""))
-                            })
-                            .build(k),
-                    )
-                    .child(actions);
+                item = item.child(actions);
             }
 
-            list = list.child(item);
+            rows.push(item);
         }
     }
 
-    Card::new()
-        .title("AI Providers & Credentials", Some(&ICON_MODEL))
-        .description("Configure provider API keys stored on your Mitsuro server. Saving refreshes the model catalog.")
-        .accent(m.pulse)
-        .child(list)
-        .build(k)
+    col()
+        .w_full()
+        .gap(18.0)
+        .child(section_header(
+            "Providers",
+            "Credentials stored on your Mitsuro server. Saving a key refreshes the live model catalog.",
+            Some(
+                Button::new("Refresh")
+                    .icon(&ICON_REFRESH)
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut MitsuroUiState| s.emit(UiCommand::RefreshSettingsData))
+                    .build(k),
+            ),
+            k,
+            m,
+        ))
+        .child(setting_group(rows, m))
 }
 
 fn build_skills_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
-    let mut list = col().w_full().gap(8.0);
+    let mut rows: Vec<El> = Vec::new();
     if s.skills.is_empty() {
-        list = list.child(
-            text("No skills found in ~/.mitsuro/skills or project .mitsuro/skills.")
-                .font(k.ty.ui)
-                .color(m.muted_foreground),
+        rows.push(
+            row()
+                .w_full()
+                .px(18.0)
+                .py(18.0)
+                .child(
+                    text("No skills found in ~/.mitsuro/skills or project .mitsuro/skills.")
+                        .font(k.ty.ui)
+                        .color(m.muted_foreground),
+                ),
         );
     } else {
         for skill in &s.skills {
-            list = list.child(
+            rows.push(
                 col()
                     .key(format!("skill-{}", skill.name))
                     .w_full()
-                    .padding(12.0)
-                    .radius(12.0)
-                    .fill(m.surface)
-                    .border(1.0, m.border)
-                    .gap(4.0)
+                    .px(18.0)
+                    .py(14.0)
+                    .gap(5.0)
                     .child(
                         row()
                             .w_full()
                             .gap(8.0)
                             .center_y()
-                            .child(text(skill.name.clone()).font(k.ty.ui_medium).color(m.foreground))
-                            .child(Badge::new(skill.source.clone()).variant(BadgeVariant::Subtle).build(k))
+                            .child(
+                                text(skill.name.clone())
+                                    .font(k.ty.ui_medium)
+                                    .color(m.foreground),
+                            )
+                            .child(
+                                Badge::new(skill.source.clone())
+                                    .variant(BadgeVariant::Subtle)
+                                    .build(k),
+                            )
                             .child(spacer())
                             .child(
                                 Badge::new(if skill.enabled { "enabled" } else { "disabled" })
@@ -581,51 +1087,71 @@ fn build_skills_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
         }
     }
 
-    Card::new()
-        .title("Skills (SKILL.md)", Some(&ICON_SKILLS))
-        .description("Reusable procedures loaded from global and project skill directories.")
-        .accent(m.brass)
-        .action(
-            Button::new("Refresh")
-                .icon(&ICON_REFRESH)
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut MitsuroUiState| s.emit(UiCommand::RefreshSkills))
-                .build(k),
-        )
-        .child(list)
-        .build(k)
+    col()
+        .w_full()
+        .gap(18.0)
+        .child(section_header(
+            "Skills",
+            "Reusable SKILL.md playbooks loaded from global and project directories.",
+            Some(
+                Button::new("Refresh")
+                    .icon(&ICON_REFRESH)
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut MitsuroUiState| s.emit(UiCommand::RefreshSkills))
+                    .build(k),
+            ),
+            k,
+            m,
+        ))
+        .child(setting_group(rows, m))
 }
 
 fn build_memory_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
-    let mut list = col().w_full().gap(8.0);
+    let mut rows: Vec<El> = Vec::new();
     if s.memories.is_empty() {
-        list = list.child(
-            text("No memories stored yet. Mitsuro also injects ~/.mitsuro/USER.md and MEMORY.md automatically.")
-                .font(k.ty.ui)
-                .color(m.muted_foreground)
-                .wrap(),
+        rows.push(
+            row()
+                .w_full()
+                .px(18.0)
+                .py(18.0)
+                .child(
+                    text("No memories stored yet. Mitsuro also injects ~/.mitsuro/USER.md and MEMORY.md automatically.")
+                        .font(k.ty.ui)
+                        .color(m.muted_foreground)
+                        .wrap(),
+                ),
         );
     } else {
         for mem in &s.memories {
-            list = list.child(
+            rows.push(
                 col()
                     .key(format!("mem-{}", mem.id))
                     .w_full()
-                    .padding(12.0)
-                    .radius(12.0)
-                    .fill(m.surface)
-                    .border(1.0, m.border)
+                    .px(18.0)
+                    .py(14.0)
                     .gap(5.0)
                     .child(
                         row()
                             .w_full()
                             .gap(8.0)
                             .center_y()
-                            .child(text(mem.title.clone()).font(k.ty.ui_medium).color(m.foreground))
-                            .child(Badge::new(mem.memory_type.clone()).variant(BadgeVariant::Subtle).build(k))
+                            .child(
+                                text(mem.title.clone())
+                                    .font(k.ty.ui_medium)
+                                    .color(m.foreground),
+                            )
+                            .child(
+                                Badge::new(mem.memory_type.clone())
+                                    .variant(BadgeVariant::Subtle)
+                                    .build(k),
+                            )
                             .child(spacer())
-                            .child(text(mem.updated_at.clone()).font(k.ty.small).color(m.muted_foreground)),
+                            .child(
+                                text(mem.updated_at.clone())
+                                    .font(k.ty.small)
+                                    .color(m.muted_foreground),
+                            ),
                     )
                     .child(
                         text(mem.preview.clone())
@@ -637,44 +1163,68 @@ fn build_memory_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
         }
     }
 
-    Card::new()
-        .title("Memory & Context", Some(&ICON_MEMORY))
-        .description("Persistent project and user memories retrieved across threads.")
-        .accent(m.thinking)
-        .child(list)
-        .build(k)
+    col()
+        .w_full()
+        .gap(18.0)
+        .child(section_header(
+            "Memory",
+            "Durable project and user memories retrieved automatically across threads.",
+            Some(
+                Button::new("Refresh")
+                    .icon(&ICON_REFRESH)
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut MitsuroUiState| s.emit(UiCommand::RefreshSettingsData))
+                    .build(k),
+            ),
+            k,
+            m,
+        ))
+        .child(setting_group(rows, m))
 }
 
 fn build_mcp_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
-    let mut list = col().w_full().gap(8.0);
+    let mut rows: Vec<El> = Vec::new();
     if s.mcp_servers.is_empty() {
-        list = list.child(
-            text("No MCP servers configured on mitsuro-server.")
-                .font(k.ty.ui)
-                .color(m.muted_foreground),
+        rows.push(
+            row()
+                .w_full()
+                .px(18.0)
+                .py(18.0)
+                .child(
+                    text("No MCP servers configured on mitsuro-server.")
+                        .font(k.ty.ui)
+                        .color(m.muted_foreground),
+                ),
         );
     } else {
         for srv in &s.mcp_servers {
             let mut item = col()
                 .key(format!("mcp-{}", srv.name))
                 .w_full()
-                .padding(12.0)
-                .radius(12.0)
-                .fill(m.surface)
-                .border(1.0, m.border)
-                .gap(4.0)
+                .px(18.0)
+                .py(14.0)
+                .gap(5.0)
                 .child(
                     row()
                         .w_full()
-                        .gap(8.0)
+                        .gap(10.0)
                         .center_y()
                         .child(
                             el().size(8.0, 8.0)
                                 .radius(4.0)
                                 .fill(if srv.connected { m.success } else { m.error }),
                         )
-                        .child(text(srv.name.clone()).font(k.ty.ui_medium).color(m.foreground))
-                        .child(Badge::new(srv.server_type.clone()).variant(BadgeVariant::Subtle).build(k))
+                        .child(
+                            text(srv.name.clone())
+                                .font(k.ty.ui_medium)
+                                .color(m.foreground),
+                        )
+                        .child(
+                            Badge::new(srv.server_type.clone())
+                                .variant(BadgeVariant::Subtle)
+                                .build(k),
+                        )
                         .child(spacer())
                         .child(
                             Badge::new(format!("{} tools", srv.tool_count))
@@ -685,61 +1235,102 @@ fn build_mcp_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
             if let Some(ref err) = srv.error {
                 item = item.child(text(err.clone()).font(k.ty.small).color(m.error).wrap());
             }
-            list = list.child(item);
+            rows.push(item);
         }
-    }
-
-    Card::new()
-        .title("MCP Servers", Some(&ICON_PLUG))
-        .description("Model Context Protocol tool providers connected to your server.")
-        .accent(m.pulse)
-        .child(list)
-        .build(k)
-}
-
-fn build_about_section(k: &Kit, m: MitsuroTokens) -> El {
-    let shortcuts = [
-        ("Ctrl / Cmd + N", "New thread"),
-        ("Ctrl / Cmd + B", "Toggle Projects & Threads sidebar"),
-        ("Ctrl / Cmd + I", "Toggle Tasks / Schedules / Git inspector"),
-        ("Ctrl / Cmd + ,", "Open or close Settings"),
-        ("Ctrl / Cmd + M", "Toggle Model picker in message bar"),
-        ("Enter / Shift+Enter", "Send message / insert newline"),
-        ("Escape", "Close popover or cancel active stream"),
-    ];
-
-    let mut shortcut_rows = col().w_full().gap(8.0);
-    for (keys, desc) in shortcuts {
-        shortcut_rows = shortcut_rows.child(
-            row()
-                .w_full()
-                .center_y()
-                .child(text(desc).font(k.ty.ui).color(m.foreground))
-                .child(spacer())
-                .child(Badge::new(keys).variant(BadgeVariant::Neutral).build(k)),
-        );
     }
 
     col()
         .w_full()
-        .gap(16.0)
+        .gap(18.0)
+        .child(section_header(
+            "MCP Servers",
+            "Model Context Protocol tool providers attached to your Mitsuro server.",
+            Some(
+                Button::new("Refresh")
+                    .icon(&ICON_REFRESH)
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut MitsuroUiState| s.emit(UiCommand::RefreshSettingsData))
+                    .build(k),
+            ),
+            k,
+            m,
+        ))
+        .child(setting_group(rows, m))
+}
+
+fn build_about_section(k: &Kit, m: MitsuroTokens) -> El {
+    let shortcuts = [
+        ("New thread", "Ctrl / Cmd + N"),
+        ("Toggle Projects & Threads sidebar", "Ctrl / Cmd + B"),
+        ("Toggle Tasks / Schedules / Git inspector", "Ctrl / Cmd + I"),
+        ("Open or close Settings", "Ctrl / Cmd + ,"),
+        ("Toggle Model picker in message bar", "Ctrl / Cmd + M"),
+        ("Send message / insert newline", "Enter / Shift + Enter"),
+        ("Close popover or cancel active stream", "Escape"),
+    ];
+
+    let shortcut_rows: Vec<El> = shortcuts
+        .into_iter()
+        .map(|(desc, keys)| {
+            row()
+                .w_full()
+                .px(18.0)
+                .py(12.0)
+                .center_y()
+                .child(text(desc).font(k.ty.ui).color(m.foreground))
+                .child(spacer())
+                .child(Badge::new(keys).variant(BadgeVariant::Neutral).build(k))
+        })
+        .collect();
+
+    let about_row = row()
+        .w_full()
+        .px(18.0)
+        .py(16.0)
+        .gap(14.0)
+        .center_y()
+        .child(icon(&MITSURO_HEX_MARK, 24.0).color(m.brass))
         .child(
-            Card::new()
-                .title("Keyboard Shortcuts", Some(&ICON_SETTINGS))
-                .accent(m.pulse)
-                .child(shortcut_rows)
-                .build(k),
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text("Mitsuro Desktop · v0.10.1")
+                        .font(k.ty.ui_medium)
+                        .color(m.foreground),
+                )
+                .child(
+                    text("Honeycomb Technologies · Native 120Hz Rune + wgpu + WGSL Liquid Glass")
+                        .font(k.ty.text_small)
+                        .color(m.muted_foreground)
+                        .wrap(),
+                ),
+        );
+
+    col()
+        .w_full()
+        .gap(20.0)
+        .child(section_header(
+            "Shortcuts & About",
+            "Keyboard navigation and desktop build information.",
+            None,
+            k,
+            m,
+        ))
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(group_label("KEYBOARD SHORTCUTS", m))
+                .child(setting_group(shortcut_rows, m)),
         )
         .child(
-            Card::new()
-                .title("Mitsuro Desktop", Some(&MITSURO_HEX_MARK))
-                .description("Honeycomb Technologies · Native 120Hz Rune + wgpu + WGSL Liquid Glass client")
-                .accent(m.brass)
-                .child(
-                    text("Version 0.10.1 — backed by mitsuro-server HTTP/SSE & mitsuro-protocol")
-                        .font(k.ty.mono)
-                        .color(m.muted_foreground),
-                )
-                .build(k),
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(group_label("APPLICATION", m))
+                .child(setting_group(vec![about_row], m)),
         )
 }

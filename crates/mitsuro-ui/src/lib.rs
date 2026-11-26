@@ -8,11 +8,11 @@ pub mod view;
 
 pub use liquid_glass::{LiquidGlassKind, MitsuroCompositor, mitsuro_lens_params};
 pub use state::{
-    ActiveSurface, ChatTurn, CommandSink, ConnectionStatus, GitChangedFileView, GitStatusView,
-    InspectorTab, McpServerView, MemorySummaryView, MitsuroUiState, ModelOption,
+    ActiveSurface, ChatTurn, CommandSink, ConnectionStatus, FollowUpMode, GitChangedFileView,
+    GitStatusView, InspectorTab, McpServerView, MemorySummaryView, MitsuroUiState, ModelOption,
     PendingApprovalView, PermissionModeUi, ProviderStatusView, ScheduleSummary, SessionSurfaceUi,
     SettingsSection, SkillSummaryView, ThinkingLevelUi, ThreadSummary, ToolCallStatus,
-    ToolCallView, TurnRole, UiCommand, WorkModeUi,
+    ToolCallView, ToolVisibilityMode, TurnRole, UiCommand, WorkModeUi,
 };
 pub use tokens::{MitsuroTokens, UiScale, kit, kit_scaled};
 pub use view::view;

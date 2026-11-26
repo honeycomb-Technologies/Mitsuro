@@ -3,8 +3,7 @@
 use mitsuro_protocol::ThreadTaskStatusDto;
 use rune::{El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Card, ControlSize, Divider, IconButton,
-    IconButtonVariant, Kit,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
 };
 
 use crate::brand::{ICON_CLOCK, ICON_GIT, ICON_REFRESH, ICON_TASKS};
@@ -15,13 +14,19 @@ pub(super) fn build_inspector(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> 
     let tab_bar = row()
         .key("inspector-tabs")
         .w_full()
-        .gap(6.0)
+        .gap(4.0)
+        .px(3.0)
+        .py(3.0)
+        .radius(10.0)
+        .fill(m.background)
+        .border(1.0, m.border)
         .child(tab_button(
             "Tasks",
             &ICON_TASKS,
             s.inspector_tab == InspectorTab::Tasks,
             InspectorTab::Tasks,
             k,
+            m,
         ))
         .child(tab_button(
             "Schedules",
@@ -29,6 +34,7 @@ pub(super) fn build_inspector(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> 
             s.inspector_tab == InspectorTab::Schedules,
             InspectorTab::Schedules,
             k,
+            m,
         ))
         .child(tab_button(
             "Git",
@@ -36,6 +42,7 @@ pub(super) fn build_inspector(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> 
             s.inspector_tab == InspectorTab::Git,
             InspectorTab::Git,
             k,
+            m,
         ));
 
     let body = match s.inspector_tab {
@@ -60,10 +67,11 @@ pub(super) fn build_inspector(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> 
         .scroll(ScrollSpec { stick_bottom: false })
         .child(tab_bar)
         .child(body)
-        .child(Divider::horizontal().build(k))
+        .child(el().w_full().h(1.0).fill(m.border))
         .child(
             col()
                 .w_full()
+                .px(4.0)
                 .gap(4.0)
                 .child(
                     text("Server Authority")
@@ -85,34 +93,99 @@ fn tab_button(
     active: bool,
     tab: InspectorTab,
     k: &Kit,
+    m: MitsuroTokens,
 ) -> El {
-    Button::new(label)
-        .icon(glyph)
-        .variant(if active {
-            ButtonVariant::Neutral
+    row()
+        .key(format!("inspector-tab-{label}"))
+        .role("button")
+        .label(label)
+        .grow(1.0)
+        .h(28.0)
+        .px(8.0)
+        .radius(7.0)
+        .gap(5.0)
+        .center()
+        .fill(if active {
+            m.surface_strong
         } else {
-            ButtonVariant::GhostMuted
+            rune::Color::TRANSPARENT
         })
-        .control_size(ControlSize::Regular)
+        .border(
+            1.0,
+            if active {
+                m.glass_border_light
+            } else {
+                rune::Color::TRANSPARENT
+            },
+        )
+        .hover(k.c.hover)
+        .hit()
         .on_press(move |s: &mut MitsuroUiState| {
             s.inspector_tab = tab;
             if tab == InspectorTab::Git {
                 s.emit(UiCommand::RefreshGit);
             }
         })
-        .build(k)
-        .key(format!("inspector-tab-{label}"))
+        .child(icon(glyph, 13.0).color(if active {
+            m.pulse
+        } else {
+            m.muted_foreground
+        }))
+        .child(
+            text(label)
+                .font(if active {
+                    k.ty.small_medium
+                } else {
+                    k.ty.small
+                })
+                .color(if active {
+                    m.foreground
+                } else {
+                    m.muted_foreground
+                }),
+        )
+}
+
+fn inspector_panel(
+    title: &'static str,
+    glyph: &'static rune::Icon,
+    action: Option<El>,
+    body: El,
+    k: &Kit,
+    m: MitsuroTokens,
+) -> El {
+    let mut header = row()
+        .w_full()
+        .px(14.0)
+        .py(11.0)
+        .gap(8.0)
+        .center_y()
+        .child(icon(glyph, 14.0).color(m.muted_foreground))
+        .child(text(title).font(k.ty.ui_medium).color(m.foreground))
+        .child(spacer());
+
+    if let Some(act) = action {
+        header = header.child(act);
+    }
+
+    col()
+        .w_full()
+        .radius(12.0)
+        .fill(m.surface)
+        .border(1.0, m.border)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(m.border))
+        .child(col().w_full().padding(14.0).gap(10.0).child(body))
 }
 
 fn build_tasks_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
-    let mut card = Card::new()
-        .title("Thread Tasks", Some(&ICON_TASKS))
-        .accent(m.pulse);
-
-    if s.tasks.is_empty() {
-        card = card.description("No active checklist items on this thread.");
+    let content = if s.tasks.is_empty() {
+        text("No active checklist items on this thread.")
+            .font(k.ty.text_small)
+            .color(m.muted_foreground)
+            .wrap()
     } else {
-        let mut rows = col().w_full().gap(8.0);
+        let mut rows = col().w_full().gap(10.0);
         for task in &s.tasks {
             let (dot_color, badge_label, badge_var) = match task.status {
                 ThreadTaskStatusDto::Completed => (m.success, "done", BadgeVariant::Subtle),
@@ -129,7 +202,7 @@ fn build_tasks_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                     .child(el().size(7.0, 7.0).radius(4.0).fill(dot_color))
                     .child(
                         text(task.title.clone())
-                            .font(k.ty.ui)
+                            .font(k.ty.text_small)
                             .color(m.foreground)
                             .wrap()
                             .grow(1.0),
@@ -137,18 +210,18 @@ fn build_tasks_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                     .child(Badge::new(badge_label).variant(badge_var).build(k)),
             );
         }
-        card = card.child(rows);
-    }
-    card.build(k)
+        rows
+    };
+
+    inspector_panel("Thread Tasks", &ICON_TASKS, None, content, k, m)
 }
 
 fn build_schedules_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
-    let mut card = Card::new()
-        .title("Schedules", Some(&ICON_CLOCK))
-        .accent(m.brass);
-
-    if s.schedules.is_empty() {
-        card = card.description("No scheduled background runs configured.");
+    let content = if s.schedules.is_empty() {
+        text("No scheduled background runs configured.")
+            .font(k.ty.text_small)
+            .color(m.muted_foreground)
+            .wrap()
     } else {
         let mut rows = col().w_full().gap(10.0);
         for sched in &s.schedules {
@@ -160,8 +233,8 @@ fn build_schedules_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                     .key(format!("sched-{}", sched.id))
                     .w_full()
                     .padding(10.0)
-                    .radius(12.0)
-                    .fill(m.surface)
+                    .radius(10.0)
+                    .fill(m.background)
                     .border(1.0, m.border)
                     .gap(8.0)
                     .child(
@@ -189,7 +262,7 @@ fn build_schedules_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                     .child(
                         row()
                             .w_full()
-                            .gap(8.0)
+                            .gap(6.0)
                             .child(
                                 Button::new("Run now")
                                     .variant(ButtonVariant::Neutral)
@@ -216,35 +289,34 @@ fn build_schedules_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                     ),
             );
         }
-        card = card.child(rows);
-    }
-    card.build(k)
+        rows
+    };
+
+    inspector_panel("Schedules", &ICON_CLOCK, None, content, k, m)
 }
 
 fn build_git_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
     let refresh_btn = IconButton::new(&ICON_REFRESH)
         .label("Refresh git status")
         .variant(IconButtonVariant::Ghost)
-        .control_size(ControlSize::Regular)
+        .control_size(ControlSize::Small)
         .on_press(|s: &mut MitsuroUiState| s.emit(UiCommand::RefreshGit))
         .build(k);
 
-    let mut card = Card::new()
-        .title("Git Status", Some(&ICON_GIT))
-        .accent(m.success)
-        .action(refresh_btn);
-
-    if !s.git.in_repo {
-        card = card.description("Select a workspace project to inspect git changes.");
+    let content = if !s.git.in_repo {
+        text("Select a workspace project to inspect git changes.")
+            .font(k.ty.text_small)
+            .color(m.muted_foreground)
+            .wrap()
     } else {
-        let mut content = col().w_full().gap(10.0);
+        let mut inner = col().w_full().gap(10.0);
         if let Some(ref branch) = s.git.branch {
-            content = content.child(
+            inner = inner.child(
                 row()
                     .w_full()
                     .gap(8.0)
                     .center_y()
-                    .child(icon(&ICON_GIT, 15.0).color(m.pulse))
+                    .child(icon(&ICON_GIT, 14.0).color(m.pulse))
                     .child(text(branch.clone()).font(k.ty.mono).color(m.foreground))
                     .child(spacer())
                     .child(
@@ -255,21 +327,21 @@ fn build_git_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
             );
         }
         if s.git.files.is_empty() {
-            content = content.child(
+            inner = inner.child(
                 text("Working tree clean.")
-                    .font(k.ty.ui)
+                    .font(k.ty.text_small)
                     .color(m.muted_foreground),
             );
         } else {
             for f in &s.git.files {
-                content = content.child(
+                inner = inner.child(
                     row()
                         .key(format!("git-file-{}", f.path))
                         .w_full()
                         .px(10.0)
                         .py(7.0)
-                        .radius(10.0)
-                        .fill(m.surface)
+                        .radius(9.0)
+                        .fill(m.background)
                         .border(1.0, m.border)
                         .gap(8.0)
                         .center_y()
@@ -293,8 +365,8 @@ fn build_git_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 );
             }
         }
-        card = card.child(content);
-    }
+        inner
+    };
 
-    card.build(k)
+    inspector_panel("Git Status", &ICON_GIT, Some(refresh_btn), content, k, m)
 }

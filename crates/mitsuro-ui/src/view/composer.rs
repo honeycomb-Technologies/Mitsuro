@@ -15,8 +15,8 @@ use crate::liquid_glass::{
     COMPOSER_CORNER_RADIUS, LiquidGlassKind, liquid_glass_backdrop, pulse_beam_ring,
 };
 use crate::state::{
-    MitsuroUiState, ModelOption, PendingApprovalView, PermissionModeUi, ThinkingLevelUi,
-    UiCommand, WorkModeUi,
+    FollowUpMode, MitsuroUiState, ModelOption, PendingApprovalView, PermissionModeUi,
+    ThinkingLevelUi, UiCommand, WorkModeUi,
 };
 use crate::tokens::MitsuroTokens;
 
@@ -422,7 +422,10 @@ fn build_liquid_glass_composer(
         .color(m.foreground)
         .placeholder(
             if s.is_streaming {
-                "Queue a follow-up message…"
+                match s.follow_up_mode {
+                    FollowUpMode::Queue => "Queue a follow-up message…",
+                    FollowUpMode::Steer => "Steer the live turn…",
+                }
             } else {
                 "Ask Mitsuro anything…"
             },

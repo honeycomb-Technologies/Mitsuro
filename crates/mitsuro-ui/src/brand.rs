@@ -2,12 +2,17 @@
 
 use rune::Icon;
 
-/// Mitsuro's canonical point-up rounded hexagonal cell mark (matching the iOS/Android
-/// brand vector path with the 30-degree point-up rotation).
+/// Mitsuro's official solid flat rounded point-up cell mark (`assets/branding/mitsuro/mitsuro-cell-flat.svg`).
 pub static MITSURO_HEX_MARK: Icon = Icon {
-    name: "mitsuro-hex-mark",
+    name: "mitsuro-cell-flat",
     view: 1024.0,
-    body: r#"<path d="M365 132h294c47 0 76 17 99 58l151 269c20 36 20 70 0 106L758 834c-23 41-52 58-99 58H365c-47 0-76-17-99-58L115 565c-20-36-20-70 0-106l151-269c23-41 52-58 99-58Z" transform="translate(512 512) rotate(30) scale(0.88) translate(-512 -512)" fill="none" stroke="currentColor" stroke-width="64" stroke-linejoin="round"/>"#,
+    body: r#"<path fill="currentColor" transform="translate(512 512) rotate(30) scale(0.88) translate(-512 -512)" d="M365 132h294c47 0 76 17 99 58l151 269c20 36 20 70 0 106L758 834c-23 41-52 58-99 58H365c-47 0-76-17-99-58L115 565c-20-36-20-70 0-106l151-269c23-41 52-58 99-58Z"/>"#,
+};
+
+pub static ICON_CHEVRON_RIGHT: Icon = Icon {
+    name: "mitsuro-chevron-right",
+    view: 16.0,
+    body: r#"<path d="M6.2 4.2 10 8l-3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 pub static ICON_FOLDER: Icon = Icon {

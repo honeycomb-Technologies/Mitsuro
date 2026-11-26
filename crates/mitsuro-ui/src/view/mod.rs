@@ -1,12 +1,13 @@
 //! Responsive Mitsuro workspace view built on Rune + `rune-kit` + WGSL Liquid Glass.
 //!
-//! Layout structure mirrors Mitsuro's iOS/Expo design language:
-//! - Clean top bar: Project badge + Chat/Code mode island + Thread title + Settings & Inspector toggles
-//! - Roomy Projects & Threads sidebar with FTS5 search, project creation, and Settings footer
-//! - Floating WGSL Liquid Glass message bar owning Model selection, Thinking effort, Fast mode,
-//!   Build/Plan work mode, and Supervised/YOLO permission mode
-//! - Dedicated full Settings surface (`Ctrl+,`) for Appearance, Scale, Server, Providers, Skills,
-//!   Memory, and MCP servers.
+//! Design language blends T3 Code's clean, calm desktop discipline with Mitsuro's
+//! Graphite Brass + Violet Motion identity and WGSL Liquid Glass optics:
+//! - Full-window dedicated Settings surface (`Ctrl+,` or sidebar footer — single entry point)
+//! - Clean workspace toolbar (project badge + Chat/Code island, thread title, inspector toggle)
+//! - Cardless editorial assistant replies rendered directly on the dark canvas
+//! - Antigravity / Amp / T3-style compact expandable tool & thinking accordions
+//! - Floating two-tier WGSL Liquid Glass message bar owning Model, Thinking, Fast, Build/Plan,
+//!   and Supervised/YOLO controls.
 
 mod composer;
 mod inspector;
@@ -20,12 +21,11 @@ use rune_kit::{
 };
 
 use crate::brand::{
-    ICON_CHAT, ICON_CODE, ICON_SETTINGS, ICON_TASKS, MITSURO_HEX_MARK,
+    ICON_CHAT, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CODE, ICON_TASKS,
 };
-use crate::liquid_glass::ambient_brand_glow;
 use crate::state::{
     ActiveSurface, ChatTurn, MitsuroUiState, SessionSurfaceUi, ToolCallStatus, ToolCallView,
-    TurnRole, UiCommand,
+    ToolVisibilityMode, TurnRole, UiCommand,
 };
 use crate::tokens::{MitsuroTokens, kit_scaled};
 
@@ -48,58 +48,60 @@ pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
     cx.foreground(m.foreground);
     cx.focus_ring(1.5, 1.0, m.pulse);
 
-    let main_pane = match s.active_surface {
-        ActiveSurface::Workspace => build_workspace_pane(s, k, m, compact),
-        ActiveSurface::Settings => settings::build_settings_surface(s, k, m, compact),
-    };
-
-    let root_content = if compact {
-        let mut stack = el()
-            .key("compact-shell")
-            .w_full()
-            .h_full()
-            .fill(m.background)
-            .child(
-                col()
-                    .w_full()
-                    .h_full()
-                    .child(build_toolbar(s, k, m, true).build(k))
-                    .child(el().w_full().grow(1.0).min_h(0.0).child(main_pane)),
-            );
-
-        if s.compact_drawer_open {
-            let scrim = el()
-                .key("drawer-scrim")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(Color::BLACK.alpha(0.45))
-                .hit()
-                .on_press(|s: &mut MitsuroUiState| s.compact_drawer_open = false);
-            let drawer = el()
-                .key("compact-drawer")
-                .pin(Some(0.0), Some(0.0), None, Some(0.0))
-                .w(300.0)
-                .fill(m.surface)
-                .border(1.0, m.border)
-                .child(sidebar::build_sidebar(s, k, m));
-            stack = stack.child(scrim).child(drawer);
-        }
-        stack
+    // Settings takes over the full window in a clean 2-column T3/Linear layout
+    // (no double sidebars, no squeezed middle column, no right inspector clutter).
+    let root_content = if s.active_surface == ActiveSurface::Settings {
+        settings::build_settings_surface(s, k, m, compact)
     } else {
-        SplitView::new(main_pane)
-            .sidebar(
-                &s.sidebar,
-                |s: &mut MitsuroUiState| &mut s.sidebar,
-                sidebar::build_sidebar(s, k, m),
-            )
-            .inspector(
-                &s.inspector,
-                |s: &mut MitsuroUiState| &mut s.inspector,
-                inspector::build_inspector(s, k, m),
-            )
-            .toolbar(build_toolbar(s, k, m, false))
-            .titlebar_inset(cx.titlebar_inset())
-            .reduced_motion(cx.is_reduced_motion())
-            .build(k)
+        let workspace_pane = build_workspace_pane(s, k, m, compact);
+        if compact {
+            let mut stack = el()
+                .key("compact-shell")
+                .w_full()
+                .h_full()
+                .fill(m.background)
+                .child(
+                    col()
+                        .w_full()
+                        .h_full()
+                        .child(build_toolbar(s, k, m, true).build(k))
+                        .child(el().w_full().grow(1.0).min_h(0.0).child(workspace_pane)),
+                );
+
+            if s.compact_drawer_open {
+                let scrim = el()
+                    .key("drawer-scrim")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .fill(Color::BLACK.alpha(0.45))
+                    .hit()
+                    .on_press(|s: &mut MitsuroUiState| s.compact_drawer_open = false);
+                let drawer = el()
+                    .key("compact-drawer")
+                    .pin(Some(0.0), Some(0.0), None, Some(0.0))
+                    .w(300.0)
+                    .fill(m.surface)
+                    .border(1.0, m.border)
+                    .child(sidebar::build_sidebar(s, k, m));
+                stack = stack.child(scrim).child(drawer);
+            }
+            stack
+        } else {
+            SplitView::new(workspace_pane)
+                .sidebar(
+                    &s.sidebar,
+                    |s: &mut MitsuroUiState| &mut s.sidebar,
+                    sidebar::build_sidebar(s, k, m),
+                )
+                .inspector(
+                    &s.inspector,
+                    |s: &mut MitsuroUiState| &mut s.inspector,
+                    inspector::build_inspector(s, k, m),
+                )
+                .toolbar(build_toolbar(s, k, m, false))
+                .titlebar_inset(cx.titlebar_inset())
+                .reduced_motion(cx.is_reduced_motion())
+                .build(k)
+        }
     };
 
     el().key("mitsuro-root")
@@ -110,15 +112,12 @@ pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
 }
 
 fn build_toolbar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: bool) -> Toolbar {
-    let active_title = if s.active_surface == ActiveSurface::Settings {
-        "Settings".to_string()
-    } else {
-        s.active_thread_id
-            .as_deref()
-            .and_then(|id| s.threads.iter().find(|t| t.id == id))
-            .map(|t| t.title.clone())
-            .unwrap_or_else(|| "New Thread".to_string())
-    };
+    let active_title = s
+        .active_thread_id
+        .as_deref()
+        .and_then(|id| s.threads.iter().find(|t| t.id == id))
+        .map(|t| t.title.clone())
+        .unwrap_or_else(|| "New Thread".to_string());
 
     let project_name = s
         .selected_project_id
@@ -141,7 +140,6 @@ fn build_toolbar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: bool) -
                     .build(k)
                     .key("toolbar-nav-toggle"),
             )
-            .leading(icon(&MITSURO_HEX_MARK, 18.0).color(m.brass))
             .title(active_title);
     } else {
         let mode_island = build_mode_island(s.session_surface, k, m);
@@ -151,7 +149,6 @@ fn build_toolbar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: bool) -
                     .key("toolbar-project")
                     .gap(8.0)
                     .center_y()
-                    .child(icon(&MITSURO_HEX_MARK, 18.0).color(m.brass))
                     .child(
                         Badge::new(project_name)
                             .variant(BadgeVariant::Neutral)
@@ -161,27 +158,6 @@ fn build_toolbar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: bool) -
             )
             .title(active_title);
     }
-
-    let settings_open = s.active_surface == ActiveSurface::Settings;
-    tb = tb.trailing(
-        IconButton::new(&ICON_SETTINGS)
-            .label("Settings")
-            .variant(if settings_open {
-                IconButtonVariant::Neutral
-            } else {
-                IconButtonVariant::Ghost
-            })
-            .control_size(ControlSize::Large)
-            .on_press(|s: &mut MitsuroUiState| {
-                if s.active_surface == ActiveSurface::Settings {
-                    s.active_surface = ActiveSurface::Workspace;
-                } else {
-                    s.open_settings(None);
-                }
-            })
-            .build(k)
-            .key("toolbar-settings-btn"),
-    );
 
     if !compact {
         tb = tb.trailing(
@@ -252,7 +228,8 @@ fn build_mode_island(active: SessionSurfaceUi, k: &Kit, m: MitsuroTokens) -> El 
 
     row()
         .key("toolbar-mode-island")
-        .p_xy(3.0, 3.0)
+        .px(3.0)
+        .py(3.0)
         .radius(12.0)
         .fill(m.surface_elevated)
         .border(1.0, m.border)
@@ -262,38 +239,28 @@ fn build_mode_island(active: SessionSurfaceUi, k: &Kit, m: MitsuroTokens) -> El 
         .child(pill(SessionSurfaceUi::Code, &ICON_CODE))
 }
 
-trait PadExt {
-    fn p_xy(self, x: f32, y: f32) -> Self;
-}
-
-impl PadExt for El {
-    fn p_xy(self, x: f32, y: f32) -> Self {
-        self.px(x).py(y)
-    }
-}
-
 fn build_workspace_pane(
     s: &MitsuroUiState,
     k: &Kit,
     m: MitsuroTokens,
     compact: bool,
 ) -> El {
-    let side_pad = if compact { 16.0 } else { 32.0 };
+    let side_pad = if compact { 16.0 } else { 36.0 };
 
     let transcript_body = if s.turns.is_empty() {
-        build_empty_hero(k, m)
+        build_empty_hero(s, k, m)
     } else {
         let mut list = col()
             .key("transcript-turns")
             .w_full()
-            .max_w(860.0)
-            .pt(24.0)
+            .max_w(840.0)
+            .pt(28.0)
             .pb(COMPOSER_CLEARANCE)
             .px(side_pad)
-            .gap(18.0);
+            .gap(26.0);
 
         for turn in &s.turns {
-            list = list.child(build_turn_card(turn, k, m));
+            list = list.child(build_turn_row(turn, s, k, m));
         }
 
         if !s.queued_inputs.is_empty() {
@@ -315,7 +282,7 @@ fn build_workspace_pane(
                         .w_full()
                         .px(14.0)
                         .py(10.0)
-                        .radius(14.0)
+                        .radius(12.0)
                         .fill(m.thinking_bg)
                         .border(1.0, m.glass_border)
                         .child(text(preview).font(k.ty.ui).color(m.foreground).wrap()),
@@ -343,20 +310,21 @@ fn build_workspace_pane(
         .child(floating_dock)
 }
 
-fn build_empty_hero(k: &Kit, m: MitsuroTokens) -> El {
+/// Quiet, understated T3 Code / Amp empty-thread surface — no giant boxed logo.
+fn build_empty_hero(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
     let starters = [
         ("Review git diff", "Review my current git diff and flag risks"),
         ("Check build health", "Run workspace diagnostics and summarize issues"),
         ("Search memory", "Recall recent architecture notes across threads"),
     ];
 
-    let mut chips = row().key("starter-chips").gap(10.0).flex_wrap().center();
+    let mut chips = row().key("starter-chips").gap(8.0).flex_wrap().center();
     for (label, prompt) in starters {
         let prompt_str = prompt.to_string();
         chips = chips.child(
             Button::new(label)
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Large)
+                .control_size(ControlSize::Regular)
                 .on_press(move |s: &mut MitsuroUiState| {
                     s.composer.text = prompt_str.clone();
                     s.submit_composer();
@@ -366,19 +334,18 @@ fn build_empty_hero(k: &Kit, m: MitsuroTokens) -> El {
         );
     }
 
-    let badge = el()
-        .key("hero-mark-wrap")
-        .size(76.0, 76.0)
-        .center()
-        .child(ambient_brand_glow("hero-glow", 0.55))
-        .child(
-            el().size(66.0, 66.0)
-                .radius(20.0)
-                .fill(m.surface_elevated)
-                .border(1.0, m.glass_border_light)
-                .center()
-                .child(icon(&MITSURO_HEX_MARK, 36.0).color(m.pulse)),
-        );
+    let project_name = s
+        .selected_project_id
+        .as_deref()
+        .and_then(|id| s.projects.iter().find(|p| p.id == id))
+        .map(|p| p.name.as_str());
+
+    let context_line = match (project_name, s.git.branch.as_deref()) {
+        (Some(proj), Some(branch)) => format!("{proj}  ·  {branch}"),
+        (Some(proj), None) => proj.to_string(),
+        (None, Some(branch)) => format!("Workspace  ·  {branch}"),
+        (None, None) => "Ready for your next prompt".to_string(),
+    };
 
     col()
         .key("empty-hero")
@@ -387,23 +354,26 @@ fn build_empty_hero(k: &Kit, m: MitsuroTokens) -> El {
         .pb(COMPOSER_CLEARANCE)
         .px(28.0)
         .center()
-        .gap(16.0)
-        .child(badge)
+        .gap(14.0)
         .child(
-            text("Mitsuro")
-                .font(TextStyle::new(26.0, 640.0))
+            text("What are we building?")
+                .font(TextStyle::new(26.0, 600.0))
                 .color(m.foreground),
         )
         .child(
-            text("Personal system-wide coding agent — server-backed projects, threads, memory, and skills.")
-                .font(k.ty.body)
-                .color(m.muted_foreground)
-                .wrap(),
+            text(context_line)
+                .font(k.ty.ui)
+                .color(m.muted_foreground),
         )
+        .child(el().h(6.0))
         .child(chips)
 }
 
-fn build_turn_card(turn: &ChatTurn, k: &Kit, m: MitsuroTokens) -> El {
+/// Editorial transcript row:
+/// - User turns render as compact right-aligned mineral-violet pills.
+/// - Assistant turns render cardless directly on the canvas with an Antigravity/Amp/T3
+///   expandable tool & thinking accordion above the Markdown prose.
+fn build_turn_row(turn: &ChatTurn, s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
     match turn.role {
         TurnRole::User => row()
             .key(format!("turn-{}", turn.id))
@@ -411,11 +381,11 @@ fn build_turn_card(turn: &ChatTurn, k: &Kit, m: MitsuroTokens) -> El {
             .justify_end()
             .child(
                 col()
-                    .max_w(660.0)
+                    .max_w(640.0)
                     .shrink()
                     .min_w(0.0)
-                    .px(18.0)
-                    .py(13.0)
+                    .px(16.0)
+                    .py(11.0)
                     .radius(18.0)
                     .fill(m.user_bubble_bg)
                     .border(1.0, m.glass_border)
@@ -431,45 +401,10 @@ fn build_turn_card(turn: &ChatTurn, k: &Kit, m: MitsuroTokens) -> El {
             let mut body = col()
                 .key(format!("turn-{}", turn.id))
                 .w_full()
-                .px(20.0)
-                .py(16.0)
-                .radius(18.0)
-                .fill(m.assistant_card_bg)
-                .border(1.0, m.border)
-                .gap(12.0);
+                .gap(10.0);
 
-            if let Some(ref thinking) = turn.thinking {
-                if !thinking.trim().is_empty() {
-                    body = body.child(
-                        col()
-                            .key(format!("thinking-{}", turn.id))
-                            .w_full()
-                            .px(14.0)
-                            .py(10.0)
-                            .radius(12.0)
-                            .fill(m.thinking_bg)
-                            .gap(5.0)
-                            .child(
-                                text("Thinking")
-                                    .font(k.ty.text_small_medium)
-                                    .color(m.thinking),
-                            )
-                            .child(
-                                text(thinking.clone())
-                                    .font(k.ty.ui)
-                                    .color(m.muted_foreground)
-                                    .wrap(),
-                            ),
-                    );
-                }
-            }
-
-            if !turn.tools.is_empty() {
-                let mut tool_list = col().key(format!("tools-{}", turn.id)).w_full().gap(8.0);
-                for tool in &turn.tools {
-                    tool_list = tool_list.child(build_tool_pill(tool, k, m));
-                }
-                body = body.child(tool_list);
+            if let Some(accordion) = build_activity_accordion(turn, s, k, m) {
+                body = body.child(accordion);
             }
 
             if !turn.markdown.is_empty() {
@@ -482,9 +417,9 @@ fn build_turn_card(turn: &ChatTurn, k: &Kit, m: MitsuroTokens) -> El {
             } else if turn.is_streaming {
                 body = body.child(
                     row()
-                        .gap(10.0)
+                        .gap(8.0)
                         .center_y()
-                        .child(Spinner::new().size(16.0).color(m.pulse).build(k))
+                        .child(Spinner::new().size(15.0).color(m.pulse).build(k))
                         .child(
                             text("Thinking…")
                                 .font(k.ty.ui)
@@ -498,29 +433,182 @@ fn build_turn_card(turn: &ChatTurn, k: &Kit, m: MitsuroTokens) -> El {
     }
 }
 
-fn build_tool_pill(tool: &ToolCallView, k: &Kit, m: MitsuroTokens) -> El {
-    let (status_badge, accent_color) = match tool.status {
-        ToolCallStatus::Running => (BadgeVariant::Accent, m.pulse),
-        ToolCallStatus::Completed => (BadgeVariant::Subtle, m.success),
-        ToolCallStatus::Failed => (BadgeVariant::Neutral, m.error),
+/// Compact Antigravity / Amp / T3-style expandable disclosure for thinking + tool calls.
+fn build_activity_accordion(
+    turn: &ChatTurn,
+    s: &MitsuroUiState,
+    k: &Kit,
+    m: MitsuroTokens,
+) -> Option<El> {
+    let zen = s.tool_visibility == ToolVisibilityMode::Zen;
+    let thinking_text = turn
+        .thinking
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !zen);
+
+    let visible_tools: Vec<&ToolCallView> = turn
+        .tools
+        .iter()
+        .filter(|t| !zen || t.status != ToolCallStatus::Completed)
+        .collect();
+
+    if thinking_text.is_none() && visible_tools.is_empty() {
+        return None;
+    }
+
+    let expanded = s.is_activity_expanded(&turn.id);
+    let running_tools: Vec<&ToolCallView> = visible_tools
+        .iter()
+        .copied()
+        .filter(|t| t.status == ToolCallStatus::Running)
+        .collect();
+    let has_failed = visible_tools
+        .iter()
+        .any(|t| t.status == ToolCallStatus::Failed);
+
+    let summary_text = if let Some(first_running) = running_tools.first() {
+        if running_tools.len() == 1 {
+            format!("Running {}…", first_running.name)
+        } else {
+            format!(
+                "Running {} (+{} more)…",
+                first_running.name,
+                running_tools.len() - 1
+            )
+        }
+    } else {
+        let mut parts: Vec<String> = Vec::new();
+        if thinking_text.is_some() {
+            parts.push("Thought".to_string());
+        }
+        if !visible_tools.is_empty() {
+            let names: Vec<&str> = visible_tools.iter().take(3).map(|t| t.name.as_str()).collect();
+            let more = visible_tools.len().saturating_sub(3);
+            let name_list = if more > 0 {
+                format!("{}, +{more}", names.join(", "))
+            } else {
+                names.join(", ")
+            };
+            let noun = if visible_tools.len() == 1 {
+                "tool"
+            } else {
+                "tools"
+            };
+            parts.push(format!("Used {} {noun} ({name_list})", visible_tools.len()));
+        }
+        parts.join(" · ")
     };
-    let status_label = match tool.status {
-        ToolCallStatus::Running => "running",
-        ToolCallStatus::Completed => "done",
-        ToolCallStatus::Failed => "failed",
+
+    let turn_id = turn.id.clone();
+    let mut header = row()
+        .key(format!("activity-toggle-{}", turn.id))
+        .role("button")
+        .label(format!("Toggle tool activity: {summary_text}"))
+        .h(28.0)
+        .px(8.0)
+        .radius(8.0)
+        .gap(7.0)
+        .center_y()
+        .hover(k.c.hover)
+        .hit()
+        .on_press(move |s: &mut MitsuroUiState| {
+            s.toggle_activity(&turn_id);
+        })
+        .child(
+            icon(
+                if expanded {
+                    &ICON_CHEVRON_DOWN
+                } else {
+                    &ICON_CHEVRON_RIGHT
+                },
+                13.0,
+            )
+            .color(m.muted_foreground),
+        );
+
+    if !running_tools.is_empty() {
+        header = header.child(Spinner::new().size(13.0).color(m.pulse).build(k));
+    } else {
+        let dot_color = if has_failed { m.error } else { m.success };
+        header = header.child(el().size(6.0, 6.0).radius(3.0).fill(dot_color));
+    }
+
+    header = header.child(
+        text(summary_text)
+            .font(k.ty.text_small_medium)
+            .color(if !running_tools.is_empty() {
+                m.foreground
+            } else {
+                m.muted_foreground
+            }),
+    );
+
+    let mut wrap = col()
+        .key(format!("activity-accordion-{}", turn.id))
+        .w_full()
+        .items_start()
+        .gap(6.0)
+        .child(header);
+
+    if expanded {
+        let mut steps = col().grow(1.0).min_w(0.0).gap(8.0).py(2.0);
+
+        if let Some(thought) = thinking_text {
+            steps = steps.child(
+                col()
+                    .key(format!("thinking-{}", turn.id))
+                    .w_full()
+                    .gap(3.0)
+                    .child(
+                        text("Thinking")
+                            .font(k.ty.small_medium)
+                            .color(m.thinking),
+                    )
+                    .child(
+                        text(thought.to_string())
+                            .font(k.ty.text_small)
+                            .color(m.muted_foreground)
+                            .wrap(),
+                    ),
+            );
+        }
+
+        for tool in visible_tools {
+            steps = steps.child(build_timeline_tool_row(tool, k, m));
+        }
+
+        let timeline = el()
+            .key(format!("activity-timeline-{}", turn.id))
+            .w_full()
+            .child(
+                el().pin(Some(13.0), Some(3.0), None, Some(3.0))
+                    .w(1.5)
+                    .radius(1.0)
+                    .fill(m.glass_border_light),
+            )
+            .child(steps.w_full().pl(26.0));
+
+        wrap = wrap.child(timeline);
+    }
+
+    Some(wrap)
+}
+
+fn build_timeline_tool_row(tool: &ToolCallView, k: &Kit, m: MitsuroTokens) -> El {
+    let (dot_color, status_label, status_color) = match tool.status {
+        ToolCallStatus::Running => (m.pulse, "running", m.pulse),
+        ToolCallStatus::Completed => (m.success, "done", m.muted_foreground),
+        ToolCallStatus::Failed => (m.error, "failed", m.error),
     };
 
     row()
         .key(format!("tool-{}", tool.id))
         .w_full()
-        .px(13.0)
-        .py(9.0)
-        .radius(12.0)
-        .fill(m.surface)
-        .border(1.0, m.border)
-        .gap(10.0)
+        .py(2.0)
+        .gap(9.0)
         .center_y()
-        .child(el().size(7.0, 7.0).radius(4.0).fill(accent_color))
+        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
         .child(text(tool.name.clone()).font(k.ty.mono).color(m.foreground))
         .child(
             text(tool.summary.clone())
@@ -529,7 +617,7 @@ fn build_tool_pill(tool: &ToolCallView, k: &Kit, m: MitsuroTokens) -> El {
                 .truncate()
                 .grow(1.0),
         )
-        .child(Badge::new(status_label).variant(status_badge).build(k))
+        .child(text(status_label).font(k.ty.small).color(status_color))
 }
 
 #[cfg(test)]
@@ -547,6 +635,12 @@ mod tests {
         let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
+        // No duplicate Settings gear button in the top toolbar.
+        assert!(
+            rt.find("toolbar-settings-btn").is_none(),
+            "Settings must live in one place (sidebar footer), not duplicated in toolbar"
+        );
+
         let effect_count = rt
             .instances
             .iter()
@@ -561,7 +655,9 @@ mod tests {
         assert!(blur_count >= 1);
 
         // Open Model Picker right from the Liquid Glass message bar.
-        let (mx, my) = rt.find("composer-model-btn").expect("model picker in message bar");
+        let (mx, my) = rt
+            .find("composer-model-btn")
+            .expect("model picker in message bar");
         rt.pointer_down(mx, my);
         rt.pointer_up(mx, my);
         // Advance past entrance spring so the Liquid Glass popover settles in-viewport.
@@ -613,34 +709,87 @@ mod tests {
     }
 
     #[test]
-    fn settings_opens_and_switches_scale_and_providers() {
+    fn tool_activity_accordion_expands_and_collapses_on_click() {
+        let state = MitsuroUiState::demo(false);
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // Compact by default: accordion toggle visible, expanded timeline hidden.
+        let (ax, ay) = rt
+            .find("activity-toggle-t2")
+            .expect("compact activity accordion row on assistant turn");
+        assert!(rt.find("activity-timeline-t2").is_none());
+
+        // Click to expand accordion timeline.
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.is_activity_expanded("t2"));
+        assert!(rt.find("activity-timeline-t2").is_some());
+        assert!(rt.find("tool-call-1").is_some());
+
+        // Click again to collapse.
+        let (ax2, ay2) = rt.find("activity-toggle-t2").expect("accordion toggle");
+        rt.pointer_down(ax2, ay2);
+        rt.pointer_up(ax2, ay2);
+        rt.frame(2.0 / 60.0);
+        assert!(!rt.state.is_activity_expanded("t2"));
+        assert!(rt.find("activity-timeline-t2").is_none());
+    }
+
+    #[test]
+    fn settings_opens_full_window_without_double_sidebar_and_updates_preferences() {
         let state = MitsuroUiState::demo(false);
         let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
         let (sx, sy) = rt
-            .find("toolbar-settings-btn")
-            .expect("settings button in toolbar");
+            .find("sidebar-settings-btn")
+            .expect("single Settings entry point in sidebar footer");
         rt.pointer_down(sx, sy);
         rt.pointer_up(sx, sy);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.active_surface, ActiveSurface::Settings);
         assert!(rt.find("settings-surface").is_some());
+        // Full-window Settings replaces the workspace split view cleanly.
+        assert!(rt.find("sidebar-brand").is_none());
+        assert!(rt.find("inspector-rail").is_none());
 
         // Switch UI scale to Large inside Appearance settings.
-        let (lx, ly) = rt.find("settings-scale-Large").expect("Large scale button");
+        let (lx, ly) = rt.find("settings-scale-Large").expect("Large scale segment");
         rt.pointer_down(lx, ly);
         rt.pointer_up(lx, ly);
         rt.frame(2.0 / 60.0);
         assert_eq!(rt.state.ui_scale, UiScale::Large);
 
+        // Navigate to Chat & Tools tab and switch ToolVisibilityMode to Expanded.
+        let (cx, cy) = rt.find("settings-tab-Chat & Tools").expect("Chat & Tools tab");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(3.0 / 60.0);
+        assert_eq!(rt.state.settings_section, SettingsSection::Chat);
+
+        let (ex, ey) = rt.find("settings-tools-Expanded").expect("Expanded tool mode");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(4.0 / 60.0);
+        assert_eq!(rt.state.tool_visibility, ToolVisibilityMode::Expanded);
+
         // Navigate to Providers tab.
         let (px, py) = rt.find("settings-tab-Providers").expect("Providers tab");
         rt.pointer_down(px, py);
         rt.pointer_up(px, py);
-        rt.frame(3.0 / 60.0);
+        rt.frame(5.0 / 60.0);
         assert_eq!(rt.state.settings_section, SettingsSection::Providers);
-        assert!(rt.find("provider-card-anthropic").is_some());
+        assert!(rt.find("provider-row-anthropic").is_some());
+
+        // Return cleanly to workspace.
+        let (bx, by) = rt.find("settings-back-btn").expect("Back to workspace button");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(6.0 / 60.0);
+        assert_eq!(rt.state.active_surface, ActiveSurface::Workspace);
+        assert!(rt.find("sidebar-brand").is_some());
     }
 
     #[test]

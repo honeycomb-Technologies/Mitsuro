@@ -25,12 +25,12 @@ pub(super) fn build_sidebar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
         .w_full()
         .px(8.0)
         .py(6.0)
-        .gap(10.0)
+        .gap(9.0)
         .center_y()
-        .child(icon(&MITSURO_HEX_MARK, 22.0).color(m.pulse))
+        .child(icon(&MITSURO_HEX_MARK, 18.0).color(m.brass))
         .child(
             text("Mitsuro")
-                .font(TextStyle::new(17.0, 660.0))
+                .font(TextStyle::new(16.5, 640.0))
                 .color(m.foreground),
         )
         .child(spacer())
@@ -152,7 +152,6 @@ pub(super) fn build_sidebar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
             .height(38.0)
             .icon(&ICON_THREAD)
             .detail(thread.updated_at.clone())
-            .trailing(delete_btn)
             .selected(selected)
             .on_select(move |s: &mut MitsuroUiState, _| {
                 s.active_surface = ActiveSurface::Workspace;
@@ -162,6 +161,9 @@ pub(super) fn build_sidebar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                     session_id: tid.clone(),
                 });
             });
+        if selected {
+            row_builder = row_builder.trailing(delete_btn);
+        }
         if thread.agent_state == "streaming" || thread.agent_state == "tool_executing" {
             row_builder = row_builder.status(RowStatus::Busy);
         } else if thread.agent_state == "awaiting_input" {

@@ -4,7 +4,7 @@
 //! Rune mobile targets, and deterministic headless tests share the exact same state
 //! machine and view tree.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use mitsuro_protocol::{
@@ -245,9 +245,47 @@ pub enum ActiveSurface {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolVisibilityMode {
+    /// Antigravity / Amp / T3 default: compact expandable accordion per turn.
+    #[default]
+    Compact,
+    /// Show tool steps expanded by default.
+    Expanded,
+    /// Hide intermediate tool chatter (errors and approvals remain visible).
+    Zen,
+}
+
+impl ToolVisibilityMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Expanded => "Expanded",
+            Self::Zen => "Zen",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FollowUpMode {
+    #[default]
+    Queue,
+    Steer,
+}
+
+impl FollowUpMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queue => "Queue after turn",
+            Self::Steer => "Steer live turn",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
     #[default]
     Appearance,
+    Chat,
     Connection,
     Providers,
     Skills,
@@ -257,8 +295,9 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
+        Self::Chat,
         Self::Connection,
         Self::Providers,
         Self::Skills,
@@ -270,12 +309,13 @@ impl SettingsSection {
     pub fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
+            Self::Chat => "Chat & Tools",
             Self::Connection => "Connection",
             Self::Providers => "Providers",
             Self::Skills => "Skills",
             Self::Memory => "Memory",
             Self::Mcp => "MCP Servers",
-            Self::About => "About & Keys",
+            Self::About => "Shortcuts & About",
         }
     }
 }
@@ -482,6 +522,10 @@ pub struct MitsuroUiState {
     pub dark_override: Option<bool>,
     pub ui_scale: UiScale,
     pub liquid_glass_enabled: bool,
+    pub tool_visibility: ToolVisibilityMode,
+    pub follow_up_mode: FollowUpMode,
+    /// Turn IDs whose tool/thinking activity accordion is explicitly toggled open (or closed when Expanded).
+    pub toggled_activity_turns: BTreeSet<String>,
 
     pub is_streaming: bool,
     pub status_banner: Option<String>,
@@ -546,6 +590,9 @@ impl MitsuroUiState {
             dark_override: None,
             ui_scale: UiScale::Comfortable,
             liquid_glass_enabled: true,
+            tool_visibility: ToolVisibilityMode::Compact,
+            follow_up_mode: FollowUpMode::Queue,
+            toggled_activity_turns: BTreeSet::new(),
             is_streaming: false,
             status_banner: None,
             t: 0.0,
@@ -565,6 +612,22 @@ impl MitsuroUiState {
             sink(cmd);
         } else {
             self.pending_commands.push(cmd);
+        }
+    }
+
+    /// Whether the tool/thinking accordion for `turn_id` is currently expanded.
+    pub fn is_activity_expanded(&self, turn_id: &str) -> bool {
+        let toggled = self.toggled_activity_turns.contains(turn_id);
+        match self.tool_visibility {
+            ToolVisibilityMode::Expanded => !toggled,
+            ToolVisibilityMode::Compact | ToolVisibilityMode::Zen => toggled,
+        }
+    }
+
+    /// Toggle expansion of a turn's tool/thinking activity accordion.
+    pub fn toggle_activity(&mut self, turn_id: &str) {
+        if !self.toggled_activity_turns.remove(turn_id) {
+            self.toggled_activity_turns.insert(turn_id.to_string());
         }
     }
 

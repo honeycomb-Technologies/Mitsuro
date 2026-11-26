@@ -95,11 +95,30 @@ fn main() {
     let app = App::new(AppSpec::<MitsuroUiState> {
         scenes: &[
             ("demo", |s| *s = MitsuroUiState::demo(false)),
+            ("expanded", |s| {
+                *s = MitsuroUiState::demo(false);
+                s.toggle_activity("t2");
+            }),
+            ("empty", |s| {
+                *s = MitsuroUiState::demo(false);
+                s.active_thread_id = None;
+                s.turns.clear();
+            }),
             ("models", |s| {
                 *s = MitsuroUiState::demo(false);
                 s.model_picker_open = true;
             }),
             ("settings", |s| {
+                *s = MitsuroUiState::demo(false);
+                s.active_surface = ActiveSurface::Settings;
+                s.settings_section = SettingsSection::Appearance;
+            }),
+            ("settings-chat", |s| {
+                *s = MitsuroUiState::demo(false);
+                s.active_surface = ActiveSurface::Settings;
+                s.settings_section = SettingsSection::Chat;
+            }),
+            ("settings-providers", |s| {
                 *s = MitsuroUiState::demo(false);
                 s.active_surface = ActiveSurface::Settings;
                 s.settings_section = SettingsSection::Providers;
