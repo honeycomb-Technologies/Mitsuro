@@ -45,7 +45,7 @@ fn parse_query_params(path: &str) -> HashMap<String, String> {
     params
 }
 
-/// Run the local callback server
+/// Run the local callback server until a matching `/auth/callback` request arrives or timeout elapses.
 pub fn run_callback_server(port: u16, expected_state: String, tx: mpsc::Sender<CallbackResult>) {
     let addr = format!("127.0.0.1:{}", port);
     let server = match tiny_http::Server::http(&addr) {
@@ -59,48 +59,72 @@ pub fn run_callback_server(port: u16, expected_state: String, tx: mpsc::Sender<C
         }
     };
 
-    let request = match receive_callback_request(server.recv_timeout(Duration::from_secs(300))) {
-        Ok(request) => request,
-        Err(error) => {
-            let _ = tx.send(error);
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            let _ = tx.send(callback_timeout_result());
+            return;
+        };
+        let request = match receive_callback_request(server.recv_timeout(remaining)) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = tx.send(error);
+                return;
+            }
+        };
+
+        let full_url = request.url().to_string();
+        let path_only = full_url.split('?').next().unwrap_or("");
+
+        // Ignore browser housekeeping requests (favicon, preflight, root probes) without aborting OAuth.
+        if *request.method() != tiny_http::Method::Get || path_only != "/auth/callback" {
+            let _ = request.respond(tiny_http::Response::empty(204));
+            continue;
+        }
+
+        let params = parse_query_params(&full_url);
+
+        if let Some(error) = params.get("error") {
+            let description = params
+                .get("error_description")
+                .map(|s| s.as_str())
+                .unwrap_or("Unknown error");
+            respond_with_error(request, description);
+            let _ = tx.send(CallbackResult::Error {
+                error: error.clone(),
+                description: description.to_string(),
+            });
+            std::thread::sleep(Duration::from_millis(150));
             return;
         }
-    };
-    let path = request.url().to_string();
-    let params = parse_query_params(&path);
 
-    let state = params.get("state").map(|s| s.as_str()).unwrap_or("");
-    if state != expected_state {
-        let _ = tx.send(CallbackResult::Error {
-            error: "state_mismatch".to_string(),
-            description: "State parameter does not match".to_string(),
-        });
-        respond_with_error(request, "State mismatch - possible CSRF attack");
-        return;
-    }
+        let state = params.get("state").map(|s| s.as_str()).unwrap_or("");
+        if state != expected_state {
+            // Do not kill the active sign-in flow on a stale browser tab reload; reply to the stale
+            // request and keep waiting for the live flow's matching state.
+            respond_with_error(
+                request,
+                "Stale or mismatched OAuth state — please complete login in the newly opened tab.",
+            );
+            continue;
+        }
 
-    if let Some(error) = params.get("error") {
-        let description = params
-            .get("error_description")
-            .map(|s| s.as_str())
-            .unwrap_or("Unknown error");
-        let _ = tx.send(CallbackResult::Error {
-            error: error.clone(),
-            description: description.to_string(),
-        });
-        respond_with_error(request, description);
-        return;
-    }
+        if let Some(code) = params.get("code") {
+            respond_with_success(request);
+            let _ = tx.send(CallbackResult::Success { code: code.clone() });
+            // Allow TCP flush of the HTML confirmation page before dropping the listener.
+            std::thread::sleep(Duration::from_millis(150));
+            return;
+        }
 
-    if let Some(code) = params.get("code") {
-        let _ = tx.send(CallbackResult::Success { code: code.clone() });
-        respond_with_success(request);
-    } else {
+        respond_with_error(request, "No authorization code received");
         let _ = tx.send(CallbackResult::Error {
             error: "missing_code".to_string(),
             description: "No authorization code received".to_string(),
         });
-        respond_with_error(request, "No authorization code received");
+        std::thread::sleep(Duration::from_millis(150));
+        return;
     }
 }
 
@@ -303,5 +327,53 @@ mod tests {
             Ok(_) => panic!("server error should not produce a request"),
             Err(CallbackResult::Success { .. }) => panic!("server error should not succeed"),
         }
+    }
+
+    #[test]
+    fn callback_server_ignores_favicon_and_stale_state_then_accepts_matching_code() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            run_callback_server(port, "expected-state".to_string(), tx);
+        });
+        std::thread::sleep(Duration::from_millis(80));
+
+        let send_raw = |path: &str| {
+            use std::io::{Read, Write};
+            let mut stream =
+                std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect callback");
+            write!(
+                stream,
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp);
+            resp
+        };
+
+        // Browser favicon probe must NOT abort OAuth.
+        let fav = send_raw("/favicon.ico");
+        assert!(fav.contains("204"), "expected 204 for favicon, got: {fav}");
+
+        // Stale tab state mismatch must NOT kill the live listener.
+        let stale = send_raw("/auth/callback?code=old&state=wrong-state");
+        assert!(stale.contains("400"), "expected 400 for stale state, got: {stale}");
+
+        // Matching state succeeds with confirmation HTML page.
+        let ok = send_raw("/auth/callback?code=fresh-code&state=expected-state");
+        assert!(ok.contains("200"), "expected 200 confirmation, got: {ok}");
+        assert!(ok.contains("Authentication Successful"));
+
+        match rx.recv_timeout(Duration::from_secs(2)).expect("callback result") {
+            CallbackResult::Success { code } => assert_eq!(code, "fresh-code"),
+            CallbackResult::Error { error, description } => {
+                panic!("expected success, got error {error}: {description}")
+            }
+        }
+        let _ = handle.join();
     }
 }

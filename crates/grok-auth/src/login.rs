@@ -221,48 +221,102 @@ async fn run_browser_pkce_flow(
     Ok(entry)
 }
 
-/// Tiny one-shot server that captures ?code=...&state=...
+/// Tiny one-shot server that captures ?code=...&state=... and gracefully flushes the confirmation page.
 async fn wait_for_code_on_localhost(listener: TcpListener, expected_state: &str) -> Result<String> {
     use axum::{extract::Query, response::Html, routing::get, Router};
     use std::sync::{Arc, Mutex};
     use tokio::sync::oneshot;
 
-    let (tx, rx) = oneshot::channel::<String>();
-    let tx = Arc::new(Mutex::new(Some(tx)));
+    let (code_tx, code_rx) = oneshot::channel::<String>();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let code_tx = Arc::new(Mutex::new(Some(code_tx)));
+    let shutdown_tx = Arc::new(Mutex::new(Some(shutdown_tx)));
     let expected_state = Arc::new(expected_state.to_string());
 
     let app = Router::new().route(
         "/callback",
         get(move |Query(params): Query<HashMap<String, String>>| {
-            let tx = Arc::clone(&tx);
+            let code_tx = Arc::clone(&code_tx);
+            let shutdown_tx = Arc::clone(&shutdown_tx);
             let expected_state = Arc::clone(&expected_state);
             async move {
                 if let Some(code) = params.get("code") {
                     let state = params.get("state").map(|s| s.as_str()).unwrap_or("");
                     if state == expected_state.as_str() {
-                        if let Some(tx) = tx.lock().expect("callback sender lock poisoned").take() {
+                        if let Some(tx) = code_tx
+                            .lock()
+                            .expect("callback sender lock poisoned")
+                            .take()
+                        {
                             let _ = tx.send(code.clone());
                         }
-                        return Html("<h1>Login successful. You can close this window.</h1>");
+                        if let Some(stx) = shutdown_tx
+                            .lock()
+                            .expect("shutdown sender lock poisoned")
+                            .take()
+                        {
+                            // Delay graceful shutdown slightly so the browser receives the full confirmation page.
+                            tokio::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                let _ = stx.send(());
+                            });
+                        }
+                        return Html(
+                            r#"<!DOCTYPE html>
+<html>
+<head>
+  <title>xAI / Grok Connected — Mitsuro</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; background: #0c0d10; color: #e8e5ea; }
+    .card { text-align: center; padding: 2rem 2.5rem; background: #19181d; border: 1px solid rgba(232,229,234,0.12); border-radius: 1rem; box-shadow: 0 24px 70px rgba(0,0,0,0.45); }
+    .ok { font-size: 3.5rem; color: #6ee7b7; margin-bottom: 0.75rem; }
+    h1 { font-size: 1.6rem; margin: 0 0 0.5rem; }
+    p { opacity: 0.85; margin: 0; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="ok">✓</div>
+    <h1>xAI / Grok Connected!</h1>
+    <p>Authentication succeeded. You can close this window and return to Mitsuro.</p>
+  </div>
+</body>
+</html>"#,
+                        );
                     }
                 }
-                Html("<h1>Login failed (state mismatch).</h1>")
+                Html(
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Authentication Failed — Mitsuro</title></head>
+<body style="font-family:sans-serif;background:#0c0d10;color:#e8e5ea;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;">
+  <div style="text-align:center;padding:2rem;background:#19181d;border-radius:1rem;">
+    <h1>Login failed (state mismatch)</h1>
+    <p>Please close this tab and try signing in again from Mitsuro.</p>
+  </div>
+</body>
+</html>"#,
+                )
             }
         }),
     );
 
-    let server = axum::serve(listener, app);
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
 
-    tokio::select! {
-        res = server => {
-            res.map_err(|e| AuthError::CallbackServer(e.to_string()))?;
-            Err(AuthError::CallbackServer("server exited early".into()))
-        }
-        code = rx => {
-            // best effort shutdown not implemented for brevity in this version
-            code.map_err(|_| AuthError::CallbackServer("callback channel closed".into()))
-        }
-    }
+    let code = tokio::time::timeout(std::time::Duration::from_secs(300), code_rx)
+        .await
+        .map_err(|_| AuthError::CallbackServer("OAuth callback timed out after 5 minutes".into()))?
+        .map_err(|_| AuthError::CallbackServer("callback channel closed".into()))?;
+
+    // Wait briefly for the graceful HTTP confirmation response flush before returning.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_task).await;
+    Ok(code)
 }
 
 fn token_response_to_entry(v: serde_json::Value, mode: &str) -> Result<AuthEntry> {

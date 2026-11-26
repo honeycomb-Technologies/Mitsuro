@@ -58,7 +58,7 @@ pub(super) async fn start_oauth(
     {
         let flows = state.oauth_flows.lock().await;
         if let Some(existing) = flows.get(provider_id.storage_key()) {
-            if existing.started_at.elapsed().as_secs() < FLOW_TTL_SECS {
+            if existing.is_active(std::time::Duration::from_secs(FLOW_TTL_SECS)) {
                 return Err(AppError::Conflict(
                     "OAuth flow already in progress for this provider".to_string(),
                 ));
@@ -158,10 +158,13 @@ async fn start_openai_local_browser_oauth(
     let db_path = state.db_path.clone();
     tokio::spawn(async move {
         let result = BrowserOAuthFlow::new(openai_oauth_config()).run().await;
-        match result {
+        let outcome = match result {
             Ok(token_data) => {
                 if let Err(error) = OAuthTokenStore::set_persisted(provider_id, token_data) {
                     tracing::error!("Failed to save OpenAI OAuth token: {}", error);
+                    OAuthFlowKind::Failed {
+                        message: format!("Failed to save OpenAI token: {error}"),
+                    }
                 } else {
                     tracing::info!("OpenAI browser OAuth token stored successfully");
                     refresh_provider_models(
@@ -171,12 +174,25 @@ async fn start_openai_local_browser_oauth(
                         provider_id,
                     )
                     .await;
+                    OAuthFlowKind::Completed
                 }
             }
-            Err(error) => tracing::warn!("OpenAI browser OAuth failed: {}", error),
-        }
+            Err(error) => {
+                tracing::warn!("OpenAI browser OAuth failed: {}", error);
+                OAuthFlowKind::Failed {
+                    message: format!("OpenAI sign-in failed: {error}"),
+                }
+            }
+        };
 
-        oauth_flows.lock().await.remove(provider_id.storage_key());
+        oauth_flows.lock().await.insert(
+            provider_id.storage_key().to_string(),
+            OAuthFlowState {
+                started_at: Instant::now(),
+                provider_id,
+                kind: outcome,
+            },
+        );
     });
 
     Ok(Json(OAuthStartResponse {
@@ -200,13 +216,16 @@ async fn start_grok_browser_oauth(
     let db_path = state.db_path.clone();
     tokio::spawn(async move {
         let result = force_grok_browser_login().await;
-        match result {
+        let outcome = match result {
             Ok(token) => {
                 if let Err(error) = OAuthTokenStore::set_persisted(
                     provider_id,
                     grok_auth_token_to_oauth_data(&token),
                 ) {
                     tracing::error!("Failed to save xAI/Grok OAuth token: {}", error);
+                    OAuthFlowKind::Failed {
+                        message: format!("Failed to save xAI/Grok token: {error}"),
+                    }
                 } else {
                     tracing::info!("xAI/Grok browser OAuth token stored successfully");
                     refresh_provider_models(
@@ -216,12 +235,25 @@ async fn start_grok_browser_oauth(
                         provider_id,
                     )
                     .await;
+                    OAuthFlowKind::Completed
                 }
             }
-            Err(error) => tracing::warn!("xAI/Grok browser OAuth failed: {}", error),
-        }
+            Err(error) => {
+                tracing::warn!("xAI/Grok browser OAuth failed: {}", error);
+                OAuthFlowKind::Failed {
+                    message: format!("xAI/Grok sign-in failed: {error}"),
+                }
+            }
+        };
 
-        oauth_flows.lock().await.remove(provider_id.storage_key());
+        oauth_flows.lock().await.insert(
+            provider_id.storage_key().to_string(),
+            OAuthFlowState {
+                started_at: Instant::now(),
+                provider_id,
+                kind: outcome,
+            },
+        );
     });
 
     Ok(Json(OAuthStartResponse {

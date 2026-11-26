@@ -762,6 +762,14 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                                         .get("has_token")
                                                         .and_then(Value::as_bool)
                                                         .unwrap_or(false);
+                                                    let completed = st
+                                                        .get("completed")
+                                                        .and_then(Value::as_bool)
+                                                        .unwrap_or(false);
+                                                    let err_msg = st
+                                                        .get("error")
+                                                        .and_then(Value::as_str)
+                                                        .map(ToOwned::to_owned);
                                                     refresh_settings_data(
                                                         &poll_client,
                                                         &poll_url,
@@ -775,9 +783,11 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                                         true,
                                                     )
                                                     .await;
-                                                    let msg = if has_tok {
+                                                    let msg = if let Some(err) = err_msg {
+                                                        err
+                                                    } else if completed || has_tok {
                                                         format!(
-                                                            "Signed in to {poll_pid} and refreshed live models."
+                                                            "✓ Signed in to {poll_pid}! Credentials saved and live models refreshed."
                                                         )
                                                     } else {
                                                         format!(

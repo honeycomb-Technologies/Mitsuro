@@ -78,7 +78,10 @@ pub(super) async fn oauth_callback(
             verifier_str,
             redirect_uri,
         } => (state, verifier_str, redirect_uri),
-        OAuthFlowKind::PkceVerifier { .. } | OAuthFlowKind::DeviceFlow { .. } => {
+        OAuthFlowKind::PkceVerifier { .. }
+        | OAuthFlowKind::DeviceFlow { .. }
+        | OAuthFlowKind::Completed
+        | OAuthFlowKind::Failed { .. } => {
             return callback_error_page(
                 provider_id.storage_key().to_string(),
                 "The active sign-in for this provider is not using a browser callback.".to_string(),
