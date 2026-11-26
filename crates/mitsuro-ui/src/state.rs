@@ -73,9 +73,6 @@ pub enum UiCommand {
     SetWorkMode {
         mode: WorkModeUi,
     },
-    SetSessionSurface {
-        surface: SessionSurfaceUi,
-    },
     SetThinkingLevel {
         level: ThinkingLevelUi,
     },
@@ -151,29 +148,6 @@ impl WorkModeUi {
         match self {
             Self::Build => Self::Plan,
             Self::Plan => Self::Build,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SessionSurfaceUi {
-    #[default]
-    Code,
-    Chat,
-}
-
-impl SessionSurfaceUi {
-    pub fn as_wire_str(self) -> &'static str {
-        match self {
-            Self::Code => "code",
-            Self::Chat => "chat",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Code => "Code",
-            Self::Chat => "Chat",
         }
     }
 }
@@ -496,7 +470,6 @@ pub struct MitsuroUiState {
     pub fast_mode: bool,
     pub work_mode: WorkModeUi,
     pub permission_mode: PermissionModeUi,
-    pub session_surface: SessionSurfaceUi,
     pub token_count: usize,
 
     // Settings data & forms
@@ -570,7 +543,6 @@ impl MitsuroUiState {
             fast_mode: false,
             work_mode: WorkModeUi::Build,
             permission_mode: PermissionModeUi::Supervised,
-            session_surface: SessionSurfaceUi::Code,
             token_count: 0,
             providers: Vec::new(),
             provider_key_inputs: BTreeMap::new(),

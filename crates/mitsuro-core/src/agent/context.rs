@@ -43,24 +43,9 @@ pub fn inject_context(
     work_mode: WorkMode,
     skills_manager: &RwLock<SkillsManager>,
     model_id: Option<&str>,
-    session_type: Option<&str>,
+    _session_type: Option<&str>,
     user_id: Option<&str>,
 ) -> Vec<ModelMessage> {
-    let is_chat = session_type == Some("chat");
-
-    if is_chat {
-        let mut injected = Vec::with_capacity(conversation.len() + 1);
-        let memory_ctx = memory::build_memory_context(db_path, None, user_id, conversation);
-        if !memory_ctx.is_empty() {
-            injected.push(ModelMessage {
-                role: Role::System,
-                content: vec![Content::text(memory_ctx)],
-            });
-        }
-        injected.extend_from_slice(conversation);
-        return injected;
-    }
-
     let workspace_ctx = workspace::build_workspace_context(working_dir, project_dir);
     let env_ctx = workspace::build_environment_context(working_dir, model_id);
     let context_project_dir = project_dir.map(|p| p.to_string_lossy().to_string());

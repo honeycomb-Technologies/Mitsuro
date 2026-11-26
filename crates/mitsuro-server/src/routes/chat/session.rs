@@ -15,8 +15,7 @@ use mitsuro_core::SessionManager;
 
 use super::super::session_access::{current_user_id, load_owned_session, request_workspace_scope};
 use super::tools::{
-    apply_thinking_config, chat_system_prompt, filter_code_tools_for_mode,
-    filter_tools_for_session_type,
+    apply_thinking_config, filter_code_tools_for_mode, filter_tools_for_session_type,
 };
 use crate::ai_bootstrap::{
     persist_current_model_key_selection, persist_current_model_selection, resolve_preferred_model,
@@ -172,11 +171,14 @@ pub(super) async fn prepare_chat_route_session(
             let db = Database::new(&state.db_path)?;
             let sm = SessionManager::new(db);
             let title = SessionManager::generate_title_from_content(&req.message);
-            let default_mode_without_paths = if requested_session_type == SessionType::Chat {
-                WorkspaceMode::Neutral
+            // Interactive sessions run strictly in unified Code mode (legacy
+            // `"chat"` requests upgrade seamlessly while Hive remains distinct).
+            let effective_session_type = if requested_session_type == SessionType::Chat {
+                SessionType::Code
             } else {
-                WorkspaceMode::Selected
+                requested_session_type
             };
+            let default_mode_without_paths = WorkspaceMode::Selected;
             let default_workspace = workspace_scope.base_dir.to_string_lossy().to_string();
             let workspace = normalize_resolved_requested_workspace(
                 req.working_dir.as_deref(),
@@ -238,7 +240,7 @@ pub(super) async fn prepare_chat_route_session(
                 workspace.workspace_mode,
                 user_id.as_deref(),
                 initial_target_branch,
-                requested_session_type,
+                effective_session_type,
                 req.permission_mode.unwrap_or_default(),
             )?;
             if let Some(selection) = initial_selection.as_ref() {
@@ -727,8 +729,14 @@ pub(super) async fn setup_chat_session_with_guard(
     let raw_messages = session_manager.load_session_messages(session_id)?;
     let conversation = parse_stored_model_messages(session_id, raw_messages, "chat conversation");
 
+    // Legacy stored "chat" sessions execute on the unified Code agent stream.
+    let effective_session_type = if session.session_type == SessionType::Chat {
+        SessionType::Code
+    } else {
+        session.session_type
+    };
     tracing::info!(
-        session_type = ?session.session_type,
+        session_type = ?effective_session_type,
         session_id = %session_id,
         "Filtering tools for session type"
     );
@@ -737,7 +745,7 @@ pub(super) async fn setup_chat_session_with_guard(
         .disabled_tools
         .as_deref()
         .unwrap_or_default();
-    let ai_tools = if session.session_type == SessionType::Code {
+    let ai_tools = if effective_session_type == SessionType::Code {
         filter_code_tools_for_mode(
             all_tools,
             session.permission_mode,
@@ -748,16 +756,15 @@ pub(super) async fn setup_chat_session_with_guard(
             &ai_client.config().model,
         )
     } else {
-        filter_tools_for_session_type(all_tools, session.session_type)
+        filter_tools_for_session_type(all_tools, effective_session_type)
             .into_iter()
             .filter(|tool| !disabled_tool_names.iter().any(|name| name == &tool.name))
             .collect()
     };
-    let hosted_web_tools = session.session_type != SessionType::Code;
-    let hosted_web_search =
-        hosted_web_tools && !disabled_tool_names.iter().any(|name| name == "web_search");
-    let hosted_web_fetch =
-        hosted_web_tools && !disabled_tool_names.iter().any(|name| name == "web_fetch");
+    // Unified Code agent stream inherits hosted provider web_search and
+    // web_fetch (canonicalized per provider by CallOptions::canonicalized_for).
+    let hosted_web_search = !disabled_tool_names.iter().any(|name| name == "web_search");
+    let hosted_web_fetch = !disabled_tool_names.iter().any(|name| name == "web_fetch");
     let model_metadata = state.model_registry.get_model_by_key(&resolved_key).await;
     let effective_thinking_level =
         normalize_thinking_level_for_model(thinking_level, model_metadata.as_ref());
@@ -782,10 +789,7 @@ pub(super) async fn setup_chat_session_with_guard(
         reasoning_control,
         fast_mode: fast_mode && fast_mode_format.is_some(),
         fast_mode_format,
-        system_prompt: match session.session_type {
-            SessionType::Chat => Some(chat_system_prompt()),
-            SessionType::Code | SessionType::Hive => None,
-        },
+        system_prompt: None,
         ..Default::default()
     };
     if effective_thinking_level.is_enabled() {
@@ -801,7 +805,7 @@ pub(super) async fn setup_chat_session_with_guard(
         working_dir,
         project_dir,
         work_mode: effective_work_mode,
-        session_type: session.session_type,
+        session_type: effective_session_type,
         permission_mode: session.permission_mode,
         execution_tool_allowlist: None,
         user_id,

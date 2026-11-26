@@ -10,8 +10,8 @@ use mitsuro_protocol::{
 use mitsuro_ui::{
     ChatTurn, ConnectionStatus, GitChangedFileView, GitStatusView, McpServerView,
     MemorySummaryView, MitsuroUiState, ModelOption, PendingApprovalView, PermissionModeUi,
-    ProviderStatusView, ScheduleSummary, SessionSurfaceUi, SkillSummaryView, ThinkingLevelUi,
-    ThreadSummary, ToolCallStatus, TurnRole, UiCommand, WorkModeUi,
+    ProviderStatusView, ScheduleSummary, SkillSummaryView, ThinkingLevelUi, ThreadSummary,
+    ToolCallStatus, TurnRole, UiCommand, WorkModeUi,
 };
 use rune::{AppHandle, TextEdit};
 use serde::Deserialize;
@@ -193,7 +193,6 @@ struct ChatTurnParams {
     thinking: ThinkingLevelUi,
     work_mode: WorkModeUi,
     permission_mode: PermissionModeUi,
-    session_surface: SessionSurfaceUi,
     fast_mode: bool,
 }
 
@@ -227,7 +226,6 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                 let mut current_thinking = ThinkingLevelUi::Medium;
                 let mut current_work_mode = WorkModeUi::Build;
                 let mut current_permission = PermissionModeUi::Supervised;
-                let mut current_surface = SessionSurfaceUi::Code;
                 let mut current_fast_mode = false;
                 let mut active_stream: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -376,9 +374,6 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                         UiCommand::SetWorkMode { mode } => {
                             current_work_mode = mode;
                         }
-                        UiCommand::SetSessionSurface { surface } => {
-                            current_surface = surface;
-                        }
                         UiCommand::SetThinkingLevel { level } => {
                             current_thinking = level;
                         }
@@ -518,7 +513,6 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                 thinking: current_thinking,
                                 work_mode: current_work_mode,
                                 permission_mode: current_permission,
-                                session_surface: current_surface,
                                 fast_mode: current_fast_mode,
                             };
 
@@ -959,7 +953,7 @@ async fn stream_chat_turn(
         "message": prompt,
         "permission_mode": params.permission_mode.as_wire_str(),
         "mode": params.work_mode.as_wire_str(),
-        "session_type": params.session_surface.as_wire_str(),
+        "session_type": "code",
         "thinking_enabled": params.thinking.as_wire_str(),
         "fast_mode": params.fast_mode,
     });

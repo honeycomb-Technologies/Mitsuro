@@ -250,23 +250,13 @@ fn filter_tools_inner(tools: Vec<AiTool>, session_type: SessionType) -> Vec<AiTo
 
 fn tool_allowed_for_session(tool_name: &str, session_type: SessionType) -> bool {
     match session_type {
-        SessionType::Code => !is_hive_only_tool(tool_name),
-        SessionType::Chat => is_base_chat_tool(tool_name),
+        SessionType::Code | SessionType::Chat => !is_hive_only_tool(tool_name),
         SessionType::Hive => true,
     }
 }
 
-fn is_base_chat_tool(tool_name: &str) -> bool {
-    matches!(tool_name, "web_search" | "web_fetch")
-}
-
 fn is_hive_only_tool(tool_name: &str) -> bool {
     HIVE_ONLY_TOOLS.contains(&tool_name)
-}
-
-pub(super) fn chat_system_prompt() -> String {
-    "You are Agent inside Mitsuro, a friendly conversational assistant. This is a chat session. You may use web_search and web_fetch for web research whenever they would improve accuracy or usefulness. Present the result directly in the conversation rather than creating a separate report or paper. You do not have direct file, shell, git, or local code-editing tools in this session. Do not claim capabilities you do not have. If the user needs hands-on coding or workspace changes, suggest starting a Code conversation. Be helpful, natural, and conversational."
-        .to_string()
 }
 
 pub(super) fn apply_thinking_config(thinking_level: ThinkingLevel, options: &mut CallOptions) {
@@ -335,15 +325,6 @@ mod tests {
     }
 
     #[test]
-    fn chat_system_prompt_matches_default_chat_tool_policy() {
-        let prompt = chat_system_prompt();
-
-        assert!(prompt.contains("web_search and web_fetch"));
-        assert!(prompt.contains("directly in the conversation"));
-        assert!(prompt.contains("starting a Code conversation"));
-    }
-
-    #[test]
     fn code_tool_suppression_guard_blocks_only_narrow_greetings() {
         for greeting in [
             "Sup boss",
@@ -401,13 +382,14 @@ mod tests {
     }
 
     #[test]
-    fn chat_policy_only_allows_conversational_web_tools() {
+    fn legacy_chat_sessions_receive_unified_code_tool_surface() {
         let filtered = filter_tools_inner(
             vec![
                 tool("web_search"),
                 tool("web_fetch"),
                 tool("spawn_agent"),
                 tool("bash"),
+                tool("send_user_message"),
             ],
             SessionType::Chat,
         );
@@ -416,7 +398,7 @@ mod tests {
             .into_iter()
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
-        assert_eq!(names, vec!["web_search", "web_fetch"]);
+        assert_eq!(names, vec!["web_search", "web_fetch", "spawn_agent", "bash"]);
     }
 
     #[test]

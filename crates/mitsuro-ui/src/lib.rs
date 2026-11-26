@@ -10,9 +10,9 @@ pub use liquid_glass::{LiquidGlassKind, MitsuroCompositor, mitsuro_lens_params};
 pub use state::{
     ActiveSurface, ChatTurn, CommandSink, ConnectionStatus, FollowUpMode, GitChangedFileView,
     GitStatusView, InspectorTab, McpServerView, MemorySummaryView, MitsuroUiState, ModelOption,
-    PendingApprovalView, PermissionModeUi, ProviderStatusView, ScheduleSummary, SessionSurfaceUi,
-    SettingsSection, SkillSummaryView, ThinkingLevelUi, ThreadSummary, ToolCallStatus,
-    ToolCallView, ToolVisibilityMode, TurnRole, UiCommand, WorkModeUi,
+    PendingApprovalView, PermissionModeUi, ProviderStatusView, ScheduleSummary, SettingsSection,
+    SkillSummaryView, ThinkingLevelUi, ThreadSummary, ToolCallStatus, ToolCallView,
+    ToolVisibilityMode, TurnRole, UiCommand, WorkModeUi,
 };
 pub use tokens::{MitsuroTokens, UiScale, kit, kit_scaled};
 pub use view::view;

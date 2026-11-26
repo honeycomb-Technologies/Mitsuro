@@ -20,12 +20,10 @@ use rune_kit::{
     Markdown, Spinner, SplitView, Toolbar,
 };
 
-use crate::brand::{
-    ICON_CHAT, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CODE, ICON_TASKS,
-};
+use crate::brand::{ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_TASKS};
 use crate::state::{
-    ActiveSurface, ChatTurn, MitsuroUiState, SessionSurfaceUi, ToolCallStatus, ToolCallView,
-    ToolVisibilityMode, TurnRole, UiCommand,
+    ActiveSurface, ChatTurn, MitsuroUiState, ToolCallStatus, ToolCallView, ToolVisibilityMode,
+    TurnRole,
 };
 use crate::tokens::{MitsuroTokens, kit_scaled};
 
@@ -64,7 +62,7 @@ pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
                     col()
                         .w_full()
                         .h_full()
-                        .child(build_toolbar(s, k, m, true).build(k))
+                        .child(build_toolbar(s, k, true).build(k))
                         .child(el().w_full().grow(1.0).min_h(0.0).child(workspace_pane)),
                 );
 
@@ -97,7 +95,7 @@ pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
                     |s: &mut MitsuroUiState| &mut s.inspector,
                     inspector::build_inspector(s, k, m),
                 )
-                .toolbar(build_toolbar(s, k, m, false))
+                .toolbar(build_toolbar(s, k, false))
                 .titlebar_inset(cx.titlebar_inset())
                 .reduced_motion(cx.is_reduced_motion())
                 .build(k)
@@ -111,7 +109,7 @@ pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
         .child(root_content)
 }
 
-fn build_toolbar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: bool) -> Toolbar {
+fn build_toolbar(s: &MitsuroUiState, k: &Kit, compact: bool) -> Toolbar {
     let active_title = s
         .active_thread_id
         .as_deref()
@@ -142,7 +140,6 @@ fn build_toolbar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: bool) -
             )
             .title(active_title);
     } else {
-        let mode_island = build_mode_island(s.session_surface, k, m);
         tb = tb
             .leading(
                 row()
@@ -153,8 +150,7 @@ fn build_toolbar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: bool) -
                         Badge::new(project_name)
                             .variant(BadgeVariant::Neutral)
                             .build(k),
-                    )
-                    .child(mode_island),
+                    ),
             )
             .title(active_title);
     }
@@ -176,67 +172,6 @@ fn build_toolbar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: bool) -
     }
 
     tb
-}
-
-fn build_mode_island(active: SessionSurfaceUi, k: &Kit, m: MitsuroTokens) -> El {
-    let pill = |surface: SessionSurfaceUi, glyph: &'static rune::Icon| {
-        let selected = active == surface;
-        row()
-            .key(format!("mode-island-{}", surface.label()))
-            .role("button")
-            .label(format!("Switch to {}", surface.label()))
-            .h(28.0)
-            .px(10.0)
-            .radius(9.0)
-            .gap(5.0)
-            .center_y()
-            .fill(if selected {
-                m.accent_surface
-            } else {
-                Color::TRANSPARENT
-            })
-            .border(
-                1.0,
-                if selected {
-                    m.pulse.alpha(0.40)
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
-            .hover(k.c.hover)
-            .hit()
-            .on_press(move |s: &mut MitsuroUiState| {
-                s.active_surface = ActiveSurface::Workspace;
-                s.session_surface = surface;
-                s.emit(UiCommand::SetSessionSurface { surface });
-            })
-            .child(icon(glyph, 14.0).color(if selected {
-                m.pulse
-            } else {
-                m.muted_foreground
-            }))
-            .child(
-                text(surface.label())
-                    .font(k.ty.text_small_medium)
-                    .color(if selected {
-                        m.foreground
-                    } else {
-                        m.muted_foreground
-                    }),
-            )
-    };
-
-    row()
-        .key("toolbar-mode-island")
-        .px(3.0)
-        .py(3.0)
-        .radius(12.0)
-        .fill(m.surface_elevated)
-        .border(1.0, m.border)
-        .gap(2.0)
-        .center_y()
-        .child(pill(SessionSurfaceUi::Chat, &ICON_CHAT))
-        .child(pill(SessionSurfaceUi::Code, &ICON_CODE))
 }
 
 fn build_workspace_pane(
@@ -626,7 +561,7 @@ mod tests {
     use rune::{Env, Runtime};
 
     use super::*;
-    use crate::state::{PermissionModeUi, SettingsSection, ThinkingLevelUi, WorkModeUi};
+    use crate::state::{PermissionModeUi, SettingsSection, ThinkingLevelUi, UiCommand, WorkModeUi};
     use crate::tokens::UiScale;
 
     #[test]
@@ -635,10 +570,14 @@ mod tests {
         let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
-        // No duplicate Settings gear button in the top toolbar.
+        // No duplicate Settings gear button or Chat/Code toggle in the top toolbar.
         assert!(
             rt.find("toolbar-settings-btn").is_none(),
             "Settings must live in one place (sidebar footer), not duplicated in toolbar"
+        );
+        assert!(
+            rt.find("toolbar-mode-island").is_none(),
+            "Chat/Code toggle removed — workspace runs strictly in unified Code mode"
         );
 
         let effect_count = rt
