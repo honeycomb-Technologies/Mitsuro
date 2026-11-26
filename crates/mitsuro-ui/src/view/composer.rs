@@ -71,9 +71,132 @@ pub(super) fn build_composer_dock(
 
     if s.model_picker_open {
         dock = dock.child(build_model_picker_popover(s, k, m));
+    } else if s.thinking_picker_open {
+        dock = dock.child(build_thinking_picker_popover(s, k, m));
     }
 
     dock.child(build_liquid_glass_composer(s, k, m, compact))
+}
+
+fn build_thinking_picker_popover(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+    let levels = s.available_thinking_levels();
+    let active = s.thinking_level;
+    let model_label = s.active_model_label();
+
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(icon(&ICON_BRAIN, 17.0).color(m.thinking))
+        .child(
+            text("Thinking Effort")
+                .font(k.ty.body_medium)
+                .color(m.foreground),
+        )
+        .child(
+            text(model_label)
+                .font(k.ty.text_small)
+                .color(m.muted_foreground)
+                .truncate(),
+        )
+        .child(rune::spacer())
+        .child(
+            Button::new("Close")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut MitsuroUiState| s.thinking_picker_open = false)
+                .build(k)
+                .key("thinking-picker-close"),
+        );
+
+    let mut list = col().key("thinking-list-rows").w_full().gap(4.0);
+    for level in levels {
+        let is_active = level == active;
+        list = list.child(
+            row()
+                .key(format!("thinking-opt-{}", level.as_wire_str()))
+                .role("button")
+                .label(format!("Thinking effort: {}", level.title()))
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .radius(10.0)
+                .gap(10.0)
+                .center_y()
+                .fill(if is_active {
+                    m.thinking_bg
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .border(
+                    1.0,
+                    if is_active {
+                        m.thinking.alpha(0.42)
+                    } else {
+                        rune::Color::TRANSPARENT
+                    },
+                )
+                .hover(k.c.hover)
+                .hit()
+                .on_press(move |s: &mut MitsuroUiState| s.set_thinking_level(level))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(level.title())
+                                .font(if is_active {
+                                    k.ty.ui_medium
+                                } else {
+                                    k.ty.ui
+                                })
+                                .color(m.foreground),
+                        )
+                        .child(
+                            text(level.description())
+                                .font(k.ty.text_small)
+                                .color(m.muted_foreground)
+                                .truncate(),
+                        ),
+                )
+                .child(if is_active {
+                    icon(&ICON_CHECK, 16.0).color(m.thinking)
+                } else {
+                    el().size(16.0, 16.0)
+                }),
+        );
+    }
+
+    let mut popover = el()
+        .key("thinking-picker-popover")
+        .w_full()
+        .max_w(460.0)
+        .radius(20.0);
+
+    if s.liquid_glass_enabled {
+        popover = popover.child(liquid_glass_backdrop(
+            "thinking-picker-glass",
+            LiquidGlassKind::Card,
+            m.dark,
+            20.0,
+        ));
+    } else {
+        popover = popover
+            .fill(m.surface_elevated)
+            .border(1.0, m.glass_border_light);
+    }
+
+    popover.child(
+        col()
+            .w_full()
+            .px(16.0)
+            .py(14.0)
+            .gap(10.0)
+            .child(header)
+            .child(el().w_full().h(1.0).fill(m.border))
+            .child(list),
+    )
 }
 
 fn build_model_picker_popover(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
@@ -451,6 +574,10 @@ fn build_liquid_glass_composer(
                 return true;
             }
             if matches!(ev.key, Key::Escape) {
+                if s.thinking_picker_open {
+                    s.thinking_picker_open = false;
+                    return true;
+                }
                 if s.model_picker_open {
                     s.model_picker_open = false;
                     return true;
@@ -535,6 +662,7 @@ fn build_liquid_glass_composer(
         .hover(k.c.hover)
         .hit()
         .on_press(|s: &mut MitsuroUiState| {
+            s.thinking_picker_open = false;
             s.model_picker_open = !s.model_picker_open;
         })
         .child(icon(&ICON_MODEL, 15.0).color(m.pulse))
@@ -550,20 +678,22 @@ fn build_liquid_glass_composer(
     let thinking_pill = row()
         .key("composer-thinking-btn")
         .role("button")
-        .label(format!("Thinking: {}", s.thinking_level.label()))
+        .label(format!("Thinking: {}", s.thinking_level.title()))
         .h(32.0)
         .px(10.0)
         .radius(10.0)
         .gap(5.0)
         .center_y()
-        .fill(if thinking_active {
+        .fill(if s.thinking_picker_open || thinking_active {
             m.thinking_bg
         } else {
             rune::Color::TRANSPARENT
         })
         .border(
             1.0,
-            if thinking_active {
+            if s.thinking_picker_open {
+                m.thinking.alpha(0.65)
+            } else if thinking_active {
                 m.thinking.alpha(0.40)
             } else {
                 m.border
@@ -571,7 +701,10 @@ fn build_liquid_glass_composer(
         )
         .hover(k.c.hover)
         .hit()
-        .on_press(|s: &mut MitsuroUiState| s.cycle_thinking_level())
+        .on_press(|s: &mut MitsuroUiState| {
+            s.model_picker_open = false;
+            s.thinking_picker_open = !s.thinking_picker_open;
+        })
         .child(icon(&ICON_BRAIN, 15.0).color(if thinking_active {
             m.thinking
         } else {
@@ -585,7 +718,8 @@ fn build_liquid_glass_composer(
                 } else {
                     m.muted_foreground
                 }),
-        );
+        )
+        .child(icon(&ICON_CHEVRON_DOWN, 13.0).color(m.muted_foreground));
 
     let work_is_plan = s.work_mode == WorkModeUi::Plan;
     let work_mode_pill = row()

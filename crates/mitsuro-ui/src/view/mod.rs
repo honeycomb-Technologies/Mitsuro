@@ -657,7 +657,7 @@ mod tests {
         rt.frame(0.66);
         assert_eq!(rt.state.work_mode, WorkModeUi::Plan);
 
-        // Cycle Thinking level inside the message bar.
+        // Open Thinking Effort menu inside the message bar and pick XHigh.
         let prev_think = rt.state.thinking_level;
         let (tx, ty) = rt
             .find("composer-thinking-btn")
@@ -665,8 +665,24 @@ mod tests {
         rt.pointer_down(tx, ty);
         rt.pointer_up(tx, ty);
         rt.frame(0.68);
+        assert!(rt.state.thinking_picker_open);
+        assert!(rt.find("thinking-picker-popover").is_some());
+
+        let (xh_x, xh_y) = rt
+            .find("thinking-opt-xhigh")
+            .expect("xhigh option in thinking menu");
+        rt.pointer_down(xh_x, xh_y);
+        rt.pointer_up(xh_x, xh_y);
+        rt.frame(0.70);
+        assert!(!rt.state.thinking_picker_open);
         assert_ne!(rt.state.thinking_level, prev_think);
         assert_eq!(rt.state.thinking_level, ThinkingLevelUi::XHigh);
+        assert!(matches!(
+            rt.state.pending_commands.last(),
+            Some(UiCommand::SetThinkingLevel {
+                level: ThinkingLevelUi::XHigh
+            })
+        ));
     }
 
     #[test]

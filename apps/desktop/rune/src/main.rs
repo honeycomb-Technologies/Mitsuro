@@ -43,6 +43,7 @@ fn dispatch_global_key(s: &mut MitsuroUiState, ev: &KeyEvent, _tx: &mut Tx) -> b
         }
         Key::Command('m') => {
             s.active_surface = ActiveSurface::Workspace;
+            s.thinking_picker_open = false;
             s.model_picker_open = !s.model_picker_open;
             return true;
         }
@@ -60,6 +61,10 @@ fn dispatch_global_key(s: &mut MitsuroUiState, ev: &KeyEvent, _tx: &mut Tx) -> b
         Key::Escape => {
             if s.folder_picker_open {
                 s.folder_picker_open = false;
+                return true;
+            }
+            if s.thinking_picker_open {
+                s.thinking_picker_open = false;
                 return true;
             }
             if s.model_picker_open {
@@ -111,6 +116,10 @@ fn main() {
             ("models", |s| {
                 *s = MitsuroUiState::demo(false);
                 s.model_picker_open = true;
+            }),
+            ("thinking", |s| {
+                *s = MitsuroUiState::demo(false);
+                s.thinking_picker_open = true;
             }),
             ("folder-picker", |s| {
                 *s = MitsuroUiState::demo(false);

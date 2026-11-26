@@ -176,9 +176,19 @@ pub enum ThinkingLevelUi {
     Medium,
     High,
     XHigh,
+    Max,
 }
 
 impl ThinkingLevelUi {
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+
     pub fn as_wire_str(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -186,6 +196,7 @@ impl ThinkingLevelUi {
             Self::Medium => "medium",
             Self::High => "high",
             Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
 
@@ -196,16 +207,40 @@ impl ThinkingLevelUi {
             Self::Medium => "Med",
             Self::High => "High",
             Self::XHigh => "XHigh",
+            Self::Max => "Max",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "Extra High",
+            Self::Max => "Max",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Off => "Direct replies without extended reasoning",
+            Self::Low => "Fast, light reasoning for straightforward tasks",
+            Self::Medium => "Balanced reasoning depth and latency",
+            Self::High => "Deep reasoning for complex debugging and architecture",
+            Self::XHigh => "Extra-high effort for hard multi-step work",
+            Self::Max => "Maximum reasoning budget supported by this model",
         }
     }
 
     pub fn from_wire(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" | "none" => Some(Self::Off),
-            "low" => Some(Self::Low),
+            "low" | "minimal" => Some(Self::Low),
             "medium" | "med" => Some(Self::Medium),
             "high" => Some(Self::High),
-            "xhigh" | "max" => Some(Self::XHigh),
+            "xhigh" => Some(Self::XHigh),
+            "max" | "ultra" => Some(Self::Max),
             _ => None,
         }
     }
@@ -217,7 +252,8 @@ impl ThinkingLevelUi {
                 Self::Low => Self::Medium,
                 Self::Medium => Self::High,
                 Self::High => Self::XHigh,
-                Self::XHigh => Self::Off,
+                Self::XHigh => Self::Max,
+                Self::Max => Self::Off,
             };
         }
         if let Some(pos) = allowed.iter().position(|level| *level == self) {
@@ -506,6 +542,7 @@ pub struct MitsuroUiState {
     pub active_model: Option<String>,
     pub active_model_key: Option<Value>,
     pub model_picker_open: bool,
+    pub thinking_picker_open: bool,
     pub model_provider_filter: Option<String>,
     pub model_search_input: TextEdit,
     pub thinking_level: ThinkingLevelUi,
@@ -588,6 +625,7 @@ impl MitsuroUiState {
             active_model: None,
             active_model_key: None,
             model_picker_open: false,
+            thinking_picker_open: false,
             model_provider_filter: None,
             model_search_input: TextEdit::new(""),
             thinking_level: ThinkingLevelUi::Medium,
@@ -748,15 +786,36 @@ impl MitsuroUiState {
             .collect()
     }
 
+    /// Ordered reasoning effort choices supported by the currently active model
+    /// (falling back to all standard levels when the model does not advertise a custom list).
+    pub fn available_thinking_levels(&self) -> Vec<ThinkingLevelUi> {
+        let mut out: Vec<ThinkingLevelUi> = Vec::new();
+        if let Some(opt) = self.selected_model_option() {
+            for &lvl in &opt.supported_reasoning_levels {
+                if !out.contains(&lvl) {
+                    out.push(lvl);
+                }
+            }
+        }
+        if out.is_empty() {
+            ThinkingLevelUi::ALL.to_vec()
+        } else {
+            out
+        }
+    }
+
+    /// Select a specific thinking effort level from the picker menu and emit the command.
+    pub fn set_thinking_level(&mut self, level: ThinkingLevelUi) {
+        self.thinking_level = level;
+        self.thinking_picker_open = false;
+        self.emit(UiCommand::SetThinkingLevel { level });
+    }
+
     /// Cycle reasoning effort through the active model's supported levels.
     pub fn cycle_thinking_level(&mut self) {
-        let allowed = self
-            .selected_model_option()
-            .map(|m| m.supported_reasoning_levels.clone())
-            .unwrap_or_default();
+        let allowed = self.available_thinking_levels();
         let next = self.thinking_level.next_in(&allowed);
-        self.thinking_level = next;
-        self.emit(UiCommand::SetThinkingLevel { level: next });
+        self.set_thinking_level(next);
     }
 
     /// Submit the current composer text, optimistically appending the user turn

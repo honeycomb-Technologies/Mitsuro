@@ -273,6 +273,17 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                             if let Some(ref wd) = current_working_dir {
                                 refresh_git(&client, url, Some(wd.as_str()), &handle).await;
                             }
+                            // Re-sync models once shortly after startup so any background
+                            // catalog refresh launched by `mitsuro serve` appears automatically.
+                            let sync_client = client.clone();
+                            let sync_url = url.clone();
+                            let sync_handle = handle.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(1600)).await;
+                                let _ =
+                                    refresh_models(&sync_client, &sync_url, &sync_handle, false)
+                                        .await;
+                            });
                         }
                         continue;
                     }
@@ -324,6 +335,17 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                             if let Some(ref wd) = current_working_dir {
                                 refresh_git(&client, url, Some(wd.as_str()), &handle).await;
                             }
+                            // Re-sync models once shortly after startup so any background
+                            // catalog refresh launched by `mitsuro serve` appears automatically.
+                            let sync_client = client.clone();
+                            let sync_url = url.clone();
+                            let sync_handle = handle.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(1600)).await;
+                                let _ =
+                                    refresh_models(&sync_client, &sync_url, &sync_handle, false)
+                                        .await;
+                            });
                         }
                         UiCommand::RefreshSettingsData => {
                             refresh_settings_data(&client, url, &handle).await;
