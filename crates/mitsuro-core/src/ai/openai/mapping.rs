@@ -5,6 +5,13 @@ use crate::ai::providers::{
 
 use super::types::{ChatGptModel, OpenAiModel};
 
+const GPT_6_MANDATORY_LEVELS: &[ReasoningEffort] = &[
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::XHigh,
+    ReasoningEffort::Max,
+];
 const GPT_56_LEVELS: &[ReasoningEffort] = &[
     ReasoningEffort::None,
     ReasoningEffort::Low,
@@ -205,6 +212,42 @@ pub(super) fn parse_chatgpt_model(raw: ChatGptModel) -> Option<ModelMetadata> {
 
 fn capability_profile(model_id: &str) -> CapabilityProfile {
     match model_id {
+        "gpt-6.2-astra" | "gpt-6-astra" => CapabilityProfile {
+            context_window: 1_050_000,
+            max_output: 128_000,
+            reasoning_levels: GPT_6_MANDATORY_LEVELS,
+            default_reasoning: Some(ReasoningEffort::High),
+            reasoning_is_mandatory: true,
+            fast_mode: Some(FastMode::Priority),
+            supports_vision: true,
+        },
+        "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6-sol" => CapabilityProfile {
+            context_window: 1_050_000,
+            max_output: 128_000,
+            reasoning_levels: GPT_6_MANDATORY_LEVELS,
+            default_reasoning: Some(ReasoningEffort::Medium),
+            reasoning_is_mandatory: true,
+            fast_mode: Some(FastMode::Priority),
+            supports_vision: true,
+        },
+        "gpt-6.1-terra" | "gpt-6-terra" => CapabilityProfile {
+            context_window: 1_050_000,
+            max_output: 128_000,
+            reasoning_levels: GPT_56_LEVELS,
+            default_reasoning: Some(ReasoningEffort::Medium),
+            reasoning_is_mandatory: false,
+            fast_mode: Some(FastMode::Priority),
+            supports_vision: true,
+        },
+        "gpt-6-luna" | "gpt-6.1-luna" => CapabilityProfile {
+            context_window: 1_050_000,
+            max_output: 128_000,
+            reasoning_levels: GPT_55_LEVELS,
+            default_reasoning: Some(ReasoningEffort::Low),
+            reasoning_is_mandatory: false,
+            fast_mode: Some(FastMode::Priority),
+            supports_vision: true,
+        },
         "gpt-5.6" | "gpt-5.6-sol" => CapabilityProfile {
             context_window: 1_050_000,
             max_output: 128_000,
@@ -343,6 +386,15 @@ fn generic_capability_profile(model_id: &str) -> CapabilityProfile {
     }
 
     match gpt_major_version(model_id) {
+        Some(major) if major >= 6 && !model_id.contains("chat-latest") => CapabilityProfile {
+            context_window: 1_050_000,
+            max_output: 128_000,
+            reasoning_levels: GPT_6_MANDATORY_LEVELS,
+            default_reasoning: Some(ReasoningEffort::Medium),
+            reasoning_is_mandatory: true,
+            fast_mode: Some(FastMode::Priority),
+            supports_vision: true,
+        },
         Some(major) if major >= 5 && !model_id.contains("chat-latest") => CapabilityProfile {
             context_window: 400_000,
             max_output: 128_000,

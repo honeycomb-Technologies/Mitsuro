@@ -2,7 +2,7 @@
 
 use axum::{
     extract::State,
-    routing::{get, put},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde::Deserialize;
@@ -12,7 +12,8 @@ use mitsuro_core::ai::providers::ProviderId;
 
 use crate::ai_bootstrap::{
     clear_current_model_preference, persist_current_model_key_selection,
-    persist_current_model_selection, resolve_preferred_model, resolve_preferred_model_key,
+    persist_current_model_selection, refresh_model_catalogs, resolve_preferred_model,
+    resolve_preferred_model_key,
 };
 use crate::auth::CurrentUser;
 use crate::error::AppError;
@@ -23,6 +24,7 @@ use crate::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(list_models))
+        .route("/refresh", post(refresh_models))
         .route("/current", put(set_current_model))
         .route("/:id", get(get_model))
 }
@@ -41,12 +43,49 @@ fn resolve_default_model(active_model: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// List all available models from configured providers
+/// Force-refresh live `/models` catalogs for every configured dynamic provider
+/// and immediately return the updated catalog list.
+async fn refresh_models(
+    State(state): State<AppState>,
+    user: Option<CurrentUser>,
+) -> Result<Json<ModelsListResponse>, AppError> {
+    refresh_model_catalogs(
+        &state.model_registry,
+        &state.credential_store,
+        state.db_path.as_ref().as_path(),
+        false,
+    )
+    .await;
+    list_models(State(state), user).await
+}
+
+/// Resolve providers that currently have an active credential (stored API key,
+/// OAuth token, or environment variable).
+fn resolve_configured_providers(
+    store: &mitsuro_core::storage::CredentialStore,
+    oauth_store: &mitsuro_core::auth::OAuthTokenStore,
+) -> Vec<ProviderId> {
+    ProviderId::all()
+        .iter()
+        .copied()
+        .filter(|id| {
+            store.has_key(id)
+                || crate::routes::credentials::has_provider_oauth(*id, oauth_store, store)
+                || !mitsuro_core::ai::catalog::credentials_for_dynamic_models(*id, store).is_empty()
+        })
+        .collect()
+}
+
+/// List all available models from configured providers only
 async fn list_models(
     State(state): State<AppState>,
     user: Option<CurrentUser>,
 ) -> Result<Json<ModelsListResponse>, AppError> {
-    let configured_providers: Vec<ProviderId> = ProviderId::all().to_vec();
+    let configured_providers: Vec<ProviderId> = {
+        let store = state.credential_store.read().await;
+        let oauth_store = mitsuro_core::auth::OAuthTokenStore::load().unwrap_or_default();
+        resolve_configured_providers(&store, &oauth_store)
+    };
 
     let (recent_models, models_by_provider) = state
         .model_registry
@@ -56,13 +95,16 @@ async fn list_models(
     let mut models: Vec<ModelResponse> = Vec::new();
 
     for m in recent_models {
+        if !configured_providers.contains(&m.provider) {
+            continue;
+        }
         models.push(ModelResponse::from_metadata(
             &m,
             crate::utils::providers::provider_display_name(m.provider).to_string(),
         ));
     }
 
-    for provider_id in ProviderId::all() {
+    for provider_id in &configured_providers {
         if let Some(provider_models) = models_by_provider.get(provider_id) {
             for m in provider_models {
                 if models.iter().any(|existing| existing.key == m.key()) {

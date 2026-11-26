@@ -309,10 +309,12 @@ impl ProviderConfig {
             &first.id
         } else {
             match self.id {
-                ProviderId::OpenRouter => "openai/gpt-5.6-sol",
-                ProviderId::OpenAI => "gpt-5.6-sol",
-                ProviderId::Grok => "grok-build",
-                _ => "MiniMax-M3",
+                ProviderId::OpenRouter => "openai/gpt-6.2-sol",
+                ProviderId::OpenAI => "gpt-6.2-sol",
+                ProviderId::Grok => "grok-4.7",
+                ProviderId::Anthropic => "claude-opus-5-5",
+                ProviderId::ZAi => "glm-5.4",
+                ProviderId::MiniMax => "MiniMax-M3.1-Flash",
             }
         }
     }

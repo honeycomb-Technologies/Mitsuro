@@ -13,6 +13,7 @@ pub mod format_detection;
 pub mod grok;
 pub mod minimax_catalog;
 pub mod retry;
+pub mod zai_catalog;
 
 // Provider-specific configuration
 pub mod glm;

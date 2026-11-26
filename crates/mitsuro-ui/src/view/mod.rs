@@ -665,17 +665,24 @@ mod tests {
         rt.frame(0.6);
         assert!(rt.state.model_picker_open);
         assert!(rt.find("model-picker-popover").is_some());
+        // Unconfigured providers (Z.ai in demo) must not appear in model selection.
+        assert!(rt.find("provider-filter-Z.ai").is_none());
+        assert!(rt.find("model-opt-z_ai-glm-5.4").is_none());
+        assert!(rt.find("provider-filter-Anthropic").is_some());
+        assert!(rt.find("provider-filter-OpenAI").is_some());
 
-        // Select GPT-5.4 from the Liquid Glass popover.
-        let (ox, oy) = rt.find("model-opt-openai-gpt-5.4").expect("gpt-5.4 option");
+        // Select GPT-6.2 Sol from the Liquid Glass popover.
+        let (ox, oy) = rt
+            .find("model-opt-openai-gpt-6.2-sol")
+            .expect("gpt-6.2-sol option");
         rt.pointer_down(ox, oy);
         rt.pointer_up(ox, oy);
         rt.frame(0.62);
-        assert_eq!(rt.state.active_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(rt.state.active_model.as_deref(), Some("gpt-6.2-sol"));
         assert!(!rt.state.model_picker_open);
         assert!(matches!(
             rt.state.pending_commands.last(),
-            Some(UiCommand::SelectModel { model_id, .. }) if model_id == "gpt-5.4"
+            Some(UiCommand::SelectModel { model_id, .. }) if model_id == "gpt-6.2-sol"
         ));
 
         // Toggle Permission mode right inside the message bar.
@@ -705,7 +712,7 @@ mod tests {
         rt.pointer_up(tx, ty);
         rt.frame(0.68);
         assert_ne!(rt.state.thinking_level, prev_think);
-        assert_eq!(rt.state.thinking_level, ThinkingLevelUi::Off);
+        assert_eq!(rt.state.thinking_level, ThinkingLevelUi::XHigh);
     }
 
     #[test]

@@ -83,6 +83,7 @@ pub enum UiCommand {
         enabled: bool,
     },
     RefreshSettingsData,
+    RefreshModels,
     SaveProviderKey {
         provider_id: String,
         api_key: String,
@@ -667,10 +668,32 @@ impl MitsuroUiState {
             .unwrap_or_else(|| "Select model".to_string())
     }
 
-    /// Unique provider names available in the loaded model catalog.
+    /// Whether a provider has active credentials configured (when provider status is known).
+    pub fn is_provider_configured(&self, provider_id: &str, provider_name: &str) -> bool {
+        if self.providers.is_empty() {
+            return true;
+        }
+        self.providers
+            .iter()
+            .find(|p| {
+                p.id.eq_ignore_ascii_case(provider_id)
+                    || p.name.eq_ignore_ascii_case(provider_name)
+            })
+            .is_none_or(|p| p.configured)
+    }
+
+    /// Loaded models belonging exclusively to configured providers.
+    pub fn configured_models(&self) -> Vec<&ModelOption> {
+        self.models
+            .iter()
+            .filter(|m| self.is_provider_configured(&m.provider_id, &m.provider))
+            .collect()
+    }
+
+    /// Unique configured provider names available in the loaded model catalog.
     pub fn model_providers(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for m in &self.models {
+        for m in self.configured_models() {
             if !out.iter().any(|p| p == &m.provider) {
                 out.push(m.provider.clone());
             }
@@ -678,11 +701,11 @@ impl MitsuroUiState {
         out
     }
 
-    /// Models matching the active provider pill and search query inside the popover.
+    /// Models from configured providers matching the active provider pill and search query.
     pub fn filtered_models(&self) -> Vec<&ModelOption> {
         let needle = self.model_search_input.text.trim().to_ascii_lowercase();
-        self.models
-            .iter()
+        self.configured_models()
+            .into_iter()
             .filter(|m| {
                 if let Some(ref prov) = self.model_provider_filter {
                     if &m.provider != prov {
@@ -860,31 +883,14 @@ impl MitsuroUiState {
         state.server_url_input = TextEdit::new("http://127.0.0.1:4193");
         state.models = vec![
             ModelOption {
-                id: "claude-sonnet-4-6".to_string(),
-                display_name: "Claude Sonnet 4.6".to_string(),
+                id: "claude-opus-5-5".to_string(),
+                display_name: "Claude Opus 5.5".to_string(),
                 provider: "Anthropic".to_string(),
                 provider_id: "anthropic".to_string(),
                 key: None,
-                context_window: 200_000,
+                context_window: 1_000_000,
                 supports_thinking: true,
                 supported_reasoning_levels: vec![
-                    ThinkingLevelUi::Off,
-                    ThinkingLevelUi::Low,
-                    ThinkingLevelUi::Medium,
-                    ThinkingLevelUi::High,
-                ],
-                supports_fast_mode: false,
-            },
-            ModelOption {
-                id: "claude-opus-4-6".to_string(),
-                display_name: "Claude Opus 4.6".to_string(),
-                provider: "Anthropic".to_string(),
-                provider_id: "anthropic".to_string(),
-                key: None,
-                context_window: 200_000,
-                supports_thinking: true,
-                supported_reasoning_levels: vec![
-                    ThinkingLevelUi::Off,
                     ThinkingLevelUi::Low,
                     ThinkingLevelUi::Medium,
                     ThinkingLevelUi::High,
@@ -893,26 +899,10 @@ impl MitsuroUiState {
                 supports_fast_mode: true,
             },
             ModelOption {
-                id: "gpt-5.4".to_string(),
-                display_name: "GPT-5.4".to_string(),
-                provider: "OpenAI".to_string(),
-                provider_id: "openai".to_string(),
-                key: None,
-                context_window: 272_000,
-                supports_thinking: true,
-                supported_reasoning_levels: vec![
-                    ThinkingLevelUi::Off,
-                    ThinkingLevelUi::Low,
-                    ThinkingLevelUi::Medium,
-                    ThinkingLevelUi::High,
-                ],
-                supports_fast_mode: true,
-            },
-            ModelOption {
-                id: "gemini-3.1-pro".to_string(),
-                display_name: "Gemini 3.1 Pro".to_string(),
-                provider: "Google".to_string(),
-                provider_id: "google".to_string(),
+                id: "claude-sonnet-5-5".to_string(),
+                display_name: "Claude Sonnet 5.5".to_string(),
+                provider: "Anthropic".to_string(),
+                provider_id: "anthropic".to_string(),
                 key: None,
                 context_window: 1_000_000,
                 supports_thinking: true,
@@ -920,11 +910,91 @@ impl MitsuroUiState {
                     ThinkingLevelUi::Low,
                     ThinkingLevelUi::Medium,
                     ThinkingLevelUi::High,
+                    ThinkingLevelUi::XHigh,
+                ],
+                supports_fast_mode: false,
+            },
+            ModelOption {
+                id: "gpt-6.2-sol".to_string(),
+                display_name: "GPT-6.2 Sol".to_string(),
+                provider: "OpenAI".to_string(),
+                provider_id: "openai".to_string(),
+                key: None,
+                context_window: 1_050_000,
+                supports_thinking: true,
+                supported_reasoning_levels: vec![
+                    ThinkingLevelUi::Low,
+                    ThinkingLevelUi::Medium,
+                    ThinkingLevelUi::High,
+                    ThinkingLevelUi::XHigh,
+                ],
+                supports_fast_mode: true,
+            },
+            ModelOption {
+                id: "gpt-6.2-astra".to_string(),
+                display_name: "GPT-6.2 Astra".to_string(),
+                provider: "OpenAI".to_string(),
+                provider_id: "openai".to_string(),
+                key: None,
+                context_window: 1_050_000,
+                supports_thinking: true,
+                supported_reasoning_levels: vec![
+                    ThinkingLevelUi::Low,
+                    ThinkingLevelUi::Medium,
+                    ThinkingLevelUi::High,
+                    ThinkingLevelUi::XHigh,
+                ],
+                supports_fast_mode: true,
+            },
+            ModelOption {
+                id: "MiniMax-M3.1-Flash".to_string(),
+                display_name: "MiniMax M3.1 Flash".to_string(),
+                provider: "MiniMax".to_string(),
+                provider_id: "minimax".to_string(),
+                key: None,
+                context_window: 1_000_000,
+                supports_thinking: true,
+                supported_reasoning_levels: vec![
+                    ThinkingLevelUi::Low,
+                    ThinkingLevelUi::Medium,
+                    ThinkingLevelUi::High,
+                    ThinkingLevelUi::XHigh,
+                ],
+                supports_fast_mode: true,
+            },
+            ModelOption {
+                id: "grok-4.7".to_string(),
+                display_name: "Grok 4.7".to_string(),
+                provider: "Grok".to_string(),
+                provider_id: "grok".to_string(),
+                key: None,
+                context_window: 500_000,
+                supports_thinking: true,
+                supported_reasoning_levels: vec![
+                    ThinkingLevelUi::Low,
+                    ThinkingLevelUi::Medium,
+                    ThinkingLevelUi::High,
+                    ThinkingLevelUi::XHigh,
+                ],
+                supports_fast_mode: false,
+            },
+            ModelOption {
+                id: "glm-5.4".to_string(),
+                display_name: "GLM 5.4".to_string(),
+                provider: "Z.ai".to_string(),
+                provider_id: "z_ai".to_string(),
+                key: None,
+                context_window: 1_000_000,
+                supports_thinking: true,
+                supported_reasoning_levels: vec![
+                    ThinkingLevelUi::Low,
+                    ThinkingLevelUi::High,
+                    ThinkingLevelUi::XHigh,
                 ],
                 supports_fast_mode: false,
             },
         ];
-        state.active_model = Some("claude-opus-4-6".to_string());
+        state.active_model = Some("claude-opus-5-5".to_string());
         state.thinking_level = ThinkingLevelUi::High;
         state.token_count = 24_800;
 
@@ -944,8 +1014,29 @@ impl MitsuroUiState {
                 supports_oauth: true,
             },
             ProviderStatusView {
-                id: "google".to_string(),
-                name: "Google".to_string(),
+                id: "minimax".to_string(),
+                name: "MiniMax".to_string(),
+                configured: true,
+                has_oauth: false,
+                supports_oauth: false,
+            },
+            ProviderStatusView {
+                id: "grok".to_string(),
+                name: "Grok".to_string(),
+                configured: true,
+                has_oauth: true,
+                supports_oauth: true,
+            },
+            ProviderStatusView {
+                id: "z_ai".to_string(),
+                name: "Z.ai".to_string(),
+                configured: false,
+                has_oauth: false,
+                supports_oauth: false,
+            },
+            ProviderStatusView {
+                id: "openrouter".to_string(),
+                name: "OpenRouter".to_string(),
                 configured: false,
                 has_oauth: false,
                 supports_oauth: false,

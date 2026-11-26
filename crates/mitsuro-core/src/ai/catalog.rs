@@ -233,7 +233,13 @@ fn credentials_for_dynamic_models_with_env(
             .map(|credential| CatalogCredential::oauth(credential, None))
             .into_iter()
             .collect(),
-        ProviderId::ZAi => Vec::new(),
+        ProviderId::ZAi => credentials
+            .get(&ProviderId::ZAi)
+            .cloned()
+            .or_else(|| env("Z_AI_API_KEY"))
+            .map(CatalogCredential::api_key)
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -264,7 +270,7 @@ pub async fn fetch_dynamic_models(
         }
         ProviderId::MiniMax => super::minimax_catalog::fetch_models(auth.credential()).await,
         ProviderId::Grok => super::grok::fetch_models(auth.credential()).await,
-        ProviderId::ZAi => anyhow::bail!("Z.ai does not expose a model-list endpoint"),
+        ProviderId::ZAi => super::zai_catalog::fetch_models(auth.credential()).await,
     }
 }
 
@@ -349,27 +355,26 @@ mod tests {
     }
 
     #[test]
-    fn static_zai_provider_has_no_runtime_catalog_identity() {
+    fn zai_api_catalog_reads_stored_or_env_key() {
         let mut credentials = CredentialStore::default();
         credentials.set(ProviderId::ZAi, "zai-key".to_string());
 
-        assert!(
-            credentials_for_dynamic_models_with_env(ProviderId::ZAi, &credentials, |_| Some(
-                "env-key".to_string()
-            ),)
-            .is_empty()
-        );
+        let auth =
+            credentials_for_dynamic_models_with_env(ProviderId::ZAi, &credentials, |_| None);
+        assert_eq!(auth.len(), 1);
+        assert_eq!(auth[0].kind, CatalogAuthKind::ApiKey);
+        assert_eq!(auth[0].credential(), "zai-key");
     }
 
     #[test]
-    fn dynamic_provider_list_includes_new_direct_catalogs() {
+    fn dynamic_provider_list_includes_all_six_providers() {
         let providers = super::dynamic_model_providers();
         assert!(providers.contains(&ProviderId::OpenRouter));
         assert!(providers.contains(&ProviderId::OpenAI));
         assert!(providers.contains(&ProviderId::Grok));
         assert!(providers.contains(&ProviderId::MiniMax));
         assert!(providers.contains(&ProviderId::Anthropic));
-        assert!(!providers.contains(&ProviderId::ZAi));
+        assert!(providers.contains(&ProviderId::ZAi));
     }
 
     #[test]

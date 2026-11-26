@@ -175,14 +175,15 @@ fn parse_model(model: GrokModel) -> Option<ModelMetadata> {
 
 /// Graded `reasoning_effort` support for Grok model IDs.
 ///
-/// Public xAI Grok 4.6 is low/medium/high plus extra-high (`xhigh`).
+/// Public xAI Grok 4.6+ / 4.7+ (and future 5.x) support low/medium/high plus
+/// extra-high (`xhigh`).
 /// Grok 4.5 is no longer listed; leftover 4.5 IDs keep the old ladder if resolved.
 /// Older subscription-only rows (grok-build, composer) stay output-only.
 fn graded_effort_for_grok_model(
     model_id: &str,
 ) -> Option<(Vec<ReasoningEffort>, ReasoningEffort, bool)> {
     let normalized = model_id.trim().to_ascii_lowercase().replace('_', "-");
-    if is_grok_46_family(&normalized) {
+    if is_grok_46_or_newer(&normalized) {
         return Some((
             vec![
                 ReasoningEffort::Low,
@@ -234,10 +235,28 @@ fn default_max_output(context_window: usize) -> usize {
     }
 }
 
-fn is_grok_46_family(normalized: &str) -> bool {
-    ["grok-4.6", "grok-4-6"]
-        .into_iter()
-        .any(|family| normalized.starts_with(family) || normalized.contains(family))
+fn is_grok_46_or_newer(normalized: &str) -> bool {
+    let tail = normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or(normalized);
+    let Some(rest) = tail.strip_prefix("grok-") else {
+        return false;
+    };
+    let mut nums = rest
+        .split(|ch: char| !ch.is_ascii_digit())
+        .filter(|seg| !seg.is_empty())
+        .filter_map(|seg| seg.parse::<u32>().ok());
+    let Some(major) = nums.next() else {
+        return false;
+    };
+    if major >= 5 {
+        return true;
+    }
+    if major == 4 {
+        return nums.next().is_some_and(|minor| minor >= 6 && minor < 20);
+    }
+    false
 }
 
 fn is_grok_45_family(normalized: &str) -> bool {

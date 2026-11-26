@@ -139,11 +139,18 @@ impl AiClient {
         }
 
         // MiniMax M3 uses the Anthropic-compatible adaptive toggle without an
-        // effort/budget. M2-family models reason mandatorily and reject an
-        // explicit Anthropic budget object, so omission is intentional there.
+        // effort/budget. MiniMax M3.1+ additionally accepts `output_config.effort`.
+        // M2-family models reason mandatorily and reject an explicit Anthropic
+        // budget object, so omission is intentional there.
         if self.provider_id() == ProviderId::MiniMax {
             if options.reasoning_control == Some(ReasoningControl::AnthropicAdaptive) {
                 body["thinking"] = serde_json::json!({ "type": "adaptive" });
+                let normalized = self.config().model.trim().to_ascii_lowercase();
+                if normalized.starts_with("minimax-m3.") {
+                    if let Some(effort) = options.anthropic_adaptive_effort {
+                        body["output_config"] = serde_json::json!({ "effort": effort.as_str() });
+                    }
+                }
             }
             return;
         }

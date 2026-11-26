@@ -9,7 +9,7 @@ use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Tex
 
 use crate::brand::{
     ICON_BOLT, ICON_BRAIN, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CODE, ICON_GIT, ICON_MODEL,
-    ICON_PLAN, ICON_SEND, ICON_SHIELD, ICON_STOP,
+    ICON_PLAN, ICON_REFRESH, ICON_SEND, ICON_SHIELD, ICON_STOP,
 };
 use crate::liquid_glass::{
     COMPOSER_CORNER_RADIUS, LiquidGlassKind, liquid_glass_backdrop, pulse_beam_ring,
@@ -78,6 +78,7 @@ pub(super) fn build_composer_dock(
 
 fn build_model_picker_popover(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
     let providers = s.model_providers();
+    let total_configured = s.configured_models().len();
     let filtered = s.filtered_models();
     let active_id = s.active_model.as_deref();
     let active_key = s.active_model_key.as_ref();
@@ -132,8 +133,8 @@ fn build_model_picker_popover(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> 
                 .py(18.0)
                 .center()
                 .child(
-                    text(if s.models.is_empty() {
-                        "No models loaded yet — configure a provider key in Settings."
+                    text(if total_configured == 0 {
+                        "No configured providers yet — add a key in Settings → Providers."
                     } else {
                         "No models match your filter."
                     })
@@ -158,11 +159,22 @@ fn build_model_picker_popover(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> 
                 .color(m.foreground),
         )
         .child(
-            Badge::new(format!("{} available", s.models.len()))
+            Badge::new(format!("{total_configured} available"))
                 .variant(BadgeVariant::Subtle)
                 .build(k),
         )
         .child(spacer())
+        .child(
+            Button::new("Refresh")
+                .icon(&ICON_REFRESH)
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut MitsuroUiState| {
+                    s.emit(UiCommand::RefreshModels);
+                })
+                .build(k)
+                .key("model-picker-refresh-btn"),
+        )
         .child(
             Button::new("Providers")
                 .variant(ButtonVariant::GhostMuted)

@@ -760,7 +760,7 @@ pub(crate) fn spawn_provider_model_catalog_refresh(
     });
 }
 
-async fn refresh_model_catalogs(
+pub(crate) async fn refresh_model_catalogs(
     registry: &SharedModelRegistry,
     credentials: &Arc<RwLock<CredentialStore>>,
     db_path: &Path,

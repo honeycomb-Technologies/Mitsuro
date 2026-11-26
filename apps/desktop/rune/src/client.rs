@@ -243,7 +243,7 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                             s.settings_notice = Some(format!("Connected to {cleaned}"));
                         });
                         if let Some(ref url) = base_url {
-                            let (def_m, def_k) = refresh_models(&client, url, &handle).await;
+                            let (def_m, def_k) = refresh_models(&client, url, &handle, false).await;
                             if current_model.is_none() {
                                 current_model = def_m;
                                 current_model_key = def_k;
@@ -287,18 +287,27 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                     match cmd {
                         UiCommand::ConnectServer { .. } => {}
                         UiCommand::RefreshWorkspace => {
-                            let (def_m, def_k) = refresh_models(&client, url, &handle).await;
+                            let (def_m, def_k) = refresh_models(&client, url, &handle, false).await;
                             if current_model.is_none() {
                                 current_model = def_m;
                                 current_model_key = def_k;
                             }
                             refresh_workspace(&client, url, &handle).await;
+                            refresh_settings_data(&client, url, &handle).await;
                             if let Some(ref wd) = current_working_dir {
                                 refresh_git(&client, url, Some(wd.as_str()), &handle).await;
                             }
                         }
                         UiCommand::RefreshSettingsData => {
                             refresh_settings_data(&client, url, &handle).await;
+                            let _ = refresh_models(&client, url, &handle, false).await;
+                        }
+                        UiCommand::RefreshModels => {
+                            let (def_m, def_k) = refresh_models(&client, url, &handle, true).await;
+                            if current_model.is_none() {
+                                current_model = def_m;
+                                current_model_key = def_k;
+                            }
                         }
                         UiCommand::SelectProject { project_id } => {
                             current_working_dir =
@@ -435,7 +444,7 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                         ));
                                     });
                                     refresh_settings_data(&client, url, &handle).await;
-                                    let _ = refresh_models(&client, url, &handle).await;
+                                    let _ = refresh_models(&client, url, &handle, true).await;
                                 }
                                 Ok(resp) => {
                                     let status = resp.status();
@@ -464,7 +473,7 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                     Some(format!("Removed API key for {provider_id}."));
                             });
                             refresh_settings_data(&client, url, &handle).await;
-                            let _ = refresh_models(&client, url, &handle).await;
+                            let _ = refresh_models(&client, url, &handle, true).await;
                         }
                         UiCommand::RefreshSkills => {
                             let _ = client
@@ -530,9 +539,27 @@ async fn refresh_models(
     client: &reqwest::Client,
     base_url: &str,
     handle: &AppHandle<MitsuroUiState>,
+    force_live: bool,
 ) -> (Option<String>, Option<Value>) {
-    let Ok(resp) = client.get(format!("{base_url}/api/models")).send().await else {
-        return (None, None);
+    let resp = if force_live {
+        match client
+            .post(format!("{base_url}/api/models/refresh"))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp,
+            _ => {
+                let Ok(resp) = client.get(format!("{base_url}/api/models")).send().await else {
+                    return (None, None);
+                };
+                resp
+            }
+        }
+    } else {
+        let Ok(resp) = client.get(format!("{base_url}/api/models")).send().await else {
+            return (None, None);
+        };
+        resp
     };
     if !resp.status().is_success() {
         return (None, None);

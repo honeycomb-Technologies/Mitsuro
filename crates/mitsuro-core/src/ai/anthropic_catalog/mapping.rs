@@ -92,7 +92,7 @@ pub(super) fn parse_model(raw: AnthropicModel) -> Option<ModelMetadata> {
     metadata.reasoning_is_mandatory = reasoning_is_mandatory;
     metadata.reasoning_control = reasoning_control;
 
-    if is_opus_4_8(&id) {
+    if supports_anthropic_fast_mode(&id) {
         metadata.fast_mode = Some(FastMode::AnthropicFast);
     }
 
@@ -182,10 +182,16 @@ fn default_effort(levels: &[ReasoningEffort]) -> Option<ReasoningEffort> {
 fn curated_capabilities(id: &str) -> Option<CuratedCapabilities> {
     let normalized = id.to_ascii_lowercase().replace('.', "-");
     if normalized.starts_with("claude-fable-5") {
-        return Some(adaptive_capabilities(true));
+        return Some(adaptive_capabilities(true, ReasoningEffort::High));
+    }
+    if normalized.starts_with("claude-opus-5") {
+        return Some(adaptive_capabilities(true, ReasoningEffort::Medium));
+    }
+    if normalized.starts_with("claude-haiku-5") {
+        return Some(adaptive_capabilities(false, ReasoningEffort::Medium));
     }
     if normalized.starts_with("claude-opus-4-8") || normalized.starts_with("claude-sonnet-5") {
-        return Some(adaptive_capabilities(false));
+        return Some(adaptive_capabilities(false, ReasoningEffort::High));
     }
     if normalized.starts_with("claude-haiku-4-5") {
         return Some(CuratedCapabilities {
@@ -202,23 +208,25 @@ fn curated_capabilities(id: &str) -> Option<CuratedCapabilities> {
     None
 }
 
-fn adaptive_capabilities(reasoning_is_mandatory: bool) -> CuratedCapabilities {
+fn adaptive_capabilities(
+    reasoning_is_mandatory: bool,
+    default_level: ReasoningEffort,
+) -> CuratedCapabilities {
     CuratedCapabilities {
         context_window: 1_000_000,
         max_output: 128_000,
         supports_thinking: true,
         reasoning_levels: ADAPTIVE_LEVELS,
-        default_reasoning_level: Some(ReasoningEffort::High),
+        default_reasoning_level: Some(default_level),
         reasoning_is_mandatory,
         reasoning_control: Some(ReasoningControl::AnthropicAdaptive),
         supports_vision: true,
     }
 }
 
-fn is_opus_4_8(id: &str) -> bool {
-    id.to_ascii_lowercase()
-        .replace('.', "-")
-        .starts_with("claude-opus-4-8")
+fn supports_anthropic_fast_mode(id: &str) -> bool {
+    let normalized = id.to_ascii_lowercase().replace('.', "-");
+    normalized.starts_with("claude-opus-5") || normalized.starts_with("claude-opus-4-8")
 }
 
 fn positive(value: Option<usize>) -> Option<usize> {

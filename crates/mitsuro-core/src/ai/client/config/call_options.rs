@@ -1048,7 +1048,7 @@ mod tests {
 
         let canonical = options.canonicalized_for(
             ProviderId::OpenRouter,
-            "openai/gpt-5.6-sol",
+            "openai/gpt-6.2-sol",
             ApiFormat::Anthropic,
         );
 
