@@ -100,6 +100,10 @@ pub enum UiCommand {
     StartProviderOAuth {
         provider_id: String,
     },
+    SubmitOAuthCode {
+        provider_id: String,
+        code: String,
+    },
     RefreshSkills,
     RefreshGit,
 }
@@ -514,6 +518,8 @@ pub struct MitsuroUiState {
     pub providers: Vec<ProviderStatusView>,
     pub provider_key_inputs: BTreeMap<String, TextEdit>,
     pub editing_provider_id: Option<String>,
+    pub oauth_paste_provider_id: Option<String>,
+    pub oauth_code_input: TextEdit,
     pub skills: Vec<SkillSummaryView>,
     pub memories: Vec<MemorySummaryView>,
     pub mcp_servers: Vec<McpServerView>,
@@ -592,6 +598,8 @@ impl MitsuroUiState {
             providers: Vec::new(),
             provider_key_inputs: BTreeMap::new(),
             editing_provider_id: None,
+            oauth_paste_provider_id: None,
+            oauth_code_input: TextEdit::new(""),
             skills: Vec::new(),
             memories: Vec::new(),
             mcp_servers: Vec::new(),

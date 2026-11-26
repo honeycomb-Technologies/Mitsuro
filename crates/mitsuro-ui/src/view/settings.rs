@@ -968,6 +968,56 @@ fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El 
                 .gap(12.0)
                 .child(header_row);
 
+            if s.oauth_paste_provider_id.as_deref() == Some(prov.id.as_str()) {
+                let pid_submit = prov.id.clone();
+                let paste_row = row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        el().grow(1.0).min_w(0.0).child(
+                            TextInput::new(&s.oauth_code_input)
+                                .placeholder("Paste authorization code from browser…")
+                                .width(None)
+                                .large()
+                                .on_edit(|s: &mut MitsuroUiState| &mut s.oauth_code_input)
+                                .build(k)
+                                .key(format!("oauth-code-input-{}", prov.id)),
+                        ),
+                    )
+                    .child(
+                        Button::new("Complete Sign-in")
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Large)
+                            .on_press(move |s: &mut MitsuroUiState| {
+                                let code = s.oauth_code_input.text.trim().to_string();
+                                if !code.is_empty() {
+                                    s.oauth_code_input = TextEdit::new("");
+                                    s.settings_notice = Some(format!(
+                                        "Exchanging authorization code for {}…",
+                                        pid_submit
+                                    ));
+                                    s.emit(UiCommand::SubmitOAuthCode {
+                                        provider_id: pid_submit.clone(),
+                                        code,
+                                    });
+                                }
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|s: &mut MitsuroUiState| {
+                                s.oauth_paste_provider_id = None;
+                                s.oauth_code_input = TextEdit::new("");
+                            })
+                            .build(k),
+                    );
+                item = item.child(paste_row);
+            }
+
             if is_editing {
                 let draft = s
                     .provider_key_inputs

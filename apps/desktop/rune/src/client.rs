@@ -687,13 +687,18 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                 payload["flow_type"] = json!("browser");
                             }
                             match client
-                                .post(format!("{url}/api/oauth/start"))
+                                .post(format!("{url}/api/auth/oauth/start"))
                                 .json(&payload)
                                 .send()
                                 .await
                             {
                                 Ok(resp) if resp.status().is_success() => {
                                     let body = resp.json::<Value>().await.ok();
+                                    let paste_code = body
+                                        .as_ref()
+                                        .and_then(|v| v.get("paste_code"))
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
                                     let auth_url = body
                                         .as_ref()
                                         .and_then(|v| v.get("auth_url"))
@@ -706,18 +711,87 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                             .arg(open_url)
                                             .spawn();
                                     }
-                                    let msg = match auth_url {
-                                        Some(u) => format!(
-                                            "Opened browser sign-in for {provider_id} ({u}). Complete login then click Refresh."
-                                        ),
-                                        None => format!(
-                                            "Started browser sign-in for {provider_id}. Complete login in your browser, then click Refresh."
-                                        ),
-                                    };
-                                    handle.update(move |s, _| {
-                                        s.settings_notice = Some(msg);
-                                        s.status_banner = None;
-                                    });
+                                    if paste_code {
+                                        let pid_ui = provider_id.clone();
+                                        handle.update(move |s, _| {
+                                            s.oauth_paste_provider_id = Some(pid_ui.clone());
+                                            s.oauth_code_input = TextEdit::new("");
+                                            s.settings_notice = Some(format!(
+                                                "Browser opened for {pid_ui}. Complete login, copy the authorization code, and paste it below."
+                                            ));
+                                            s.status_banner = None;
+                                        });
+                                    } else {
+                                        let pid_ui = provider_id.clone();
+                                        handle.update(move |s, _| {
+                                            s.oauth_paste_provider_id = None;
+                                            s.settings_notice = Some(format!(
+                                                "Browser sign-in opened for {pid_ui}. Complete login in your browser…"
+                                            ));
+                                            s.status_banner = None;
+                                        });
+                                        // Poll OAuth completion in the background and auto-refresh providers + models.
+                                        let poll_client = client.clone();
+                                        let poll_url = url.clone();
+                                        let poll_handle = handle.clone();
+                                        let poll_pid = provider_id.clone();
+                                        tokio::spawn(async move {
+                                            for _ in 0..90 {
+                                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                                let Ok(r) = poll_client
+                                                    .get(format!(
+                                                        "{poll_url}/api/auth/oauth/status/{poll_pid}"
+                                                    ))
+                                                    .send()
+                                                    .await
+                                                else {
+                                                    break;
+                                                };
+                                                if !r.status().is_success() {
+                                                    break;
+                                                }
+                                                let Ok(st) = r.json::<Value>().await else {
+                                                    break;
+                                                };
+                                                let active = st
+                                                    .get("flow_active")
+                                                    .and_then(Value::as_bool)
+                                                    .unwrap_or(false);
+                                                if !active {
+                                                    let has_tok = st
+                                                        .get("has_token")
+                                                        .and_then(Value::as_bool)
+                                                        .unwrap_or(false);
+                                                    refresh_settings_data(
+                                                        &poll_client,
+                                                        &poll_url,
+                                                        &poll_handle,
+                                                    )
+                                                    .await;
+                                                    let _ = refresh_models(
+                                                        &poll_client,
+                                                        &poll_url,
+                                                        &poll_handle,
+                                                        true,
+                                                    )
+                                                    .await;
+                                                    let msg = if has_tok {
+                                                        format!(
+                                                            "Signed in to {poll_pid} and refreshed live models."
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "OAuth flow for {poll_pid} ended without a token. Try again."
+                                                        )
+                                                    };
+                                                    poll_handle.update(move |s, _| {
+                                                        s.settings_notice = Some(msg);
+                                                    });
+                                                    break;
+                                                }
+                                            }
+                                        });
+                                    }
                                 }
                                 Ok(resp) => {
                                     let status = resp.status();
@@ -733,6 +807,63 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                     handle.update(move |s, _| {
                                         s.settings_notice = Some(format!(
                                             "OAuth sign-in request failed for {provider_id}: {msg}"
+                                        ));
+                                    });
+                                }
+                            }
+                        }
+                        UiCommand::SubmitOAuthCode { provider_id, code } => {
+                            let (clean_code, state_part) = match code.split_once('#') {
+                                Some((c, st)) => {
+                                    (c.trim().to_string(), Some(st.trim().to_string()))
+                                }
+                                None => (code.trim().to_string(), None),
+                            };
+                            let mut payload = json!({
+                                "provider": provider_id,
+                                "code": clean_code,
+                            });
+                            if let Some(st) = state_part.filter(|s| !s.is_empty()) {
+                                payload["state"] = json!(st);
+                            }
+                            match client
+                                .post(format!("{url}/api/auth/oauth/exchange"))
+                                .json(&payload)
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    let pid_ui = provider_id.clone();
+                                    handle.update(move |s, _| {
+                                        s.oauth_paste_provider_id = None;
+                                        s.oauth_code_input = TextEdit::new("");
+                                        s.settings_notice = Some(format!(
+                                            "Signed in to {pid_ui} and refreshed live models."
+                                        ));
+                                        s.status_banner = None;
+                                    });
+                                    refresh_settings_data(&client, url, &handle).await;
+                                    let catalog = refresh_models(&client, url, &handle, true).await;
+                                    sync_worker_model(
+                                        &catalog,
+                                        &mut current_model,
+                                        &mut current_model_key,
+                                    );
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Code exchange failed for {provider_id} ({status}): {err}"
+                                        ));
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Code exchange request failed for {provider_id}: {msg}"
                                         ));
                                     });
                                 }
