@@ -59,7 +59,7 @@ pub enum UiCommand {
         prompt: String,
     },
     CancelStream {
-        session_id: String,
+        session_id: Option<String>,
     },
     ApproveTool {
         session_id: String,
@@ -919,6 +919,15 @@ impl MitsuroUiState {
         if let Some(last) = self.turns.last_mut() {
             last.is_streaming = false;
         }
+    }
+
+    /// Immediately stop the active stream in the UI and notify the host/server
+    /// to cancel both the HTTP SSE task and server-side orchestrator loop.
+    pub fn cancel_active_stream(&mut self) {
+        let sid = self.active_thread_id.clone();
+        self.finish_stream();
+        self.pending_approval = None;
+        self.emit(UiCommand::CancelStream { session_id: sid });
     }
 
     /// Toggle expand/collapse for a folder group in the sidebar tree.

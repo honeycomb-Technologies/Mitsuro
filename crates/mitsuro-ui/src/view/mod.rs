@@ -793,6 +793,21 @@ mod tests {
             stream_fx > idle_fx,
             "streaming must mount the animated Violet Pulse beam effect slot"
         );
+
+        // Stop stream button must cancel cleanly even when active_thread_id is None (brand-new turn).
+        rt_stream.state.active_thread_id = None;
+        rt_stream.frame(1.0 / 60.0);
+        let (sx, sy) = rt_stream
+            .find("composer-stop-btn")
+            .expect("stop stream button during streaming");
+        rt_stream.pointer_down(sx, sy);
+        rt_stream.pointer_up(sx, sy);
+        rt_stream.frame(2.0 / 60.0);
+        assert!(!rt_stream.state.is_streaming);
+        assert!(matches!(
+            rt_stream.state.pending_commands.last(),
+            Some(UiCommand::CancelStream { session_id: None })
+        ));
     }
 
     #[test]

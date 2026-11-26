@@ -610,25 +610,43 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                             if let Some(task) = active_stream.take() {
                                 task.abort();
                             }
-                            let _ = client
-                                .post(format!("{url}/api/sessions/{session_id}/cancel"))
-                                .send()
-                                .await;
-                            handle.update(|s, _| s.finish_stream());
+                            handle.update(|s, _| {
+                                s.finish_stream();
+                                s.pending_approval = None;
+                            });
+                            let resolved_sid = match session_id {
+                                Some(sid) if !sid.trim().is_empty() => Some(sid),
+                                _ => current_session_id.lock().await.clone(),
+                            };
+                            if let Some(sid) = resolved_sid {
+                                let _ = client
+                                    .post(format!("{url}/api/sessions/{sid}/cancel"))
+                                    .timeout(Duration::from_secs(3))
+                                    .send()
+                                    .await;
+                                refresh_sessions(&client, url, &handle).await;
+                            }
                         }
                         UiCommand::ApproveTool {
                             session_id,
                             tool_call_id,
                             approved,
                         } => {
-                            let _ = client
-                                .post(format!("{url}/api/sessions/{session_id}/tool-approval"))
-                                .json(&json!({
-                                    "tool_call_id": tool_call_id,
-                                    "approved": approved,
-                                }))
-                                .send()
-                                .await;
+                            let resolved_sid = if session_id.trim().is_empty() {
+                                current_session_id.lock().await.clone().unwrap_or_default()
+                            } else {
+                                session_id
+                            };
+                            if !resolved_sid.is_empty() {
+                                let _ = client
+                                    .post(format!("{url}/api/sessions/{resolved_sid}/tool-approval"))
+                                    .json(&json!({
+                                        "tool_call_id": tool_call_id,
+                                        "approved": approved,
+                                    }))
+                                    .send()
+                                    .await;
+                            }
                         }
                         UiCommand::RunSchedule { schedule_id } => {
                             let _ = client
@@ -1674,7 +1692,22 @@ async fn stream_chat_turn(
         return;
     }
 
-    let mut active_sid = params.session_id;
+    let header_sid = response
+        .headers()
+        .get("x-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut active_sid = header_sid.or(params.session_id);
+    if let Some(ref sid_owned) = active_sid {
+        *shared_session_id.lock().await = Some(sid_owned.clone());
+        let sid_ui = sid_owned.clone();
+        handle.update(move |s, _| {
+            s.active_thread_id = Some(sid_ui);
+        });
+    }
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
 
@@ -1731,7 +1764,11 @@ fn apply_sse_event(
             }
         }
         "thinking_delta" => {
-            if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+            if let Some(delta) = event
+                .get("thinking")
+                .or_else(|| event.get("delta"))
+                .and_then(Value::as_str)
+            {
                 let text = delta.to_string();
                 handle.update(move |s, _| s.push_thinking_delta(&text));
             }
@@ -1745,7 +1782,7 @@ fn apply_sse_event(
                 handle.update(move |s, _| s.token_count = total as usize);
             }
         }
-        "tool_call_start" => {
+        "tool_call_start" | "tool_executing" => {
             let id = event
                 .get("id")
                 .or_else(|| event.get("tool_call_id"))
@@ -1757,9 +1794,17 @@ fn apply_sse_event(
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_string();
+            let label = if kind == "tool_executing" {
+                "running…"
+            } else {
+                "preparing…"
+            };
             handle.update(move |s, _| {
-                s.upsert_tool_call(id, name, ToolCallStatus::Running, "executing…".to_string());
+                s.upsert_tool_call(id, name, ToolCallStatus::Running, label.to_string());
             });
+        }
+        "tool_approved" | "tool_denied" => {
+            handle.update(|s, _| s.pending_approval = None);
         }
         "tool_call_complete" | "tool_result" => {
             let id = event

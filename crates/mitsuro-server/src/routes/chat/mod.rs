@@ -122,7 +122,7 @@ async fn chat(
     user: Option<CurrentUser>,
     headers: HeaderMap,
     Json(req): Json<ChatRequest>,
-) -> Result<Sse<ReceiverStream<Result<Event, Infallible>>>, AppError> {
+) -> Result<(HeaderMap, Sse<ReceiverStream<Result<Event, Infallible>>>), AppError> {
     validate_content_blocks(&req.content)?;
 
     let user_id = current_user_id(user.as_ref()).map(ToOwned::to_owned);
@@ -175,7 +175,13 @@ async fn chat(
     ctx.session_manager
         .update_session_permission_mode(&session_id, permission_mode)?;
 
-    start_orchestrator_sse(&state, ctx, work_mode, permission_mode, is_first_message).await
+    let sse =
+        start_orchestrator_sse(&state, ctx, work_mode, permission_mode, is_first_message).await?;
+    let mut response_headers = HeaderMap::new();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&session_id) {
+        response_headers.insert("x-session-id", value);
+    }
+    Ok((response_headers, sse))
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────

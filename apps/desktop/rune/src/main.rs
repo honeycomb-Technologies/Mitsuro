@@ -76,10 +76,8 @@ fn dispatch_global_key(s: &mut MitsuroUiState, ev: &KeyEvent, _tx: &mut Tx) -> b
                 return true;
             }
             if s.is_streaming {
-                if let Some(sid) = s.active_thread_id.clone() {
-                    s.emit(UiCommand::CancelStream { session_id: sid });
-                    return true;
-                }
+                s.cancel_active_stream();
+                return true;
             }
         }
         _ => {}

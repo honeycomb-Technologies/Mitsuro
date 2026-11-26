@@ -583,9 +583,7 @@ fn build_liquid_glass_composer(
                     return true;
                 }
                 if s.is_streaming {
-                    if let Some(sid) = s.active_thread_id.clone() {
-                        s.emit(UiCommand::CancelStream { session_id: sid });
-                    }
+                    s.cancel_active_stream();
                     return true;
                 }
             }
@@ -602,11 +600,7 @@ fn build_liquid_glass_composer(
             .center()
             .fill(m.error)
             .hit()
-            .on_press(|s: &mut MitsuroUiState| {
-                if let Some(sid) = s.active_thread_id.clone() {
-                    s.emit(UiCommand::CancelStream { session_id: sid });
-                }
-            })
+            .on_press(|s: &mut MitsuroUiState| s.cancel_active_stream())
             .child(icon(&ICON_STOP, 18.0).color(m.on_accent))
     } else {
         let can_send = !s.composer.text.trim().is_empty();
