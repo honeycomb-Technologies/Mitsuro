@@ -1,16 +1,19 @@
-//! Projects & Threads navigation sidebar with FTS5 search, project creation, and Settings access.
+//! Unified Folder/Project collapsible thread tree (Eddie layout in Mitsuro Graphite Brass
+//! styling, zero horizontal cross-lines) + live `/api/files/browse` directory picker.
 
-use rune::{El, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::shell::RowStatus;
+use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Sidebar, SidebarRow,
-    SidebarSection, TextInput,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner, TextInput,
 };
 
 use crate::brand::{
-    ICON_FOLDER, ICON_PLUS, ICON_SETTINGS, ICON_SYSTEM, ICON_THREAD, ICON_TRASH, MITSURO_HEX_MARK,
+    ICON_BACK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_COMPOSE, ICON_FOLDER, ICON_FOLDER_PLUS,
+    ICON_SETTINGS, ICON_THREAD, ICON_TRASH, MITSURO_HEX_MARK,
 };
-use crate::state::{ActiveSurface, ConnectionStatus, MitsuroUiState, UiCommand};
+use crate::state::{
+    ActiveSurface, ConnectionStatus, FolderGroup, MitsuroUiState, ThreadSummary, UiCommand,
+    folder_basename,
+};
 use crate::tokens::MitsuroTokens;
 
 pub(super) fn build_sidebar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
@@ -23,9 +26,10 @@ pub(super) fn build_sidebar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
     let brand_bar = row()
         .key("sidebar-brand")
         .w_full()
-        .px(8.0)
-        .py(6.0)
-        .gap(9.0)
+        .px(12.0)
+        .pt(12.0)
+        .pb(6.0)
+        .gap(8.0)
         .center_y()
         .child(icon(&MITSURO_HEX_MARK, 18.0).color(m.brass))
         .child(
@@ -35,12 +39,31 @@ pub(super) fn build_sidebar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
         )
         .child(spacer())
         .child(
-            IconButton::new(&ICON_PLUS)
+            IconButton::new(&ICON_FOLDER_PLUS)
+                .label("Select working folder")
+                .variant(if s.folder_picker_open {
+                    IconButtonVariant::Neutral
+                } else {
+                    IconButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut MitsuroUiState| {
+                    s.folder_picker_open = !s.folder_picker_open;
+                    if s.folder_picker_open {
+                        let start = s.active_directory.clone();
+                        s.emit(UiCommand::BrowseDirectory { path: start });
+                    }
+                })
+                .build(k)
+                .key("sidebar-open-folder-btn"),
+        )
+        .child(
+            IconButton::new(&ICON_COMPOSE)
                 .label("New thread")
                 .variant(IconButtonVariant::Neutral)
-                .control_size(ControlSize::Large)
+                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut MitsuroUiState| {
-                    let project_id = s.selected_project_id.clone();
+                    let dir = s.active_directory.clone();
                     s.active_surface = ActiveSurface::Workspace;
                     s.active_thread_id = None;
                     s.turns.clear();
@@ -48,222 +71,144 @@ pub(super) fn build_sidebar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                     s.queued_inputs.clear();
                     s.pending_approval = None;
                     s.compact_drawer_open = false;
-                    s.emit(UiCommand::NewThread { project_id });
+                    s.emit(UiCommand::NewThreadInDirectory { directory: dir });
                 })
                 .build(k)
                 .key("sidebar-new-thread"),
         );
 
-    let search_bar = TextInput::new(&s.search_input)
-        .placeholder("Search threads (FTS5)…")
-        .leading_icon(k.glyph.search)
-        .large()
-        .on_edit(|s: &mut MitsuroUiState| &mut s.search_input)
-        .on_submit(|s: &mut MitsuroUiState, _| {
-            let q = s.search_input.text.trim().to_string();
-            s.emit(UiCommand::SearchThreads { query: q });
-        })
-        .build(k)
-        .key("sidebar-search");
-
-    // Projects section with "+ Add" action and "All Projects" option
-    let add_proj_btn = IconButton::new(&ICON_PLUS)
-        .label("Add project")
-        .variant(IconButtonVariant::Ghost)
-        .control_size(ControlSize::Regular)
-        .on_press(|s: &mut MitsuroUiState| s.adding_project = !s.adding_project)
-        .build(k)
-        .key("sidebar-add-project-toggle");
-
-    let mut projects_section = SidebarSection::new("Projects")
-        .key("section-projects")
-        .count(s.projects.len())
-        .action(add_proj_btn);
-
-    // "All Projects" filter row
-    let all_selected = s.selected_project_id.is_none();
-    projects_section = projects_section.row(
-        SidebarRow::new("All Projects")
-            .height(34.0)
-            .icon(&ICON_FOLDER)
-            .badge(s.threads.len().to_string())
-            .selected(all_selected)
-            .on_select(|s: &mut MitsuroUiState, _| {
-                s.active_surface = ActiveSurface::Workspace;
-                s.selected_project_id = None;
-                s.emit(UiCommand::SelectProject { project_id: None });
+    let search_bar = el().w_full().px(12.0).pb(8.0).child(
+        TextInput::new(&s.search_input)
+            .placeholder("Search threads…")
+            .leading_icon(k.glyph.search)
+            .width(None)
+            .on_edit(|s: &mut MitsuroUiState| &mut s.search_input)
+            .on_submit(|s: &mut MitsuroUiState, _| {
+                let q = s.search_input.text.trim().to_string();
+                s.emit(UiCommand::SearchThreads { query: q });
             })
             .build(k)
-            .key("project-all"),
+            .key("sidebar-search"),
     );
 
-    for project in &s.projects {
-        let pid = project.id.clone();
-        let selected = s.selected_project_id.as_deref() == Some(project.id.as_str());
-        let glyph = if project.is_system {
-            &ICON_SYSTEM
-        } else {
-            &ICON_FOLDER
-        };
-        let row_el = SidebarRow::new(project.name.clone())
-            .height(34.0)
-            .icon(glyph)
-            .badge(project.thread_count.to_string())
-            .selected(selected)
-            .on_select(move |s: &mut MitsuroUiState, _| {
-                s.active_surface = ActiveSurface::Workspace;
-                s.selected_project_id = Some(pid.clone());
-                s.emit(UiCommand::SelectProject {
-                    project_id: Some(pid.clone()),
-                });
-            })
-            .build(k)
-            .key(format!("project-{}", project.id));
-        projects_section = projects_section.row(row_el);
+    let mut body_list = col()
+        .key("sidebar-tree-list")
+        .w_full()
+        .px(10.0)
+        .py(4.0)
+        .gap(6.0);
+
+    if s.folder_picker_open {
+        body_list = body_list.child(build_folder_picker_panel(s, k, m));
     }
-
-    // Threads section
-    let visible = s.visible_threads();
-    let mut threads_section = SidebarSection::new("Threads")
-        .key("section-threads")
-        .count(visible.len());
-
-    for thread in visible {
-        let tid = thread.id.clone();
-        let delete_tid = thread.id.clone();
-        let selected = s.active_thread_id.as_deref() == Some(thread.id.as_str());
-        let delete_btn = IconButton::new(&ICON_TRASH)
-            .label("Delete thread")
-            .variant(IconButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut MitsuroUiState| {
-                s.threads.retain(|t| t.id != delete_tid);
-                if s.active_thread_id.as_deref() == Some(delete_tid.as_str()) {
-                    s.active_thread_id = None;
-                    s.turns.clear();
-                }
-                s.emit(UiCommand::DeleteThread {
-                    session_id: delete_tid.clone(),
-                });
-            })
-            .build(k);
-
-        let mut row_builder = SidebarRow::new(thread.title.clone())
-            .height(38.0)
-            .icon(&ICON_THREAD)
-            .detail(thread.updated_at.clone())
-            .selected(selected)
-            .on_select(move |s: &mut MitsuroUiState, _| {
-                s.active_surface = ActiveSurface::Workspace;
-                s.active_thread_id = Some(tid.clone());
-                s.compact_drawer_open = false;
-                s.emit(UiCommand::SelectThread {
-                    session_id: tid.clone(),
-                });
-            });
-        if selected {
-            row_builder = row_builder.trailing(delete_btn);
-        }
-        if thread.agent_state == "streaming" || thread.agent_state == "tool_executing" {
-            row_builder = row_builder.status(RowStatus::Busy);
-        } else if thread.agent_state == "awaiting_input" {
-            row_builder = row_builder.status(RowStatus::Attention);
-        }
-        threads_section =
-            threads_section.row(row_builder.build(k).key(format!("thread-{}", thread.id)));
-    }
-
-    let mut sidebar = Sidebar::new()
-        .label("Projects and threads")
-        .header(brand_bar)
-        .header(search_bar);
-
-    if s.adding_project {
-        let add_form = col()
-            .key("add-project-form")
-            .w_full()
-            .padding(10.0)
-            .radius(12.0)
-            .fill(m.surface_elevated)
-            .border(1.0, m.glass_border)
-            .gap(8.0)
-            .child(
-                TextInput::new(&s.new_project_name)
-                    .placeholder("Project name")
-                    .on_edit(|s: &mut MitsuroUiState| &mut s.new_project_name)
-                    .build(k),
-            )
-            .child(
-                TextInput::new(&s.new_project_path)
-                    .placeholder("Folder path (optional)")
-                    .on_edit(|s: &mut MitsuroUiState| &mut s.new_project_path)
-                    .build(k),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .child(
-                        Button::new("Cancel")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|s: &mut MitsuroUiState| s.adding_project = false)
-                            .build(k),
-                    )
-                    .child(spacer())
-                    .child(
-                        Button::new("Add")
-                            .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|s: &mut MitsuroUiState| {
-                                let name = s.new_project_name.text.trim().to_string();
-                                if name.is_empty() {
-                                    return;
-                                }
-                                let path = s.new_project_path.text.trim().to_string();
-                                let root_path = (!path.is_empty()).then_some(path);
-                                s.new_project_name = rune::TextEdit::new("");
-                                s.new_project_path = rune::TextEdit::new("");
-                                s.adding_project = false;
-                                s.emit(UiCommand::CreateProject { name, root_path });
-                            })
-                            .build(k),
-                    ),
-            );
-        sidebar = sidebar.header(add_form);
-    }
-
-    sidebar = sidebar.section(projects_section).section(threads_section);
 
     if !s.search_hits.is_empty() {
-        let mut hits_section = SidebarSection::new("Search Results")
-            .key("section-search-hits")
-            .count(s.search_hits.len());
+        let mut hits_col = col().key("section-search-hits").w_full().gap(4.0);
+        hits_col = hits_col.child(
+            text(format!("SEARCH RESULTS ({})", s.search_hits.len()))
+                .font(TextStyle::new(11.0, 620.0))
+                .color(m.muted_foreground)
+                .px(8.0)
+                .pt(4.0),
+        );
         for hit in &s.search_hits {
             let sid = hit.session_id.clone();
-            let hit_row = SidebarRow::new(hit.session_title.clone())
-                .subtitle(hit.snippet.clone())
-                .selected(s.active_thread_id.as_deref() == Some(hit.session_id.as_str()))
-                .on_select(move |s: &mut MitsuroUiState, _| {
-                    s.active_surface = ActiveSurface::Workspace;
-                    s.active_thread_id = Some(sid.clone());
-                    s.compact_drawer_open = false;
-                    s.emit(UiCommand::SelectThread {
-                        session_id: sid.clone(),
-                    });
-                })
-                .build(k)
-                .key(format!("hit-{}-{}", hit.session_id, hit.message_id));
-            hits_section = hits_section.row(hit_row);
+            let selected = s.active_thread_id.as_deref() == Some(hit.session_id.as_str());
+            hits_col = hits_col.child(
+                col()
+                    .key(format!("hit-{}-{}", hit.session_id, hit.message_id))
+                    .role("button")
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(10.0)
+                    .gap(2.0)
+                    .fill(if selected {
+                        m.surface_elevated
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(k.c.hover)
+                    .hit()
+                    .on_press(move |s: &mut MitsuroUiState| {
+                        s.active_surface = ActiveSurface::Workspace;
+                        s.active_thread_id = Some(sid.clone());
+                        s.compact_drawer_open = false;
+                        s.emit(UiCommand::SelectThread {
+                            session_id: sid.clone(),
+                        });
+                    })
+                    .child(
+                        text(hit.session_title.clone())
+                            .font(k.ty.ui_medium)
+                            .color(m.foreground)
+                            .truncate(),
+                    )
+                    .child(
+                        text(hit.snippet.clone())
+                            .font(k.ty.small)
+                            .color(m.muted_foreground)
+                            .truncate(),
+                    ),
+            );
         }
-        sidebar = sidebar.section(hits_section);
+        body_list = body_list.child(hits_col);
     }
 
+    let groups = s.folder_groups();
+    if groups.is_empty() {
+        body_list = body_list.child(
+            col()
+                .w_full()
+                .px(10.0)
+                .py(18.0)
+                .gap(8.0)
+                .items_start()
+                .child(
+                    text("No folders selected yet")
+                        .font(k.ty.ui_medium)
+                        .color(m.foreground),
+                )
+                .child(
+                    text("Choose a directory to group threads by workspace folder.")
+                        .font(k.ty.small)
+                        .color(m.muted_foreground)
+                        .wrap(),
+                )
+                .child(
+                    Button::new("Select Folder")
+                        .icon(&ICON_FOLDER_PLUS)
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut MitsuroUiState| {
+                            s.folder_picker_open = true;
+                            s.emit(UiCommand::BrowseDirectory { path: None });
+                        })
+                        .build(k),
+                ),
+        );
+    } else {
+        for group in &groups {
+            body_list = body_list.child(build_folder_group(group, s, k, m));
+        }
+    }
+
+    let scroll_tree = col()
+        .key("sidebar-tree-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(body_list);
+
     let settings_active = s.active_surface == ActiveSurface::Settings;
-    let footer = col()
+    let footer = el()
         .key("sidebar-footer")
         .w_full()
-        .gap(6.0)
+        .px(10.0)
+        .py(10.0)
         .child(
             row()
                 .key("sidebar-settings-btn")
@@ -278,7 +223,7 @@ pub(super) fn build_sidebar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                 .fill(if settings_active {
                     m.accent_surface
                 } else {
-                    rune::Color::TRANSPARENT
+                    Color::TRANSPARENT
                 })
                 .border(
                     1.0,
@@ -297,7 +242,7 @@ pub(super) fn build_sidebar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                         s.open_settings(None);
                     }
                 })
-                .child(icon(&ICON_SETTINGS, 17.0).color(if settings_active {
+                .child(icon(&ICON_SETTINGS, 16.0).color(if settings_active {
                     m.pulse
                 } else {
                     m.foreground
@@ -308,7 +253,7 @@ pub(super) fn build_sidebar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                         .color(m.foreground),
                 )
                 .child(spacer())
-                .child(el().size(8.0, 8.0).radius(4.0).fill(status_color))
+                .child(el().size(7.0, 7.0).radius(4.0).fill(status_color))
                 .child(
                     text(status_text)
                         .font(k.ty.small)
@@ -316,5 +261,471 @@ pub(super) fn build_sidebar(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                 ),
         );
 
-    sidebar.footer(footer).build(k)
+    col()
+        .key("mitsuro-sidebar")
+        .w_full()
+        .h_full()
+        .fill(m.surface)
+        .child(brand_bar)
+        .child(search_bar)
+        .child(scroll_tree)
+        .child(el().w_full().h(1.0).fill(m.border))
+        .child(footer)
+}
+
+fn build_folder_picker_panel(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+    let current_path = s.folder_browse_current.clone();
+    let current_label = if current_path.is_empty() {
+        "Loading folders…".to_string()
+    } else {
+        folder_basename(&current_path)
+    };
+
+    let mut header = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(icon(&ICON_FOLDER, 14.0).color(m.brass))
+        .child(
+            text(current_label)
+                .font(k.ty.ui_medium)
+                .color(m.foreground)
+                .truncate()
+                .grow(1.0),
+        );
+
+    if let Some(ref parent) = s.folder_browse_parent {
+        let parent_path = parent.clone();
+        header = header.child(
+            IconButton::new(&ICON_BACK)
+                .label("Parent folder")
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut MitsuroUiState| {
+                    s.emit(UiCommand::BrowseDirectory {
+                        path: Some(parent_path.clone()),
+                    });
+                })
+                .build(k)
+                .key("folder-picker-up-btn"),
+        );
+    }
+
+    let select_current_path = current_path.clone();
+    let actions = row()
+        .w_full()
+        .gap(6.0)
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut MitsuroUiState| {
+                    s.folder_picker_open = false;
+                })
+                .build(k),
+        )
+        .child(spacer())
+        .child(
+            Button::new("Use This Folder")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut MitsuroUiState| {
+                    if !select_current_path.is_empty() {
+                        s.active_directory = Some(select_current_path.clone());
+                        s.expanded_folders.insert(select_current_path.clone());
+                        s.folder_picker_open = false;
+                        s.emit(UiCommand::SelectDirectory {
+                            path: select_current_path.clone(),
+                        });
+                    }
+                })
+                .build(k)
+                .key("folder-picker-use-current"),
+        );
+
+    let mut entries_col = col().w_full().gap(2.0);
+    if let Some(ref err) = s.folder_browse_error {
+        entries_col = entries_col.child(
+            text(err.clone())
+                .font(k.ty.small)
+                .color(m.error)
+                .wrap()
+                .px(6.0)
+                .py(4.0),
+        );
+    } else if s.folder_browse_entries.is_empty() {
+        entries_col = entries_col.child(
+            text("No subfolders")
+                .font(k.ty.small)
+                .color(m.muted_foreground)
+                .px(6.0)
+                .py(6.0),
+        );
+    } else {
+        for entry in &s.folder_browse_entries {
+            let open_path = entry.path.clone();
+            let pick_path = entry.path.clone();
+            entries_col = entries_col.child(
+                row()
+                    .key(format!("folder-entry-{}", entry.name))
+                    .w_full()
+                    .h(30.0)
+                    .px(6.0)
+                    .radius(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .hover(k.c.hover)
+                    .child(
+                        row()
+                            .role("button")
+                            .label(format!("Open folder {}", entry.name))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h_full()
+                            .gap(7.0)
+                            .center_y()
+                            .hit()
+                            .on_press(move |s: &mut MitsuroUiState| {
+                                s.emit(UiCommand::BrowseDirectory {
+                                    path: Some(open_path.clone()),
+                                });
+                            })
+                            .child(icon(&ICON_FOLDER, 13.0).color(m.muted_foreground))
+                            .child(
+                                text(entry.name.clone())
+                                    .font(k.ty.text_small)
+                                    .color(m.foreground)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .key(format!("folder-pick-{}", entry.name))
+                            .role("button")
+                            .label(format!("Select {}", entry.name))
+                            .h(22.0)
+                            .px(7.0)
+                            .radius(6.0)
+                            .center()
+                            .hover(k.c.pressed)
+                            .hit()
+                            .on_press(move |s: &mut MitsuroUiState| {
+                                s.active_directory = Some(pick_path.clone());
+                                s.expanded_folders.insert(pick_path.clone());
+                                s.folder_picker_open = false;
+                                s.emit(UiCommand::SelectDirectory {
+                                    path: pick_path.clone(),
+                                });
+                            })
+                            .child(
+                                text("Select")
+                                    .font(k.ty.small_medium)
+                                    .color(m.pulse),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    let list_h = ((s.folder_browse_entries.len().max(1) as f32) * 32.0).min(192.0);
+
+    col()
+        .key("folder-picker-panel")
+        .w_full()
+        .padding(10.0)
+        .radius(12.0)
+        .fill(m.surface_elevated)
+        .border(1.0, m.glass_border_light)
+        .gap(8.0)
+        .child(header)
+        .child(
+            text(current_path)
+                .font(k.ty.small)
+                .color(m.muted_foreground)
+                .truncate(),
+        )
+        .child(
+            col()
+                .w_full()
+                .h(list_h)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(entries_col),
+        )
+        .child(actions)
+}
+
+fn build_folder_group(
+    group: &FolderGroup<'_>,
+    s: &MitsuroUiState,
+    k: &Kit,
+    m: MitsuroTokens,
+) -> El {
+    let expanded = s.is_folder_expanded(&group.key);
+    let is_active_folder = match (&s.active_directory, &group.root_path) {
+        (Some(active), Some(root)) => {
+            crate::state::normalize_folder_path(active) == crate::state::normalize_folder_path(root)
+        }
+        _ => false,
+    };
+
+    let toggle_key = group.key.clone();
+    let toggle_root = group.root_path.clone();
+    let new_thread_key = group.key.clone();
+    let new_thread_root = group.root_path.clone();
+    let chevron_key = group.key.clone();
+
+    let mut header_left = row()
+        .key(format!("folder-toggle-{}", group.name))
+        .role("button")
+        .label(format!("Toggle folder {}", group.name))
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .gap(8.0)
+        .center_y()
+        .hit()
+        .on_press(move |s: &mut MitsuroUiState| {
+            s.toggle_folder(&toggle_key);
+            if let Some(ref root) = toggle_root {
+                s.active_directory = Some(root.clone());
+                s.emit(UiCommand::RefreshGit);
+            }
+        })
+        .child(icon(&ICON_FOLDER, 14.0).color(if is_active_folder {
+            m.brass
+        } else {
+            m.muted_foreground
+        }))
+        .child(
+            text(group.name.clone())
+                .font(if is_active_folder || expanded {
+                    k.ty.ui_medium
+                } else {
+                    k.ty.ui
+                })
+                .color(if is_active_folder || expanded {
+                    m.foreground
+                } else {
+                    m.muted_foreground
+                })
+                .truncate(),
+        );
+
+    if group.has_busy {
+        header_left = header_left.child(el().size(6.0, 6.0).radius(3.0).fill(m.pulse));
+    }
+
+    // Eddie-inspired clean folder row with NO horizontal cross-lines.
+    let header_row = row()
+        .key(format!("folder-row-{}", group.name))
+        .w_full()
+        .h(34.0)
+        .px(8.0)
+        .radius(9.0)
+        .gap(6.0)
+        .center_y()
+        .fill(if is_active_folder {
+            m.surface_elevated.alpha(0.65)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(k.c.hover)
+        .child(header_left)
+        .child(
+            row()
+                .key(format!("folder-new-{}", group.name))
+                .role("button")
+                .label(format!("New thread in {}", group.name))
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(k.c.pressed)
+                .hit()
+                .on_press(move |s: &mut MitsuroUiState| {
+                    s.active_surface = ActiveSurface::Workspace;
+                    s.active_directory = new_thread_root.clone();
+                    s.expanded_folders.insert(new_thread_key.clone());
+                    s.active_thread_id = None;
+                    s.turns.clear();
+                    s.tasks.clear();
+                    s.queued_inputs.clear();
+                    s.pending_approval = None;
+                    s.compact_drawer_open = false;
+                    s.emit(UiCommand::NewThreadInDirectory {
+                        directory: new_thread_root.clone(),
+                    });
+                })
+                .child(icon(&ICON_COMPOSE, 13.0).color(m.muted_foreground)),
+        )
+        .child(
+            text(group.threads.len().to_string())
+                .font(k.ty.small)
+                .color(m.muted_foreground),
+        )
+        .child(
+            row()
+                .role("button")
+                .size(20.0, 24.0)
+                .center()
+                .hit()
+                .on_press(move |s: &mut MitsuroUiState| {
+                    s.toggle_folder(&chevron_key);
+                })
+                .child(
+                    icon(
+                        if expanded {
+                            &ICON_CHEVRON_DOWN
+                        } else {
+                            &ICON_CHEVRON_RIGHT
+                        },
+                        12.0,
+                    )
+                    .color(m.muted_foreground),
+                ),
+        );
+
+    let mut group_col = col().w_full().gap(2.0).child(header_row);
+
+    if expanded {
+        let mut threads_col = col().w_full().pl(10.0).gap(2.0);
+        if group.threads.is_empty() {
+            threads_col = threads_col.child(
+                text("No threads yet")
+                    .font(k.ty.small)
+                    .color(m.muted_foreground.alpha(0.7))
+                    .px(10.0)
+                    .py(4.0),
+            );
+        } else {
+            for thread in &group.threads {
+                threads_col = threads_col.child(build_thread_row(thread, s, k, m));
+            }
+        }
+        group_col = group_col.child(threads_col);
+    }
+
+    group_col
+}
+
+fn build_thread_row(thread: &ThreadSummary, s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+    let selected = s.active_thread_id.as_deref() == Some(thread.id.as_str());
+    let is_busy = thread.agent_state == "streaming" || thread.agent_state == "tool_executing";
+    let select_tid = thread.id.clone();
+    let select_dir = thread
+        .project_dir
+        .clone()
+        .or_else(|| thread.working_dir.clone());
+    let delete_tid = thread.id.clone();
+
+    let subtitle = match thread.model.as_deref() {
+        Some(model) if !model.trim().is_empty() => format!("{model} · {}", thread.updated_at),
+        _ => thread.updated_at.clone(),
+    };
+
+    let lead = if is_busy {
+        Spinner::new().size(13.0).color(m.pulse).build(k)
+    } else if selected {
+        icon(&MITSURO_HEX_MARK, 12.0).color(m.brass)
+    } else {
+        icon(&ICON_THREAD, 13.0).color(m.muted_foreground)
+    };
+
+    // Two independent sibling hit regions so delete NEVER gets swallowed by row select.
+    row()
+        .key(format!("thread-row-{}", thread.id))
+        .w_full()
+        .px(8.0)
+        .py(7.0)
+        .radius(10.0)
+        .gap(6.0)
+        .center_y()
+        .fill(if selected {
+            m.surface_elevated
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if selected {
+                m.border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover(k.c.hover)
+        .child(
+            row()
+                .key(format!("thread-{}", thread.id))
+                .role("button")
+                .label(thread.title.clone())
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(9.0)
+                .center_y()
+                .hit()
+                .on_press(move |s: &mut MitsuroUiState| {
+                    s.active_surface = ActiveSurface::Workspace;
+                    s.active_thread_id = Some(select_tid.clone());
+                    if let Some(ref dir) = select_dir {
+                        s.active_directory = Some(dir.clone());
+                    }
+                    s.compact_drawer_open = false;
+                    s.emit(UiCommand::SelectThread {
+                        session_id: select_tid.clone(),
+                    });
+                })
+                .child(el().size(16.0, 16.0).center().child(lead))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(thread.title.clone())
+                                .font(if selected {
+                                    k.ty.ui_medium
+                                } else {
+                                    k.ty.ui
+                                })
+                                .color(m.foreground)
+                                .truncate(),
+                        )
+                        .child(
+                            text(subtitle)
+                                .font(k.ty.small)
+                                .color(m.muted_foreground)
+                                .truncate(),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .key(format!("delete-thread-{}", thread.id))
+                .role("button")
+                .label(format!("Delete {}", thread.title))
+                .size(26.0, 26.0)
+                .radius(7.0)
+                .center()
+                .hover(k.c.danger.bg)
+                .hit()
+                .on_press(move |s: &mut MitsuroUiState| {
+                    s.threads.retain(|t| t.id != delete_tid);
+                    if s.active_thread_id.as_deref() == Some(delete_tid.as_str()) {
+                        s.active_thread_id = None;
+                        s.turns.clear();
+                        s.tasks.clear();
+                        s.queued_inputs.clear();
+                    }
+                    s.emit(UiCommand::DeleteThread {
+                        session_id: delete_tid.clone(),
+                    });
+                })
+                .child(icon(&ICON_TRASH, 13.0).color(if selected {
+                    m.muted_foreground
+                } else {
+                    m.muted_foreground.alpha(0.55)
+                })),
+        )
 }

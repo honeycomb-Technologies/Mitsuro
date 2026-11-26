@@ -47,17 +47,21 @@ fn dispatch_global_key(s: &mut MitsuroUiState, ev: &KeyEvent, _tx: &mut Tx) -> b
             return true;
         }
         Key::Command('n') => {
-            let project_id = s.selected_project_id.clone();
+            let directory = s.active_directory.clone();
             s.active_surface = ActiveSurface::Workspace;
             s.active_thread_id = None;
             s.turns.clear();
             s.tasks.clear();
             s.queued_inputs.clear();
             s.pending_approval = None;
-            s.emit(UiCommand::NewThread { project_id });
+            s.emit(UiCommand::NewThreadInDirectory { directory });
             return true;
         }
         Key::Escape => {
+            if s.folder_picker_open {
+                s.folder_picker_open = false;
+                return true;
+            }
             if s.model_picker_open {
                 s.model_picker_open = false;
                 return true;
@@ -107,6 +111,10 @@ fn main() {
             ("models", |s| {
                 *s = MitsuroUiState::demo(false);
                 s.model_picker_open = true;
+            }),
+            ("folder-picker", |s| {
+                *s = MitsuroUiState::demo(false);
+                s.folder_picker_open = true;
             }),
             ("settings", |s| {
                 *s = MitsuroUiState::demo(false);

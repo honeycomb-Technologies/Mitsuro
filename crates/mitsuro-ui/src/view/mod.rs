@@ -16,11 +16,11 @@ mod sidebar;
 
 use rune::{Color, Cx, El, ScrollSpec, TextStyle, col, el, icon, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    Markdown, Spinner, SplitView, Toolbar,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, Spinner,
+    SplitView, Toolbar,
 };
 
-use crate::brand::{ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_TASKS};
+use crate::brand::{ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_FOLDER, ICON_TASKS};
 use crate::state::{
     ActiveSurface, ChatTurn, MitsuroUiState, ToolCallStatus, ToolCallView, ToolVisibilityMode,
     TurnRole,
@@ -117,12 +117,7 @@ fn build_toolbar(s: &MitsuroUiState, k: &Kit, compact: bool) -> Toolbar {
         .map(|t| t.title.clone())
         .unwrap_or_else(|| "New Thread".to_string());
 
-    let project_name = s
-        .selected_project_id
-        .as_deref()
-        .and_then(|id| s.projects.iter().find(|p| p.id == id))
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| "All Projects".to_string());
+    let folder_name = s.active_folder_label();
 
     let mut tb = Toolbar::new();
     if compact {
@@ -143,14 +138,35 @@ fn build_toolbar(s: &MitsuroUiState, k: &Kit, compact: bool) -> Toolbar {
         tb = tb
             .leading(
                 row()
-                    .key("toolbar-project")
-                    .gap(8.0)
+                    .key("toolbar-folder-btn")
+                    .role("button")
+                    .label(format!("Working folder: {folder_name}"))
+                    .h(28.0)
+                    .px(10.0)
+                    .radius(9.0)
+                    .gap(6.0)
                     .center_y()
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_base)
+                    .hover(k.c.hover)
+                    .hit()
+                    .on_press(|s: &mut MitsuroUiState| {
+                        s.folder_picker_open = !s.folder_picker_open;
+                        if !s.sidebar.is_open() {
+                            s.sidebar.set_open(true);
+                        }
+                        if s.folder_picker_open {
+                            let start = s.active_directory.clone();
+                            s.emit(crate::state::UiCommand::BrowseDirectory { path: start });
+                        }
+                    })
+                    .child(icon(&ICON_FOLDER, 13.0).color(k.c.icon_muted))
                     .child(
-                        Badge::new(project_name)
-                            .variant(BadgeVariant::Neutral)
-                            .build(k),
-                    ),
+                        text(folder_name)
+                            .font(k.ty.text_small_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(icon(&ICON_CHEVRON_DOWN, 11.0).color(k.c.icon_muted)),
             )
             .title(active_title);
     }
@@ -269,15 +285,14 @@ fn build_empty_hero(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
         );
     }
 
-    let project_name = s
-        .selected_project_id
-        .as_deref()
-        .and_then(|id| s.projects.iter().find(|p| p.id == id))
-        .map(|p| p.name.as_str());
-
-    let context_line = match (project_name, s.git.branch.as_deref()) {
+    let context_line = match (
+        s.active_directory
+            .as_deref()
+            .map(crate::state::folder_basename),
+        s.git.branch.as_deref(),
+    ) {
         (Some(proj), Some(branch)) => format!("{proj}  ·  {branch}"),
-        (Some(proj), None) => proj.to_string(),
+        (Some(proj), None) => proj,
         (None, Some(branch)) => format!("Workspace  ·  {branch}"),
         (None, None) => "Ready for your next prompt".to_string(),
     };
@@ -762,6 +777,45 @@ mod tests {
             stream_fx > idle_fx,
             "streaming must mount the animated Violet Pulse beam effect slot"
         );
+    }
+
+    #[test]
+    fn sidebar_folder_expand_and_independent_thread_delete_work() {
+        let state = MitsuroUiState::demo(false);
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // Mitsuro is expanded by default, Atom-Wallet is collapsed.
+        assert!(rt.find("thread-thread-liquid-glass").is_some());
+        assert!(rt.find("thread-thread-atom-audit").is_none());
+
+        // Clicking Atom-Wallet expands it cleanly.
+        let (fx, fy) = rt.find("folder-toggle-Atom-Wallet").expect("Atom-Wallet folder");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("thread-thread-atom-audit").is_some());
+
+        // Clicking delete button on a thread fires DeleteThread cleanly without being swallowed.
+        let (dx, dy) = rt
+            .find("delete-thread-thread-hermes-mem")
+            .expect("delete thread button");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.threads.iter().all(|t| t.id != "thread-hermes-mem"));
+        assert!(matches!(
+            rt.state.pending_commands.last(),
+            Some(UiCommand::DeleteThread { session_id }) if session_id == "thread-hermes-mem"
+        ));
+
+        // Clicking folder picker opens the live directory browser panel.
+        let (bx, by) = rt.find("sidebar-open-folder-btn").expect("open folder btn");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(3.0 / 60.0);
+        assert!(rt.state.folder_picker_open);
+        assert!(rt.find("folder-picker-panel").is_some());
     }
 
     #[test]

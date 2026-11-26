@@ -33,6 +33,15 @@ pub enum UiCommand {
         name: String,
         root_path: Option<String>,
     },
+    BrowseDirectory {
+        path: Option<String>,
+    },
+    SelectDirectory {
+        path: String,
+    },
+    NewThreadInDirectory {
+        directory: Option<String>,
+    },
     SelectThread {
         session_id: String,
     },
@@ -440,6 +449,22 @@ pub struct ScheduleSummary {
     pub next_run_at: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowseDirEntry {
+    pub name: String,
+    pub path: String,
+}
+
+/// Unified Folder/Project group rendered in the collapsible sidebar tree.
+#[derive(Debug, Clone)]
+pub struct FolderGroup<'a> {
+    pub key: String,
+    pub name: String,
+    pub root_path: Option<String>,
+    pub threads: Vec<&'a ThreadSummary>,
+    pub has_busy: bool,
+}
+
 /// Complete reactive state tree rendered by [`crate::view::view`].
 pub struct MitsuroUiState {
     pub connection: ConnectionStatus,
@@ -449,6 +474,16 @@ pub struct MitsuroUiState {
 
     pub projects: Vec<ProjectDto>,
     pub selected_project_id: Option<String>,
+    /// Active working directory (unified Folder == Project).
+    pub active_directory: Option<String>,
+    /// Folder keys currently expanded in the sidebar tree.
+    pub expanded_folders: BTreeSet<String>,
+    /// Live `/api/files/browse` directory picker state.
+    pub folder_picker_open: bool,
+    pub folder_browse_current: String,
+    pub folder_browse_parent: Option<String>,
+    pub folder_browse_entries: Vec<BrowseDirEntry>,
+    pub folder_browse_error: Option<String>,
     pub threads: Vec<ThreadSummary>,
     pub active_thread_id: Option<String>,
     pub turns: Vec<ChatTurn>,
@@ -524,6 +559,13 @@ impl MitsuroUiState {
             inspector_tab: InspectorTab::Tasks,
             projects: Vec::new(),
             selected_project_id: None,
+            active_directory: None,
+            expanded_folders: BTreeSet::new(),
+            folder_picker_open: false,
+            folder_browse_current: String::new(),
+            folder_browse_parent: None,
+            folder_browse_entries: Vec::new(),
+            folder_browse_error: None,
             threads: Vec::new(),
             active_thread_id: None,
             turns: Vec::new(),
@@ -809,6 +851,120 @@ impl MitsuroUiState {
         }
     }
 
+    /// Toggle expand/collapse for a folder group in the sidebar tree.
+    pub fn toggle_folder(&mut self, key: &str) {
+        if !self.expanded_folders.remove(key) {
+            self.expanded_folders.insert(key.to_string());
+        }
+    }
+
+    /// Whether a folder group is expanded in the sidebar tree.
+    pub fn is_folder_expanded(&self, key: &str) -> bool {
+        self.expanded_folders.contains(key)
+    }
+
+    /// Human-friendly basename of the active working directory (or `"Workspace"`).
+    pub fn active_folder_label(&self) -> String {
+        if let Some(ref dir) = self.active_directory {
+            return folder_basename(dir);
+        }
+        if let Some(ref pid) = self.selected_project_id {
+            if let Some(p) = self.projects.iter().find(|p| &p.id == pid) {
+                return p.name.clone();
+            }
+        }
+        "Select folder".to_string()
+    }
+
+    /// Unified Folder/Project groups merging registered projects and thread directories.
+    pub fn folder_groups(&self) -> Vec<FolderGroup<'_>> {
+        let mut order: Vec<String> = Vec::new();
+        let mut names: BTreeMap<String, String> = BTreeMap::new();
+        let mut roots: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut grouped: BTreeMap<String, Vec<&ThreadSummary>> = BTreeMap::new();
+
+        // 1. Seed from threads first so folders with recent threads appear at the top.
+        for thread in &self.threads {
+            let raw_dir = thread
+                .project_dir
+                .as_deref()
+                .or(thread.working_dir.as_deref())
+                .map(normalize_folder_path)
+                .filter(|p| !p.is_empty());
+            let (key, name, root_path) = match raw_dir {
+                Some(path) => {
+                    let display = folder_basename(&path);
+                    (path.clone(), display, Some(path))
+                }
+                None => ("__general__".to_string(), "General".to_string(), None),
+            };
+            if !grouped.contains_key(&key) {
+                order.push(key.clone());
+                names.insert(key.clone(), name);
+                roots.insert(key.clone(), root_path);
+            }
+            grouped.entry(key).or_default().push(thread);
+        }
+
+        // 2. Merge registered non-system projects (even if they have 0 threads yet).
+        for project in &self.projects {
+            if project.is_system {
+                continue;
+            }
+            let Some(ref raw_root) = project.root_path else {
+                continue;
+            };
+            let path = normalize_folder_path(raw_root);
+            if path.is_empty() {
+                continue;
+            }
+            if !grouped.contains_key(&path) {
+                order.push(path.clone());
+                names.insert(path.clone(), folder_basename(&path));
+                roots.insert(path.clone(), Some(path.clone()));
+                grouped.insert(path, Vec::new());
+            } else if !project.name.trim().is_empty() {
+                names.insert(path, project.name.clone());
+            }
+        }
+
+        // 3. Ensure active_directory appears if explicitly chosen.
+        if let Some(ref active) = self.active_directory {
+            let path = normalize_folder_path(active);
+            if !path.is_empty() && !grouped.contains_key(&path) {
+                order.insert(0, path.clone());
+                names.insert(path.clone(), folder_basename(&path));
+                roots.insert(path.clone(), Some(path.clone()));
+                grouped.insert(path, Vec::new());
+            }
+        }
+
+        // Keep General at the bottom if present.
+        if let Some(pos) = order.iter().position(|k| k == "__general__") {
+            let general = order.remove(pos);
+            order.push(general);
+        }
+
+        order
+            .into_iter()
+            .map(|key| {
+                let threads = grouped.remove(&key).unwrap_or_default();
+                let has_busy = threads
+                    .iter()
+                    .any(|t| t.agent_state == "streaming" || t.agent_state == "tool_executing");
+                let name = names.remove(&key).unwrap_or_else(|| key.clone());
+                let root_path = roots.remove(&key).flatten();
+                FolderGroup {
+                    key,
+                    name,
+                    root_path,
+                    threads,
+                    has_busy,
+                }
+            })
+            .collect()
+    }
+
     /// Return threads filtered by the currently selected project (or all when none selected).
     pub fn visible_threads(&self) -> Vec<&ThreadSummary> {
         let Some(ref project_id) = self.selected_project_id else {
@@ -1087,6 +1243,24 @@ impl MitsuroUiState {
             },
         ];
         state.selected_project_id = Some("proj-mitsuro".to_string());
+        state.active_directory = Some("/workspace/Mitsuro".to_string());
+        state.expanded_folders.insert("/workspace/Mitsuro".to_string());
+        state.folder_browse_current = "/workspace".to_string();
+        state.folder_browse_parent = Some("/".to_string());
+        state.folder_browse_entries = vec![
+            BrowseDirEntry {
+                name: "Mitsuro".to_string(),
+                path: "/workspace/Mitsuro".to_string(),
+            },
+            BrowseDirEntry {
+                name: "Atom-Wallet".to_string(),
+                path: "/workspace/Atom-Wallet".to_string(),
+            },
+            BrowseDirEntry {
+                name: "eddie".to_string(),
+                path: "/workspace/eddie".to_string(),
+            },
+        ];
         state.threads = vec![
             ThreadSummary {
                 id: "thread-liquid-glass".to_string(),
@@ -1099,7 +1273,7 @@ impl MitsuroUiState {
                     "idle".to_string()
                 },
                 updated_at: "Just now".to_string(),
-                model: Some("claude-opus-4-6".to_string()),
+                model: Some("claude-opus-5-5".to_string()),
                 token_count: Some(24_800),
             },
             ThreadSummary {
@@ -1109,8 +1283,28 @@ impl MitsuroUiState {
                 working_dir: Some("/workspace/Mitsuro".to_string()),
                 agent_state: "idle".to_string(),
                 updated_at: "14m ago".to_string(),
-                model: Some("claude-sonnet-4-6".to_string()),
+                model: Some("claude-sonnet-5-5".to_string()),
                 token_count: Some(9_200),
+            },
+            ThreadSummary {
+                id: "thread-atom-audit".to_string(),
+                title: "Android UX audit".to_string(),
+                project_dir: Some("/workspace/Atom-Wallet".to_string()),
+                working_dir: Some("/workspace/Atom-Wallet".to_string()),
+                agent_state: "idle".to_string(),
+                updated_at: "2h ago".to_string(),
+                model: Some("gpt-6.2-sol".to_string()),
+                token_count: Some(12_400),
+            },
+            ThreadSummary {
+                id: "thread-eddie-rune".to_string(),
+                title: "Finish headless plan & Rune UI".to_string(),
+                project_dir: Some("/workspace/eddie".to_string()),
+                working_dir: Some("/workspace/eddie".to_string()),
+                agent_state: "streaming".to_string(),
+                updated_at: "5m ago".to_string(),
+                model: Some("claude-opus-5-5".to_string()),
+                token_count: Some(18_100),
             },
         ];
         state.active_thread_id = Some("thread-liquid-glass".to_string());
@@ -1190,4 +1384,24 @@ impl MitsuroUiState {
         state.is_streaming = streaming;
         state
     }
+}
+
+pub fn normalize_folder_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "/" {
+        return "/".to_string();
+    }
+    trimmed.trim_end_matches('/').to_string()
+}
+
+pub fn folder_basename(path: &str) -> String {
+    let clean = normalize_folder_path(path);
+    if clean.is_empty() || clean == "/" {
+        return "/".to_string();
+    }
+    clean
+        .rsplit('/')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(&clean)
+        .to_string()
 }

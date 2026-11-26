@@ -1,5 +1,6 @@
 //! Async HTTP + SSE worker bridging `mitsuro-server` and Rune's `AppHandle`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -8,7 +9,7 @@ use mitsuro_protocol::{
     ThreadSearchResponse, ThreadTaskListResponse,
 };
 use mitsuro_ui::{
-    ChatTurn, ConnectionStatus, GitChangedFileView, GitStatusView, McpServerView,
+    BrowseDirEntry, ChatTurn, ConnectionStatus, GitChangedFileView, GitStatusView, McpServerView,
     MemorySummaryView, MitsuroUiState, ModelOption, PendingApprovalView, PermissionModeUi,
     ProviderStatusView, ScheduleSummary, SkillSummaryView, ThinkingLevelUi, ThreadSummary,
     ToolCallStatus, TurnRole, UiCommand, WorkModeUi,
@@ -16,7 +17,7 @@ use mitsuro_ui::{
 use rune::{AppHandle, TextEdit};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 use crate::server::resolve_or_autostart_server;
 
@@ -35,7 +36,24 @@ struct WireSession {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    model_key: Option<Value>,
+    #[serde(default)]
     token_count: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireBrowseEntry {
+    name: String,
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireBrowseResponse {
+    current: String,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    directories: Vec<WireBrowseEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,7 +237,7 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                     .unwrap_or_else(|_| reqwest::Client::new());
 
                 let mut base_url: Option<String> = None;
-                let mut current_session_id: Option<String> = None;
+                let current_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
                 let mut current_working_dir: Option<String> = None;
                 let mut current_model: Option<String> = None;
                 let mut current_model_key: Option<Value> = None;
@@ -241,13 +259,20 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                             s.settings_notice = Some(format!("Connected to {cleaned}"));
                         });
                         if let Some(ref url) = base_url {
-                            let (def_m, def_k) = refresh_models(&client, url, &handle, false).await;
-                            if current_model.is_none() {
-                                current_model = def_m;
-                                current_model_key = def_k;
+                            let catalog = refresh_models(&client, url, &handle, false).await;
+                            sync_worker_model(
+                                &catalog,
+                                &mut current_model,
+                                &mut current_model_key,
+                            );
+                            let default_dir = refresh_workspace(&client, url, &handle).await;
+                            if current_working_dir.is_none() {
+                                current_working_dir = default_dir;
                             }
-                            refresh_workspace(&client, url, &handle).await;
                             refresh_settings_data(&client, url, &handle).await;
+                            if let Some(ref wd) = current_working_dir {
+                                refresh_git(&client, url, Some(wd.as_str()), &handle).await;
+                            }
                         }
                         continue;
                     }
@@ -285,12 +310,16 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                     match cmd {
                         UiCommand::ConnectServer { .. } => {}
                         UiCommand::RefreshWorkspace => {
-                            let (def_m, def_k) = refresh_models(&client, url, &handle, false).await;
-                            if current_model.is_none() {
-                                current_model = def_m;
-                                current_model_key = def_k;
+                            let catalog = refresh_models(&client, url, &handle, false).await;
+                            sync_worker_model(
+                                &catalog,
+                                &mut current_model,
+                                &mut current_model_key,
+                            );
+                            let default_dir = refresh_workspace(&client, url, &handle).await;
+                            if current_working_dir.is_none() {
+                                current_working_dir = default_dir;
                             }
-                            refresh_workspace(&client, url, &handle).await;
                             refresh_settings_data(&client, url, &handle).await;
                             if let Some(ref wd) = current_working_dir {
                                 refresh_git(&client, url, Some(wd.as_str()), &handle).await;
@@ -298,75 +327,247 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                         }
                         UiCommand::RefreshSettingsData => {
                             refresh_settings_data(&client, url, &handle).await;
-                            let _ = refresh_models(&client, url, &handle, false).await;
+                            let catalog = refresh_models(&client, url, &handle, false).await;
+                            sync_worker_model(
+                                &catalog,
+                                &mut current_model,
+                                &mut current_model_key,
+                            );
                         }
                         UiCommand::RefreshModels => {
-                            let (def_m, def_k) = refresh_models(&client, url, &handle, true).await;
-                            if current_model.is_none() {
-                                current_model = def_m;
-                                current_model_key = def_k;
+                            let catalog = refresh_models(&client, url, &handle, true).await;
+                            sync_worker_model(
+                                &catalog,
+                                &mut current_model,
+                                &mut current_model_key,
+                            );
+                        }
+                        UiCommand::BrowseDirectory { path } => {
+                            browse_directory(&client, url, path.as_deref(), &handle).await;
+                        }
+                        UiCommand::SelectDirectory { path } => {
+                            let cleaned = path.trim().to_string();
+                            if cleaned.is_empty() {
+                                continue;
                             }
+                            let name = folder_name_from_path(&cleaned);
+                            let req = CreateProjectRequest {
+                                name,
+                                root_path: Some(cleaned.clone()),
+                                default_branch: None,
+                                settings: None,
+                            };
+                            match client
+                                .post(format!("{url}/api/projects"))
+                                .json(&req)
+                                .send()
+                                .await
+                            {
+                                Ok(resp)
+                                    if resp.status().is_success()
+                                        || resp.status().as_u16() == 409 =>
+                                {
+                                    current_working_dir = Some(cleaned.clone());
+                                    let dir_for_ui = cleaned.clone();
+                                    handle.update(move |s, _| {
+                                        s.active_directory = Some(dir_for_ui.clone());
+                                        s.expanded_folders.insert(dir_for_ui);
+                                        s.folder_picker_open = false;
+                                        s.folder_browse_error = None;
+                                        s.status_banner = None;
+                                    });
+                                    let _ = refresh_workspace(&client, url, &handle).await;
+                                    refresh_git(
+                                        &client,
+                                        url,
+                                        current_working_dir.as_deref(),
+                                        &handle,
+                                    )
+                                    .await;
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err = extract_error_body(resp).await;
+                                    let msg = format!("Could not add folder ({status}): {err}");
+                                    let banner = msg.clone();
+                                    handle.update(move |s, _| {
+                                        s.folder_browse_error = Some(msg);
+                                        s.status_banner = Some(banner);
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = format!("Could not add folder: {err}");
+                                    let banner = msg.clone();
+                                    handle.update(move |s, _| {
+                                        s.folder_browse_error = Some(msg);
+                                        s.status_banner = Some(banner);
+                                    });
+                                }
+                            }
+                        }
+                        UiCommand::NewThreadInDirectory { directory } => {
+                            *current_session_id.lock().await = None;
+                            current_working_dir = directory;
+                            refresh_git(&client, url, current_working_dir.as_deref(), &handle)
+                                .await;
                         }
                         UiCommand::SelectProject { project_id } => {
                             current_working_dir =
                                 lookup_project_root(&client, url, project_id.as_deref()).await;
+                            let wd_ui = current_working_dir.clone();
+                            handle.update(move |s, _| {
+                                s.active_directory = wd_ui;
+                            });
                             refresh_sessions(&client, url, &handle).await;
-                            refresh_git(&client, url, current_working_dir.as_deref(), &handle).await;
+                            refresh_git(&client, url, current_working_dir.as_deref(), &handle)
+                                .await;
                         }
                         UiCommand::CreateProject { name, root_path } => {
                             let req = CreateProjectRequest {
                                 name,
-                                root_path,
+                                root_path: root_path.clone(),
                                 default_branch: None,
                                 settings: None,
                             };
-                            let _ = client
+                            match client
                                 .post(format!("{url}/api/projects"))
                                 .json(&req)
                                 .send()
-                                .await;
-                            refresh_workspace(&client, url, &handle).await;
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    if let Some(rp) = root_path {
+                                        current_working_dir = Some(rp.clone());
+                                        handle.update(move |s, _| {
+                                            s.active_directory = Some(rp.clone());
+                                            s.expanded_folders.insert(rp);
+                                            s.status_banner = None;
+                                        });
+                                    } else {
+                                        handle.update(|s, _| s.status_banner = None);
+                                    }
+                                    let _ = refresh_workspace(&client, url, &handle).await;
+                                    refresh_git(
+                                        &client,
+                                        url,
+                                        current_working_dir.as_deref(),
+                                        &handle,
+                                    )
+                                    .await;
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.status_banner =
+                                            Some(format!("Project creation failed ({status}): {err}"));
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.status_banner =
+                                            Some(format!("Project creation failed: {msg}"));
+                                    });
+                                }
+                            }
                         }
                         UiCommand::SelectThread { session_id } => {
-                            current_session_id = Some(session_id.clone());
-                            if let Some(wd) =
-                                hydrate_thread(&client, url, &session_id, &handle).await
-                            {
+                            *current_session_id.lock().await = Some(session_id.clone());
+                            let (wd, model, key) =
+                                hydrate_thread(&client, url, &session_id, &handle).await;
+                            if let Some(m) = model {
+                                current_model = Some(m.clone());
+                                current_model_key =
+                                    key.filter(|k| model_key_matches(&m, k));
+                            }
+                            if let Some(wd) = wd {
                                 current_working_dir = Some(wd.clone());
                                 refresh_git(&client, url, Some(wd.as_str()), &handle).await;
                             }
                         }
                         UiCommand::DeleteThread { session_id } => {
-                            if current_session_id.as_deref() == Some(session_id.as_str()) {
-                                current_session_id = None;
+                            {
+                                let mut sid_guard = current_session_id.lock().await;
+                                if sid_guard.as_deref() == Some(session_id.as_str()) {
+                                    *sid_guard = None;
+                                }
                             }
-                            let _ = client
+                            match client
                                 .delete(format!("{url}/api/sessions/{session_id}"))
                                 .send()
-                                .await;
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    handle.update(|s, _| s.status_banner = None);
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.status_banner = Some(format!(
+                                            "Failed to delete thread ({status}): {err}"
+                                        ));
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.status_banner =
+                                            Some(format!("Failed to delete thread: {msg}"));
+                                    });
+                                }
+                            }
                             refresh_sessions(&client, url, &handle).await;
                         }
                         UiCommand::NewThread { project_id } => {
-                            current_session_id = None;
+                            *current_session_id.lock().await = None;
                             current_working_dir =
                                 lookup_project_root(&client, url, project_id.as_deref()).await;
-                            refresh_git(&client, url, current_working_dir.as_deref(), &handle).await;
+                            let wd_ui = current_working_dir.clone();
+                            handle.update(move |s, _| {
+                                s.active_directory = wd_ui;
+                            });
+                            refresh_git(&client, url, current_working_dir.as_deref(), &handle)
+                                .await;
                         }
                         UiCommand::SelectModel {
                             model_id,
                             model_key,
                         } => {
+                            let valid_key =
+                                model_key.filter(|k| model_key_matches(&model_id, k));
                             current_model = Some(model_id.clone());
-                            current_model_key = model_key.clone();
+                            current_model_key = valid_key.clone();
                             let mut payload = json!({ "model": model_id });
-                            if let Some(key) = model_key {
+                            if let Some(key) = valid_key {
                                 payload["model_key"] = key;
                             }
-                            let _ = client
+                            match client
                                 .put(format!("{url}/api/models/current"))
                                 .json(&payload)
                                 .send()
-                                .await;
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    handle.update(|s, _| s.status_banner = None);
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.status_banner =
+                                            Some(format!("Could not switch model ({status}): {err}"));
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.status_banner =
+                                            Some(format!("Could not switch model: {msg}"));
+                                    });
+                                }
+                            }
                         }
                         UiCommand::SetPermissionMode { mode } => {
                             current_permission = mode;
@@ -412,7 +613,7 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                 .post(format!("{url}/api/schedules/{schedule_id}/run"))
                                 .send()
                                 .await;
-                            refresh_workspace(&client, url, &handle).await;
+                            let _ = refresh_workspace(&client, url, &handle).await;
                         }
                         UiCommand::ToggleSchedulePause { schedule_id, pause } => {
                             let action = if pause { "pause" } else { "resume" };
@@ -439,11 +640,16 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                         ));
                                     });
                                     refresh_settings_data(&client, url, &handle).await;
-                                    let _ = refresh_models(&client, url, &handle, true).await;
+                                    let catalog = refresh_models(&client, url, &handle, true).await;
+                                    sync_worker_model(
+                                        &catalog,
+                                        &mut current_model,
+                                        &mut current_model_key,
+                                    );
                                 }
                                 Ok(resp) => {
                                     let status = resp.status();
-                                    let err_txt = resp.text().await.unwrap_or_default();
+                                    let err_txt = extract_error_body(resp).await;
                                     handle.update(move |s, _| {
                                         s.settings_notice = Some(format!(
                                             "Failed saving key ({status}): {err_txt}"
@@ -468,7 +674,12 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                     Some(format!("Removed API key for {provider_id}."));
                             });
                             refresh_settings_data(&client, url, &handle).await;
-                            let _ = refresh_models(&client, url, &handle, true).await;
+                            let catalog = refresh_models(&client, url, &handle, true).await;
+                            sync_worker_model(
+                                &catalog,
+                                &mut current_model,
+                                &mut current_model_key,
+                            );
                         }
                         UiCommand::RefreshSkills => {
                             let _ = client
@@ -485,9 +696,10 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                             let stream_running = active_stream
                                 .as_ref()
                                 .is_some_and(|task| !task.is_finished());
+                            let active_sid = current_session_id.lock().await.clone();
 
                             if stream_running {
-                                if let Some(ref sid) = current_session_id {
+                                if let Some(ref sid) = active_sid {
                                     let req = EnqueueInputRequest {
                                         content: Value::String(prompt),
                                         client_turn_id: None,
@@ -505,11 +717,18 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                             let c = client.clone();
                             let u = url.clone();
                             let h = handle.clone();
+                            let shared_sid = Arc::clone(&current_session_id);
+                            let safe_key = current_model.as_deref().and_then(|m| {
+                                current_model_key
+                                    .as_ref()
+                                    .filter(|k| model_key_matches(m, k))
+                                    .cloned()
+                            });
                             let params = ChatTurnParams {
-                                session_id: current_session_id.clone(),
+                                session_id: active_sid,
                                 working_dir: current_working_dir.clone(),
                                 model: current_model.clone(),
-                                model_key: current_model_key.clone(),
+                                model_key: safe_key,
                                 thinking: current_thinking,
                                 work_mode: current_work_mode,
                                 permission_mode: current_permission,
@@ -517,7 +736,7 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                             };
 
                             active_stream = Some(tokio::spawn(async move {
-                                stream_chat_turn(&c, &u, params, prompt, &h).await;
+                                stream_chat_turn(&c, &u, params, prompt, shared_sid, &h).await;
                             }));
                         }
                     }
@@ -529,12 +748,141 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
     tx
 }
 
+struct ModelCatalogSnapshot {
+    options: Vec<ModelOption>,
+    default_model: Option<String>,
+    default_key: Option<Value>,
+}
+
+fn model_key_matches(model_id: &str, key: &Value) -> bool {
+    key.get("model_id").and_then(Value::as_str) == Some(model_id)
+}
+
+fn sync_worker_model(
+    catalog: &ModelCatalogSnapshot,
+    current_model: &mut Option<String>,
+    current_model_key: &mut Option<Value>,
+) {
+    if let Some(ref cur_id) = *current_model {
+        if let Some(opt) = catalog.options.iter().find(|o| o.id == *cur_id) {
+            let valid = current_model_key
+                .as_ref()
+                .is_some_and(|k| model_key_matches(cur_id, k));
+            if !valid {
+                *current_model_key = opt.key.clone();
+            }
+            return;
+        }
+        // Current model is no longer in the configured catalog — fall back to catalog default.
+        if catalog.default_model.is_some() {
+            *current_model = catalog.default_model.clone();
+            *current_model_key = catalog.default_key.clone();
+            return;
+        }
+    }
+
+    if current_model.is_none() {
+        *current_model = catalog.default_model.clone();
+        *current_model_key = catalog.default_key.clone();
+    } else if let Some(ref cur_id) = *current_model {
+        if current_model_key
+            .as_ref()
+            .is_some_and(|k| !model_key_matches(cur_id, k))
+        {
+            *current_model_key = None;
+        }
+    }
+}
+
+fn folder_name_from_path(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_string();
+    }
+    std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
+async fn extract_error_body(resp: reqwest::Response) -> String {
+    let raw = resp.text().await.unwrap_or_default();
+    if let Ok(json) = serde_json::from_str::<Value>(&raw) {
+        if let Some(msg) = json
+            .get("error")
+            .or_else(|| json.get("message"))
+            .and_then(Value::as_str)
+        {
+            return msg.to_string();
+        }
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "Request rejected by server".to_string()
+    } else {
+        trimmed.chars().take(200).collect()
+    }
+}
+
+async fn browse_directory(
+    client: &reqwest::Client,
+    base_url: &str,
+    path: Option<&str>,
+    handle: &AppHandle<MitsuroUiState>,
+) {
+    let mut req = client.get(format!("{base_url}/api/files/browse"));
+    if let Some(p) = path.map(str::trim).filter(|p| !p.is_empty()) {
+        req = req.query(&[("path", p)]);
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<WireBrowseResponse>().await {
+            Ok(data) => {
+                let entries = data
+                    .directories
+                    .into_iter()
+                    .map(|d| BrowseDirEntry {
+                        name: d.name,
+                        path: d.path,
+                    })
+                    .collect();
+                handle.update(move |s, _| {
+                    s.folder_browse_current = data.current;
+                    s.folder_browse_parent = data.parent;
+                    s.folder_browse_entries = entries;
+                    s.folder_browse_error = None;
+                });
+            }
+            Err(err) => {
+                let msg = format!("Failed to decode folder list: {err}");
+                handle.update(move |s, _| s.folder_browse_error = Some(msg));
+            }
+        },
+        Ok(resp) => {
+            let status = resp.status();
+            let err = extract_error_body(resp).await;
+            let msg = format!("Browse failed ({status}): {err}");
+            handle.update(move |s, _| s.folder_browse_error = Some(msg));
+        }
+        Err(err) => {
+            let msg = format!("Browse failed: {err}");
+            handle.update(move |s, _| s.folder_browse_error = Some(msg));
+        }
+    }
+}
+
 async fn refresh_models(
     client: &reqwest::Client,
     base_url: &str,
     handle: &AppHandle<MitsuroUiState>,
     force_live: bool,
-) -> (Option<String>, Option<Value>) {
+) -> ModelCatalogSnapshot {
+    let empty = ModelCatalogSnapshot {
+        options: Vec::new(),
+        default_model: None,
+        default_key: None,
+    };
     let resp = if force_live {
         match client
             .post(format!("{base_url}/api/models/refresh"))
@@ -544,22 +892,22 @@ async fn refresh_models(
             Ok(resp) if resp.status().is_success() => resp,
             _ => {
                 let Ok(resp) = client.get(format!("{base_url}/api/models")).send().await else {
-                    return (None, None);
+                    return empty;
                 };
                 resp
             }
         }
     } else {
         let Ok(resp) = client.get(format!("{base_url}/api/models")).send().await else {
-            return (None, None);
+            return empty;
         };
         resp
     };
     if !resp.status().is_success() {
-        return (None, None);
+        return empty;
     }
     let Ok(list) = resp.json::<WireModelsList>().await else {
-        return (None, None);
+        return empty;
     };
 
     let options: Vec<ModelOption> = list
@@ -590,24 +938,70 @@ async fn refresh_models(
         })
         .collect();
 
-    let default_model = list
-        .default_model
-        .or_else(|| options.first().map(|m| m.id.clone()));
-    let default_key = list
+    // Always resolve (default_model, default_key) as a matched pair from the catalog so
+    // we never send a `model` ID paired with a different `model_key` (which triggers 400).
+    let matched_default = list
         .default_model_key
-        .or_else(|| options.first().and_then(|m| m.key.clone()));
+        .as_ref()
+        .and_then(|dk| {
+            let key_mid = dk.get("model_id").and_then(Value::as_str);
+            options
+                .iter()
+                .find(|opt| opt.key.as_ref() == Some(dk) || key_mid == Some(opt.id.as_str()))
+        })
+        .or_else(|| {
+            list.default_model
+                .as_deref()
+                .and_then(|dm| options.iter().find(|opt| opt.id == dm))
+        })
+        .or_else(|| options.first());
 
+    let (default_model, default_key) = if let Some(opt) = matched_default {
+        (Some(opt.id.clone()), opt.key.clone())
+    } else {
+        let dm = list.default_model;
+        let dk = list.default_model_key.filter(|k| {
+            dm.as_deref()
+                .is_some_and(|m| model_key_matches(m, k))
+        });
+        (dm, dk)
+    };
+
+    let options_ui = options.clone();
     let dm_ui = default_model.clone();
     let dk_ui = default_key.clone();
     handle.update(move |s, _| {
-        s.models = options;
-        if s.active_model.is_none() {
-            s.active_model = dm_ui;
-            s.active_model_key = dk_ui;
+        s.models = options_ui;
+        let active_valid = s
+            .active_model
+            .as_deref()
+            .and_then(|cur| s.models.iter().find(|opt| opt.id == cur))
+            .map(|opt| opt.key.clone());
+        match active_valid {
+            Some(matched_key) => {
+                let key_ok = s.active_model.as_deref().is_some_and(|cur| {
+                    s.active_model_key
+                        .as_ref()
+                        .is_some_and(|k| model_key_matches(cur, k))
+                });
+                if !key_ok {
+                    s.active_model_key = matched_key;
+                }
+            }
+            None => {
+                if dm_ui.is_some() || s.active_model.is_none() {
+                    s.active_model = dm_ui;
+                    s.active_model_key = dk_ui;
+                }
+            }
         }
     });
 
-    (default_model, default_key)
+    ModelCatalogSnapshot {
+        options,
+        default_model,
+        default_key,
+    }
 }
 
 async fn refresh_settings_data(
@@ -755,44 +1149,80 @@ async fn refresh_workspace(
     client: &reqwest::Client,
     base_url: &str,
     handle: &AppHandle<MitsuroUiState>,
-) {
+) -> Option<String> {
     let (projects_res, sessions_res, schedules_res) = tokio::join!(
         client.get(format!("{base_url}/api/projects")).send(),
         client.get(format!("{base_url}/api/sessions")).send(),
         client.get(format!("{base_url}/api/schedules")).send(),
     );
 
+    let mut fetched_projects = None;
     if let Ok(resp) = projects_res {
         if resp.status().is_success() {
             if let Ok(list) = resp.json::<ProjectListResponse>().await {
-                handle.update(move |s, _| {
-                    s.projects = list.projects;
-                });
+                fetched_projects = Some(list.projects);
             }
         }
     }
 
+    let mut fetched_threads = None;
     if let Ok(resp) = sessions_res {
         if resp.status().is_success() {
             if let Ok(list) = resp.json::<Vec<WireSession>>().await {
-                let threads = map_sessions(list);
-                handle.update(move |s, _| {
-                    s.threads = threads;
-                });
+                fetched_threads = Some(map_sessions(list));
             }
         }
     }
 
+    let mut fetched_schedules = None;
     if let Ok(resp) = schedules_res {
         if resp.status().is_success() {
             if let Ok(list) = resp.json::<WireScheduleList>().await {
-                let schedules = map_schedules(list.schedules);
-                handle.update(move |s, _| {
-                    s.schedules = schedules;
-                });
+                fetched_schedules = Some(map_schedules(list.schedules));
             }
         }
     }
+
+    let default_dir = fetched_threads
+        .as_ref()
+        .and_then(|threads| {
+            threads
+                .iter()
+                .find_map(|t| t.working_dir.clone().or_else(|| t.project_dir.clone()))
+        })
+        .or_else(|| {
+            fetched_projects
+                .as_ref()
+                .and_then(|projects| projects.iter().find_map(|p| p.root_path.clone()))
+        });
+
+    handle.update(move |s, _| {
+        if let Some(projects) = fetched_projects {
+            s.projects = projects;
+        }
+        if let Some(threads) = fetched_threads {
+            s.threads = threads;
+        }
+        if let Some(schedules) = fetched_schedules {
+            s.schedules = schedules;
+        }
+        // Auto-expand the first folder group on initial load so threads are immediately visible.
+        let first_folder = s
+            .folder_groups()
+            .into_iter()
+            .next()
+            .map(|g| (g.key, g.root_path));
+        if let Some((first_key, first_root)) = first_folder {
+            if s.expanded_folders.is_empty() {
+                s.expanded_folders.insert(first_key);
+            }
+            if s.active_directory.is_none() {
+                s.active_directory = first_root;
+            }
+        }
+    });
+
+    default_dir
 }
 
 async fn refresh_sessions(
@@ -863,7 +1293,7 @@ async fn hydrate_thread(
     base_url: &str,
     session_id: &str,
     handle: &AppHandle<MitsuroUiState>,
-) -> Option<String> {
+) -> (Option<String>, Option<String>, Option<Value>) {
     let (session_res, tasks_res, queue_res) = tokio::join!(
         client.get(format!("{base_url}/api/sessions/{session_id}")).send(),
         client
@@ -875,24 +1305,44 @@ async fn hydrate_thread(
     );
 
     let mut resolved_wd: Option<String> = None;
+    let mut resolved_model: Option<String> = None;
+    let mut resolved_key: Option<Value> = None;
 
     if let Ok(resp) = session_res {
         if resp.status().is_success() {
             if let Ok(detail) = resp.json::<WireSessionWithMessages>().await {
                 let turns = messages_to_turns(&detail.messages);
-                let model = detail.session.model;
+                let model = detail.session.model.clone();
+                let model_key = detail.session.model_key.clone();
                 let sid = detail.session.id;
                 let tokens = detail.session.token_count.unwrap_or(0);
                 resolved_wd = detail.session.working_dir.or(detail.session.project_dir);
+                resolved_model = model.clone();
+                resolved_key = model_key.clone();
+                let wd_ui = resolved_wd.clone();
                 handle.update(move |s, _| {
                     s.active_thread_id = Some(sid);
+                    if let Some(ref wd) = wd_ui {
+                        s.active_directory = Some(wd.clone());
+                        s.expanded_folders.insert(wd.clone());
+                    }
                     if let Some(m) = model {
+                        let synced_key = model_key
+                            .filter(|k| model_key_matches(&m, k))
+                            .or_else(|| {
+                                s.models
+                                    .iter()
+                                    .find(|opt| opt.id == m)
+                                    .and_then(|opt| opt.key.clone())
+                            });
                         s.active_model = Some(m);
+                        s.active_model_key = synced_key;
                     }
                     s.token_count = tokens;
                     s.turns = turns;
                     s.is_streaming = false;
                     s.pending_approval = None;
+                    s.status_banner = None;
                 });
             }
         }
@@ -914,7 +1364,7 @@ async fn hydrate_thread(
         }
     }
 
-    resolved_wd
+    (resolved_wd, resolved_model, resolved_key)
 }
 
 async fn search_threads(
@@ -947,6 +1397,7 @@ async fn stream_chat_turn(
     base_url: &str,
     params: ChatTurnParams,
     prompt: String,
+    shared_session_id: Arc<Mutex<Option<String>>>,
     handle: &AppHandle<MitsuroUiState>,
 ) {
     let mut body = json!({
@@ -963,12 +1414,15 @@ async fn stream_chat_turn(
     if let Some(ref wd) = params.working_dir {
         body["working_dir"] = json!(wd);
         body["project_dir"] = json!(wd);
+        body["workspace_mode"] = json!("selected");
     }
     if let Some(ref model) = params.model {
         body["model"] = json!(model);
-    }
-    if let Some(ref key) = params.model_key {
-        body["model_key"] = key.clone();
+        if let Some(ref key) = params.model_key {
+            if model_key_matches(model, key) {
+                body["model_key"] = key.clone();
+            }
+        }
     }
 
     let response = match client
@@ -991,7 +1445,7 @@ async fn stream_chat_turn(
 
     if !response.status().is_success() {
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let text = extract_error_body(response).await;
         let msg = format!("Server returned {status}: {text}");
         handle.update(move |s, _| {
             s.finish_stream();
@@ -1018,6 +1472,7 @@ async fn stream_chat_turn(
             if let Some(sid) = event.get("session_id").and_then(Value::as_str) {
                 let sid_owned = sid.to_string();
                 active_sid = Some(sid_owned.clone());
+                *shared_session_id.lock().await = Some(sid_owned.clone());
                 handle.update(move |s, _| {
                     s.active_thread_id = Some(sid_owned);
                 });
@@ -1264,5 +1719,46 @@ mod tests {
             {"type": "text", "text": "Part two"}
         ]);
         assert_eq!(extract_message_markdown(&blocks), "Part one\n\nPart two");
+    }
+
+    #[test]
+    fn model_key_matching_prevents_mismatched_400_payloads() {
+        let key_sonnet = json!({ "provider": "anthropic", "model_id": "claude-sonnet-5-5" });
+        let key_opus = json!({ "provider": "anthropic", "model_id": "claude-opus-5-5" });
+        assert!(model_key_matches("claude-sonnet-5-5", &key_sonnet));
+        assert!(!model_key_matches("claude-sonnet-5-5", &key_opus));
+
+        let catalog = ModelCatalogSnapshot {
+            options: vec![ModelOption {
+                id: "claude-sonnet-5-5".to_string(),
+                display_name: "Claude Sonnet 5.5".to_string(),
+                provider: "Anthropic".to_string(),
+                provider_id: "anthropic".to_string(),
+                key: Some(key_sonnet.clone()),
+                context_window: 200_000,
+                supports_thinking: true,
+                supported_reasoning_levels: vec![],
+                supports_fast_mode: false,
+            }],
+            default_model: Some("claude-sonnet-5-5".to_string()),
+            default_key: Some(key_sonnet.clone()),
+        };
+
+        // Mismatched worker key is corrected to the catalog's matching key.
+        let mut cur_m = Some("claude-sonnet-5-5".to_string());
+        let mut cur_k = Some(key_opus.clone());
+        sync_worker_model(&catalog, &mut cur_m, &mut cur_k);
+        assert_eq!(cur_m.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(cur_k, Some(key_sonnet.clone()));
+
+        // Stale model not in configured providers falls back cleanly to matched default pair.
+        let mut stale_m = Some("gpt-6.2-sol".to_string());
+        let mut stale_k = Some(key_opus);
+        sync_worker_model(&catalog, &mut stale_m, &mut stale_k);
+        assert_eq!(stale_m.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(stale_k, Some(key_sonnet));
+
+        assert_eq!(folder_name_from_path("/home/burgess/Work/Mitsuro/"), "Mitsuro");
+        assert_eq!(folder_name_from_path("/"), "/");
     }
 }

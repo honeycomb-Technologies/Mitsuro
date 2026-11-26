@@ -170,3 +170,15 @@ pub static ICON_CHEVRON_DOWN: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M4.2 6.2 8 10l3.8-3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+pub static ICON_COMPOSE: Icon = Icon {
+    name: "mitsuro-compose",
+    view: 16.0,
+    body: r#"<path d="M9.5 3H4.2C3.54 3 3 3.54 3 4.2v7.6c0 .66.54 1.2 1.2 1.2h7.6c.66 0 1.2-.54 1.2-1.2V6.5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.5 8.5 13 3M10.5 3H13v2.5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static ICON_FOLDER_PLUS: Icon = Icon {
+    name: "mitsuro-folder-plus",
+    view: 16.0,
+    body: r#"<path d="M2 4.5C2 3.67 2.67 3 3.5 3h3.09c.4 0 .78.16 1.06.44l.91.91c.28.28.66.44 1.06.44H12.5c.83 0 1.5.67 1.5 1.5v5.21c0 .83-.67 1.5-1.5 1.5h-9C2.67 13 2 12.33 2 11.5v-7Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M8 7v3.6M6.2 8.8h3.6" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
