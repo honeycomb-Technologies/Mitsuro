@@ -564,17 +564,27 @@ mod tests {
             RetryDirective::Stop,
             "a timed-out Agent spawn must not create a second durable run"
         );
-        let agent_status = AiToolCall {
-            id: "call_agent_status".to_string(),
-            name: "agent".to_string(),
-            arguments: json!({"action": "status", "delegated_run_id": "run-1"}),
+        let spawn_agent = AiToolCall {
+            id: "call_spawn_agent".to_string(),
+            name: "spawn_agent".to_string(),
+            arguments: json!({"prompt": "inspect code", "mode": "explore"}),
         };
         assert_eq!(
-            control.retry_directive(&agent_status, &timeout, 0),
+            control.retry_directive(&spawn_agent, &timeout, 0),
+            RetryDirective::Stop,
+            "a timed-out spawn_agent call must not create a duplicate run"
+        );
+        let threads_search = AiToolCall {
+            id: "call_threads_search".to_string(),
+            name: "threads".to_string(),
+            arguments: json!({"action": "search", "query": "auth"}),
+        };
+        assert_eq!(
+            control.retry_directive(&threads_search, &timeout, 0),
             RetryDirective::RetryOnce {
                 reason: "read-only tool timed out"
             },
-            "read-only lifecycle inspection remains safe to retry"
+            "read-only thread inspection remains safe to retry"
         );
         assert_eq!(
             control.retry_directive(&read_call(), &denied, 0),

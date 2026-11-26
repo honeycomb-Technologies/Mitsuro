@@ -548,11 +548,11 @@ mod tests {
             UserHookType::PreToolUse,
             ".*".to_string(),
             r#"test -f marker &&
-test "$MITSURO_PLUGIN_ID" = "$KRUSTY_PLUGIN_ID" &&
-test "$MITSURO_HOOK_CONFIG" = "$KRUSTY_HOOK_CONFIG" &&
-test "$MITSURO_PLUGIN_ROOT" = "$KRUSTY_PLUGIN_ROOT" &&
+test "$MITSURO_PLUGIN_ID" = "test" &&
+test -n "$MITSURO_HOOK_CONFIG" &&
 test "$MITSURO_PLUGIN_ROOT" = "$(pwd)" &&
-test "$CLAUDE_PLUGIN_ROOT" = "$(pwd)""#
+test "$CLAUDE_PLUGIN_ROOT" = "$(pwd)" &&
+test -z "$KRUSTY_PLUGIN_ID""#
                 .to_string(),
             true,
             30,
