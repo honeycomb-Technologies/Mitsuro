@@ -62,6 +62,19 @@ impl SessionManager {
             .promote_pending_steering(session_id, pending_id)
     }
 
+    pub fn promote_pending_child_wake(
+        &self,
+        session_id: &str,
+        pending_id: &str,
+        launch_workspace: &std::path::Path,
+    ) -> Result<Option<String>> {
+        super::super::messages::MessageStore::new(&self.db).promote_pending_child_wake(
+            session_id,
+            pending_id,
+            launch_workspace,
+        )
+    }
+
     pub fn promote_orphaned_pending_steering(&self, session_id: &str) -> Result<usize> {
         super::super::messages::MessageStore::new(&self.db)
             .promote_orphaned_pending_steering(session_id)

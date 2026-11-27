@@ -2724,8 +2724,15 @@ fn inject_pending_steering(
             let promoted = session_manager
                 .as_ref()
                 .and_then(|manager| {
-                    manager
-                        .promote_pending_steering(session_id, pending_id)
+                    let result = match steering.launch_workspace.as_deref() {
+                        Some(launch_workspace) => manager.promote_pending_child_wake(
+                            session_id,
+                            pending_id,
+                            launch_workspace,
+                        ),
+                        None => manager.promote_pending_steering(session_id, pending_id),
+                    };
+                    result
                         .map_err(|error| {
                             tracing::warn!(
                                 session_id,
@@ -3316,6 +3323,95 @@ mod tests {
             1,
             "steering must persist exactly once"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn child_wake_promotes_only_with_matching_workspace_authority() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let workspace = temp.path().join("project-a");
+        let other_workspace = temp.path().join("project-b");
+        std::fs::create_dir_all(&workspace)?;
+        std::fs::create_dir_all(&other_workspace)?;
+
+        let db_path = temp.path().join("krusty.db");
+        let manager = SessionManager::new(Database::new(&db_path)?);
+        let session_id = manager.create_session(
+            "child wake",
+            Some("test-model"),
+            Some(&workspace.to_string_lossy()),
+        )?;
+        let initial_user = ModelMessage {
+            role: Role::User,
+            content: vec![Content::text("start".into())],
+        };
+        let wake_content = vec![Content::text("child completed work".into())];
+        let wake_json = serde_json::to_string(&wake_content)?;
+        manager.save_message(
+            &session_id,
+            "user",
+            &serde_json::to_string(&initial_user.content)?,
+        )?;
+        manager.queue_pending_steering(&session_id, "child-wake-1", &wake_json)?;
+
+        // 1. Generic LoopInput::Steer must still fail on the reserved child-wake namespace.
+        let (tx1, rx1) = mpsc::unbounded_channel();
+        tx1.send(LoopInput::Steer {
+            pending_id: Some("child-wake-1".into()),
+            content: wake_content.clone(),
+        })?;
+        let mut inbox1 = LoopInputInbox::new(rx1);
+        inbox1.collect_ready();
+        let mut conversation = vec![initial_user.clone()];
+        let mut ledger = ContextLedger::from_conversation(&conversation);
+        let rejected_generic = inject_pending_steering(
+            &mut inbox1,
+            &mut conversation,
+            &mut ledger,
+            &db_path,
+            &session_id,
+        );
+        assert!(rejected_generic.is_empty());
+        assert!(manager.has_pending_steering(&session_id, "child-wake-1")?);
+
+        // 2. ChildWake with a mismatched launch workspace must also be rejected.
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        tx2.send(LoopInput::ChildWake {
+            pending_id: "child-wake-1".into(),
+            launch_workspace: other_workspace,
+            content: wake_content.clone(),
+        })?;
+        let mut inbox2 = LoopInputInbox::new(rx2);
+        inbox2.collect_ready();
+        let rejected_wrong_ws = inject_pending_steering(
+            &mut inbox2,
+            &mut conversation,
+            &mut ledger,
+            &db_path,
+            &session_id,
+        );
+        assert!(rejected_wrong_ws.is_empty());
+        assert!(manager.has_pending_steering(&session_id, "child-wake-1")?);
+
+        // 3. ChildWake with the matching launch workspace must promote cleanly.
+        let (tx3, rx3) = mpsc::unbounded_channel();
+        tx3.send(LoopInput::ChildWake {
+            pending_id: "child-wake-1".into(),
+            launch_workspace: workspace,
+            content: wake_content,
+        })?;
+        let mut inbox3 = LoopInputInbox::new(rx3);
+        inbox3.collect_ready();
+        let promoted = inject_pending_steering(
+            &mut inbox3,
+            &mut conversation,
+            &mut ledger,
+            &db_path,
+            &session_id,
+        );
+        assert_eq!(promoted.len(), 1);
+        assert!(!manager.has_pending_steering(&session_id, "child-wake-1")?);
+        assert_eq!(conversation.len(), 2);
         Ok(())
     }
 

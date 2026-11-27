@@ -387,6 +387,15 @@ pub enum LoopInput {
         content: Vec<Content>,
     },
 
+    /// A durable background child-agent completion wake carrying the child's
+    /// launch workspace so the orchestrator can promote the reserved
+    /// `child-wake-*` pending row only while the parent remains in that project.
+    ChildWake {
+        pending_id: String,
+        launch_workspace: std::path::PathBuf,
+        content: Vec<Content>,
+    },
+
     /// A canonical user message that was committed by an external durable
     /// controller before delivery to the live loop. It follows the same safe
     /// model-boundary injection path as steering, but must never be written to
@@ -420,6 +429,7 @@ pub(crate) struct LoopInputInbox {
 #[derive(Debug)]
 pub(crate) struct PendingSteering {
     pub(crate) pending_id: Option<String>,
+    pub(crate) launch_workspace: Option<std::path::PathBuf>,
     pub(crate) content: Vec<Content>,
     pub(crate) already_persisted: bool,
 }
@@ -456,12 +466,24 @@ impl LoopInputInbox {
                     content,
                 }) => self.steering.push_back(PendingSteering {
                     pending_id,
+                    launch_workspace: None,
+                    content,
+                    already_persisted: false,
+                }),
+                Some(LoopInput::ChildWake {
+                    pending_id,
+                    launch_workspace,
+                    content,
+                }) => self.steering.push_back(PendingSteering {
+                    pending_id: Some(pending_id),
+                    launch_workspace: Some(launch_workspace),
                     content,
                     already_persisted: false,
                 }),
                 Some(LoopInput::PersistedUserMessage { content }) => {
                     self.steering.push_back(PendingSteering {
                         pending_id: None,
+                        launch_workspace: None,
                         content,
                         already_persisted: true,
                     })
@@ -494,12 +516,24 @@ impl LoopInputInbox {
                     content,
                 }) => self.steering.push_back(PendingSteering {
                     pending_id,
+                    launch_workspace: None,
+                    content,
+                    already_persisted: false,
+                }),
+                Some(LoopInput::ChildWake {
+                    pending_id,
+                    launch_workspace,
+                    content,
+                }) => self.steering.push_back(PendingSteering {
+                    pending_id: Some(pending_id),
+                    launch_workspace: Some(launch_workspace),
                     content,
                     already_persisted: false,
                 }),
                 Some(LoopInput::PersistedUserMessage { content }) => {
                     self.steering.push_back(PendingSteering {
                         pending_id: None,
+                        launch_workspace: None,
                         content,
                         already_persisted: true,
                     })
@@ -554,12 +588,24 @@ impl LoopInputInbox {
                     content,
                 }) => self.steering.push_back(PendingSteering {
                     pending_id,
+                    launch_workspace: None,
+                    content,
+                    already_persisted: false,
+                }),
+                Some(LoopInput::ChildWake {
+                    pending_id,
+                    launch_workspace,
+                    content,
+                }) => self.steering.push_back(PendingSteering {
+                    pending_id: Some(pending_id),
+                    launch_workspace: Some(launch_workspace),
                     content,
                     already_persisted: false,
                 }),
                 Some(LoopInput::PersistedUserMessage { content }) => {
                     self.steering.push_back(PendingSteering {
                         pending_id: None,
+                        launch_workspace: None,
                         content,
                         already_persisted: true,
                     })
@@ -587,12 +633,24 @@ impl LoopInputInbox {
                     content,
                 }) => self.steering.push_back(PendingSteering {
                     pending_id,
+                    launch_workspace: None,
+                    content,
+                    already_persisted: false,
+                }),
+                Ok(LoopInput::ChildWake {
+                    pending_id,
+                    launch_workspace,
+                    content,
+                }) => self.steering.push_back(PendingSteering {
+                    pending_id: Some(pending_id),
+                    launch_workspace: Some(launch_workspace),
                     content,
                     already_persisted: false,
                 }),
                 Ok(LoopInput::PersistedUserMessage { content }) => {
                     self.steering.push_back(PendingSteering {
                         pending_id: None,
+                        launch_workspace: None,
                         content,
                         already_persisted: true,
                     })

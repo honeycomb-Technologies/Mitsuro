@@ -41,6 +41,10 @@ async fn handle_child_completion(
 ) -> anyhow::Result<()> {
     let parent_session_id = event.parent_session_id.clone();
     let pending_id = format!("child-wake-{}", event.child_session_id);
+    let launch_workspace = event
+        .project_dir
+        .clone()
+        .unwrap_or_else(|| event.working_dir.clone());
     let content = vec![Content::text(event.to_parent_steering_text())];
     let content_json = serde_json::to_string(&content)?;
 
@@ -63,8 +67,9 @@ async fn handle_child_completion(
             state,
             &parent_session_id,
             sender,
-            LoopInput::Steer {
-                pending_id: Some(pending_id.clone()),
+            LoopInput::ChildWake {
+                pending_id: pending_id.clone(),
+                launch_workspace: launch_workspace.clone(),
                 content: content.clone(),
             },
         )
@@ -95,8 +100,9 @@ async fn handle_child_completion(
                     state,
                     &parent_session_id,
                     sender,
-                    LoopInput::Steer {
-                        pending_id: Some(pending_id.clone()),
+                    LoopInput::ChildWake {
+                        pending_id: pending_id.clone(),
+                        launch_workspace: launch_workspace.clone(),
                         content: content.clone(),
                     },
                 )
@@ -114,7 +120,11 @@ async fn handle_child_completion(
 
         let manager = SessionManager::new(Database::new(&state.db_path)?);
         if manager.has_pending_steering(&parent_session_id, &pending_id)? {
-            let _ = manager.promote_pending_steering(&parent_session_id, &pending_id)?;
+            let _ = manager.promote_pending_child_wake(
+                &parent_session_id,
+                &pending_id,
+                &launch_workspace,
+            )?;
         } else {
             manager.save_message(&parent_session_id, "user", &content_json)?;
         }
