@@ -69,9 +69,14 @@ fn resolve_configured_providers(
         .iter()
         .copied()
         .filter(|id| {
-            store.has_key(id)
-                || crate::routes::credentials::has_provider_oauth(*id, oauth_store, store)
-                || !mitsuro_core::ai::catalog::credentials_for_dynamic_models(*id, store).is_empty()
+            if id.is_local() {
+                store.has_endpoint(id)
+            } else {
+                store.has_key(id)
+                    || crate::routes::credentials::has_provider_oauth(*id, oauth_store, store)
+                    || !mitsuro_core::ai::catalog::credentials_for_dynamic_models(*id, store)
+                        .is_empty()
+            }
         })
         .collect()
 }

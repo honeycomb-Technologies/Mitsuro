@@ -116,6 +116,22 @@ impl ModelRegistry {
         self.prune_recents().await;
     }
 
+    /// Remove all models for a single provider (e.g. when a local provider is disconnected).
+    pub async fn clear_provider(&self, provider: ProviderId) {
+        let mut exact_index = self.model_index.write().await;
+        let mut legacy_index = self.legacy_index.write().await;
+        let mut all_models = self.models.write().await;
+        if all_models.remove(&provider).is_some() {
+            let (exact, legacy) = build_indexes(&all_models);
+            *exact_index = exact;
+            *legacy_index = legacy;
+        }
+        drop(all_models);
+        drop(legacy_index);
+        drop(exact_index);
+        self.prune_recents().await;
+    }
+
     /// Insert or replace a single exact model identity.
     pub async fn upsert_model(&self, mut metadata: ModelMetadata) {
         if metadata.catalog_source == ModelCatalogSource::Legacy {

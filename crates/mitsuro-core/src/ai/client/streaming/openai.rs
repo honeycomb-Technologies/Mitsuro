@@ -274,15 +274,18 @@ impl AiClient {
 
         append_stream_usage_options(&mut body, self.provider_id(), self.config().api_format);
 
-        if let Some(cache_key) = prompt_cache_key.as_deref() {
-            body["prompt_cache_key"] = serde_json::json!(cache_key);
-        }
-        if let Some(cache_options) = prompt_cache_options {
-            body["prompt_cache_options"] = cache_options;
-        }
-        if responses_format {
-            if let Some(retention) = openai_prompt_cache_retention(options, &self.config().model) {
-                body["prompt_cache_retention"] = retention;
+        if !self.provider_id().is_local() {
+            if let Some(cache_key) = prompt_cache_key.as_deref() {
+                body["prompt_cache_key"] = serde_json::json!(cache_key);
+            }
+            if let Some(cache_options) = prompt_cache_options {
+                body["prompt_cache_options"] = cache_options;
+            }
+            if responses_format {
+                if let Some(retention) = openai_prompt_cache_retention(options, &self.config().model)
+                {
+                    body["prompt_cache_retention"] = retention;
+                }
             }
         }
         if responses_format && self.provider_id() == ProviderId::OpenAI {
@@ -341,9 +344,18 @@ impl AiClient {
 
         info!("Sending OpenAI format request...");
         let response = request.json(&body).send().await?;
-        let response =
+        let response = if self.provider_id().is_local() && !response.status().is_success() {
+            let err = crate::ai::retry::local_provider_http_error(
+                response,
+                self.provider_id(),
+                "API error",
+            )
+            .await;
+            return Err(err);
+        } else {
             ensure_success_stream_response(response, call_start, "API response", "API error")
-                .await?;
+                .await?
+        };
 
         info!("Starting OpenAI stream processing task");
         Ok(start_sse_stream(

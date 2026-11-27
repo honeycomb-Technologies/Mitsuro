@@ -78,6 +78,7 @@ where
 pub enum CatalogAuthKind {
     ApiKey,
     OAuth,
+    LocalEndpoint,
 }
 
 /// Authentication context for account-scoped model discovery.
@@ -89,6 +90,8 @@ pub struct CatalogCredential {
     credential: String,
     pub kind: CatalogAuthKind,
     pub account_id: Option<String>,
+    pub base_url: Option<String>,
+    pub context_window_override: Option<usize>,
 }
 
 impl CatalogCredential {
@@ -97,6 +100,8 @@ impl CatalogCredential {
             credential,
             kind: CatalogAuthKind::ApiKey,
             account_id: None,
+            base_url: None,
+            context_window_override: None,
         }
     }
 
@@ -105,11 +110,32 @@ impl CatalogCredential {
             credential,
             kind: CatalogAuthKind::OAuth,
             account_id,
+            base_url: None,
+            context_window_override: None,
         }
+    }
+
+    pub fn local_endpoint(base_url: String, api_key: Option<String>) -> Self {
+        Self {
+            credential: api_key.unwrap_or_default(),
+            kind: CatalogAuthKind::LocalEndpoint,
+            account_id: None,
+            base_url: Some(base_url),
+            context_window_override: None,
+        }
+    }
+
+    pub fn with_context_window_override(mut self, context_window_override: Option<usize>) -> Self {
+        self.context_window_override = context_window_override;
+        self
     }
 
     pub fn credential(&self) -> &str {
         &self.credential
+    }
+
+    pub fn base_url(&self) -> Option<&str> {
+        self.base_url.as_deref()
     }
 }
 
@@ -240,6 +266,26 @@ fn credentials_for_dynamic_models_with_env(
             .map(CatalogCredential::api_key)
             .into_iter()
             .collect(),
+        local if local.is_local() => {
+            let base_url = credentials
+                .get_endpoint(&local)
+                .cloned()
+                .or_else(|| local.endpoint_env_var().and_then(&env));
+            let api_key = credentials
+                .get(&local)
+                .cloned()
+                .filter(|key| !key.trim().is_empty())
+                .or_else(|| env(local.api_key_env_var()));
+            let context_window_override = credentials.get_context_window(&local);
+            base_url
+                .map(|url| {
+                    CatalogCredential::local_endpoint(url, api_key)
+                        .with_context_window_override(context_window_override)
+                })
+                .into_iter()
+                .collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -271,6 +317,21 @@ pub async fn fetch_dynamic_models(
         ProviderId::MiniMax => super::minimax_catalog::fetch_models(auth.credential()).await,
         ProviderId::Grok => super::grok::fetch_models(auth.credential()).await,
         ProviderId::ZAi => super::zai_catalog::fetch_models(auth.credential()).await,
+        local if local.is_local() => {
+            let base_url = auth
+                .base_url()
+                .or_else(|| local.default_base_url())
+                .ok_or_else(|| anyhow::anyhow!("Missing endpoint URL for {local}"))?;
+            let api_key = (!auth.credential().trim().is_empty()).then_some(auth.credential());
+            super::local_catalog::fetch_models_with_options(
+                local,
+                base_url,
+                api_key,
+                auth.context_window_override,
+            )
+            .await
+        }
+        other => bail!("Dynamic model discovery is not implemented for {other}"),
     }
 }
 
@@ -359,8 +420,7 @@ mod tests {
         let mut credentials = CredentialStore::default();
         credentials.set(ProviderId::ZAi, "zai-key".to_string());
 
-        let auth =
-            credentials_for_dynamic_models_with_env(ProviderId::ZAi, &credentials, |_| None);
+        let auth = credentials_for_dynamic_models_with_env(ProviderId::ZAi, &credentials, |_| None);
         assert_eq!(auth.len(), 1);
         assert_eq!(auth[0].kind, CatalogAuthKind::ApiKey);
         assert_eq!(auth[0].credential(), "zai-key");

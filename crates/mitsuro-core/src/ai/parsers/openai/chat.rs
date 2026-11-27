@@ -38,6 +38,7 @@ impl OpenAIParser {
                 }
                 if let Some(reasoning) = delta
                     .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {

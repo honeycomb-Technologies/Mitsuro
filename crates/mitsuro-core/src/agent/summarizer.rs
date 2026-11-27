@@ -59,9 +59,62 @@ const SUMMARIZATION_SYSTEM_PROMPT: &str =
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SummarizationResult {
     pub work_summary: String,
+    #[serde(default, deserialize_with = "deserialize_lenient_string_list")]
     pub key_decisions: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_lenient_string_list")]
     pub pending_tasks: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_lenient_string_list")]
     pub important_files: Vec<String>,
+}
+
+fn deserialize_lenient_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default();
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        match item {
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let primary = [
+                    "decision",
+                    "task",
+                    "description",
+                    "summary",
+                    "text",
+                    "path",
+                    "file",
+                    "title",
+                ]
+                .iter()
+                .find_map(|key| {
+                    map.get(*key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                });
+                let source = map
+                    .get("source")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                if let Some(primary) = primary {
+                    match source {
+                        Some(source) => out.push(format!("{primary} (source: {source})")),
+                        None => out.push(primary.to_string()),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 impl Default for SummarizationResult {
@@ -474,9 +527,13 @@ fn parse_summary_response(response: &str) -> Result<SummarizationResult> {
     })
 }
 
-/// Extract JSON from response, handling potential markdown wrapping
+/// Extract JSON from response, handling potential markdown wrapping or `<think>` blocks
 fn extract_json(response: &str) -> String {
-    let trimmed = response.trim();
+    let trimmed = if let Some(after_think) = response.rfind("</think>") {
+        response[after_think + "</think>".len()..].trim()
+    } else {
+        response.trim()
+    };
 
     // If it starts with {, assume it's raw JSON
     if trimmed.starts_with('{') {
@@ -542,5 +599,19 @@ Done!"#;
         let result = parse_summary_response(input).unwrap();
         assert_eq!(result.work_summary, "Built a feature");
         assert_eq!(result.key_decisions, vec!["Used Rust"]);
+    }
+
+    #[test]
+    fn test_parse_summary_accepts_structured_decision_objects_and_think_prefix() {
+        let input = r#"<think>Summarizing the session.</think>
+{"work_summary":"Fixed expiry.","key_decisions":[{"decision":"Reset clears bucket","source":"src/limiter.rs"}],"pending_tasks":["Add test"],"important_files":[{"path":"src/limiter.rs"}]}"#;
+        let result = parse_summary_response(input).unwrap();
+        assert_eq!(result.work_summary, "Fixed expiry.");
+        assert_eq!(
+            result.key_decisions,
+            vec!["Reset clears bucket (source: src/limiter.rs)"]
+        );
+        assert_eq!(result.pending_tasks, vec!["Add test"]);
+        assert_eq!(result.important_files, vec!["src/limiter.rs"]);
     }
 }

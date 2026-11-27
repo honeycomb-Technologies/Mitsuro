@@ -8,10 +8,12 @@ pub(super) fn build_assistant_message(
     tool_calls: &[AiToolCall],
     citations: &[Citation],
 ) -> ModelMessage {
+    let has_meaningful_text =
+        !text.is_empty() && (tool_calls.is_empty() || !text.trim().is_empty());
     let mut content = Vec::with_capacity(
         thinking_blocks.len()
             + tool_calls.len()
-            + usize::from(!text.is_empty() || !citations.is_empty()),
+            + usize::from(has_meaningful_text || !citations.is_empty()),
     );
 
     for block in thinking_blocks {
@@ -24,7 +26,7 @@ pub(super) fn build_assistant_message(
         });
     }
 
-    if !text.is_empty() || !citations.is_empty() {
+    if has_meaningful_text || !citations.is_empty() {
         content.push(Content::Text {
             text: text.to_string(),
             citations: citations.to_vec(),

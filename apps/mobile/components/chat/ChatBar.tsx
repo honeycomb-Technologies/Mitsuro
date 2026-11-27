@@ -335,12 +335,18 @@ function normalizeProviderKey(provider: string | null | undefined): string {
   const raw = (provider ?? '').trim().toLowerCase();
   const compact = raw.replace(/[^a-z0-9]/g, '');
   if (!compact) return 'unknown';
+  if (compact.includes('openaicompatible') || compact === 'local') return 'openai_compatible';
   if (compact.includes('openai')) return 'openai';
   if (compact.includes('anthropic') || compact.includes('claude')) return 'anthropic';
   if (compact.includes('openrouter')) return 'openrouter';
   if (compact.includes('minimax')) return 'minimax';
   if (compact === 'xai' || compact.includes('grok')) return 'xai';
   if (compact === 'zai' || compact.includes('zai') || compact.includes('zhipu')) return 'zai';
+  if (compact === 'exo') return 'exo';
+  if (compact.includes('ollama')) return 'ollama';
+  if (compact.includes('lmstudio')) return 'lm_studio';
+  if (compact.includes('llamacpp') || compact.includes('llamaserver')) return 'llama_cpp';
+  if (compact === 'vllm') return 'vllm';
   return compact;
 }
 

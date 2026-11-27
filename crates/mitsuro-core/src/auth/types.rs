@@ -77,6 +77,8 @@ pub enum AuthMethod {
     OAuthBrowser,
     /// OAuth device code flow (for headless environments)
     OAuthDevice,
+    /// Local or self-hosted OpenAI-compatible HTTP endpoint URL (optional API key)
+    LocalEndpoint,
 }
 
 impl std::fmt::Display for AuthMethod {
@@ -85,6 +87,7 @@ impl std::fmt::Display for AuthMethod {
             AuthMethod::ApiKey => write!(f, "API Key"),
             AuthMethod::OAuthBrowser => write!(f, "OAuth (Browser)"),
             AuthMethod::OAuthDevice => write!(f, "OAuth (Device Code)"),
+            AuthMethod::LocalEndpoint => write!(f, "Endpoint URL"),
         }
     }
 }

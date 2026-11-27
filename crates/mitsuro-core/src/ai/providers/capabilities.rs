@@ -54,6 +54,19 @@ impl ProviderCapabilities {
                 supports_vision: true,
             },
             ProviderId::ZAi | ProviderId::MiniMax => Self::default(),
+            ProviderId::Exo
+            | ProviderId::Ollama
+            | ProviderId::LmStudio
+            | ProviderId::LlamaCpp
+            | ProviderId::Vllm
+            | ProviderId::OpenAiCompatible => Self {
+                web_search: false,
+                web_fetch: false,
+                context_management: false,
+                prompt_caching: false,
+                web_plugins: false,
+                supports_vision: true,
+            },
         }
     }
 }

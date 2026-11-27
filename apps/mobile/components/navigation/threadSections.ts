@@ -9,6 +9,12 @@ export type SessionProviderKey =
   | "minimax"
   | "openrouter"
   | "zai"
+  | "exo"
+  | "ollama"
+  | "lm_studio"
+  | "llama_cpp"
+  | "vllm"
+  | "openai_compatible"
   | "unknown";
 
 export interface CodeProjectThreadGroup {
@@ -65,11 +71,17 @@ export function sessionProviderKey(
     .toLowerCase()
     .replace(/[^a-z0-9]/g, "");
   if (raw.includes("openrouter")) return "openrouter";
+  if (raw.includes("openaicompatible")) return "openai_compatible";
   if (raw.includes("openai")) return "openai";
   if (raw.includes("anthropic") || raw.includes("claude")) return "anthropic";
   if (raw.includes("minimax")) return "minimax";
   if (raw.includes("xai") || raw.includes("grok")) return "xai";
   if (raw.includes("zai") || raw.includes("zhipu")) return "zai";
+  if (raw.startsWith("exo")) return "exo";
+  if (raw.includes("ollama")) return "ollama";
+  if (raw.includes("lmstudio")) return "lm_studio";
+  if (raw.includes("llamacpp")) return "llama_cpp";
+  if (raw.includes("vllm")) return "vllm";
   return "unknown";
 }
 
@@ -89,6 +101,18 @@ export function sessionProviderLabel(
       return "OpenRouter";
     case "zai":
       return "Z.AI";
+    case "exo":
+      return "Exo";
+    case "ollama":
+      return "Ollama";
+    case "lm_studio":
+      return "LM Studio";
+    case "llama_cpp":
+      return "llama.cpp";
+    case "vllm":
+      return "vLLM";
+    case "openai_compatible":
+      return "Local";
     default:
       return "Agent";
   }

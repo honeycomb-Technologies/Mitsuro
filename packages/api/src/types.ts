@@ -1271,7 +1271,14 @@ export interface ProviderStatus {
   configured: boolean;
   has_oauth: boolean;
   supports_oauth: boolean;
-  auth_methods?: Array<"api_key" | "oauth_browser" | "oauth_device">;
+  auth_methods?: Array<"api_key" | "oauth_browser" | "oauth_device" | "local_endpoint">;
+  is_local?: boolean;
+  base_url?: string | null;
+  default_base_url?: string | null;
+  context_window?: number | null;
+  has_api_key?: boolean;
+  discovered_models?: number | null;
+  connection_error?: string | null;
 }
 
 export interface OAuthDeviceCodeInfo {

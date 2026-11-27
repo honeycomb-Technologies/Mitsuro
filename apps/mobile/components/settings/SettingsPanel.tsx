@@ -133,6 +133,9 @@ export function SettingsPanel({
 
 	const [providers, setProviders] = useState<ProviderStatus[]>([]);
 	const [providerForms, setProviderForms] = useState<ProviderFormState>({});
+	const [providerUrlForms, setProviderUrlForms] = useState<ProviderFormState>({});
+	const [providerContextForms, setProviderContextForms] =
+		useState<ProviderFormState>({});
 	const [providersLoading, setProvidersLoading] = useState(false);
 	const [providerBusyKey, setProviderBusyKey] = useState<string | null>(null);
 	const [providerMessage, setProviderMessage] = useState<string | null>(null);
@@ -184,6 +187,17 @@ export function SettingsPanel({
 		try {
 			const nextProviders = await client.getCredentials();
 			setProviders(nextProviders);
+			setProviderUrlForms((current) => {
+				const next = { ...current };
+				for (const provider of nextProviders) {
+					if (!provider.is_local) continue;
+					if (!next[provider.id]) {
+						next[provider.id] =
+							provider.base_url ?? provider.default_base_url ?? "";
+					}
+				}
+				return next;
+			});
 			setProviderMessage(null);
 		} catch (err) {
 			setProviderMessage(
@@ -319,47 +333,135 @@ export function SettingsPanel({
 		[],
 	);
 
+	const updateProviderUrlForm = useCallback(
+		(providerId: string, value: string) => {
+			setProviderUrlForms((current) => ({ ...current, [providerId]: value }));
+		},
+		[],
+	);
+
+	const updateProviderContextForm = useCallback(
+		(providerId: string, value: string) => {
+			setProviderContextForms((current) => ({
+				...current,
+				[providerId]: value,
+			}));
+		},
+		[],
+	);
+
 	const handleSaveCredential = useCallback(
 		async (providerId: string) => {
 			if (!client) return;
-			const apiKey = providerForms[providerId]?.trim();
-			if (!apiKey) return;
+			const provider = providers.find((item) => item.id === providerId);
+			const isLocal = Boolean(provider?.is_local);
+			const apiKey = providerForms[providerId]?.trim() ?? "";
+			const baseUrl =
+				providerUrlForms[providerId]?.trim() ||
+				provider?.base_url ||
+				provider?.default_base_url ||
+				"";
+			if (!isLocal && !apiKey) return;
+			if (isLocal && !baseUrl) return;
+
+			let contextWindow: number | null | undefined;
+			if (isLocal) {
+				const rawCtx = (
+					providerContextForms[providerId] ??
+					(provider?.context_window != null
+						? String(provider.context_window)
+						: "")
+				).trim();
+				if (rawCtx.length === 0) {
+					contextWindow = null;
+				} else {
+					const parsed = Number.parseInt(rawCtx, 10);
+					if (!Number.isFinite(parsed) || parsed < 4096 || String(parsed) !== rawCtx) {
+						setProviderMessage(
+							"Context window limit must be an integer of at least 4096 tokens.",
+						);
+						return;
+					}
+					contextWindow = parsed;
+				}
+			}
 
 			setProviderBusyKey(`save:${providerId}`);
 			try {
-				await client.setCredential(providerId, apiKey);
-				setProviderMessage(`${providerId} API key saved.`);
+				const result = await client.setCredential(
+					providerId,
+					apiKey,
+					isLocal ? baseUrl : undefined,
+					isLocal ? contextWindow : undefined,
+				);
+				if (isLocal) {
+					if (result.connection_error) {
+						setProviderMessage(
+							`${result.name} endpoint saved, but could not reach daemon: ${result.connection_error}`,
+						);
+					} else {
+						const count = result.discovered_models ?? 0;
+						setProviderMessage(
+							`${result.name} connected (${count} model${count === 1 ? "" : "s"} discovered).`,
+						);
+					}
+					setProviderUrlForms((current) => ({
+						...current,
+						[providerId]: result.base_url ?? baseUrl,
+					}));
+					setProviderContextForms((current) => ({
+						...current,
+						[providerId]:
+							result.context_window != null
+								? String(result.context_window)
+								: "",
+					}));
+				} else {
+					setProviderMessage(`${result.name} API key saved.`);
+				}
 				setProviderForms((current) => ({ ...current, [providerId]: "" }));
 				await loadProviders();
 			} catch (err) {
 				setProviderMessage(
-					toErrorMessage(err, `Failed to save ${providerId} credential.`),
+					toErrorMessage(err, `Failed to save ${providerId} configuration.`),
 				);
 			} finally {
 				setProviderBusyKey(null);
 			}
 		},
-		[client, loadProviders, providerForms],
+		[
+			client,
+			loadProviders,
+			providerContextForms,
+			providerForms,
+			providerUrlForms,
+			providers,
+		],
 	);
 
 	const handleDeleteCredential = useCallback(
 		async (providerId: string) => {
 			if (!client) return;
+			const provider = providers.find((item) => item.id === providerId);
 
 			setProviderBusyKey(`delete:${providerId}`);
 			try {
 				await client.deleteCredential(providerId);
-				setProviderMessage(`${providerId} API key removed.`);
+				setProviderMessage(
+					provider?.is_local
+						? `${provider.name} disconnected.`
+						: `${provider?.name ?? providerId} API key removed.`,
+				);
 				await loadProviders();
 			} catch (err) {
 				setProviderMessage(
-					toErrorMessage(err, `Failed to delete ${providerId} credential.`),
+					toErrorMessage(err, `Failed to disconnect ${providerId}.`),
 				);
 			} finally {
 				setProviderBusyKey(null);
 			}
 		},
-		[client, loadProviders],
+		[client, loadProviders, providers],
 	);
 
 	const handleStartOAuth = useCallback(
@@ -603,11 +705,15 @@ export function SettingsPanel({
 					providersLoading={providersLoading}
 					providers={providers}
 					providerForms={providerForms}
+					providerUrlForms={providerUrlForms}
+					providerContextForms={providerContextForms}
 					providerBusyKey={providerBusyKey}
 					providerMessage={providerMessage}
 					activeOAuthFlow={activeOAuthFlow}
 					oauthCode={oauthCode}
 					onProviderFormChange={updateProviderForm}
+					onProviderUrlFormChange={updateProviderUrlForm}
+					onProviderContextFormChange={updateProviderContextForm}
 					onSaveCredential={(providerId) => void handleSaveCredential(providerId)}
 					onDeleteCredential={(providerId) =>
 						void handleDeleteCredential(providerId)

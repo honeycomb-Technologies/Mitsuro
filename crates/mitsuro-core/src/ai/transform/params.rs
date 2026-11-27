@@ -153,7 +153,16 @@ pub fn wrap_provider_options(options: Value, provider_id: ProviderId) -> Provide
             anthropic: Some(options),
             ..Default::default()
         },
-        ProviderId::ZAi | ProviderId::MiniMax | ProviderId::OpenAI | ProviderId::Grok => {
+        ProviderId::ZAi
+        | ProviderId::MiniMax
+        | ProviderId::OpenAI
+        | ProviderId::Grok
+        | ProviderId::Exo
+        | ProviderId::Ollama
+        | ProviderId::LmStudio
+        | ProviderId::LlamaCpp
+        | ProviderId::Vllm
+        | ProviderId::OpenAiCompatible => {
             if options
                 .as_object()
                 .and_then(|o| o.get("reasoning_content"))

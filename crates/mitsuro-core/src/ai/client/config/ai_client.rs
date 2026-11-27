@@ -238,6 +238,29 @@ impl AiClientConfig {
             custom_headers,
         }
     }
+
+    /// Create config for a local or self-hosted OpenAI-compatible provider
+    /// (Exo, Ollama, LM Studio, llama.cpp, vLLM, or custom OpenAI-compatible).
+    pub fn for_local_provider(
+        provider: ProviderId,
+        root_base_url: &str,
+        model: &str,
+        max_tokens: usize,
+    ) -> Self {
+        let normalized_root = crate::ai::local_catalog::normalize_local_base_url(root_base_url)
+            .unwrap_or_else(|_| root_base_url.trim().trim_end_matches('/').to_string());
+        Self {
+            model: model.to_string(),
+            max_tokens: max_tokens.max(256),
+            base_url: Some(crate::ai::local_catalog::local_chat_completions_url(
+                &normalized_root,
+            )),
+            auth_header: AuthHeader::Bearer,
+            provider_id: provider,
+            api_format: ApiFormat::OpenAI,
+            custom_headers: HashMap::new(),
+        }
+    }
 }
 
 fn grok_endpoint_url(base_url: &str, api_format: ApiFormat) -> String {

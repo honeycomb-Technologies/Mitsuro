@@ -494,6 +494,131 @@ pub(crate) fn safe_provider_event_error(
     format!("{} [{}]", sanitize_label(label), fields.join(", "))
 }
 
+/// Sanitize a diagnostic message returned by a user-owned local/self-hosted
+/// provider (Exo, Ollama, LM Studio, llama.cpp, vLLM, OpenAI-Compatible) so
+/// GPU OOM, unloaded-model 404s, and runtime failures remain actionable while
+/// stripping control characters and any accidental Bearer tokens.
+fn sanitize_local_error_message(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(260));
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if mapped.is_whitespace() {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(mapped);
+            prev_space = false;
+        }
+        if cleaned.len() >= 240 {
+            break;
+        }
+    }
+    let trimmed = cleaned.trim().to_string();
+    // Redact any accidental `Bearer <token>` echo from a local proxy.
+    let mut redacted = String::with_capacity(trimmed.len());
+    let mut tokens = trimmed.split_whitespace().peekable();
+    while let Some(word) = tokens.next() {
+        if !redacted.is_empty() {
+            redacted.push(' ');
+        }
+        redacted.push_str(word);
+        if word
+            .trim_matches(|ch: char| !ch.is_ascii_alphanumeric())
+            .eq_ignore_ascii_case("bearer")
+            && tokens.peek().is_some()
+        {
+            let _ = tokens.next();
+            redacted.push_str(" [redacted]");
+        }
+    }
+    redacted
+}
+
+fn local_error_hint(provider: crate::ai::providers::ProviderId, message: &str) -> Option<&'static str> {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("out of memory") || lower.contains("cudamalloc") || lower.contains("oom") {
+        return Some(
+            "GPU out of memory — try a smaller quantization/model or lower context/prefill step size",
+        );
+    }
+    if provider == crate::ai::providers::ProviderId::Exo
+        && lower.contains("no instance found for model")
+    {
+        return Some("load this model instance in the Exo dashboard first, then retry");
+    }
+    None
+}
+
+/// Format a streaming error event from a local provider with sanitized,
+/// actionable runtime text instead of opaque SHA-256 hashes.
+pub(crate) fn safe_local_provider_event_error(
+    provider: crate::ai::providers::ProviderId,
+    label: &str,
+    code: Option<&str>,
+    category: Option<&str>,
+    message: Option<&str>,
+) -> String {
+    let detail = message
+        .map(sanitize_local_error_message)
+        .filter(|m| !m.is_empty());
+    let Some(detail) = detail else {
+        return safe_provider_event_error(label, code, category, message);
+    };
+    let hint = local_error_hint(provider, &detail);
+    match hint {
+        Some(hint) => format!("{provider} error: {detail} ({hint})"),
+        None => format!("{provider} error: {detail}"),
+    }
+}
+
+/// Format a non-2xx HTTP error response from a local provider with sanitized
+/// runtime detail (preserving status code and actionable hints).
+pub(crate) async fn local_provider_http_error(
+    response: reqwest::Response,
+    provider: crate::ai::providers::ProviderId,
+    label: &str,
+) -> anyhow::Error {
+    let status = response.status();
+    let body = response
+        .bytes()
+        .await
+        .map(|b| b.slice(..b.len().min(MAX_PROVIDER_ERROR_BODY_BYTES)))
+        .unwrap_or_default();
+    let parsed_message = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|json| {
+            json.pointer("/error/message")
+                .or_else(|| json.get("detail"))
+                .or_else(|| json.get("message"))
+                .or_else(|| json.get("error"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            let text = String::from_utf8_lossy(&body);
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+    let detail = parsed_message
+        .as_deref()
+        .map(sanitize_local_error_message)
+        .filter(|m| !m.is_empty());
+    let status_text = canonical_status_text(status.as_u16());
+    match detail {
+        Some(detail) => {
+            if let Some(hint) = local_error_hint(provider, &detail) {
+                anyhow::anyhow!("{provider} {label} ({status_text}): {detail} ({hint})")
+            } else {
+                anyhow::anyhow!("{provider} {label} ({status_text}): {detail}")
+            }
+        }
+        None => anyhow::anyhow!("{provider} {label} ({status_text})"),
+    }
+}
+
 /// Configuration for retry behavior
 #[derive(Debug, Clone)]
 pub struct RetryConfig {

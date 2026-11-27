@@ -109,6 +109,7 @@ pub(crate) async fn process_stream(
     mut on_checkpoint: impl FnMut(&StreamCheckpoint),
 ) -> StreamResult {
     let mut text_buffer = String::new();
+    let mut pending_leading_whitespace = String::new();
     let mut text_citations = Vec::new();
     let mut thinking_buffer = String::new();
     let mut current_thinking_buffer = String::new();
@@ -172,9 +173,34 @@ pub(crate) async fn process_stream(
         match &part {
             StreamPart::TextDelta { delta } => {
                 produced_output = true;
-                text_buffer.push_str(delta);
+                let emitted_delta = if text_buffer.is_empty() {
+                    if delta.trim().is_empty() {
+                        // Local/reasoning models frequently emit `\n\n` between
+                        // `</think>` and `<tool_call>`. Defer pure leading
+                        // whitespace until real text arrives so tool-only turns
+                        // never pollute the transcript or replay history.
+                        pending_leading_whitespace.push_str(delta);
+                        continue;
+                    }
+                    if !thinking_buffer.is_empty() {
+                        pending_leading_whitespace.clear();
+                        delta.trim_start_matches(['\r', '\n']).to_string()
+                    } else if !pending_leading_whitespace.is_empty() {
+                        let mut combined = std::mem::take(&mut pending_leading_whitespace);
+                        combined.push_str(delta);
+                        combined
+                    } else {
+                        delta.clone()
+                    }
+                } else {
+                    delta.clone()
+                };
+                if emitted_delta.is_empty() {
+                    continue;
+                }
+                text_buffer.push_str(&emitted_delta);
                 let _ = event_tx.send(LoopEvent::TextDelta {
-                    delta: delta.clone(),
+                    delta: emitted_delta,
                 });
                 maybe_checkpoint(
                     &text_buffer,
@@ -243,6 +269,9 @@ pub(crate) async fn process_stream(
             }
             StreamPart::ToolCallStart { id, name } => {
                 produced_output = true;
+                if text_buffer.is_empty() {
+                    pending_leading_whitespace.clear();
+                }
                 if !recovery_tool_calls.iter().any(|call| call.id == *id) {
                     recovery_tool_calls.push(StreamToolCallSummary {
                         id: id.clone(),
@@ -1109,5 +1138,95 @@ mod tests {
         assert_eq!(result.stop_reason, Some(LoopStopReason::ProviderError));
         assert!(result.produced_output);
         assert!(result.had_server_tool_activity);
+    }
+
+    #[tokio::test]
+    async fn leading_whitespace_between_thinking_and_tool_call_is_suppressed_and_trimmed_before_answer()
+    {
+        // 1. Tool-call turn with `\n\n` emitted after thinking must emit zero TextDelta and keep result.text empty.
+        let (api_tx, api_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        api_tx
+            .send(StreamPart::ThinkingDelta {
+                index: 0,
+                thinking: "checking Cargo.toml".to_string(),
+            })
+            .unwrap();
+        api_tx
+            .send(StreamPart::TextDelta {
+                delta: "\n\n".to_string(),
+            })
+            .unwrap();
+        api_tx
+            .send(StreamPart::ToolCallStart {
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+            })
+            .unwrap();
+        api_tx
+            .send(StreamPart::ToolCallComplete {
+                tool_call: crate::ai::types::AiToolCall {
+                    id: "call_1".to_string(),
+                    name: "read".to_string(),
+                    arguments: serde_json::json!({"path": "Cargo.toml"}),
+                },
+            })
+            .unwrap();
+        api_tx
+            .send(StreamPart::Finish {
+                reason: crate::ai::types::FinishReason::ToolCalls,
+            })
+            .unwrap();
+        drop(api_tx);
+
+        let tool_turn = process_stream(api_rx, &event_tx, Duration::from_secs(1), |_| {}).await;
+        assert!(tool_turn.text.is_empty());
+        assert_eq!(tool_turn.tool_calls.len(), 1);
+        let mut emitted = Vec::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            emitted.push(ev);
+        }
+        assert!(
+            !emitted
+                .iter()
+                .any(|ev| matches!(ev, LoopEvent::TextDelta { .. })),
+            "tool-only whitespace delta must not emit LoopEvent::TextDelta"
+        );
+
+        // 2. Final answer turn with `\n\n` after thinking strips leading blank lines.
+        let (api_tx2, api_rx2) = mpsc::unbounded_channel();
+        let (event_tx2, mut event_rx2) = mpsc::unbounded_channel();
+        api_tx2
+            .send(StreamPart::ThinkingDelta {
+                index: 0,
+                thinking: "ready".to_string(),
+            })
+            .unwrap();
+        api_tx2
+            .send(StreamPart::TextDelta {
+                delta: "\n\n".to_string(),
+            })
+            .unwrap();
+        api_tx2
+            .send(StreamPart::TextDelta {
+                delta: "\nHello world".to_string(),
+            })
+            .unwrap();
+        api_tx2
+            .send(StreamPart::Finish {
+                reason: crate::ai::types::FinishReason::Stop,
+            })
+            .unwrap();
+        drop(api_tx2);
+
+        let answer_turn = process_stream(api_rx2, &event_tx2, Duration::from_secs(1), |_| {}).await;
+        assert_eq!(answer_turn.text, "Hello world");
+        let mut texts = Vec::new();
+        while let Ok(ev) = event_rx2.try_recv() {
+            if let LoopEvent::TextDelta { delta } = ev {
+                texts.push(delta);
+            }
+        }
+        assert_eq!(texts, vec!["Hello world"]);
     }
 }

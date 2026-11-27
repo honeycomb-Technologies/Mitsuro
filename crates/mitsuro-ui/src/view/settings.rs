@@ -855,239 +855,426 @@ fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
         .child(setting_group(vec![status_row, endpoint_row], m))
 }
 
-fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
-    let mut rows: Vec<El> = Vec::new();
-    if s.providers.is_empty() {
-        rows.push(
-            row()
-                .w_full()
-                .px(18.0)
-                .py(18.0)
-                .child(
-                    text("No providers loaded yet. Connect to mitsuro-server and click Refresh.")
-                        .font(k.ty.ui)
-                        .color(m.muted_foreground),
-                ),
-        );
+fn build_provider_row(
+    prov: &crate::state::ProviderStatusView,
+    s: &MitsuroUiState,
+    k: &Kit,
+    m: MitsuroTokens,
+) -> El {
+    let pid = prov.id.clone();
+    let pid_oauth = prov.id.clone();
+    let pid_edit = prov.id.clone();
+    let pid_url_edit = prov.id.clone();
+    let pid_ctx_edit = prov.id.clone();
+    let pid_save = prov.id.clone();
+    let pid_del = prov.id.clone();
+    let is_local = prov.is_local;
+    let default_url_seed = prov
+        .base_url
+        .clone()
+        .or_else(|| prov.default_base_url.clone())
+        .unwrap_or_default();
+    let default_url_for_open = default_url_seed.clone();
+    let default_url_for_save = default_url_seed.clone();
+    let default_ctx_seed = prov
+        .context_window
+        .map(|limit| limit.to_string())
+        .unwrap_or_default();
+    let default_ctx_for_open = default_ctx_seed.clone();
+    let is_editing = s.editing_provider_id.as_deref() == Some(prov.id.as_str());
+
+    let status_text = if is_local {
+        if prov.configured {
+            "Connected"
+        } else {
+            "Not configured"
+        }
+    } else if prov.has_oauth {
+        "OAuth"
+    } else if prov.configured {
+        "API Key"
     } else {
-        for prov in &s.providers {
-            let pid = prov.id.clone();
-            let pid_oauth = prov.id.clone();
-            let pid_edit = prov.id.clone();
-            let pid_save = prov.id.clone();
-            let pid_del = prov.id.clone();
-            let is_editing = s.editing_provider_id.as_deref() == Some(prov.id.as_str());
+        "Not configured"
+    };
 
-            let status_text = if prov.has_oauth {
-                "OAuth"
-            } else if prov.configured {
-                "API Key"
-            } else {
-                "Not configured"
+    let mut title_col = col().min_w(0.0).gap(2.0).child(
+        text(prov.name.clone())
+            .font(k.ty.ui_medium)
+            .color(m.foreground),
+    );
+    if is_local {
+        if let Some(url_label) = prov.base_url.as_deref().or(prov.default_base_url.as_deref()) {
+            let subtitle = match prov.context_window {
+                Some(limit) => format!("{url_label} · {limit} ctx"),
+                None => url_label.to_string(),
             };
-
-            let mut header_row = row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    el().size(8.0, 8.0)
-                        .radius(4.0)
-                        .fill(if prov.configured {
-                            m.success
-                        } else {
-                            m.muted_foreground.alpha(0.45)
-                        }),
-                )
-                .child(
-                    text(prov.name.clone())
-                        .font(k.ty.ui_medium)
-                        .color(m.foreground),
-                )
-                .child(
-                    Badge::new(status_text)
-                        .variant(if prov.configured {
-                            BadgeVariant::Accent
-                        } else {
-                            BadgeVariant::Subtle
-                        })
-                        .build(k),
-                )
-                .child(spacer());
-
-            if prov.supports_oauth {
-                header_row = header_row.child(
-                    Button::new(if prov.has_oauth {
-                        "Re-sign in"
-                    } else {
-                        "Sign in"
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut MitsuroUiState| {
-                        s.settings_notice = Some(format!(
-                            "Starting browser sign-in for {}…",
-                            pid_oauth
-                        ));
-                        s.emit(UiCommand::StartProviderOAuth {
-                            provider_id: pid_oauth.clone(),
-                        });
-                    })
-                    .build(k),
-                );
-            }
-
-            header_row = header_row.child(
-                Button::new(if is_editing {
-                    "Close"
-                } else if prov.configured {
-                    "Update key"
-                } else {
-                    "Configure"
-                })
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut MitsuroUiState| {
-                    if s.editing_provider_id.as_deref() == Some(pid.as_str()) {
-                        s.editing_provider_id = None;
-                    } else {
-                        s.provider_key_inputs
-                            .entry(pid.clone())
-                            .or_insert_with(|| TextEdit::new(""));
-                        s.editing_provider_id = Some(pid.clone());
-                    }
-                })
-                .build(k),
+            title_col = title_col.child(
+                text(subtitle)
+                    .font(k.ty.mono)
+                    .color(m.muted_foreground)
+                    .truncate(),
             );
-
-            let mut item = col()
-                .key(format!("provider-row-{}", prov.id))
-                .w_full()
-                .px(18.0)
-                .py(14.0)
-                .gap(12.0)
-                .child(header_row);
-
-            if s.oauth_paste_provider_id.as_deref() == Some(prov.id.as_str()) {
-                let pid_submit = prov.id.clone();
-                let paste_row = row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        el().grow(1.0).min_w(0.0).child(
-                            TextInput::new(&s.oauth_code_input)
-                                .placeholder("Paste authorization code from browser…")
-                                .width(None)
-                                .large()
-                                .on_edit(|s: &mut MitsuroUiState| &mut s.oauth_code_input)
-                                .build(k)
-                                .key(format!("oauth-code-input-{}", prov.id)),
-                        ),
-                    )
-                    .child(
-                        Button::new("Complete Sign-in")
-                            .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Large)
-                            .on_press(move |s: &mut MitsuroUiState| {
-                                let code = s.oauth_code_input.text.trim().to_string();
-                                if !code.is_empty() {
-                                    s.oauth_code_input = TextEdit::new("");
-                                    s.settings_notice = Some(format!(
-                                        "Exchanging authorization code for {}…",
-                                        pid_submit
-                                    ));
-                                    s.emit(UiCommand::SubmitOAuthCode {
-                                        provider_id: pid_submit.clone(),
-                                        code,
-                                    });
-                                }
-                            })
-                            .build(k),
-                    )
-                    .child(
-                        Button::new("Cancel")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|s: &mut MitsuroUiState| {
-                                s.oauth_paste_provider_id = None;
-                                s.oauth_code_input = TextEdit::new("");
-                            })
-                            .build(k),
-                    );
-                item = item.child(paste_row);
-            }
-
-            if is_editing {
-                let draft = s
-                    .provider_key_inputs
-                    .get(&prov.id)
-                    .cloned()
-                    .unwrap_or_else(|| TextEdit::new(""));
-                let mut actions = row().w_full().gap(8.0).child(
-                    el().grow(1.0).min_w(0.0).child(
-                        TextInput::new(&draft)
-                            .placeholder("Paste provider API key…")
-                            .width(None)
-                            .secure()
-                            .large()
-                            .on_edit(move |s: &mut MitsuroUiState| {
-                                s.provider_key_inputs
-                                    .entry(pid_edit.clone())
-                                    .or_insert_with(|| TextEdit::new(""))
-                            })
-                            .build(k),
-                    ),
-                );
-                actions = actions.child(
-                    Button::new("Save")
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Large)
-                        .on_press(move |s: &mut MitsuroUiState| {
-                            let key = s
-                                .provider_key_inputs
-                                .get(&pid_save)
-                                .map(|e| e.text.trim().to_string())
-                                .unwrap_or_default();
-                            if !key.is_empty() {
-                                s.provider_key_inputs
-                                    .insert(pid_save.clone(), TextEdit::new(""));
-                                s.editing_provider_id = None;
-                                s.emit(UiCommand::SaveProviderKey {
-                                    provider_id: pid_save.clone(),
-                                    api_key: key,
-                                });
-                            }
-                        })
-                        .build(k),
-                );
-                if prov.configured {
-                    actions = actions.child(
-                        Button::new("Remove")
-                            .variant(ButtonVariant::Danger)
-                            .control_size(ControlSize::Large)
-                            .on_press(move |s: &mut MitsuroUiState| {
-                                s.editing_provider_id = None;
-                                s.emit(UiCommand::DeleteProviderKey {
-                                    provider_id: pid_del.clone(),
-                                });
-                            })
-                            .build(k),
-                    );
-                }
-                item = item.child(actions);
-            }
-
-            rows.push(item);
         }
     }
 
-    col()
+    let mut header_row = row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(
+            el().size(8.0, 8.0)
+                .radius(4.0)
+                .fill(if prov.configured {
+                    m.success
+                } else {
+                    m.muted_foreground.alpha(0.45)
+                }),
+        )
+        .child(title_col)
+        .child(
+            Badge::new(status_text)
+                .variant(if prov.configured {
+                    BadgeVariant::Accent
+                } else {
+                    BadgeVariant::Subtle
+                })
+                .build(k),
+        )
+        .child(spacer());
+
+    if prov.supports_oauth {
+        header_row = header_row.child(
+            Button::new(if prov.has_oauth {
+                "Re-sign in"
+            } else {
+                "Sign in"
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Regular)
+            .on_press(move |s: &mut MitsuroUiState| {
+                s.settings_notice = Some(format!("Starting browser sign-in for {}…", pid_oauth));
+                s.emit(UiCommand::StartProviderOAuth {
+                    provider_id: pid_oauth.clone(),
+                });
+            })
+            .build(k),
+        );
+    }
+
+    header_row = header_row.child(
+        Button::new(if is_editing {
+            "Close"
+        } else if is_local {
+            if prov.configured {
+                "Edit endpoint"
+            } else {
+                "Connect"
+            }
+        } else if prov.configured {
+            "Update key"
+        } else {
+            "Configure"
+        })
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .on_press(move |s: &mut MitsuroUiState| {
+            if s.editing_provider_id.as_deref() == Some(pid.as_str()) {
+                s.editing_provider_id = None;
+            } else {
+                s.provider_key_inputs
+                    .entry(pid.clone())
+                    .or_insert_with(|| TextEdit::new(""));
+                if is_local {
+                    s.provider_url_inputs
+                        .entry(pid.clone())
+                        .or_insert_with(|| TextEdit::new(&default_url_for_open));
+                    s.provider_context_inputs
+                        .entry(pid.clone())
+                        .or_insert_with(|| TextEdit::new(&default_ctx_for_open));
+                }
+                s.editing_provider_id = Some(pid.clone());
+            }
+        })
+        .build(k),
+    );
+
+    let mut item = col()
+        .key(format!("provider-row-{}", prov.id))
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(12.0)
+        .child(header_row);
+
+    if s.oauth_paste_provider_id.as_deref() == Some(prov.id.as_str()) {
+        let pid_submit = prov.id.clone();
+        let paste_row = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                el().grow(1.0).min_w(0.0).child(
+                    TextInput::new(&s.oauth_code_input)
+                        .placeholder("Paste authorization code from browser…")
+                        .width(None)
+                        .large()
+                        .on_edit(|s: &mut MitsuroUiState| &mut s.oauth_code_input)
+                        .build(k)
+                        .key(format!("oauth-code-input-{}", prov.id)),
+                ),
+            )
+            .child(
+                Button::new("Complete Sign-in")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Large)
+                    .on_press(move |s: &mut MitsuroUiState| {
+                        let code = s.oauth_code_input.text.trim().to_string();
+                        if !code.is_empty() {
+                            s.oauth_code_input = TextEdit::new("");
+                            s.settings_notice = Some(format!(
+                                "Exchanging authorization code for {}…",
+                                pid_submit
+                            ));
+                            s.emit(UiCommand::SubmitOAuthCode {
+                                provider_id: pid_submit.clone(),
+                                code,
+                            });
+                        }
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut MitsuroUiState| {
+                        s.oauth_paste_provider_id = None;
+                        s.oauth_code_input = TextEdit::new("");
+                    })
+                    .build(k),
+            );
+        item = item.child(paste_row);
+    }
+
+    if is_editing {
+        if is_local {
+            let url_draft = s
+                .provider_url_inputs
+                .get(&prov.id)
+                .cloned()
+                .unwrap_or_else(|| TextEdit::new(&default_url_seed));
+            let ctx_draft = s
+                .provider_context_inputs
+                .get(&prov.id)
+                .cloned()
+                .unwrap_or_else(|| TextEdit::new(&default_ctx_seed));
+            let key_draft = s
+                .provider_key_inputs
+                .get(&prov.id)
+                .cloned()
+                .unwrap_or_else(|| TextEdit::new(""));
+            let placeholder_url = prov
+                .default_base_url
+                .clone()
+                .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+
+            let url_row = row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    el().grow(1.0).min_w(0.0).child(
+                        TextInput::new(&url_draft)
+                            .placeholder(placeholder_url)
+                            .width(None)
+                            .large()
+                            .on_edit(move |s: &mut MitsuroUiState| {
+                                s.provider_url_inputs
+                                    .entry(pid_url_edit.clone())
+                                    .or_insert_with(|| TextEdit::new(""))
+                            })
+                            .build(k)
+                            .key(format!("provider-url-input-{}", prov.id)),
+                    ),
+                )
+                .child(
+                    el().w(180.0).child(
+                        TextInput::new(&ctx_draft)
+                            .placeholder("Max ctx (e.g. 10240)")
+                            .width(None)
+                            .large()
+                            .on_edit(move |s: &mut MitsuroUiState| {
+                                s.provider_context_inputs
+                                    .entry(pid_ctx_edit.clone())
+                                    .or_insert_with(|| TextEdit::new(""))
+                            })
+                            .build(k)
+                            .key(format!("provider-ctx-input-{}", prov.id)),
+                    ),
+                );
+
+            let mut actions = row().w_full().gap(8.0).child(
+                el().grow(1.0).min_w(0.0).child(
+                    TextInput::new(&key_draft)
+                        .placeholder("Optional API key (leave empty for local/LAN)…")
+                        .width(None)
+                        .secure()
+                        .large()
+                        .on_edit(move |s: &mut MitsuroUiState| {
+                            s.provider_key_inputs
+                                .entry(pid_edit.clone())
+                                .or_insert_with(|| TextEdit::new(""))
+                        })
+                        .build(k),
+                ),
+            );
+            actions = actions.child(
+                Button::new(if prov.configured { "Save" } else { "Connect" })
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Large)
+                    .on_press(move |s: &mut MitsuroUiState| {
+                        let base_url = s
+                            .provider_url_inputs
+                            .get(&pid_save)
+                            .map(|e| e.text.trim().to_string())
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| default_url_for_save.clone());
+                        let api_key = s
+                            .provider_key_inputs
+                            .get(&pid_save)
+                            .map(|e| e.text.trim().to_string())
+                            .unwrap_or_default();
+                        let raw_ctx = s
+                            .provider_context_inputs
+                            .get(&pid_save)
+                            .map(|e| e.text.trim().to_string())
+                            .unwrap_or_default();
+                        let context_window = if raw_ctx.is_empty() {
+                            None
+                        } else {
+                            match raw_ctx.parse::<usize>() {
+                                Ok(limit) if limit >= 4_096 => Some(limit),
+                                _ => {
+                                    s.settings_notice = Some(
+                                        "Context limit must be a number of at least 4096 tokens."
+                                            .to_string(),
+                                    );
+                                    return;
+                                }
+                            }
+                        };
+                        if !base_url.is_empty() {
+                            s.provider_key_inputs
+                                .insert(pid_save.clone(), TextEdit::new(""));
+                            s.editing_provider_id = None;
+                            s.emit(UiCommand::SaveLocalProvider {
+                                provider_id: pid_save.clone(),
+                                base_url,
+                                api_key,
+                                context_window,
+                            });
+                        }
+                    })
+                    .build(k),
+            );
+            if prov.configured {
+                actions = actions.child(
+                    Button::new("Disconnect")
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Large)
+                        .on_press(move |s: &mut MitsuroUiState| {
+                            s.editing_provider_id = None;
+                            s.emit(UiCommand::DeleteProviderKey {
+                                provider_id: pid_del.clone(),
+                            });
+                        })
+                        .build(k),
+                );
+            }
+            item = item.child(col().w_full().gap(8.0).child(url_row).child(actions));
+        } else {
+            let draft = s
+                .provider_key_inputs
+                .get(&prov.id)
+                .cloned()
+                .unwrap_or_else(|| TextEdit::new(""));
+            let mut actions = row().w_full().gap(8.0).child(
+                el().grow(1.0).min_w(0.0).child(
+                    TextInput::new(&draft)
+                        .placeholder("Paste provider API key…")
+                        .width(None)
+                        .secure()
+                        .large()
+                        .on_edit(move |s: &mut MitsuroUiState| {
+                            s.provider_key_inputs
+                                .entry(pid_edit.clone())
+                                .or_insert_with(|| TextEdit::new(""))
+                        })
+                        .build(k),
+                ),
+            );
+            actions = actions.child(
+                Button::new("Save")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Large)
+                    .on_press(move |s: &mut MitsuroUiState| {
+                        let key = s
+                            .provider_key_inputs
+                            .get(&pid_save)
+                            .map(|e| e.text.trim().to_string())
+                            .unwrap_or_default();
+                        if !key.is_empty() {
+                            s.provider_key_inputs
+                                .insert(pid_save.clone(), TextEdit::new(""));
+                            s.editing_provider_id = None;
+                            s.emit(UiCommand::SaveProviderKey {
+                                provider_id: pid_save.clone(),
+                                api_key: key,
+                            });
+                        }
+                    })
+                    .build(k),
+            );
+            if prov.configured {
+                actions = actions.child(
+                    Button::new("Remove")
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Large)
+                        .on_press(move |s: &mut MitsuroUiState| {
+                            s.editing_provider_id = None;
+                            s.emit(UiCommand::DeleteProviderKey {
+                                provider_id: pid_del.clone(),
+                            });
+                        })
+                        .build(k),
+                );
+            }
+            item = item.child(actions);
+        }
+    }
+
+    item
+}
+
+fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+    let cloud_rows: Vec<El> = s
+        .providers
+        .iter()
+        .filter(|prov| !prov.is_local)
+        .map(|prov| build_provider_row(prov, s, k, m))
+        .collect();
+    let local_rows: Vec<El> = s
+        .providers
+        .iter()
+        .filter(|prov| prov.is_local)
+        .map(|prov| build_provider_row(prov, s, k, m))
+        .collect();
+
+    let mut content = col()
         .w_full()
         .gap(18.0)
         .child(section_header(
             "Providers",
-            "Credentials stored on your Mitsuro server. Saving a key refreshes the live model catalog.",
+            "Cloud credentials and local/LAN endpoints stored on your Mitsuro server. Saving refreshes the live model catalog.",
             Some(
                 Button::new("Refresh")
                     .icon(&ICON_REFRESH)
@@ -1098,8 +1285,39 @@ fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El 
             ),
             k,
             m,
-        ))
-        .child(setting_group(rows, m))
+        ));
+
+    if s.providers.is_empty() {
+        content = content.child(setting_group(
+            vec![row().w_full().px(18.0).py(18.0).child(
+                text("No providers loaded yet. Connect to mitsuro-server and click Refresh.")
+                    .font(k.ty.ui)
+                    .color(m.muted_foreground),
+            )],
+            m,
+        ));
+    } else {
+        if !cloud_rows.is_empty() {
+            content = content.child(
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(group_label("CLOUD PROVIDERS", m))
+                    .child(setting_group(cloud_rows, m)),
+            );
+        }
+        if !local_rows.is_empty() {
+            content = content.child(
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(group_label("LOCAL & SELF-HOSTED", m))
+                    .child(setting_group(local_rows, m)),
+            );
+        }
+    }
+
+    content
 }
 
 fn build_skills_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {

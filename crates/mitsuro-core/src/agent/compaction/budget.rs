@@ -114,10 +114,17 @@ impl CompactionManager {
         fixed_overhead_tokens: usize,
         attempt: u32,
     ) -> usize {
-        let target_history_budget = self
-            .target_tokens
-            .saturating_sub(fixed_overhead_tokens)
-            .saturating_sub(DEFAULT_RESERVE_TOKENS);
+        // Large cloud context windows reserve a fixed 16k headroom for the
+        // summary + next reply; smaller local windows (e.g. 10k-16k on 12GB
+        // GPUs) scale the reserve to 1/3 of the remaining history budget so
+        // compaction keeps a coherent recent tail instead of saturating to 1.
+        let available_history = self.target_tokens.saturating_sub(fixed_overhead_tokens);
+        let effective_reserve = if self.target_tokens >= DEFAULT_RESERVE_TOKENS.saturating_mul(2) {
+            DEFAULT_RESERVE_TOKENS
+        } else {
+            available_history / 3
+        };
+        let target_history_budget = available_history.saturating_sub(effective_reserve);
         let raw_tail_cap = raw_conversation_tokens.saturating_sub(1).max(1);
         let default_tail = DEFAULT_KEEP_RECENT_TOKENS.min(raw_tail_cap).max(1);
         let base_tail = target_history_budget
@@ -532,6 +539,24 @@ mod tests {
 
         assert!(attempts.windows(2).all(|pair| pair[1] < pair[0]));
         assert!(attempts[0] <= 50_000 - 20_000 - super::DEFAULT_RESERVE_TOKENS);
+    }
+
+    #[test]
+    fn small_local_context_window_scales_reserve_instead_of_saturating_to_one() {
+        let manager = CompactionManager::for_model(
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+            10_240,
+        );
+        assert_eq!(manager.trigger_tokens(), 8_602);
+        assert_eq!(manager.target_tokens(), 6_554);
+
+        let keep = manager.keep_recent_tokens_for_attempt(8_800, 3_600, 5_000, 0);
+        assert!(
+            keep > 500 && keep < 1_554,
+            "small local window should retain a usable tail budget, got {keep}"
+        );
     }
 
     #[test]

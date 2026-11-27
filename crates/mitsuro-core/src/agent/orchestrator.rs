@@ -51,7 +51,7 @@ use crate::tools::registry::{
 use crate::workflow::{AttemptStatus, GoalStatus, WorkflowManager, WorkflowStepStatus};
 
 use super::compaction::{
-    effective_context_window_for_runtime, is_context_overflow_error,
+    effective_context_window_for_runtime, is_context_overflow_error, is_local_gpu_oom_error,
     microcompact::{microcompact_messages_cache_aware, should_rewrite_microcompact_history},
     run_compaction_pipeline_observed, CompactionManager, CompactionRequest,
     CompactionRequestBudget, CompactionResult, CompactionTrigger,
@@ -784,6 +784,7 @@ impl AgenticOrchestrator {
         let project_dir_for_compaction = project_dir_key.as_deref();
         let user_id_for_compaction = user_id.as_deref();
         let file_observations = Arc::new(FileObservationTracker::default());
+        file_observations.seed_from_conversation(&conversation, &working_dir);
         persist_context_state(&db_path, &session_id, &context_ledger);
         clear_recovery_state(&db_path, &session_id);
 
@@ -1299,7 +1300,12 @@ impl AgenticOrchestrator {
                             provider_call_started.elapsed(),
                         ));
                     let error = format!("AI error: {e:#}");
-                    if !overflow_compact_retry_attempted && is_context_overflow_error(&error) {
+                    let local_oom_compactable = ai_client.provider_id().is_local()
+                        && conversation.len() >= 4
+                        && is_local_gpu_oom_error(&error);
+                    if !overflow_compact_retry_attempted
+                        && (is_context_overflow_error(&error) || local_oom_compactable)
+                    {
                         overflow_compact_retry_attempted = true;
                         tracing::warn!(
                             session_id = %session_id,
@@ -1548,6 +1554,9 @@ impl AgenticOrchestrator {
                     && stop_reason == LoopStopReason::ProviderError
                     && result.last_error.as_ref().is_some_and(|failure| {
                         matches!(failure, stream::StreamFailure::ContextOverflow(_))
+                            || (ai_client.provider_id().is_local()
+                                && conversation.len() >= 4
+                                && is_local_gpu_oom_error(failure.message()))
                     })
                 {
                     overflow_compact_retry_attempted = true;

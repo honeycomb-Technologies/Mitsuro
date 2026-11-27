@@ -90,14 +90,7 @@ impl AiBootstrapPolicy {
     }
 
     fn credential_env_key(self, provider: ProviderId) -> &'static str {
-        match provider {
-            ProviderId::MiniMax => "MINIMAX_API_KEY",
-            ProviderId::OpenRouter => "OPENROUTER_API_KEY",
-            ProviderId::ZAi => "Z_AI_API_KEY",
-            ProviderId::Anthropic => "ANTHROPIC_API_KEY",
-            ProviderId::OpenAI => "OPENAI_API_KEY",
-            ProviderId::Grok => "GROK_ACCESS_TOKEN",
-        }
+        provider.api_key_env_var()
     }
 
     async fn provider_for_model(
@@ -455,6 +448,23 @@ fn create_ai_client_for_provider_with_metadata(
             };
             (config, api_key)
         }
+        local if local.is_local() => {
+            let Some(root_url) = credentials.resolve_endpoint(&local) else {
+                tracing::warn!(
+                    "No endpoint configured for local provider {}; configure it in Settings",
+                    local
+                );
+                return None;
+            };
+            let api_key = auth.unwrap_or_default();
+            let max_tokens = metadata
+                .map(|m| m.max_output)
+                .unwrap_or(constants::ai::MAX_OUTPUT_TOKENS);
+            (
+                AiClientConfig::for_local_provider(local, &root_url, &model, max_tokens),
+                api_key,
+            )
+        }
         _ => {
             let api_key = match auth {
                 Some(key) => key,
@@ -472,7 +482,9 @@ fn create_ai_client_for_provider_with_metadata(
             (
                 AiClientConfig {
                     model,
-                    max_tokens: constants::ai::MAX_OUTPUT_TOKENS,
+                    max_tokens: metadata
+                        .map(|m| m.max_output)
+                        .unwrap_or(constants::ai::MAX_OUTPUT_TOKENS),
                     base_url: Some(provider_cfg.base_url.clone()),
                     auth_header: provider_cfg.auth_header,
                     provider_id: provider,
@@ -542,6 +554,7 @@ fn openai_resolution_for_catalog_identity(identity: CatalogCredential) -> OpenAI
         auth_type: match identity.kind {
             CatalogAuthKind::ApiKey => OpenAIAuthType::ApiKey,
             CatalogAuthKind::OAuth => OpenAIAuthType::ChatGptOAuth,
+            CatalogAuthKind::LocalEndpoint => OpenAIAuthType::None,
         },
         credential: Some(identity.credential().to_string()),
         account_id: identity.account_id,
@@ -582,14 +595,19 @@ async fn install_curated_catalog(
     db_path: &Path,
     provider: ProviderId,
 ) {
-    registry
-        .set_models_with_catalog(
-            provider,
-            curated_model_metadata(provider),
-            Some(ModelCatalogSource::Curated),
-            Some("bundled".to_string()),
-        )
-        .await;
+    let curated = curated_model_metadata(provider);
+    if curated.is_empty() {
+        registry.clear_provider(provider).await;
+    } else {
+        registry
+            .set_models_with_catalog(
+                provider,
+                curated,
+                Some(ModelCatalogSource::Curated),
+                Some("bundled".to_string()),
+            )
+            .await;
+    }
     if let Ok(db) = Database::new(db_path) {
         let preferences = Preferences::new(db);
         for custom in preferences.get_custom_models(provider) {
@@ -603,10 +621,14 @@ async fn install_curated_catalog(
 /// a provider. `spawn_model_catalog_refresh` performs an immediate forced sweep.
 pub async fn initialize_models(registry: &SharedModelRegistry, db_path: &Path) {
     for provider in builtin_providers() {
+        let curated = curated_model_metadata(provider.id);
+        if curated.is_empty() {
+            continue;
+        }
         registry
             .set_models_with_catalog(
                 provider.id,
-                curated_model_metadata(provider.id),
+                curated,
                 Some(ModelCatalogSource::Curated),
                 Some("bundled".to_string()),
             )

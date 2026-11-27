@@ -56,15 +56,26 @@ impl AiClient {
 
         match self.config.auth_header {
             AuthHeader::Bearer => {
-                request = request.header("authorization", format!("Bearer {}", self.api_key));
-                info!(
-                    "Using Bearer authentication for {}",
-                    self.config.provider_id
-                );
+                let token = self.api_key.trim();
+                if !token.is_empty() {
+                    request = request.header("authorization", format!("Bearer {token}"));
+                    info!(
+                        "Using Bearer authentication for {}",
+                        self.config.provider_id
+                    );
+                } else {
+                    info!(
+                        "Sending keyless request to local provider {}",
+                        self.config.provider_id
+                    );
+                }
             }
             AuthHeader::XApiKey => {
-                request = request.header("x-api-key", &self.api_key);
-                info!("Using API key authentication");
+                let token = self.api_key.trim();
+                if !token.is_empty() {
+                    request = request.header("x-api-key", token);
+                    info!("Using API key authentication");
+                }
             }
         }
 
@@ -101,10 +112,14 @@ impl AiClient {
 
         match self.config.auth_header {
             AuthHeader::Bearer => {
-                headers.insert("authorization", format!("Bearer {}", self.api_key).parse()?);
+                if !self.api_key.trim().is_empty() {
+                    headers.insert("authorization", format!("Bearer {}", self.api_key).parse()?);
+                }
             }
             AuthHeader::XApiKey => {
-                headers.insert("x-api-key", self.api_key.parse()?);
+                if !self.api_key.trim().is_empty() {
+                    headers.insert("x-api-key", self.api_key.parse()?);
+                }
             }
         }
 
@@ -298,5 +313,45 @@ mod tests {
             .expect_err("truly silent stalled stream must time out");
         assert!(stalled_err.is_timeout(), "expected timeout error, got {stalled_err}");
         stalled_task.abort();
+    }
+
+    #[test]
+    fn local_provider_omits_empty_authorization_header_and_sends_optional_bearer() {
+        use crate::ai::client::AiClientConfig;
+
+        let keyless_config = AiClientConfig::for_local_provider(
+            ProviderId::Exo,
+            "http://127.0.0.1:52415",
+            "llama-3.3-70b",
+            4096,
+        );
+        let keyless_client = AiClient::new(keyless_config, "   ".to_string());
+        let keyless_req = keyless_client
+            .build_request("http://127.0.0.1:52415/v1/chat/completions")
+            .build()
+            .expect("keyless request should build");
+        assert!(
+            keyless_req.headers().get("authorization").is_none(),
+            "empty/whitespace local API key must not emit an Authorization header"
+        );
+
+        let authed_config = AiClientConfig::for_local_provider(
+            ProviderId::Vllm,
+            "http://127.0.0.1:8000",
+            "Qwen/Qwen3-32B",
+            4096,
+        );
+        let authed_client = AiClient::new(authed_config, " secret-token ".to_string());
+        let authed_req = authed_client
+            .build_request("http://127.0.0.1:8000/v1/chat/completions")
+            .build()
+            .expect("authed local request should build");
+        assert_eq!(
+            authed_req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer secret-token")
+        );
     }
 }

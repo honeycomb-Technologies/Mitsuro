@@ -60,4 +60,24 @@ fn test_oauth_support() {
     assert!(!ProviderId::MiniMax.supports_oauth());
     let minimax_methods = ProviderId::MiniMax.auth_methods();
     assert_eq!(minimax_methods, vec![AuthMethod::ApiKey]);
+
+    for local in [
+        ProviderId::Exo,
+        ProviderId::Ollama,
+        ProviderId::LmStudio,
+        ProviderId::LlamaCpp,
+        ProviderId::Vllm,
+        ProviderId::OpenAiCompatible,
+    ] {
+        assert!(local.is_local());
+        assert!(!local.supports_oauth());
+        assert_eq!(local.auth_methods(), vec![AuthMethod::LocalEndpoint]);
+        assert_eq!(ProviderId::parse_key(local.storage_key()), Some(local));
+    }
+    assert_eq!(ProviderId::parse_key("lmstudio"), Some(ProviderId::LmStudio));
+    assert_eq!(ProviderId::parse_key("llama.cpp"), Some(ProviderId::LlamaCpp));
+    assert_eq!(
+        ProviderId::parse_key("openai-compatible"),
+        Some(ProviderId::OpenAiCompatible)
+    );
 }

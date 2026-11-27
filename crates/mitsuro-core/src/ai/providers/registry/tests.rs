@@ -6,17 +6,44 @@ use crate::ai::providers::{
 #[test]
 fn test_builtin_providers() {
     let providers = builtin_providers();
-    assert_eq!(providers.len(), 6);
+    assert_eq!(providers.len(), 12);
     assert!(providers.iter().any(|p| p.id == ProviderId::MiniMax));
     assert!(providers.iter().any(|p| p.id == ProviderId::OpenRouter));
     assert!(providers.iter().any(|p| p.id == ProviderId::Anthropic));
     assert!(providers.iter().any(|p| p.id == ProviderId::OpenAI));
     assert!(providers.iter().any(|p| p.id == ProviderId::Grok));
     assert!(providers.iter().any(|p| p.id == ProviderId::ZAi));
+    assert!(providers.iter().any(|p| p.id == ProviderId::Exo));
+    assert!(providers.iter().any(|p| p.id == ProviderId::Ollama));
+    assert!(providers.iter().any(|p| p.id == ProviderId::LmStudio));
+    assert!(providers.iter().any(|p| p.id == ProviderId::LlamaCpp));
+    assert!(providers.iter().any(|p| p.id == ProviderId::Vllm));
+    assert!(providers.iter().any(|p| p.id == ProviderId::OpenAiCompatible));
     assert!(
         providers.iter().all(|p| p.dynamic_models),
-        "all 6 providers support live runtime model discovery"
+        "all 12 providers support live runtime model discovery"
     );
+}
+
+#[test]
+fn test_local_provider_configs() {
+    let expected = [
+        (ProviderId::Exo, "http://127.0.0.1:52415"),
+        (ProviderId::Ollama, "http://127.0.0.1:11434"),
+        (ProviderId::LmStudio, "http://127.0.0.1:1234"),
+        (ProviderId::LlamaCpp, "http://127.0.0.1:8080"),
+        (ProviderId::Vllm, "http://127.0.0.1:8000"),
+        (ProviderId::OpenAiCompatible, "http://127.0.0.1:8080"),
+    ];
+    for (id, default_root) in expected {
+        assert!(id.is_local());
+        assert_eq!(id.default_base_url(), Some(default_root));
+        let cfg = get_provider(id).expect("local provider registered");
+        assert!(cfg.dynamic_models);
+        assert!(cfg.supports_tools);
+        assert_eq!(cfg.auth_header, AuthHeader::Bearer);
+        assert_eq!(cfg.base_url, format!("{default_root}/v1/chat/completions"));
+    }
 }
 
 #[test]

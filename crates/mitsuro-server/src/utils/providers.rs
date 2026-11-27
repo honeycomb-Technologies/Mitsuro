@@ -1,15 +1,7 @@
 use mitsuro_core::ai::providers::ProviderId;
 
 pub fn parse_provider(s: &str) -> Option<ProviderId> {
-    match s.to_ascii_lowercase().as_str() {
-        "minimax" => Some(ProviderId::MiniMax),
-        "openrouter" => Some(ProviderId::OpenRouter),
-        "z_ai" | "zai" => Some(ProviderId::ZAi),
-        "openai" => Some(ProviderId::OpenAI),
-        "anthropic" => Some(ProviderId::Anthropic),
-        "grok" | "xai" | "x_ai" => Some(ProviderId::Grok),
-        _ => None,
-    }
+    ProviderId::parse_key(s)
 }
 
 pub fn provider_display_name(provider_id: ProviderId) -> &'static str {
@@ -20,6 +12,12 @@ pub fn provider_display_name(provider_id: ProviderId) -> &'static str {
         ProviderId::Anthropic => "Anthropic",
         ProviderId::OpenAI => "OpenAI",
         ProviderId::Grok => "xAI",
+        ProviderId::Exo => "Exo",
+        ProviderId::Ollama => "Ollama",
+        ProviderId::LmStudio => "LM Studio",
+        ProviderId::LlamaCpp => "llama.cpp",
+        ProviderId::Vllm => "vLLM",
+        ProviderId::OpenAiCompatible => "OpenAI-Compatible",
     }
 }
 
@@ -40,5 +38,33 @@ mod tests {
         assert_eq!(provider_display_name(ProviderId::MiniMax), "MiniMax");
         assert_eq!(provider_display_name(ProviderId::OpenAI), "OpenAI");
         assert_eq!(provider_display_name(ProviderId::Grok), "xAI");
+        assert_eq!(provider_display_name(ProviderId::Exo), "Exo");
+        assert_eq!(provider_display_name(ProviderId::Ollama), "Ollama");
+        assert_eq!(provider_display_name(ProviderId::LmStudio), "LM Studio");
+        assert_eq!(provider_display_name(ProviderId::LlamaCpp), "llama.cpp");
+        assert_eq!(provider_display_name(ProviderId::Vllm), "vLLM");
+        assert_eq!(
+            provider_display_name(ProviderId::OpenAiCompatible),
+            "OpenAI-Compatible"
+        );
+    }
+
+    #[test]
+    fn parse_provider_accepts_local_aliases() {
+        assert_eq!(parse_provider("exo"), Some(ProviderId::Exo));
+        assert_eq!(parse_provider("ollama"), Some(ProviderId::Ollama));
+        assert_eq!(parse_provider("lm_studio"), Some(ProviderId::LmStudio));
+        assert_eq!(parse_provider("lmstudio"), Some(ProviderId::LmStudio));
+        assert_eq!(parse_provider("llama_cpp"), Some(ProviderId::LlamaCpp));
+        assert_eq!(parse_provider("llama.cpp"), Some(ProviderId::LlamaCpp));
+        assert_eq!(parse_provider("vllm"), Some(ProviderId::Vllm));
+        assert_eq!(
+            parse_provider("openai_compatible"),
+            Some(ProviderId::OpenAiCompatible)
+        );
+        assert_eq!(
+            parse_provider("openai-compat"),
+            Some(ProviderId::OpenAiCompatible)
+        );
     }
 }

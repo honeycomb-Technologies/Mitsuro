@@ -251,11 +251,15 @@ export function ProvidersSection({
   providersLoading,
   providers,
   providerForms,
+  providerUrlForms,
+  providerContextForms,
   providerBusyKey,
   providerMessage,
   activeOAuthFlow,
   oauthCode,
   onProviderFormChange,
+  onProviderUrlFormChange,
+  onProviderContextFormChange,
   onSaveCredential,
   onDeleteCredential,
   onStartOAuth,
@@ -267,11 +271,15 @@ export function ProvidersSection({
   providersLoading: boolean;
   providers: ProviderStatus[];
   providerForms: ProviderFormState;
+  providerUrlForms: ProviderFormState;
+  providerContextForms: ProviderFormState;
   providerBusyKey: string | null;
   providerMessage: string | null;
   activeOAuthFlow: ActiveOAuthFlow | null;
   oauthCode: string;
   onProviderFormChange: (providerId: string, value: string) => void;
+  onProviderUrlFormChange: (providerId: string, value: string) => void;
+  onProviderContextFormChange: (providerId: string, value: string) => void;
   onSaveCredential: (providerId: string) => void;
   onDeleteCredential: (providerId: string) => void;
   onStartOAuth: (providerId: string) => void;
@@ -285,12 +293,199 @@ export function ProvidersSection({
   const [expandedProviderId, setExpandedProviderId] = useState<string | null>(
     null,
   );
+  const cloudProviders = providers.filter((provider) => !provider.is_local);
+  const localProviders = providers.filter((provider) => Boolean(provider.is_local));
+
+  const renderProviderRow = (provider: ProviderStatus) => {
+    const draft = providerForms[provider.id] ?? "";
+    const urlDraft =
+      providerUrlForms[provider.id] ??
+      provider.base_url ??
+      provider.default_base_url ??
+      "";
+    const contextDraft =
+      providerContextForms[provider.id] ??
+      (provider.context_window != null ? String(provider.context_window) : "");
+    const expanded = expandedProviderId === provider.id;
+    const isLocal = Boolean(provider.is_local);
+    const ready = provider.configured || provider.has_oauth;
+    const canSave = isLocal ? Boolean(urlDraft.trim()) : Boolean(draft.trim());
+
+    return (
+      <View key={provider.id} style={[styles.subsection, { borderColor: t.border }]}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded }}
+          onPress={() =>
+            setExpandedProviderId((current) =>
+              current === provider.id ? null : provider.id,
+            )
+          }
+          style={styles.subsectionHeader}
+        >
+          <View style={styles.rowContent}>
+            <Text style={[styles.rowTitle, { color: t.foreground }]}>{provider.name}</Text>
+            {isLocal && (provider.base_url || provider.default_base_url) ? (
+              <Text
+                numberOfLines={1}
+                style={[styles.rowSubtitle, { color: t.mutedForeground }]}
+              >
+                {provider.base_url ?? provider.default_base_url}
+                {provider.context_window ? ` · ${provider.context_window} ctx` : ""}
+              </Text>
+            ) : null}
+          </View>
+          <Text
+            style={[
+              styles.rowSubtitle,
+              { color: ready ? t.success : t.mutedForeground },
+            ]}
+          >
+            {ready ? (isLocal ? "Connected" : "Ready") : "Not configured"}
+          </Text>
+          {expanded ? (
+            <ChevronDown size={16} color={t.mutedForeground} />
+          ) : (
+            <ChevronRight size={16} color={t.mutedForeground} />
+          )}
+        </Pressable>
+
+        {expanded ? (
+          <>
+            {isLocal ? (
+              <>
+                <View
+                  style={[
+                    styles.inputWrap,
+                    { backgroundColor: g.background, borderColor: g.border },
+                  ]}
+                >
+                  <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>
+                    ENDPOINT URL
+                  </Text>
+                  <TextInput
+                    style={[styles.input, { color: t.foreground }]}
+                    value={urlDraft}
+                    onChangeText={(value) => onProviderUrlFormChange(provider.id, value)}
+                    placeholder={provider.default_base_url ?? "http://127.0.0.1:8080"}
+                    placeholderTextColor={`${t.mutedForeground}60`}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                </View>
+
+                <View
+                  style={[
+                    styles.inputWrap,
+                    { backgroundColor: g.background, borderColor: g.border },
+                  ]}
+                >
+                  <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>
+                    CONTEXT LIMIT (OPTIONAL)
+                  </Text>
+                  <TextInput
+                    style={[styles.input, { color: t.foreground }]}
+                    value={contextDraft}
+                    onChangeText={(value) =>
+                      onProviderContextFormChange(provider.id, value)
+                    }
+                    placeholder="Auto (e.g. 10240 for 12GB GPU)"
+                    placeholderTextColor={`${t.mutedForeground}60`}
+                    keyboardType="number-pad"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                </View>
+              </>
+            ) : null}
+
+            <View
+              style={[
+                styles.inputWrap,
+                { backgroundColor: g.background, borderColor: g.border },
+              ]}
+            >
+              <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>
+                {isLocal ? "API KEY (OPTIONAL)" : "API KEY"}
+              </Text>
+              <TextInput
+                style={[styles.input, { color: t.foreground }]}
+                value={draft}
+                onChangeText={(value) => onProviderFormChange(provider.id, value)}
+                placeholder={
+                  isLocal
+                    ? "Optional bearer token for remote/protected server"
+                    : `Set ${provider.name} key`
+                }
+                placeholderTextColor={`${t.mutedForeground}60`}
+                autoCapitalize="none"
+                autoCorrect={false}
+                secureTextEntry
+              />
+            </View>
+
+            <View style={styles.actionsWrap}>
+              <Pressable
+                onPress={() => onSaveCredential(provider.id)}
+                disabled={!canSave || providerBusyKey === `save:${provider.id}`}
+                style={[styles.smallActionBtn, { borderColor: t.border }]}
+              >
+                {providerBusyKey === `save:${provider.id}` ? (
+                  <ActivityIndicator color={t.userMessage} size="small" />
+                ) : (
+                  <Text style={[styles.smallActionText, { color: t.userMessage }]}>
+                    {isLocal ? (ready ? "Save Endpoint" : "Connect") : "Save Key"}
+                  </Text>
+                )}
+              </Pressable>
+
+              {provider.configured ? (
+                <Pressable
+                  onPress={() => onDeleteCredential(provider.id)}
+                  disabled={providerBusyKey === `delete:${provider.id}`}
+                  style={[styles.smallActionBtn, { borderColor: t.border }]}
+                >
+                  <Text style={[styles.smallActionText, { color: t.error }]}>
+                    {isLocal ? "Disconnect" : "Delete Key"}
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {provider.supports_oauth ? (
+                <Pressable
+                  onPress={() => onStartOAuth(provider.id)}
+                  disabled={providerBusyKey === `oauth:${provider.id}`}
+                  style={[styles.smallActionBtn, { borderColor: t.border }]}
+                >
+                  <Text style={[styles.smallActionText, { color: t.foreground }]}>
+                    Start OAuth
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {provider.has_oauth ? (
+                <Pressable
+                  onPress={() => onRevokeOAuth(provider.id)}
+                  disabled={providerBusyKey === `revoke:${provider.id}`}
+                  style={[styles.smallActionBtn, { borderColor: t.border }]}
+                >
+                  <Text style={[styles.smallActionText, { color: t.warning }]}>
+                    Revoke OAuth
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </>
+        ) : null}
+      </View>
+    );
+  };
 
   return (
     <>
       <GlassCard compact>
         {!isConnected ? (
-          <Text style={[styles.emptyText, { color: t.mutedForeground }]}> 
+          <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
             Connect to a server to manage provider credentials.
           </Text>
         ) : providersLoading ? (
@@ -305,114 +500,26 @@ export function ProvidersSection({
               tone={
                 providerMessage?.includes("saved") ||
                 providerMessage?.includes("connected") ||
+                providerMessage?.includes("disconnected") ||
                 providerMessage?.includes("revoked")
                   ? "info"
                   : "error"
               }
             />
-            {providers.map((provider) => {
-              const draft = providerForms[provider.id] ?? "";
-              const expanded = expandedProviderId === provider.id;
-              const ready = provider.configured || provider.has_oauth;
-              return (
-                <View key={provider.id} style={[styles.subsection, { borderColor: t.border }]}> 
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityState={{ expanded }}
-                    onPress={() =>
-                      setExpandedProviderId((current) =>
-                        current === provider.id ? null : provider.id,
-                      )
-                    }
-                    style={styles.subsectionHeader}
-                  >
-                    <View style={styles.rowContent}>
-                      <Text style={[styles.rowTitle, { color: t.foreground }]}>{provider.name}</Text>
-                    </View>
-                    <Text
-                      style={[
-                        styles.rowSubtitle,
-                        { color: ready ? t.success : t.mutedForeground },
-                      ]}
-                    >
-                      {ready ? "Ready" : "Not configured"}
-                    </Text>
-                    {expanded ? (
-                      <ChevronDown size={16} color={t.mutedForeground} />
-                    ) : (
-                      <ChevronRight size={16} color={t.mutedForeground} />
-                    )}
-                  </Pressable>
-
-                  {expanded ? (
-                    <>
-                  <View
-                    style={[
-                      styles.inputWrap,
-                      { backgroundColor: g.background, borderColor: g.border },
-                    ]}
-                  >
-                    <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>API KEY</Text>
-                    <TextInput
-                      style={[styles.input, { color: t.foreground }]}
-                      value={draft}
-                      onChangeText={(value) => onProviderFormChange(provider.id, value)}
-                      placeholder={`Set ${provider.name} key`}
-                      placeholderTextColor={`${t.mutedForeground}60`}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      secureTextEntry
-                    />
-                  </View>
-
-                  <View style={styles.actionsWrap}>
-                    <Pressable
-                      onPress={() => onSaveCredential(provider.id)}
-                      disabled={!draft.trim() || providerBusyKey === `save:${provider.id}`}
-                      style={[styles.smallActionBtn, { borderColor: t.border }]}
-                    >
-                      {providerBusyKey === `save:${provider.id}` ? (
-                        <ActivityIndicator color={t.userMessage} size="small" />
-                      ) : (
-                        <Text style={[styles.smallActionText, { color: t.userMessage }]}>Save Key</Text>
-                      )}
-                    </Pressable>
-
-                    {provider.configured ? (
-                      <Pressable
-                        onPress={() => onDeleteCredential(provider.id)}
-                        disabled={providerBusyKey === `delete:${provider.id}`}
-                        style={[styles.smallActionBtn, { borderColor: t.border }]}
-                      >
-                        <Text style={[styles.smallActionText, { color: t.error }]}>Delete Key</Text>
-                      </Pressable>
-                    ) : null}
-
-                    {provider.supports_oauth ? (
-                      <Pressable
-                        onPress={() => onStartOAuth(provider.id)}
-                        disabled={providerBusyKey === `oauth:${provider.id}`}
-                        style={[styles.smallActionBtn, { borderColor: t.border }]}
-                      >
-                        <Text style={[styles.smallActionText, { color: t.foreground }]}>Start OAuth</Text>
-                      </Pressable>
-                    ) : null}
-
-                    {provider.has_oauth ? (
-                      <Pressable
-                        onPress={() => onRevokeOAuth(provider.id)}
-                        disabled={providerBusyKey === `revoke:${provider.id}`}
-                        style={[styles.smallActionBtn, { borderColor: t.border }]}
-                      >
-                        <Text style={[styles.smallActionText, { color: t.warning }]}>Revoke OAuth</Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                    </>
-                  ) : null}
-                </View>
-              );
-            })}
+            {cloudProviders.map(renderProviderRow)}
+            {localProviders.length > 0 ? (
+              <>
+                <Text
+                  style={[
+                    styles.inputLabel,
+                    { color: t.mutedForeground, marginTop: 8 },
+                  ]}
+                >
+                  LOCAL & SELF-HOSTED
+                </Text>
+                {localProviders.map(renderProviderRow)}
+              </>
+            ) : null}
 
             {activeOAuthFlow ? (
               <View style={[styles.subsection, { borderColor: t.border }]}> 

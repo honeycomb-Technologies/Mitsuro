@@ -259,7 +259,14 @@ impl ModelMetadata {
                 ProviderId::Anthropic | ProviderId::MiniMax | ProviderId::OpenRouter => {
                     ApiFormat::Anthropic
                 }
-                ProviderId::OpenAI | ProviderId::ZAi => ApiFormat::OpenAI,
+                ProviderId::OpenAI
+                | ProviderId::ZAi
+                | ProviderId::Exo
+                | ProviderId::Ollama
+                | ProviderId::LmStudio
+                | ProviderId::LlamaCpp
+                | ProviderId::Vllm
+                | ProviderId::OpenAiCompatible => ApiFormat::OpenAI,
                 ProviderId::Grok => ApiFormat::OpenAIResponses,
             },
             catalog_source: ModelCatalogSource::Legacy,
@@ -357,6 +364,9 @@ impl ModelMetadata {
 
 /// Provider-specific TTL for dynamic model catalog refresh.
 pub fn dynamic_model_cache_ttl(provider: ProviderId) -> u64 {
+    if provider.is_local() {
+        return 60;
+    }
     match provider {
         // Match the official Codex catalog manager's five-minute freshness
         // window so newly entitled ChatGPT models appear promptly.

@@ -15,6 +15,12 @@ fn responses_provider_tag(provider: ProviderId) -> &'static str {
         ProviderId::OpenRouter => "openrouter",
         ProviderId::MiniMax => "minimax",
         ProviderId::ZAi => "zai",
+        ProviderId::Exo
+        | ProviderId::Ollama
+        | ProviderId::LmStudio
+        | ProviderId::LlamaCpp
+        | ProviderId::Vllm
+        | ProviderId::OpenAiCompatible => provider.storage_key(),
     }
 }
 

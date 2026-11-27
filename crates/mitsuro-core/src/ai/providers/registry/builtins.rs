@@ -13,6 +13,12 @@ pub(super) fn curated_providers() -> Vec<ProviderConfig> {
         anthropic_provider(),
         openai_provider(),
         grok_provider(),
+        exo_provider(),
+        ollama_provider(),
+        lm_studio_provider(),
+        llama_cpp_provider(),
+        vllm_provider(),
+        openai_compatible_provider(),
     ]
 }
 
@@ -320,25 +326,20 @@ fn anthropic_provider() -> ProviderConfig {
                 )
                 .with_mandatory_reasoning()
                 .with_reasoning_control(ReasoningControl::AnthropicAdaptive),
-            ModelInfo::new(
-                "claude-sonnet-5-5",
-                "Claude Sonnet 5.5",
-                1_000_000,
-                128_000,
-            )
-            .with_vision()
-            .with_anthropic_thinking()
-            .with_reasoning_levels(
-                &[
-                    ReasoningEffort::Low,
-                    ReasoningEffort::Medium,
+            ModelInfo::new("claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000, 128_000)
+                .with_vision()
+                .with_anthropic_thinking()
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::XHigh,
+                        ReasoningEffort::Max,
+                    ],
                     ReasoningEffort::High,
-                    ReasoningEffort::XHigh,
-                    ReasoningEffort::Max,
-                ],
-                ReasoningEffort::High,
-            )
-            .with_reasoning_control(ReasoningControl::AnthropicAdaptive),
+                )
+                .with_reasoning_control(ReasoningControl::AnthropicAdaptive),
             ModelInfo::new("claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000, 128_000)
                 .with_vision()
                 .with_anthropic_thinking()
@@ -648,4 +649,78 @@ fn openai_model(
         model = model.with_fast_mode(FastMode::Priority);
     }
     model
+}
+
+fn local_provider(
+    id: ProviderId,
+    name: &str,
+    description: &str,
+    default_root: &str,
+) -> ProviderConfig {
+    ProviderConfig {
+        id,
+        name: name.to_string(),
+        description: description.to_string(),
+        base_url: format!("{default_root}/v1/chat/completions"),
+        auth_header: AuthHeader::Bearer,
+        models: Vec::new(),
+        supports_tools: true,
+        dynamic_models: true,
+        pricing_hint: Some("Local".to_string()),
+        custom_headers: HashMap::new(),
+    }
+}
+
+fn exo_provider() -> ProviderConfig {
+    local_provider(
+        ProviderId::Exo,
+        "Exo",
+        "Distributed local AI clusters across Apple Silicon & Linux (port 52415)",
+        "http://127.0.0.1:52415",
+    )
+}
+
+fn ollama_provider() -> ProviderConfig {
+    local_provider(
+        ProviderId::Ollama,
+        "Ollama",
+        "Local model runtime with native context & tool discovery (port 11434)",
+        "http://127.0.0.1:11434",
+    )
+}
+
+fn lm_studio_provider() -> ProviderConfig {
+    local_provider(
+        ProviderId::LmStudio,
+        "LM Studio",
+        "Local MLX & GGUF desktop/CLI server with live context metadata (port 1234)",
+        "http://127.0.0.1:1234",
+    )
+}
+
+fn llama_cpp_provider() -> ProviderConfig {
+    local_provider(
+        ProviderId::LlamaCpp,
+        "llama.cpp",
+        "Bare-metal llama-server with /props context & vision detection (port 8080)",
+        "http://127.0.0.1:8080",
+    )
+}
+
+fn vllm_provider() -> ProviderConfig {
+    local_provider(
+        ProviderId::Vllm,
+        "vLLM",
+        "High-throughput multi-GPU OpenAI-compatible inference server (port 8000)",
+        "http://127.0.0.1:8000",
+    )
+}
+
+fn openai_compatible_provider() -> ProviderConfig {
+    local_provider(
+        ProviderId::OpenAiCompatible,
+        "OpenAI-Compatible",
+        "Custom local/LAN endpoint (MLX-LM, SGLang, LiteLLM, TabbyAPI, etc.)",
+        "http://127.0.0.1:8080",
+    )
 }

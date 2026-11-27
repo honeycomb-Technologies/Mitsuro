@@ -134,6 +134,20 @@ struct WireProviderStatus {
     has_oauth: bool,
     #[serde(default)]
     supports_oauth: bool,
+    #[serde(default)]
+    is_local: bool,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    default_base_url: Option<String>,
+    #[serde(default)]
+    context_window: Option<usize>,
+    #[serde(default)]
+    has_api_key: bool,
+    #[serde(default)]
+    discovered_models: Option<usize>,
+    #[serde(default)]
+    connection_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -706,6 +720,71 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                     handle.update(move |s, _| {
                                         s.settings_notice = Some(format!(
                                             "Failed saving key ({status}): {err_txt}"
+                                        ));
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!("Request error: {msg}"));
+                                    });
+                                }
+                            }
+                        }
+                        UiCommand::SaveLocalProvider {
+                            provider_id,
+                            base_url,
+                            api_key,
+                            context_window,
+                        } => {
+                            let payload = json!({
+                                "base_url": base_url,
+                                "api_key": api_key,
+                                "context_window": context_window,
+                            });
+                            match client
+                                .post(format!("{url}/api/credentials/{provider_id}"))
+                                .json(&payload)
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    let status_body = resp.json::<WireProviderStatus>().await.ok();
+                                    let notice = match status_body {
+                                        Some(st) if st.connection_error.is_some() => format!(
+                                            "Saved {} endpoint, but daemon unreachable: {}",
+                                            st.name,
+                                            st.connection_error.unwrap_or_default()
+                                        ),
+                                        Some(st) => {
+                                            let count = st.discovered_models.unwrap_or(0);
+                                            format!(
+                                                "Connected {} ({} model{} discovered).",
+                                                st.name,
+                                                count,
+                                                if count == 1 { "" } else { "s" }
+                                            )
+                                        }
+                                        None => format!("Saved local endpoint for {provider_id}."),
+                                    };
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(notice);
+                                    });
+                                    refresh_settings_data(&client, url, &handle).await;
+                                    let catalog = refresh_models(&client, url, &handle, false).await;
+                                    sync_worker_model(
+                                        &catalog,
+                                        &mut current_model,
+                                        &mut current_model_key,
+                                        &mut current_thinking,
+                                    );
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err_txt = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Failed connecting {provider_id} ({status}): {err_txt}"
                                         ));
                                     });
                                 }
@@ -1317,6 +1396,11 @@ async fn refresh_settings_data(
                         configured: p.configured,
                         has_oauth: p.has_oauth,
                         supports_oauth: p.supports_oauth,
+                        is_local: p.is_local,
+                        base_url: p.base_url,
+                        default_base_url: p.default_base_url,
+                        context_window: p.context_window,
+                        has_api_key: p.has_api_key,
                     })
                     .collect();
                 handle.update(move |s, _| s.providers = providers);

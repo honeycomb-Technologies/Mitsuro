@@ -680,10 +680,23 @@ export class MitsuroClient {
 	async setCredential(
 		providerId: string,
 		apiKey: string,
+		baseUrl?: string,
+		contextWindow?: number | null,
 	): Promise<ProviderStatus> {
+		const body: {
+			api_key: string;
+			base_url?: string;
+			context_window?: number | null;
+		} = { api_key: apiKey };
+		if (baseUrl !== undefined && baseUrl.trim().length > 0) {
+			body.base_url = baseUrl.trim();
+		}
+		if (contextWindow !== undefined) {
+			body.context_window = contextWindow;
+		}
 		return this.request(`/credentials/${providerId}`, {
 			method: "POST",
-			body: JSON.stringify({ api_key: apiKey }),
+			body: JSON.stringify(body),
 		});
 	}
 

@@ -10,7 +10,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::ai::providers::ProviderId;
-use crate::ai::retry::safe_provider_event_error;
+use crate::ai::retry::{safe_local_provider_event_error, safe_provider_event_error};
 use crate::ai::sse::{SseEvent, SseParser, ToolCallAccumulator};
 
 /// OpenAI-compatible SSE parser for chat/completions format
@@ -74,12 +74,18 @@ impl SseParser for OpenAIParser {
                 .or_else(|| error.as_str());
             let error_type = error.get("type").and_then(|t| t.as_str());
             let error_code = error.get("code").and_then(Value::as_str);
-            return Err(anyhow::Error::msg(safe_provider_event_error(
-                "OpenAI API error",
-                error_code,
-                error_type,
-                message,
-            )));
+            let formatted = if let Some(provider) = self.provider_id.filter(|p| p.is_local()) {
+                safe_local_provider_event_error(
+                    provider,
+                    "OpenAI API error",
+                    error_code,
+                    error_type,
+                    message,
+                )
+            } else {
+                safe_provider_event_error("OpenAI API error", error_code, error_type, message)
+            };
+            return Err(anyhow::Error::msg(formatted));
         }
 
         if let Some(event_type) = json.get("type").and_then(|t| t.as_str()) {
@@ -94,12 +100,23 @@ impl SseParser for OpenAIParser {
                     .pointer("/error/type")
                     .and_then(Value::as_str)
                     .or(Some(event_type));
-                return Err(anyhow::Error::msg(safe_provider_event_error(
-                    "OpenAI Responses API error",
-                    error_code,
-                    error_type,
-                    message,
-                )));
+                let formatted = if let Some(provider) = self.provider_id.filter(|p| p.is_local()) {
+                    safe_local_provider_event_error(
+                        provider,
+                        "OpenAI Responses API error",
+                        error_code,
+                        error_type,
+                        message,
+                    )
+                } else {
+                    safe_provider_event_error(
+                        "OpenAI Responses API error",
+                        error_code,
+                        error_type,
+                        message,
+                    )
+                };
+                return Err(anyhow::Error::msg(formatted));
             }
             return self.parse_responses_api_event(json, event_type);
         }
@@ -933,5 +950,63 @@ mod mixed_chat_tests {
         assert_eq!(completed.len(), 2);
         assert_eq!(completed[0].arguments["path"], "a");
         assert_eq!(completed[1].arguments["path"], "b");
+    }
+
+    #[tokio::test]
+    async fn chat_completions_parses_both_reasoning_and_reasoning_content_deltas() {
+        let parser = OpenAIParser::for_provider(crate::ai::providers::ProviderId::Exo);
+
+        let reasoning_event = json!({
+            "choices": [{
+                "delta": { "reasoning": "step one " },
+                "finish_reason": null
+            }]
+        });
+        let reasoning_content_event = json!({
+            "choices": [{
+                "delta": { "reasoning_content": "step two", "content": "answer" },
+                "finish_reason": "stop"
+            }]
+        });
+
+        let first = parser.parse_events(&reasoning_event).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(matches!(
+            &first[0],
+            SseEvent::ThinkingDelta { thinking, .. } if thinking == "step one "
+        ));
+
+        let second = parser.parse_events(&reasoning_content_event).await.unwrap();
+        assert!(second
+            .iter()
+            .any(|ev| matches!(ev, SseEvent::ThinkingDelta { thinking, .. } if thinking == "step two")));
+        assert!(second
+            .iter()
+            .any(|ev| matches!(ev, SseEvent::TextDelta(text) if text == "answer")));
+        assert!(second
+            .iter()
+            .any(|ev| matches!(ev, SseEvent::Finish { .. })));
+    }
+
+    #[tokio::test]
+    async fn local_provider_error_event_surfaces_readable_sanitized_diagnostic_with_hint() {
+        let parser = OpenAIParser::for_provider(crate::ai::providers::ProviderId::Exo);
+        let result = parser
+            .parse_event(&json!({
+                "error": {
+                    "message": "cudaMallocAsync failed: out of memory (Bearer secret123)",
+                    "type": "server_error"
+                }
+            }))
+            .await;
+        let text = match result {
+            Ok(_) => panic!("local error event should fail"),
+            Err(err) => err.to_string(),
+        };
+        assert!(text.contains("Exo error:"));
+        assert!(text.contains("out of memory"));
+        assert!(text.contains("GPU out of memory"));
+        assert!(!text.contains("secret123"));
+        assert!(text.contains("Bearer [redacted]"));
     }
 }

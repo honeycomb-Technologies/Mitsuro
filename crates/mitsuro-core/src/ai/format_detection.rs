@@ -29,7 +29,14 @@ pub fn detect_api_format(provider: ProviderId, model: &str) -> ApiFormat {
 
     match provider {
         ProviderId::Grok => ApiFormat::OpenAIResponses,
-        ProviderId::OpenAI | ProviderId::ZAi => ApiFormat::OpenAI,
+        ProviderId::OpenAI
+        | ProviderId::ZAi
+        | ProviderId::Exo
+        | ProviderId::Ollama
+        | ProviderId::LmStudio
+        | ProviderId::LlamaCpp
+        | ProviderId::Vllm
+        | ProviderId::OpenAiCompatible => ApiFormat::OpenAI,
         _ => ApiFormat::Anthropic,
     }
 }
