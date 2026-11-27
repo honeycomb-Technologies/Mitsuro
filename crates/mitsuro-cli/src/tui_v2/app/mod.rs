@@ -439,12 +439,23 @@ impl PreviewApp {
                 );
                 Some(true)
             }
-            KeyCode::Tab | KeyCode::Enter => {
+            KeyCode::Tab => {
                 if let Some(suggestion) = suggestions.get(self.state.composer.autocomplete_selected)
                 {
                     self.state.composer.complete_slash(suggestion.primary);
                 }
                 Some(true)
+            }
+            KeyCode::Enter => {
+                if let Some(suggestion) = suggestions.get(self.state.composer.autocomplete_selected)
+                {
+                    let command = suggestion.primary.to_owned();
+                    self.state.composer.take_text();
+                    self.submit_composer(command);
+                    return Some(true);
+                }
+                self.state.composer.autocomplete_open = false;
+                None
             }
             _ => None,
         }
@@ -1138,7 +1149,7 @@ impl PreviewApp {
             }
             if key
                 .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
             {
                 return None;
             }
@@ -1195,7 +1206,7 @@ impl PreviewApp {
 
         if key
             .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
         {
             return None;
         }
@@ -1844,7 +1855,9 @@ impl PreviewApp {
             ) {
                 self.state.composer.autocomplete_selected = index;
                 if let Some(suggestion) = suggestions.get(index) {
-                    self.state.composer.complete_slash(suggestion.primary);
+                    let command = suggestion.primary.to_owned();
+                    self.state.composer.take_text();
+                    self.submit_composer(command);
                 }
             }
             return;
@@ -1894,7 +1907,8 @@ impl PreviewApp {
             }
             KeyCode::Char(ch)
                 if !modifiers.contains(KeyModifiers::CONTROL)
-                    && !modifiers.contains(KeyModifiers::ALT) =>
+                    && !modifiers.contains(KeyModifiers::ALT)
+                    && !modifiers.contains(KeyModifiers::SUPER) =>
             {
                 self.state.title_edit.insert_char(ch);
                 Redraw::Full
@@ -3828,8 +3842,8 @@ pub async fn run_with_options(
     let mut app = PreviewApp::initialize().await?;
     if let Some(runtime) = app.runtime.as_mut() {
         if options.yolo {
-            app.controls =
-                runtime.set_permission_mode(mitsuro_core::tools::registry::PermissionMode::Autonomous);
+            app.controls = runtime
+                .set_permission_mode(mitsuro_core::tools::registry::PermissionMode::Autonomous);
         }
         if let Some(ref model_slug) = options.model {
             if let Err(error) = runtime.select_model_by_slug(model_slug).await {
@@ -4351,7 +4365,7 @@ fn composer_key_action(
             _ => None,
         };
     }
-    if modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+    if modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
         return None;
     }
     match code {
@@ -5288,6 +5302,94 @@ mod tests {
             app.state.overlay.as_ref().map(|overlay| &overlay.kind),
             Some(OverlayKind::SessionPicker)
         ));
+    }
+
+    #[test]
+    fn slash_command_enter_executes_immediately_and_hotkeys_handle_ctrl_comma_and_super() {
+        let mut app = PreviewApp::preview();
+        for ch in "/cmd".chars() {
+            assert!(app
+                .handle_event(Event::Key(KeyEvent::new(
+                    KeyCode::Char(ch),
+                    KeyModifiers::NONE,
+                )))
+                .handled());
+        }
+        assert!(app.state.composer.autocomplete_open);
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .handled());
+        assert!(matches!(
+            app.state.overlay.as_ref().map(|overlay| &overlay.kind),
+            Some(OverlayKind::Help)
+        ));
+        assert!(app.state.composer.text().is_empty());
+
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .handled());
+        assert!(app.state.overlay.is_none());
+
+        for ch in "/connections".chars() {
+            assert!(app
+                .handle_event(Event::Key(KeyEvent::new(
+                    KeyCode::Char(ch),
+                    KeyModifiers::NONE,
+                )))
+                .handled());
+        }
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .handled());
+        assert!(matches!(
+            app.state.overlay.as_ref().map(|overlay| &overlay.kind),
+            Some(OverlayKind::Connections)
+        ));
+
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .handled());
+        assert!(app.state.overlay.is_none());
+
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(','),
+                KeyModifiers::CONTROL,
+            )))
+            .handled());
+        assert!(matches!(
+            app.state.overlay.as_ref().map(|overlay| &overlay.kind),
+            Some(OverlayKind::Connections)
+        ));
+
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('k'),
+                KeyModifiers::SUPER,
+            )))
+            .handled());
+        assert!(matches!(
+            app.state.overlay.as_ref().map(|overlay| &overlay.kind),
+            Some(OverlayKind::CommandPalette)
+        ));
+
+        // Unmapped Super chord must not leak literal characters into the composer.
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .handled());
+        assert!(!app
+            .handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('z'),
+                KeyModifiers::SUPER,
+            )))
+            .handled());
+        assert!(app.state.composer.text().is_empty());
     }
 
     #[test]

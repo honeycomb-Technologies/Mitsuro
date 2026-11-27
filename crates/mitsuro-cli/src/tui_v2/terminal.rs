@@ -7,7 +7,8 @@ use crossterm::{
     cursor::{Hide, Show},
     event::{
         DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableFocusChange, EnableMouseCapture,
+        EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -69,13 +70,15 @@ fn enter_terminal_modes(writer: &mut impl Write) -> io::Result<()> {
         EnterAlternateScreen,
         EnableFocusChange,
         EnableMouseCapture,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )
 }
 
 fn leave_terminal_modes(writer: &mut impl Write) -> io::Result<()> {
     execute!(
         writer,
+        PopKeyboardEnhancementFlags,
         Show,
         LeaveAlternateScreen,
         DisableFocusChange,
@@ -110,10 +113,18 @@ mod tests {
             enter.contains("\x1b[?2004h"),
             "bracketed paste was not enabled"
         );
+        assert!(
+            enter.contains("\x1b[>1u"),
+            "keyboard disambiguation was not enabled"
+        );
 
         let mut leave = Vec::new();
         leave_terminal_modes(&mut leave).expect("leave modes");
         let leave = String::from_utf8(leave).expect("terminal escapes are UTF-8");
+        assert!(
+            leave.contains("\x1b[<1u"),
+            "keyboard disambiguation was not restored"
+        );
         assert!(leave.contains("\x1b[?25h"), "cursor was not restored");
         assert!(
             leave.contains("\x1b[?1049l"),

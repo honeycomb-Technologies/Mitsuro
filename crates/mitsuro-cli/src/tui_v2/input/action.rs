@@ -113,10 +113,24 @@ impl KeyChord {
 
     pub fn matches(self, event: KeyEvent) -> bool {
         let modifiers = event.modifiers;
-        self.symbol.matches(event.code)
-            && self.control == modifiers.contains(KeyModifiers::CONTROL)
-            && self.alt == modifiers.contains(KeyModifiers::ALT)
-            && self.shift == modifiers.contains(KeyModifiers::SHIFT)
+        let has_control = modifiers.contains(KeyModifiers::CONTROL);
+        let has_super = modifiers.contains(KeyModifiers::SUPER);
+        let has_alt = modifiers.contains(KeyModifiers::ALT);
+        let has_shift = modifiers.contains(KeyModifiers::SHIFT);
+        let control_matches = if self.control {
+            has_control || (!self.alt && !self.shift && has_super)
+        } else {
+            !has_control && !has_super
+        };
+        let symbol_matches = if self.control || self.alt {
+            self.symbol.matches_case_insensitive(event.code)
+        } else {
+            self.symbol.matches(event.code)
+        };
+        symbol_matches
+            && control_matches
+            && self.alt == has_alt
+            && self.shift == has_shift
     }
 
     pub fn label(self) -> String {
@@ -151,6 +165,14 @@ impl KeySymbol {
                 | (Self::PageUp, KeyCode::PageUp)
                 | (Self::PageDown, KeyCode::PageDown)
         )
+    }
+
+    const fn matches_case_insensitive(self, code: KeyCode) -> bool {
+        matches!(
+            (self, code),
+            (Self::Char(expected), KeyCode::Char(actual))
+                if expected.eq_ignore_ascii_case(&actual)
+        ) || self.matches(code)
     }
 
     fn push_label(self, output: &mut String) {
@@ -670,6 +692,45 @@ mod tests {
         let event = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
         assert_eq!(
             ActionRegistry::action_for_key(ActionContext::Composer, event),
+            None
+        );
+    }
+
+    #[test]
+    fn control_shortcuts_match_uppercase_super_and_punctuation_chords() {
+        assert_eq!(
+            ActionRegistry::action_for_key(
+                ActionContext::Composer,
+                KeyEvent::new(KeyCode::Char('K'), KeyModifiers::CONTROL),
+            ),
+            Some(ActionId::OpenCommandPalette)
+        );
+        assert_eq!(
+            ActionRegistry::action_for_key(
+                ActionContext::Composer,
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::SUPER),
+            ),
+            Some(ActionId::OpenCommandPalette)
+        );
+        assert_eq!(
+            ActionRegistry::action_for_key(
+                ActionContext::Composer,
+                KeyEvent::new(KeyCode::Char(','), KeyModifiers::CONTROL),
+            ),
+            Some(ActionId::OpenConnections)
+        );
+        assert_eq!(
+            ActionRegistry::action_for_key(
+                ActionContext::Composer,
+                KeyEvent::new(KeyCode::Char(','), KeyModifiers::SUPER),
+            ),
+            Some(ActionId::OpenConnections)
+        );
+        assert_eq!(
+            ActionRegistry::action_for_key(
+                ActionContext::DecisionDock,
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::SUPER),
+            ),
             None
         );
     }
