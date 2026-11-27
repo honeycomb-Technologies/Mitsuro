@@ -25,13 +25,13 @@ use uuid::Uuid;
 use crate::tools::registry::Tool;
 use crate::tools::{parse_params, ToolContext, ToolResult};
 
-use super::bash::background_endpoint_hints;
+use super::bash::discovered_process_endpoints;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(12);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SETTLE_MS: u64 = 10_000;
-const MAX_ACTIONS: usize = 32;
+const MAX_ACTIONS: usize = 64;
 const MAX_VIEWPORTS: usize = 4;
 const MAX_FILL_CHARS: usize = 4_096;
 
@@ -195,78 +195,62 @@ impl Tool for BrowserCheckTool {
                     "maxItems": MAX_ACTIONS,
                     "description": "Repeatable primary-journey steps run independently in every viewport",
                     "items": {
-                        "oneOf": [
-                            {
-                                "type": "object",
-                                "properties": {"action": {"const": "click"}, "selector": {"type": "string"}},
-                                "required": ["action", "selector"],
-                                "additionalProperties": false
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": [
+                                    "click",
+                                    "fill",
+                                    "reload",
+                                    "key",
+                                    "wait",
+                                    "assert",
+                                    "visible",
+                                    "inspect",
+                                    "assert_text"
+                                ],
+                                "description": "Action kind: click(selector), fill(selector, value), reload(), key(key), wait(ms), assert(expression, message), visible(selector), inspect(selector?), assert_text(selector, text, match?)"
                             },
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "action": {"const": "fill"},
-                                    "selector": {"type": "string"},
-                                    "value": {"type": "string", "maxLength": MAX_FILL_CHARS}
-                                },
-                                "required": ["action", "selector", "value"],
-                                "additionalProperties": false
+                            "selector": {
+                                "type": "string",
+                                "description": "CSS selector (required for click, fill, visible, assert_text; optional for inspect)"
                             },
-                            {
-                                "type": "object",
-                                "properties": {"action": {"const": "reload"}},
-                                "required": ["action"],
-                                "additionalProperties": false
+                            "value": {
+                                "type": "string",
+                                "maxLength": MAX_FILL_CHARS,
+                                "description": "Text value for fill action"
                             },
-                            {
-                                "type": "object",
-                                "properties": {"action": {"const": "key"}, "key": {"type": "string"}},
-                                "required": ["action", "key"],
-                                "additionalProperties": false
+                            "key": {
+                                "type": "string",
+                                "description": "Key name, DOM code, or printable character for key action"
                             },
-                            {
-                                "type": "object",
-                                "properties": {"action": {"const": "wait"}, "ms": {"type": "integer", "minimum": 0, "maximum": MAX_SETTLE_MS}},
-                                "required": ["action", "ms"],
-                                "additionalProperties": false
+                            "ms": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": MAX_SETTLE_MS,
+                                "description": "Milliseconds to wait for wait action"
                             },
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "action": {"const": "assert"},
-                                    "expression": {"type": "string", "description": "JavaScript expression that must evaluate truthy"},
-                                    "message": {"type": "string"}
-                                },
-                                "required": ["action", "expression", "message"],
-                                "additionalProperties": false
+                            "expression": {
+                                "type": "string",
+                                "description": "JavaScript expression that must evaluate truthy for assert action"
                             },
-                            {
-                                "type": "object",
-                                "properties": {"action": {"const": "visible"}, "selector": {"type": "string"}},
-                                "required": ["action", "selector"],
-                                "additionalProperties": false
+                            "message": {
+                                "type": "string",
+                                "description": "Failure label for assert action"
                             },
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "action": {"const": "inspect"},
-                                    "selector": {"type": "string", "description": "Optional CSS selector. Omit to discover bounded interactive/text landmarks across the page."}
-                                },
-                                "required": ["action"],
-                                "additionalProperties": false
+                            "text": {
+                                "type": "string",
+                                "description": "Expected visible or semantic DOM text for assert_text action"
                             },
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "action": {"const": "assert_text"},
-                                    "selector": {"type": "string"},
-                                    "text": {"type": "string", "description": "Expected visible or semantic DOM text"},
-                                    "match": {"type": "string", "enum": ["equals", "contains"], "default": "equals"}
-                                },
-                                "required": ["action", "selector", "text"],
-                                "additionalProperties": false
+                            "match": {
+                                "type": "string",
+                                "enum": ["equals", "contains"],
+                                "description": "Comparison mode for assert_text (default: equals)"
                             }
-                        ]
+                        },
+                        "required": ["action"],
+                        "additionalProperties": false
                     }
                 },
                 "settle_ms": {
@@ -333,7 +317,8 @@ async fn validate_process_binding(
             "browser_check URL does not identify a port",
         ));
     };
-    let processes = match ctx.effective_process_owner_id() {
+    let user_id = ctx.effective_process_owner_id();
+    let processes = match user_id {
         Some(user_id) => registry.list_for_user(user_id).await,
         None => registry.list().await,
     };
@@ -341,15 +326,19 @@ async fn validate_process_binding(
         .process_id
         .as_deref()
         .filter(|process_id| !process_id.trim().is_empty());
-    let mut endpoint_owners = processes
-        .iter()
-        .filter(|process| {
-            process.is_active()
-                && background_endpoint_hints(&process.command)
-                    .iter()
-                    .any(|endpoint| endpoint_port(endpoint) == Some(port))
-        })
-        .collect::<Vec<_>>();
+    let mut endpoint_owners = Vec::new();
+    for process in &processes {
+        if !process.is_active() {
+            continue;
+        }
+        let endpoints = discovered_process_endpoints(registry, user_id, process).await;
+        if endpoints
+            .iter()
+            .any(|endpoint| endpoint_port(endpoint) == Some(port))
+        {
+            endpoint_owners.push(process);
+        }
+    }
 
     let owner = if let Some(process_id) = requested {
         let Some(process) = processes.iter().find(|process| process.id == process_id) else {
@@ -1459,43 +1448,39 @@ mod tests {
         assert!(schema["properties"].get("actions").is_some());
         assert!(schema["properties"].get("process_id").is_some());
         assert!(schema["properties"].get("browser_binary").is_none());
-        let actions = schema["properties"]["actions"]["items"]["oneOf"]
+
+        let item_schema = &schema["properties"]["actions"]["items"];
+        assert!(item_schema.get("oneOf").is_none());
+        let action_enum = item_schema["properties"]["action"]["enum"]
             .as_array()
-            .expect("action variants");
-        assert!(actions.iter().any(|action| {
-            action["properties"]["action"]["const"] == Value::String("inspect".to_string())
-        }));
-        let fill = actions
-            .iter()
-            .find(|action| {
-                action["properties"]["action"]["const"] == Value::String("fill".to_string())
-            })
-            .expect("fill action");
-        assert_eq!(fill["required"], json!(["action", "selector", "value"]));
-        assert_eq!(fill["properties"]["value"]["maxLength"], MAX_FILL_CHARS);
-        let reload = actions
-            .iter()
-            .find(|action| {
-                action["properties"]["action"]["const"] == Value::String("reload".to_string())
-            })
-            .expect("reload action");
-        assert_eq!(reload["required"], json!(["action"]));
-        let assert_text = actions
-            .iter()
-            .find(|action| {
-                action["properties"]["action"]["const"] == Value::String("assert_text".to_string())
-            })
-            .expect("assert_text action");
+            .expect("flat action enum");
+        for kind in [
+            "click",
+            "fill",
+            "reload",
+            "key",
+            "wait",
+            "assert",
+            "visible",
+            "inspect",
+            "assert_text",
+        ] {
+            assert!(
+                action_enum.contains(&Value::String(kind.to_string())),
+                "missing action {kind}"
+            );
+        }
+        assert_eq!(item_schema["required"], json!(["action"]));
         assert_eq!(
-            assert_text["required"],
-            json!(["action", "selector", "text"])
+            item_schema["properties"]["value"]["maxLength"],
+            MAX_FILL_CHARS
         );
         assert_eq!(
-            assert_text["properties"]["match"]["enum"],
+            item_schema["properties"]["match"]["enum"],
             json!(["equals", "contains"])
         );
-        assert!(assert_text["properties"].get("equals").is_none());
-        assert!(assert_text["properties"].get("expect").is_none());
+        assert!(item_schema["properties"].get("equals").is_none());
+        assert!(item_schema["properties"].get("expect").is_none());
     }
 
     #[test]
@@ -1696,6 +1681,92 @@ mod tests {
         assert_eq!(binding.as_deref(), Some(process_id.as_str()));
         registry
             .kill_for_user(delegated_owner, &process_id)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn browser_binding_accepts_env_port_and_live_ephemeral_socket_without_cli_port() {
+        let project = tempfile::TempDir::new().unwrap();
+        let registry = Arc::new(ProcessRegistry::new());
+        let env_pid = registry
+            .spawn_for_user(
+                "test-user",
+                "PORT=5943 python3 -c 'import time; time.sleep(60)'".to_string(),
+                project.path().to_path_buf(),
+                Some("env port preview".to_string()),
+                Some("current-session".to_string()),
+            )
+            .await
+            .unwrap();
+        let mut ctx =
+            ToolContext::with_process_registry(project.path().to_path_buf(), Arc::clone(&registry))
+                .with_session_metadata("current-session".to_string(), project.path().join("db"));
+        ctx.user_id = Some("test-user".to_string());
+
+        let env_binding =
+            validate_process_binding(&binding_params(5943, Some(env_pid.clone())), &ctx)
+                .await
+                .expect("PORT=5943 command must bind");
+        assert_eq!(env_binding.as_deref(), Some(env_pid.as_str()));
+        registry
+            .kill_for_user("test-user", &env_pid)
+            .await
+            .unwrap();
+
+        // Spawn a silent background Python server that binds an ephemeral loopback
+        // port (no --port and no PORT= on the command line) and writes its port to a file.
+        let port_file = project.path().join("bound_port.txt");
+        let cmd = format!(
+            "python3 -c \"import socket, time; s=socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1); open('{}', 'w').write(str(s.getsockname()[1])); time.sleep(60)\"",
+            port_file.display()
+        );
+        let live_pid = registry
+            .spawn_for_user(
+                "test-user",
+                cmd,
+                project.path().to_path_buf(),
+                Some("ephemeral preview".to_string()),
+                Some("current-session".to_string()),
+            )
+            .await
+            .unwrap();
+
+        let mut bound_port = None;
+        for _ in 0..40 {
+            if let Ok(text) = std::fs::read_to_string(&port_file) {
+                if let Ok(port) = text.trim().parse::<u16>() {
+                    bound_port = Some(port);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let bound_port = bound_port.expect("ephemeral server should write its bound port");
+
+        #[cfg(target_os = "linux")]
+        {
+            let live_binding =
+                validate_process_binding(&binding_params(bound_port, Some(live_pid.clone())), &ctx)
+                    .await
+                    .expect("live listening loopback socket must bind its tracked process");
+            assert_eq!(live_binding.as_deref(), Some(live_pid.as_str()));
+
+            let wrong_port = if bound_port == u16::MAX {
+                bound_port - 1
+            } else {
+                bound_port + 1
+            };
+            let mismatch =
+                validate_process_binding(&binding_params(wrong_port, Some(live_pid.clone())), &ctx)
+                    .await
+                    .expect_err("unrelated port must still fail process binding");
+            let envelope: Value = serde_json::from_str(&mismatch.output).unwrap();
+            assert_eq!(envelope["error"]["code"], "browser_process_endpoint_mismatch");
+        }
+
+        registry
+            .kill_for_user("test-user", &live_pid)
             .await
             .unwrap();
     }

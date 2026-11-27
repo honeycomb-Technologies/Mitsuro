@@ -47,7 +47,7 @@ impl Tool for ToolSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search for deferred tools, inspect any registered tool, or execute deferred tools; target permissions still apply."
+        "Discover and run on-demand specialist tools (browser QA, background process control, multi-file patching, skills, memory, planning, MCP); target permissions still apply."
     }
 
     fn prompt(&self) -> Option<&str> {

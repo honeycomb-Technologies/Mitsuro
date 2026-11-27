@@ -14,65 +14,50 @@ pub(crate) const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const DELEGATED_TOOL_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Maximum number of function tools in the default coding-agent request.
-pub const DEFAULT_CODE_TOOL_LIMIT: usize = 20;
+pub const DEFAULT_CODE_TOOL_LIMIT: usize = 16;
 
-const STANDARD_CODE_TOOLS: &[&str] = &[
-    "AskUserQuestion",
-    "apply_patch",
-    "bash",
-    "enter_plan_mode",
-    "git",
-    "glob",
-    "grep",
-    "list",
-    "memory",
-    "processes",
-    "read",
-    "search_compaction_segments",
-    "skill",
-    "spawn_agent",
-    "threads",
-    "tool_search",
-    "web_fetch",
-    "web_search",
-];
-
+/// Minimal universal hot-wire coding surface shared across all providers.
+///
+/// Keeps every provider on the exact same lean, reliable core (`read`, `edit`,
+/// `write`, `bash`, `glob`, `grep`, `web_search`, `web_fetch`, `spawn_agent`,
+/// `AskUserQuestion`, plus `tool_search` for on-demand access to deferred
+/// specialists like `memory`, `skill`, `apply_patch`, `processes`, `threads`,
+/// `browser_check`, and MCP tools).
 const STANDARD_EDIT_WRITE_TOOLS: &[&str] = &[
     "AskUserQuestion",
     "bash",
     "edit",
     "enter_plan_mode",
-    "git",
     "glob",
     "grep",
-    "list",
-    "memory",
-    "multiedit",
-    "processes",
     "read",
-    "search_compaction_segments",
-    "skill",
     "spawn_agent",
-    "threads",
     "tool_search",
     "web_fetch",
     "web_search",
     "write",
 ];
 
-const PLAN_MODE_TOOLS: &[&str] = &[
+const STANDARD_CODE_TOOLS: &[&str] = &[
     "AskUserQuestion",
-    "git",
+    "apply_patch",
+    "bash",
+    "enter_plan_mode",
     "glob",
     "grep",
-    "list",
-    "memory",
-    "processes",
     "read",
-    "search_compaction_segments",
-    "skill",
     "spawn_agent",
-    "threads",
+    "tool_search",
+    "web_fetch",
+    "web_search",
+];
+
+const PLAN_MODE_TOOLS: &[&str] = &[
+    "AskUserQuestion",
+    "glob",
+    "grep",
+    "read",
+    "spawn_agent",
     "tool_search",
     "web_fetch",
     "web_search",
@@ -83,19 +68,12 @@ const ACTIVE_PLAN_TOOLS: &[&str] = &[
     "AskUserQuestion",
     "apply_patch",
     "bash",
-    "git",
     "glob",
     "grep",
-    "list",
-    "memory",
-    "processes",
     "read",
-    "search_compaction_segments",
-    "skill",
     "spawn_agent",
     "task_complete",
     "task_start",
-    "threads",
     "tool_search",
     "web_fetch",
     "web_search",
@@ -106,20 +84,12 @@ const ACTIVE_PLAN_EDIT_WRITE_TOOLS: &[&str] = &[
     "AskUserQuestion",
     "bash",
     "edit",
-    "git",
     "glob",
     "grep",
-    "list",
-    "memory",
-    "multiedit",
-    "processes",
     "read",
-    "search_compaction_segments",
-    "skill",
     "spawn_agent",
     "task_complete",
     "task_start",
-    "threads",
     "tool_search",
     "web_fetch",
     "web_search",
@@ -127,41 +97,25 @@ const ACTIVE_PLAN_EDIT_WRITE_TOOLS: &[&str] = &[
     "write",
 ];
 
-/// Active implementation plans keep the full discovery and coding surface
-/// alongside canonical lifecycle tools.
-const ACTIVE_PLAN_TOOL_LIMIT: usize = 20;
-const ACTIVE_PLAN_EDIT_WRITE_TOOL_LIMIT: usize = 20;
+/// Active implementation plans keep the full minimal coding surface alongside
+/// canonical lifecycle tools without ever truncating any listed tool.
+const ACTIVE_PLAN_TOOL_LIMIT: usize = ACTIVE_PLAN_TOOLS.len();
+const ACTIVE_PLAN_EDIT_WRITE_TOOL_LIMIT: usize = ACTIVE_PLAN_EDIT_WRITE_TOOLS.len();
 
 /// Mutation grammar exposed directly to a model family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MutationToolSurface {
-    /// GPT/Codex models reliably produce the structured multi-file patch grammar.
-    #[default]
+    /// Structured multi-file patch grammar (available on explicit opt-in or via `tool_search`).
     ApplyPatch,
-    /// Grok, Claude, Gemini, Kimi, and generic models are more reliable with
-    /// exact replacement plus whole-file creation tools.
+    /// Universal exact replacement plus whole-file creation tools (`edit` + `write`).
+    /// Reliable across every provider (OpenAI/Codex, Anthropic, Grok, Gemini, MiniMax, Z.ai, OpenRouter).
+    #[default]
     EditWrite,
 }
 
 impl MutationToolSurface {
-    pub fn for_model(provider: ProviderId, model_id: &str) -> Self {
-        if provider == ProviderId::Grok {
-            return Self::EditWrite;
-        }
-
-        let model = model_id.trim().to_ascii_lowercase();
-        if provider == ProviderId::OpenAI
-            || model.contains("codex")
-            || model.starts_with("gpt-")
-            || model.contains("/gpt-")
-            || model.starts_with("o1")
-            || model.starts_with("o3")
-            || model.starts_with("o4")
-        {
-            Self::ApplyPatch
-        } else {
-            Self::EditWrite
-        }
+    pub fn for_model(_provider: ProviderId, _model_id: &str) -> Self {
+        Self::EditWrite
     }
 }
 
@@ -200,7 +154,7 @@ impl ToolRequestPolicy {
             plan_mode,
             active_plan,
             supervised_approval_available,
-            mutation_surface: MutationToolSurface::ApplyPatch,
+            mutation_surface: MutationToolSurface::EditWrite,
             disabled_tools: disabled_tools.iter().cloned().collect(),
         }
     }
@@ -672,7 +626,12 @@ impl DelegationPolicy {
         if self.is_subagent()
             && matches!(
                 tool_name,
-                "spawn_agent" | "agent" | "skill" | "enter_plan_mode" | "set_work_mode" | "set_workspace_context"
+                "spawn_agent"
+                    | "agent"
+                    | "skill"
+                    | "enter_plan_mode"
+                    | "set_work_mode"
+                    | "set_workspace_context"
             )
         {
             return Err(format!(

@@ -72,8 +72,8 @@ impl Tool for SpawnAgentTool {
     fn prompt(&self) -> Option<&str> {
         Some(
             r#"Use `spawn_agent` for independent exploration, parallel read-only lookups, deep Oracle analysis, or isolated coding tasks that benefit from a fresh context window:
-- `mode: "read"` (default): read-only tools (`read`, `grep`, `glob`, `list`, `web_search`, `web_fetch`, `memory`, `skill`). Multiple read-mode calls can run in parallel in one turn.
-- `mode: "write"`: full coding tools (edits, patches, bash) respecting workspace permissions.
+- `mode: "read"` (default): read-only tools (`read`, `grep`, `glob`, `web_search`, `web_fetch`, `tool_search`). Multiple read-mode calls can run in parallel in one turn.
+- `mode: "write"`: universal coding tools (`read`, `edit`, `write`, `bash`, `glob`, `grep`, `web_search`, `web_fetch`, `tool_search`) respecting workspace permissions.
 - `model: "fast"` for quick codebase search; `"oracle"` for deep architectural review or difficult bugs; `"inherit"` (default) for standard work.
 - `worktree: true` (with `mode: "write"`): isolates edits in a detached git worktree and returns the worktree path + unified diff.
 - `background: true`: launches the child asynchronously as a linked thread and wakes this thread when finished.
@@ -171,8 +171,8 @@ Do not spawn a child for trivial single-file reads or quick one-line edits."#,
                 path
             }
             None => {
-                let path = std::env::temp_dir()
-                    .join(format!("mitsuro-child-{}.db", uuid::Uuid::new_v4()));
+                let path =
+                    std::env::temp_dir().join(format!("mitsuro-child-{}.db", uuid::Uuid::new_v4()));
                 _ephemeral_db_guard = if params.background {
                     None
                 } else {
@@ -401,7 +401,10 @@ mod tests {
             ..Default::default()
         };
         let result = tool
-            .execute(json!({ "task": "inspect files", "mode": "read", "worktree": true }), &ctx)
+            .execute(
+                json!({ "task": "inspect files", "mode": "read", "worktree": true }),
+                &ctx,
+            )
             .await;
         assert!(result.is_error);
         assert!(result.output.contains("invalid_worktree_mode"));

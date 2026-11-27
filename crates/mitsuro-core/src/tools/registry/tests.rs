@@ -253,11 +253,21 @@ fn default_code_request_surface_is_small_and_deterministic() {
         "grep",
         "glob",
         "bash",
+        "edit",
         "apply_patch",
+        "multiedit",
+        "list",
+        "git",
+        "processes",
+        "memory",
+        "skill",
+        "threads",
+        "search_compaction_segments",
         "spawn_agent",
         "AskUserQuestion",
         "enter_plan_mode",
         "web_search",
+        "web_fetch",
     ];
     let tools = names.into_iter().map(ai_tool).collect();
     let filtered = ToolRequestPolicy::default().filter(tools);
@@ -267,19 +277,21 @@ fn default_code_request_surface_is_small_and_deterministic() {
         .collect::<Vec<_>>();
 
     assert!(filtered.len() <= DEFAULT_CODE_TOOL_LIMIT);
-    assert_eq!(filtered.len(), 9);
+    assert_eq!(filtered.len(), 11);
     assert_eq!(
         filtered_names,
         vec![
             "AskUserQuestion",
-            "apply_patch",
             "bash",
+            "edit",
             "glob",
             "grep",
             "read",
             "spawn_agent",
             "tool_search",
+            "web_fetch",
             "web_search",
+            "write",
         ]
     );
 }
@@ -301,19 +313,24 @@ fn autonomous_build_cannot_turn_authorized_work_into_plan_approval_stop() {
 }
 
 #[test]
-fn active_goal_surface_keeps_execution_and_strict_step_tools_reachable() {
+fn active_goal_surface_keeps_execution_and_strict_step_tools_without_truncation() {
     let tools = [
         "AskUserQuestion",
         "add_subtask",
         "spawn_agent",
         "apply_patch",
         "bash",
+        "edit",
+        "glob",
+        "grep",
         "read",
         "set_dependency",
         "set_work_mode",
         "task_complete",
         "task_start",
         "tool_search",
+        "web_fetch",
+        "web_search",
         "workflow_update",
         "write",
     ]
@@ -327,15 +344,22 @@ fn active_goal_surface_keeps_execution_and_strict_step_tools_reachable() {
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
 
-    assert_eq!(names.len(), 9);
+    assert_eq!(names.len(), 14);
     for required in [
         "AskUserQuestion",
-        "apply_patch",
+        "bash",
+        "edit",
+        "glob",
+        "grep",
+        "read",
         "spawn_agent",
         "task_start",
         "task_complete",
         "tool_search",
+        "web_fetch",
+        "web_search",
         "workflow_update",
+        "write",
     ] {
         assert!(
             names.iter().any(|name| name == required),
@@ -345,7 +369,7 @@ fn active_goal_surface_keeps_execution_and_strict_step_tools_reachable() {
 }
 
 #[test]
-fn non_gpt_models_receive_edit_and_write_instead_of_apply_patch() {
+fn all_providers_share_the_universal_edit_write_surface() {
     let tools = [
         "AskUserQuestion",
         "spawn_agent",
@@ -361,22 +385,39 @@ fn non_gpt_models_receive_edit_and_write_instead_of_apply_patch() {
     ]
     .into_iter()
     .map(ai_tool)
-    .collect();
-    let policy = ToolRequestPolicy::default().with_mutation_surface(
-        MutationToolSurface::for_model(crate::ai::providers::ProviderId::Grok, "grok-4.5"),
-    );
-    let names = policy
+    .collect::<Vec<_>>();
+
+    for (provider, model) in [
+        (crate::ai::providers::ProviderId::OpenAI, "gpt-6.2-astra"),
+        (crate::ai::providers::ProviderId::Anthropic, "claude-opus-4-6"),
+        (crate::ai::providers::ProviderId::Grok, "grok-4.5"),
+        (crate::ai::providers::ProviderId::OpenRouter, "openai/gpt-5.4"),
+    ] {
+        let policy = ToolRequestPolicy::default()
+            .with_mutation_surface(MutationToolSurface::for_model(provider, model));
+        let names = policy
+            .filter(tools.clone())
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>();
+
+        assert_eq!(names.len(), 9, "provider={provider:?} model={model}");
+        assert!(names.iter().any(|name| name == "edit"));
+        assert!(names.iter().any(|name| name == "write"));
+        assert!(names.iter().any(|name| name == "glob"));
+        assert!(!names.iter().any(|name| name == "apply_patch"));
+        assert!(!names.iter().any(|name| name == "enter_plan_mode"));
+    }
+
+    let opt_in_patch = ToolRequestPolicy::default()
+        .with_mutation_surface(MutationToolSurface::ApplyPatch)
         .filter(tools)
         .into_iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
-
-    assert_eq!(names.len(), 9);
-    assert!(names.iter().any(|name| name == "edit"));
-    assert!(names.iter().any(|name| name == "write"));
-    assert!(names.iter().any(|name| name == "glob"));
-    assert!(!names.iter().any(|name| name == "apply_patch"));
-    assert!(!names.iter().any(|name| name == "enter_plan_mode"));
+    assert!(opt_in_patch.iter().any(|name| name == "apply_patch"));
+    assert!(!opt_in_patch.iter().any(|name| name == "edit"));
+    assert!(!opt_in_patch.iter().any(|name| name == "write"));
 }
 
 #[test]

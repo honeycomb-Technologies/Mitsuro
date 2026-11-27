@@ -82,6 +82,16 @@ async fn background_start_result(
         );
     };
 
+    let endpoint_hints = {
+        let mut discovered = discovered_process_endpoints(registry, user_id, &process).await;
+        for hint in endpoint_hints {
+            if !discovered.contains(&hint) {
+                discovered.push(hint);
+            }
+        }
+        discovered
+    };
+
     match process.status {
         ProcessStatus::Running => ToolResult::success_data_with(
             json!({
@@ -148,15 +158,44 @@ async fn background_start_result(
 }
 
 fn clean_shell_token(token: &str) -> &str {
-    token.trim_matches(|character| matches!(character, '\'' | '"' | '`' | ',' | ';' | '(' | ')'))
+    token.trim_matches(|character| matches!(character, '\'' | '"' | '`' | ',' | ';' | '(' | ')' | '[' | ']'))
 }
 
 fn parse_port(value: &str) -> Option<u16> {
-    clean_shell_token(value)
+    let trimmed = clean_shell_token(value)
         .trim_start_matches(':')
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    trimmed
         .parse::<u16>()
         .ok()
         .filter(|port| *port > 0)
+}
+
+fn parse_host_port_token(token: &str) -> Option<(String, u16)> {
+    let stripped = clean_shell_token(token)
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_start_matches("ws://")
+        .trim_start_matches("wss://")
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+
+    if let Some(rest) = stripped.strip_prefix("[::1]:") {
+        let port = parse_port(rest)?;
+        return Some(("127.0.0.1".to_string(), port));
+    }
+
+    let (candidate_host, candidate_port) = stripped.rsplit_once(':')?;
+    let normalized_host = match candidate_host {
+        "127.0.0.1" | "localhost" => candidate_host,
+        "::1" | "0.0.0.0" | "::" => "127.0.0.1",
+        _ => return None,
+    };
+    let port = parse_port(candidate_port)?;
+    Some((normalized_host.to_string(), port))
 }
 
 pub(crate) fn background_endpoint_hints(command: &str) -> Vec<String> {
@@ -190,17 +229,31 @@ pub(crate) fn background_endpoint_hints(command: &str) -> Vec<String> {
             port = parse_port(value);
             continue;
         }
+        if let Some((env_key, env_val)) = token.split_once('=') {
+            if matches!(
+                env_key,
+                "PORT" | "SERVER_PORT" | "APP_PORT" | "VITE_PORT" | "HTTP_PORT"
+            ) {
+                if let Some(candidate) = parse_port(env_val) {
+                    port = Some(candidate);
+                }
+                continue;
+            }
+            if matches!(env_key, "HOST" | "BIND" | "BIND_HOST") {
+                let candidate = clean_shell_token(env_val);
+                if !candidate.is_empty() {
+                    host = Some(candidate.to_string());
+                }
+                continue;
+            }
+        }
         if token == "http.server" {
             port = tokens.get(index + 1).and_then(|value| parse_port(value));
             continue;
         }
-        if let Some((candidate_host, candidate_port)) = token.rsplit_once(':') {
-            if matches!(candidate_host, "127.0.0.1" | "localhost" | "::1") {
-                if let Some(candidate_port) = parse_port(candidate_port) {
-                    host = Some(candidate_host.to_string());
-                    port = Some(candidate_port);
-                }
-            }
+        if let Some((candidate_host, candidate_port)) = parse_host_port_token(token) {
+            host = Some(candidate_host);
+            port = Some(candidate_port);
         }
     }
 
@@ -213,6 +266,172 @@ pub(crate) fn background_endpoint_hints(command: &str) -> Vec<String> {
         )],
         None => Vec::new(),
     }
+}
+
+pub(crate) fn extract_loopback_endpoints_from_text(text: &str) -> Vec<String> {
+    let mut endpoints = Vec::new();
+    for raw_token in text.split_whitespace() {
+        if let Some((host, port)) = parse_host_port_token(raw_token) {
+            let endpoint = format!("{host}:{port}");
+            if !endpoints.contains(&endpoint) {
+                endpoints.push(endpoint);
+            }
+        }
+    }
+    endpoints
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_tree_listening_loopback_ports(root_pid: u32) -> Vec<u16> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, after_comm)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = after_comm.split_whitespace();
+            let _state = fields.next();
+            let Some(ppid) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
+                continue;
+            };
+            children_by_ppid.entry(ppid).or_default().push(pid);
+        }
+    }
+
+    let mut tree_pids = Vec::new();
+    let mut seen_pids = HashSet::new();
+    let mut queue = VecDeque::from([root_pid]);
+    while let Some(pid) = queue.pop_front() {
+        if !seen_pids.insert(pid) {
+            continue;
+        }
+        tree_pids.push(pid);
+        if let Some(children) = children_by_ppid.get(&pid) {
+            for &child in children {
+                if !seen_pids.contains(&child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+
+    let mut socket_inodes = HashSet::new();
+    for pid in &tree_pids {
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(link) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            let Some(target) = link.to_str() else {
+                continue;
+            };
+            if let Some(inode) = target
+                .strip_prefix("socket:[")
+                .and_then(|rest| rest.strip_suffix(']'))
+            {
+                socket_inodes.insert(inode.to_string());
+            }
+        }
+    }
+
+    if socket_inodes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ports = Vec::new();
+    let table_paths = [
+        format!("/proc/{root_pid}/net/tcp"),
+        format!("/proc/{root_pid}/net/tcp6"),
+        "/proc/net/tcp".to_string(),
+        "/proc/net/tcp6".to_string(),
+    ];
+    let mut seen_ports = HashSet::new();
+    for path in table_paths {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in content.lines().skip(1) {
+            let cols = line.split_whitespace().collect::<Vec<_>>();
+            if cols.len() < 10 {
+                continue;
+            }
+            // 0A == TCP_LISTEN
+            if cols[3] != "0A" || !socket_inodes.contains(cols[9]) {
+                continue;
+            }
+            let Some((hex_ip, hex_port)) = cols[1].split_once(':') else {
+                continue;
+            };
+            let is_loopback_or_wildcard = matches!(
+                hex_ip,
+                "0100007F"
+                    | "00000000"
+                    | "00000000000000000000000001000000"
+                    | "00000000000000000000000000000000"
+                    | "0000000000000000FFFF00000100007F"
+            );
+            if !is_loopback_or_wildcard {
+                continue;
+            }
+            if let Ok(port) = u16::from_str_radix(hex_port, 16) {
+                if port > 0 && seen_ports.insert(port) {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+
+    ports.sort_unstable();
+    ports
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_tree_listening_loopback_ports(_root_pid: u32) -> Vec<u16> {
+    Vec::new()
+}
+
+pub(crate) async fn discovered_process_endpoints(
+    registry: &ProcessRegistry,
+    user_id: Option<&str>,
+    process: &ProcessInfo,
+) -> Vec<String> {
+    let mut endpoints = background_endpoint_hints(&process.command);
+    if process.is_active() {
+        if let Some(pid) = process.pid {
+            for port in process_tree_listening_loopback_ports(pid) {
+                let endpoint = format!("127.0.0.1:{port}");
+                if !endpoints.contains(&endpoint) {
+                    endpoints.push(endpoint);
+                }
+            }
+        }
+    }
+    let output = match user_id {
+        Some(uid) => registry.output_for_user(uid, &process.id).await,
+        None => registry.output(&process.id).await,
+    };
+    if let Some((text, _)) = output {
+        for endpoint in extract_loopback_endpoints_from_text(&text) {
+            if !endpoints.contains(&endpoint) {
+                endpoints.push(endpoint);
+            }
+        }
+    }
+    endpoints
 }
 
 fn normalized_working_dir(path: &std::path::Path) -> PathBuf {
@@ -543,8 +762,8 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Execute shell commands for git, builds, package managers, compilers, servers, and system utilities. \
-         Do not use find/ls/cat/head/tail/grep for filesystem discovery or reading: use List, Glob, Read, and Grep directly because Bash file operations are rejected. \
+        "Execute shell commands for git, builds, tests, package managers, compilers, servers, and system utilities. \
+         Prefer read, glob, and grep for workspace files. \
          Set run_in_background:true for servers/watchers."
     }
 
@@ -576,7 +795,7 @@ If a validation/preflight command fails with actionable file diagnostics (for ex
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Optional timeout in milliseconds (max 600000)"
+                    "description": "Optional timeout in milliseconds (min 1, default 30000, max 600000; use run_in_background:true for long-running servers)"
                 },
                 "description": {
                     "type": "string",
@@ -780,6 +999,11 @@ If a validation/preflight command fails with actionable file diagnostics (for ex
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
+        if params.timeout == Some(0) {
+            return ToolResult::invalid_parameters(
+                "timeout must be at least 1 ms (omit for the 30000 ms default, or set run_in_background: true for long-running servers)",
+            );
+        }
         let timeout_ms = params.timeout.unwrap_or(30_000).min(600_000);
         let timeout_duration = Duration::from_millis(timeout_ms);
 

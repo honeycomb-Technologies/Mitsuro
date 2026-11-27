@@ -149,8 +149,23 @@ Edits apply sequentially, so later edits see earlier changes. Prefer this over m
             }
         }
 
-        if applied == 0 {
-            return ToolResult::error(format!("No edits could be applied:\n{}", errors.join("\n")));
+        if !errors.is_empty() {
+            return ToolResult::error_with_details(
+                "multiedit_failed",
+                format!(
+                    "MultiEdit aborted atomically ({} of {} edit(s) failed; file untouched):\n{}",
+                    errors.len(),
+                    total,
+                    errors.join("\n")
+                ),
+                Some(json!({
+                    "file_path": path.display().to_string(),
+                    "edits_matched": applied,
+                    "edits_total": total,
+                    "errors": errors,
+                })),
+                None,
+            );
         }
 
         // Generate diff before writing
@@ -159,24 +174,18 @@ Edits apply sequentially, so later edits see earlier changes. Prefer this over m
         match fs::write(&path, &content).await {
             Ok(_) => {
                 ctx.record_file_observation(path.clone());
-                let mut msg = format!("Applied {}/{} edits", applied, total);
-                if !errors.is_empty() {
-                    msg.push_str(&format!(" ({} failed)", errors.len()));
-                }
+                let msg = format!("Applied {}/{} edits", applied, total);
 
                 let data = json!({
                     "message": msg,
                     "edits_applied": applied,
                     "edits_total": total,
                     "file_path": path.display().to_string(),
-                    "partial": !errors.is_empty()
                 });
 
-                errors.extend(
-                    collect_mutation_warnings(std::slice::from_ref(&path), &ctx.working_dir).await,
-                );
-                // Partial success still writes the file, so keep success with warnings.
-                ToolResult::success_data_with(data, errors, Some(diff), None)
+                let warnings =
+                    collect_mutation_warnings(std::slice::from_ref(&path), &ctx.working_dir).await;
+                ToolResult::success_data_with(data, warnings, Some(diff), None)
                     .with_changed(content != original)
                     .with_progress_change_paths(
                         std::slice::from_ref(&path),
@@ -275,5 +284,43 @@ mod tests {
             .await
             .expect("updated file should read");
         assert_eq!(updated, "ONE\nTWO\n");
+    }
+
+    #[tokio::test]
+    async fn multiedit_aborts_atomically_when_any_edit_fails() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir should create");
+        let file_path = temp_dir.path().join("atomic.txt");
+        fs::write(&file_path, "one\ntwo\n")
+            .await
+            .expect("test file should write");
+        let canonical = file_path
+            .canonicalize()
+            .expect("test file should canonicalize");
+        let ctx = ToolContext {
+            working_dir: temp_dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        ctx.record_file_observation(canonical);
+
+        let result = MultiEditTool
+            .execute(
+                json!({
+                    "file_path": file_path.display().to_string(),
+                    "edits": [
+                        { "old_string": "one", "new_string": "ONE" },
+                        { "old_string": "does_not_exist", "new_string": "FAIL" }
+                    ],
+                }),
+                &ctx,
+            )
+            .await;
+
+        assert!(result.is_error);
+        let parsed: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(parsed["error"]["code"], "multiedit_failed");
+        let unchanged = fs::read_to_string(&file_path)
+            .await
+            .expect("file should remain untouched");
+        assert_eq!(unchanged, "one\ntwo\n");
     }
 }

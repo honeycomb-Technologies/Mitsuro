@@ -86,7 +86,11 @@ pub async fn register_agent_tool(
 ) {
     let children = registry.child_agent_registry();
     registry
-        .register(Arc::new(SpawnAgentTool::new(client, cancellation, children)))
+        .register(Arc::new(SpawnAgentTool::new(
+            client,
+            cancellation,
+            children,
+        )))
         .await;
 }
 
@@ -134,19 +138,33 @@ mod tests {
         let catalog = registry.get_ai_tools_all().await;
 
         assert!(wire_tools.len() <= crate::tools::registry::DEFAULT_CODE_TOOL_LIMIT);
+        assert_eq!(wire_tools.len(), 11);
         assert!(wire_tools.iter().any(|tool| tool.name == "tool_search"));
+        assert!(wire_tools.iter().any(|tool| tool.name == "edit"));
+        assert!(wire_tools.iter().any(|tool| tool.name == "write"));
+        assert!(!wire_tools.iter().any(|tool| tool.name == "apply_patch"));
         assert!(catalog.len() > wire_tools.len());
         assert!(catalog.iter().any(|tool| tool.name == "memory"));
+        assert!(catalog.iter().any(|tool| tool.name == "apply_patch"));
         assert!(catalog.iter().any(|tool| tool.name == "browser_check"));
         assert!(!wire_tools.iter().any(|tool| tool.name == "browser_check"));
+        for tool in &catalog {
+            let serialized = serde_json::to_string(&tool.input_schema).expect("serialize schema");
+            assert!(
+                !serialized.contains("\"oneOf\"")
+                    && !serialized.contains("\"anyOf\"")
+                    && !serialized.contains("\"allOf\"")
+                    && !serialized.contains("\"const\""),
+                "tool '{}' schema uses provider-hostile JSON Schema keywords: {}",
+                tool.name,
+                serialized
+            );
+        }
         let spawn = catalog
             .iter()
             .find(|tool| tool.name == "spawn_agent")
             .expect("spawn_agent tool should be registered");
-        assert_eq!(
-            spawn.input_schema["required"],
-            serde_json::json!(["task"])
-        );
+        assert_eq!(spawn.input_schema["required"], serde_json::json!(["task"]));
         assert!(catalog.iter().all(|tool| tool.name != "agent"));
 
         let provider_tools =

@@ -25,34 +25,29 @@ use super::{
     WorktreeHandle,
 };
 
-/// Read-only tools available when `spawn_agent(mode="read")`.
+/// Minimal universal read-only tools available when `spawn_agent(mode="read")`.
 const READ_MODE_TOOLS: &[&str] = &[
     "read",
     "grep",
     "glob",
-    "list",
     "web_search",
     "web_fetch",
-    "memory",
-    "skill",
-    "search_compaction_segments",
+    "tool_search",
 ];
 
-/// Interactive/recursive tools always excluded from child agents.
-const CHILD_EXCLUDED_TOOLS: &[&str] = &[
-    "spawn_agent",
-    "AskUserQuestion",
-    "enter_plan_mode",
-    "workflow_propose",
-    "workflow_update",
-    "workflow_read",
-    "task_start",
-    "task_complete",
-    "add_subtask",
-    "set_dependency",
-    "send_user_message",
-    "set_work_mode",
-    "set_workspace_context",
+/// Minimal universal coding tools available when `spawn_agent(mode="write")`.
+/// Matches the universal parent core without leaking 30+ catalog tools or
+/// interactive/recursive tools (`spawn_agent`, `AskUserQuestion`, plan tools).
+const WRITE_MODE_TOOLS: &[&str] = &[
+    "read",
+    "edit",
+    "write",
+    "bash",
+    "glob",
+    "grep",
+    "web_search",
+    "web_fetch",
+    "tool_search",
 ];
 
 /// Execution inputs for a single child-agent run.
@@ -365,19 +360,21 @@ async fn build_child_tool_allowlist(
     mode: SpawnAgentMode,
     parent_allowlist: Option<&HashSet<String>>,
 ) -> HashSet<String> {
-    let mut allowed: HashSet<String> = match mode {
-        SpawnAgentMode::Read => READ_MODE_TOOLS.iter().map(|s| (*s).to_string()).collect(),
-        SpawnAgentMode::Write => {
-            let excluded: HashSet<&str> = CHILD_EXCLUDED_TOOLS.iter().copied().collect();
-            tool_registry
-                .get_ai_tools_all()
-                .await
-                .into_iter()
-                .map(|tool| tool.name)
-                .filter(|name| !excluded.contains(name.as_str()))
-                .collect()
-        }
+    let desired: &[&str] = match mode {
+        SpawnAgentMode::Read => READ_MODE_TOOLS,
+        SpawnAgentMode::Write => WRITE_MODE_TOOLS,
     };
+    let registered: HashSet<String> = tool_registry
+        .get_ai_tools_all()
+        .await
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    let mut allowed: HashSet<String> = desired
+        .iter()
+        .filter(|name| registered.contains(**name))
+        .map(|name| (*name).to_string())
+        .collect();
 
     if let Some(parent) = parent_allowlist {
         allowed.retain(|name| parent.contains(name));
@@ -490,5 +487,46 @@ fn stop_reason_to_str(reason: &LoopStopReason) -> &'static str {
         LoopStopReason::UserAbort => "cancelled",
         LoopStopReason::Pinched => "pinched",
         LoopStopReason::PinchFailed => "pinch_failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::register_all_tools;
+
+    #[tokio::test]
+    async fn child_tool_allowlist_stays_minimal_and_never_leaks_catalog() {
+        let registry = ToolRegistry::new();
+        register_all_tools(&registry).await;
+
+        let read_allowed =
+            build_child_tool_allowlist(&registry, SpawnAgentMode::Read, None).await;
+        assert_eq!(read_allowed.len(), 6);
+        assert!(read_allowed.contains("read"));
+        assert!(read_allowed.contains("tool_search"));
+        assert!(!read_allowed.contains("edit"));
+        assert!(!read_allowed.contains("bash"));
+
+        let write_allowed =
+            build_child_tool_allowlist(&registry, SpawnAgentMode::Write, None).await;
+        assert_eq!(write_allowed.len(), 9);
+        for expected in [
+            "read",
+            "edit",
+            "write",
+            "bash",
+            "glob",
+            "grep",
+            "web_search",
+            "web_fetch",
+            "tool_search",
+        ] {
+            assert!(write_allowed.contains(expected), "missing {expected}");
+        }
+        assert!(!write_allowed.contains("spawn_agent"));
+        assert!(!write_allowed.contains("apply_patch"));
+        assert!(!write_allowed.contains("browser_check"));
+        assert!(!write_allowed.contains("AskUserQuestion"));
     }
 }

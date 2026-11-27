@@ -322,6 +322,48 @@ fn background_endpoint_hints_extract_common_loopback_forms() {
         background_endpoint_hints("vite --host=127.0.0.1 --port=5173"),
         vec!["127.0.0.1:5173"]
     );
+    assert_eq!(
+        background_endpoint_hints("PORT=37263 python3 server.py"),
+        vec!["127.0.0.1:37263"]
+    );
+    assert_eq!(
+        background_endpoint_hints("HOST=localhost PORT=4100 node app.js"),
+        vec!["localhost:4100"]
+    );
+    assert_eq!(
+        background_endpoint_hints("PORT=0 python3 server.py"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn extract_loopback_endpoints_from_text_parses_server_output() {
+    assert_eq!(
+        super::extract_loopback_endpoints_from_text(
+            "Serving HTTP on http://127.0.0.1:40107/ (ready)\nAlso http://0.0.0.0:8765"
+        ),
+        vec!["127.0.0.1:40107", "127.0.0.1:8765"]
+    );
+}
+
+#[tokio::test]
+async fn bash_rejects_zero_timeout_immediately() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ctx = ToolContext {
+        working_dir: temp.path().to_path_buf(),
+        ..Default::default()
+    };
+    let result = BashTool
+        .execute(json!({"command": "echo hi", "timeout": 0}), &ctx)
+        .await;
+    assert!(result.is_error);
+    let envelope: serde_json::Value =
+        serde_json::from_str(&result.output).expect("json error envelope");
+    assert_eq!(envelope["error"]["code"], "invalid_parameters");
+    assert!(envelope["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("run_in_background"));
 }
 
 #[test]

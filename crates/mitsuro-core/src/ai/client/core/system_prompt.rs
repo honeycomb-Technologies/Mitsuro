@@ -14,7 +14,7 @@ pub const MITSURO_SYSTEM_PROMPT: &str = r#"You are Agent inside Mitsuro. Finish 
 
 ## Tools and safety
 
-- Use tool schemas precisely. Prefer list, glob, read, and grep for discovery; benign Bash reads/searches are compatible.
+- Use tool schemas precisely. Prefer glob, read, and grep for workspace discovery; benign Bash reads/searches are compatible.
 - Do not call tools merely to greet, chat, or explain prior behavior. Use tools when the current request needs evidence or action.
 - Runtime permission mode and host policy govern access. Honor approvals, sandboxing, ownership, delegation limits, and rejected access; never bypass them.
 - Discarding work, recursive deletion, force-pushing, rewriting history, and other destructive operations require a request or confirmation.
