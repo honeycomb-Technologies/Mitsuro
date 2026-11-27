@@ -10,8 +10,11 @@ use crossterm::{
         EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags,
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    execute, queue,
+    terminal::{
+        disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
+        EnterAlternateScreen, LeaveAlternateScreen,
+    },
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 
@@ -47,7 +50,14 @@ impl TerminalSession {
     where
         F: FnOnce(&mut ratatui::Frame),
     {
-        self.terminal.draw(render).map(|_| ())
+        // Wrap the full diff + cursor reposition in DEC Mode 2026 synchronized
+        // output and hide the cursor before cells flush. Without this, Ratatui
+        // walks the visible hardware cursor across animated rows (like the
+        // bottom working edge) and emits `Show` before `MoveTo(composer)`.
+        begin_synchronized_frame(self.terminal.backend_mut())?;
+        let draw_result = self.terminal.draw(render).map(|_| ());
+        let end_result = end_synchronized_frame(self.terminal.backend_mut());
+        draw_result.and(end_result)
     }
 }
 
@@ -75,9 +85,18 @@ fn enter_terminal_modes(writer: &mut impl Write) -> io::Result<()> {
     )
 }
 
+fn begin_synchronized_frame(writer: &mut impl Write) -> io::Result<()> {
+    queue!(writer, BeginSynchronizedUpdate, Hide)
+}
+
+fn end_synchronized_frame(writer: &mut impl Write) -> io::Result<()> {
+    execute!(writer, EndSynchronizedUpdate)
+}
+
 fn leave_terminal_modes(writer: &mut impl Write) -> io::Result<()> {
     execute!(
         writer,
+        EndSynchronizedUpdate,
         PopKeyboardEnhancementFlags,
         Show,
         LeaveAlternateScreen,
@@ -142,5 +161,21 @@ mod tests {
             leave.contains("\x1b[?2004l"),
             "bracketed paste was not disabled"
         );
+        assert!(
+            leave.contains("\x1b[?2026l"),
+            "synchronized output was not ended on exit"
+        );
+    }
+
+    #[test]
+    fn synchronized_frame_hides_cursor_and_wraps_with_dec_2026() {
+        let mut frame_bytes = Vec::new();
+        begin_synchronized_frame(&mut frame_bytes).expect("begin sync frame");
+        end_synchronized_frame(&mut frame_bytes).expect("end sync frame");
+        let seq = String::from_utf8(frame_bytes).expect("valid utf8 escapes");
+        let begin_pos = seq.find("\x1b[?2026h").expect("DEC 2026 begin");
+        let hide_pos = seq.find("\x1b[?25l").expect("cursor hide");
+        let end_pos = seq.find("\x1b[?2026l").expect("DEC 2026 end");
+        assert!(begin_pos < hide_pos && hide_pos < end_pos);
     }
 }
