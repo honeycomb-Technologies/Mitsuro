@@ -61,8 +61,53 @@ pub fn apply_request_body_transform(
 
     transform_request_input_for_api_format(&mut body, api_format, "input");
     transform_request_input_for_api_format(&mut body, api_format, "messages");
+    apply_local_sampling_defaults(&mut body, provider_id, api_format, model_id);
 
     body
+}
+
+fn is_openai_reasoning_only_model(model_id: &str) -> bool {
+    let id = model_id
+        .rsplit('/')
+        .next()
+        .unwrap_or(model_id)
+        .to_ascii_lowercase();
+    id.starts_with("o1")
+        || id.starts_with("o3")
+        || id.starts_with("o4")
+        || id.starts_with("gpt-5")
+}
+
+/// Apply coding-safe sampling defaults for local/self-hosted OpenAI Chat
+/// Completions endpoints when the caller did not specify overrides.
+///
+/// Local servers such as Exo inherit high prose `presence_penalty` (e.g. `1.5`)
+/// and `temperature` (`1.0`) from chat model cards, which aggressively penalize
+/// repeated code identifiers (`ball.radius`, JSON keys, closing braces) and
+/// corrupt generated code and tool-call arguments.
+fn apply_local_sampling_defaults(
+    body: &mut Value,
+    provider_id: ProviderId,
+    api_format: ApiFormat,
+    model_id: &str,
+) {
+    if !provider_id.is_local()
+        || !matches!(api_format, ApiFormat::OpenAI)
+        || is_openai_reasoning_only_model(model_id)
+    {
+        return;
+    }
+
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+
+    if obj.get("presence_penalty").is_none() {
+        obj.insert("presence_penalty".to_string(), serde_json::json!(0.0));
+    }
+    if obj.get("temperature").is_none() {
+        obj.insert("temperature".to_string(), serde_json::json!(0.6));
+    }
 }
 
 /// Transform message for Mistral/GLM/MiniMax (tool call ID sanitization)

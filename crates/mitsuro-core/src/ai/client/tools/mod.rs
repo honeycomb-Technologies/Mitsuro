@@ -205,7 +205,11 @@ impl AiClient {
         // This method is the sole retry owner for non-streaming tool turns.
         // A retry is allowed only before any result has been exposed or any
         // local tool side effect has occurred.
-        let retry_config = RetryConfig::gentle();
+        let retry_config = if self.provider_id().is_local() {
+            RetryConfig::local_interactive_stream()
+        } else {
+            RetryConfig::gentle()
+        };
         with_retry(&retry_config, || async {
             self.call_with_tools_once(model, &options, messages.clone(), tools.clone())
                 .await

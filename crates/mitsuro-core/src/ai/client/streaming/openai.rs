@@ -244,7 +244,7 @@ impl AiClient {
         }
 
         // Add temperature
-        if options.thinking.is_none() {
+        if options.thinking.is_none() || self.provider_id().is_local() {
             if let Some(temp) = options.temperature {
                 body["temperature"] = serde_json::json!(temp);
             }

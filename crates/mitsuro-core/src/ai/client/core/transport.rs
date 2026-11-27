@@ -182,6 +182,16 @@ impl AiClient {
             return Ok(response);
         }
 
+        if self.provider_id().is_local() {
+            let err = crate::ai::retry::local_provider_http_error(
+                response,
+                self.provider_id(),
+                "API error",
+            )
+            .await;
+            return Err(err);
+        }
+
         let error = crate::ai::retry::provider_http_error(response, "API error").await;
         error.log();
         Err(error.into())

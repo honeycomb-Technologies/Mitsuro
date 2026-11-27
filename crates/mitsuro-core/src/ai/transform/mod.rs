@@ -189,6 +189,65 @@ mod tests {
     }
 
     #[test]
+    fn request_transform_sets_coding_sampling_defaults_for_local_openai_providers() {
+        let body = json!({
+            "model": "mlx-community/Qwen3.5-9B-4bit",
+            "messages": [{"role": "user", "content": "write pong"}]
+        });
+
+        let transformed = apply_request_body_transform(
+            body,
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+        );
+
+        assert_eq!(transformed["presence_penalty"], json!(0.0));
+        assert_eq!(transformed["temperature"], json!(0.6));
+    }
+
+    #[test]
+    fn request_transform_preserves_explicit_local_sampling_overrides_and_skips_cloud() {
+        let local_override = apply_request_body_transform(
+            json!({
+                "model": "mlx-community/Qwen3.5-9B-4bit",
+                "presence_penalty": 0.2,
+                "temperature": 0.25,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+        );
+        assert_eq!(local_override["presence_penalty"], json!(0.2));
+        assert_eq!(local_override["temperature"], json!(0.25));
+
+        let cloud = apply_request_body_transform(
+            json!({
+                "model": "gpt-4.1",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            ProviderId::OpenAI,
+            ApiFormat::OpenAI,
+            "gpt-4.1",
+        );
+        assert!(cloud.get("presence_penalty").is_none());
+        assert!(cloud.get("temperature").is_none());
+
+        let reasoning_proxy = apply_request_body_transform(
+            json!({
+                "model": "openai/o3-mini",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            ProviderId::OpenAiCompatible,
+            ApiFormat::OpenAI,
+            "openai/o3-mini",
+        );
+        assert!(reasoning_proxy.get("presence_penalty").is_none());
+        assert!(reasoning_proxy.get("temperature").is_none());
+    }
+
+    #[test]
     fn stream_part_transform_sanitizes_tool_ids() {
         let part = StreamPart::ToolCallComplete {
             tool_call: AiToolCall {

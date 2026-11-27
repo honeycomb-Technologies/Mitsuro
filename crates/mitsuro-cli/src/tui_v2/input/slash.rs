@@ -62,7 +62,7 @@ pub const DEFINITIONS: &[SlashDefinition] = &[
     },
     SlashDefinition {
         primary: "/auth",
-        aliases: &[],
+        aliases: &["/connections", "/connect", "/providers"],
         description: "Manage connections",
     },
     SlashDefinition {
@@ -151,7 +151,7 @@ pub fn parse(input: &str) -> SlashInput<'_> {
         "/load" => SlashCommand::Sessions,
         "/model" => SlashCommand::Model,
         "/fast" => SlashCommand::Fast,
-        "/auth" => SlashCommand::Connections,
+        "/auth" | "/connections" | "/connect" | "/providers" => SlashCommand::Connections,
         "/init" => SlashCommand::InitializeProject,
         "/theme" => SlashCommand::Appearance,
         "/pinch" | "/compact" => SlashCommand::Compact,
@@ -191,6 +191,16 @@ mod tests {
                 "{name} must start a fresh home conversation"
             );
         }
+        for name in ["/auth", "/connections", "/connect", "/providers"] {
+            assert_eq!(
+                parse(name),
+                SlashInput::Known {
+                    command: SlashCommand::Connections,
+                    arguments: "",
+                },
+                "{name} must open connections"
+            );
+        }
     }
 
     #[test]
@@ -214,6 +224,8 @@ mod tests {
         assert!(all.iter().any(|command| command.primary == "/permissions"));
         assert!(all.iter().any(|command| command.primary == "/update"));
         assert_eq!(suggestions("/plugins")[0].primary, "/extensions");
+        assert_eq!(suggestions("/connections")[0].primary, "/auth");
+        assert_eq!(suggestions("/conn")[0].primary, "/auth");
         assert!(suggestions("/tmp/project").is_empty());
         assert!(suggestions("/model now").is_empty());
     }

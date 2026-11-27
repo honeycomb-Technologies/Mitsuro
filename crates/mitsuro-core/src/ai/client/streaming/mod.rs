@@ -81,7 +81,11 @@ impl AiClient {
         // A receiver is returned only after the provider accepts the request,
         // so typed transient HTTP failures and definite connect failures can be
         // retried here without duplicating visible deltas or local tool work.
-        let retry_config = RetryConfig::interactive_stream();
+        let retry_config = if self.provider_id().is_local() {
+            RetryConfig::local_interactive_stream()
+        } else {
+            RetryConfig::interactive_stream()
+        };
         with_retry(&retry_config, || async {
             self.call_streaming_once(messages.clone(), &canonical_options, attempt_policy)
                 .await
@@ -354,6 +358,93 @@ mod tests {
             .expect("second body should be recorded");
         assert_eq!(first_body, second_body);
         assert_eq!(text, "ok");
+        assert!(finished);
+    }
+
+    #[tokio::test]
+    async fn local_provider_503_reload_retries_and_sends_coding_sampling_defaults() {
+        let server = Server::http("127.0.0.1:0").expect("test server should bind");
+        let url = format!("http://{}", server.server_addr());
+        let (body_tx, body_rx) = std_mpsc::channel();
+        let server_thread = thread::spawn(move || {
+            for attempt in 0..3 {
+                let mut request = server.recv().expect("request should arrive");
+                let mut body = String::new();
+                request
+                    .as_reader()
+                    .read_to_string(&mut body)
+                    .expect("request body should be readable");
+                body_tx.send(body).expect("body should be recorded");
+
+                if attempt < 2 {
+                    let response = Response::from_string(
+                        r#"{"error":{"message":"Model not ready: loading. Try again in 5 s."}}"#,
+                    )
+                    .with_status_code(503)
+                    .with_header(
+                        Header::from_bytes("Retry-After", "0")
+                            .expect("retry header should be valid"),
+                    );
+                    request.respond(response).expect("503 should be sent");
+                } else {
+                    let response = Response::from_string(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ready\"},\"finish_reason\":null}]}\n\n\
+                         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                         data: [DONE]\n\n",
+                    )
+                    .with_header(
+                        Header::from_bytes("Content-Type", "text/event-stream")
+                            .expect("content type should be valid"),
+                    );
+                    request.respond(response).expect("SSE should be sent");
+                }
+            }
+        });
+
+        let client = AiClient::new(
+            AiClientConfig {
+                model: "mlx-community/Qwen3.5-9B-4bit".to_string(),
+                max_tokens: 128,
+                base_url: Some(url),
+                auth_header: AuthHeader::Bearer,
+                provider_id: ProviderId::Exo,
+                api_format: ApiFormat::OpenAI,
+                custom_headers: Default::default(),
+            },
+            String::new(),
+        );
+        let mut stream = client
+            .call_streaming(vec![user_message()], &CallOptions::default())
+            .await
+            .expect("local 503 reload should retry until runner is ready");
+
+        let mut text = String::new();
+        let mut finished = false;
+        while let Some(part) = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("stream should not stall")
+        {
+            match part {
+                StreamPart::TextDelta { delta } => text.push_str(&delta),
+                StreamPart::Finish { .. } => {
+                    finished = true;
+                    break;
+                }
+                StreamPart::Error { error } => panic!("unexpected stream error: {error}"),
+                _ => {}
+            }
+        }
+
+        server_thread.join().expect("server thread should finish");
+        let first_body: serde_json::Value = serde_json::from_str(
+            &body_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("first body should be recorded"),
+        )
+        .expect("request body should be valid json");
+        assert_eq!(first_body["presence_penalty"], serde_json::json!(0.0));
+        assert_eq!(first_body["temperature"], serde_json::json!(0.6));
+        assert_eq!(text, "ready");
         assert!(finished);
     }
 
