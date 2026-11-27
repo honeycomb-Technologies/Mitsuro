@@ -378,7 +378,7 @@ fn build_model_row(
     let model_id = model.id.clone();
     let model_key = model.key.clone();
     let supports_fast = model.supports_fast_mode;
-    let supported_levels = model.supported_reasoning_levels.clone();
+    let selected_option = model.clone();
 
     let mut row_el = row()
         .key(format!("model-opt-{}-{}", model.provider_id, model.id))
@@ -409,11 +409,17 @@ fn build_model_row(
         .on_press(move |s: &mut MitsuroUiState| {
             s.active_model = Some(model_id.clone());
             s.active_model_key = model_key.clone();
-            if !supports_fast {
+            if !supports_fast && s.fast_mode {
                 s.fast_mode = false;
+                s.emit(UiCommand::SetFastMode { enabled: false });
             }
-            if !supported_levels.is_empty() && !supported_levels.contains(&s.thinking_level) {
-                s.thinking_level = supported_levels[0];
+            let next_thinking =
+                MitsuroUiState::normalize_thinking_for_model(s.thinking_level, &selected_option);
+            if next_thinking != s.thinking_level {
+                s.thinking_level = next_thinking;
+                s.emit(UiCommand::SetThinkingLevel {
+                    level: next_thinking,
+                });
             }
             s.model_picker_open = false;
             s.emit(UiCommand::SelectModel {

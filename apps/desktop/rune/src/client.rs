@@ -99,9 +99,17 @@ struct WireModel {
     #[serde(default)]
     context_window: usize,
     #[serde(default)]
+    max_output: usize,
+    #[serde(default)]
     supports_thinking: bool,
     #[serde(default)]
+    reasoning_control: Option<String>,
+    #[serde(default)]
     supported_reasoning_levels: Vec<String>,
+    #[serde(default)]
+    default_reasoning_level: Option<String>,
+    #[serde(default)]
+    reasoning_is_mandatory: bool,
     #[serde(default)]
     supports_fast_mode: bool,
 }
@@ -264,6 +272,7 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                 &catalog,
                                 &mut current_model,
                                 &mut current_model_key,
+                                &mut current_thinking,
                             );
                             let default_dir = refresh_workspace(&client, url, &handle).await;
                             if current_working_dir.is_none() {
@@ -326,6 +335,7 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                 &catalog,
                                 &mut current_model,
                                 &mut current_model_key,
+                                &mut current_thinking,
                             );
                             let default_dir = refresh_workspace(&client, url, &handle).await;
                             if current_working_dir.is_none() {
@@ -354,6 +364,7 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                 &catalog,
                                 &mut current_model,
                                 &mut current_model_key,
+                                &mut current_thinking,
                             );
                         }
                         UiCommand::RefreshModels => {
@@ -362,6 +373,7 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                 &catalog,
                                 &mut current_model,
                                 &mut current_model_key,
+                                &mut current_thinking,
                             );
                         }
                         UiCommand::BrowseDirectory { path } => {
@@ -685,6 +697,7 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                         &catalog,
                                         &mut current_model,
                                         &mut current_model_key,
+                                        &mut current_thinking,
                                     );
                                 }
                                 Ok(resp) => {
@@ -719,6 +732,7 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                 &catalog,
                                 &mut current_model,
                                 &mut current_model_key,
+                                &mut current_thinking,
                             );
                         }
                         UiCommand::StartProviderOAuth { provider_id } => {
@@ -898,6 +912,7 @@ pub fn spawn_worker(handle: AppHandle<MitsuroUiState>) -> mpsc::UnboundedSender<
                                         &catalog,
                                         &mut current_model,
                                         &mut current_model_key,
+                                        &mut current_thinking,
                                     );
                                 }
                                 Ok(resp) => {
@@ -1000,7 +1015,9 @@ fn sync_worker_model(
     catalog: &ModelCatalogSnapshot,
     current_model: &mut Option<String>,
     current_model_key: &mut Option<Value>,
+    current_thinking: &mut ThinkingLevelUi,
 ) {
+    let mut model_changed = false;
     if let Some(ref cur_id) = *current_model {
         if let Some(opt) = catalog.options.iter().find(|o| o.id == *cur_id) {
             let valid = current_model_key
@@ -1009,25 +1026,36 @@ fn sync_worker_model(
             if !valid {
                 *current_model_key = opt.key.clone();
             }
+            *current_thinking = MitsuroUiState::normalize_thinking_for_model(*current_thinking, opt);
             return;
         }
         // Current model is no longer in the configured catalog — fall back to catalog default.
         if catalog.default_model.is_some() {
             *current_model = catalog.default_model.clone();
             *current_model_key = catalog.default_key.clone();
-            return;
+            model_changed = true;
         }
-    }
-
-    if current_model.is_none() {
+    } else if catalog.default_model.is_some() {
         *current_model = catalog.default_model.clone();
         *current_model_key = catalog.default_key.clone();
-    } else if let Some(ref cur_id) = *current_model {
+        model_changed = true;
+    }
+
+    if let Some(ref cur_id) = *current_model {
         if current_model_key
             .as_ref()
             .is_some_and(|k| !model_key_matches(cur_id, k))
         {
             *current_model_key = None;
+        }
+        if let Some(opt) = catalog.options.iter().find(|o| o.id == *cur_id) {
+            if model_changed {
+                if let Some(default) = opt.default_reasoning_level {
+                    *current_thinking = MitsuroUiState::normalize_thinking_for_model(default, opt);
+                    return;
+                }
+            }
+            *current_thinking = MitsuroUiState::normalize_thinking_for_model(*current_thinking, opt);
         }
     }
 }
@@ -1160,8 +1188,18 @@ async fn refresh_models(
             let levels = m
                 .supported_reasoning_levels
                 .iter()
+                .filter(|lvl| !lvl.trim().eq_ignore_ascii_case("ultra"))
                 .filter_map(|lvl| ThinkingLevelUi::from_wire(lvl))
                 .collect();
+            let default_reasoning_level = m
+                .default_reasoning_level
+                .as_deref()
+                .filter(|lvl| !lvl.trim().eq_ignore_ascii_case("ultra"))
+                .and_then(ThinkingLevelUi::from_wire);
+            let reasoning_output_only = m
+                .reasoning_control
+                .as_deref()
+                .is_some_and(|ctrl| ctrl.trim().eq_ignore_ascii_case("output_only"));
             ModelOption {
                 id: m.id,
                 display_name: m.display_name,
@@ -1169,8 +1207,12 @@ async fn refresh_models(
                 provider_id,
                 key: m.key,
                 context_window: m.context_window,
+                max_output: m.max_output,
                 supports_thinking: m.supports_thinking,
                 supported_reasoning_levels: levels,
+                default_reasoning_level,
+                reasoning_is_mandatory: m.reasoning_is_mandatory,
+                reasoning_output_only,
                 supports_fast_mode: m.supports_fast_mode,
             }
         })
@@ -1230,9 +1272,16 @@ async fn refresh_models(
                 if dm_ui.is_some() || s.active_model.is_none() {
                     s.active_model = dm_ui;
                     s.active_model_key = dk_ui;
+                    if let Some(default) = s
+                        .selected_model_option()
+                        .and_then(|opt| opt.default_reasoning_level)
+                    {
+                        s.thinking_level = default;
+                    }
                 }
             }
         }
+        let _ = s.reconcile_thinking_level();
     });
 
     ModelCatalogSnapshot {
@@ -2001,27 +2050,41 @@ mod tests {
                 provider_id: "anthropic".to_string(),
                 key: Some(key_sonnet.clone()),
                 context_window: 200_000,
+                max_output: 64_000,
                 supports_thinking: true,
-                supported_reasoning_levels: vec![],
+                supported_reasoning_levels: vec![
+                    ThinkingLevelUi::Low,
+                    ThinkingLevelUi::Medium,
+                    ThinkingLevelUi::High,
+                ],
+                default_reasoning_level: Some(ThinkingLevelUi::High),
+                reasoning_is_mandatory: true,
+                reasoning_output_only: false,
                 supports_fast_mode: false,
             }],
             default_model: Some("claude-sonnet-5-5".to_string()),
             default_key: Some(key_sonnet.clone()),
         };
 
-        // Mismatched worker key is corrected to the catalog's matching key.
+        // Mismatched worker key is corrected to the catalog's matching key, and
+        // mandatory reasoning clamps Off -> model default (High).
         let mut cur_m = Some("claude-sonnet-5-5".to_string());
         let mut cur_k = Some(key_opus.clone());
-        sync_worker_model(&catalog, &mut cur_m, &mut cur_k);
+        let mut cur_t = ThinkingLevelUi::Off;
+        sync_worker_model(&catalog, &mut cur_m, &mut cur_k, &mut cur_t);
         assert_eq!(cur_m.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(cur_k, Some(key_sonnet.clone()));
+        assert_eq!(cur_t, ThinkingLevelUi::High);
 
-        // Stale model not in configured providers falls back cleanly to matched default pair.
+        // Stale model not in configured providers falls back cleanly to matched default pair
+        // and adopts the fallback model's default thinking level.
         let mut stale_m = Some("gpt-6.2-sol".to_string());
         let mut stale_k = Some(key_opus);
-        sync_worker_model(&catalog, &mut stale_m, &mut stale_k);
+        let mut stale_t = ThinkingLevelUi::Low;
+        sync_worker_model(&catalog, &mut stale_m, &mut stale_k, &mut stale_t);
         assert_eq!(stale_m.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(stale_k, Some(key_sonnet));
+        assert_eq!(stale_t, ThinkingLevelUi::High);
 
         assert_eq!(folder_name_from_path("/home/burgess/Work/Mitsuro/"), "Mitsuro");
         assert_eq!(folder_name_from_path("/"), "/");

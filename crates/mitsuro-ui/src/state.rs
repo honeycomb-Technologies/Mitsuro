@@ -376,8 +376,12 @@ pub struct ModelOption {
     pub provider_id: String,
     pub key: Option<Value>,
     pub context_window: usize,
+    pub max_output: usize,
     pub supports_thinking: bool,
     pub supported_reasoning_levels: Vec<ThinkingLevelUi>,
+    pub default_reasoning_level: Option<ThinkingLevelUi>,
+    pub reasoning_is_mandatory: bool,
+    pub reasoning_output_only: bool,
     pub supports_fast_mode: bool,
 }
 
@@ -787,20 +791,81 @@ impl MitsuroUiState {
     }
 
     /// Ordered reasoning effort choices supported by the currently active model
-    /// (falling back to all standard levels when the model does not advertise a custom list).
+    /// (aligned with `/api/models` metadata: honors `reasoning_is_mandatory`,
+    /// `reasoning_output_only`, and `default_reasoning_level`).
     pub fn available_thinking_levels(&self) -> Vec<ThinkingLevelUi> {
+        let Some(opt) = self.selected_model_option() else {
+            return ThinkingLevelUi::ALL.to_vec();
+        };
+        Self::thinking_levels_for_model(opt)
+    }
+
+    /// Compute the exact selectable thinking levels for a specific catalog model.
+    pub fn thinking_levels_for_model(opt: &ModelOption) -> Vec<ThinkingLevelUi> {
+        if opt.reasoning_output_only {
+            return vec![ThinkingLevelUi::Off];
+        }
         let mut out: Vec<ThinkingLevelUi> = Vec::new();
-        if let Some(opt) = self.selected_model_option() {
-            for &lvl in &opt.supported_reasoning_levels {
-                if !out.contains(&lvl) {
-                    out.push(lvl);
-                }
+        for &lvl in &opt.supported_reasoning_levels {
+            if !out.contains(&lvl) {
+                out.push(lvl);
             }
         }
+        let fallback = opt
+            .default_reasoning_level
+            .filter(|lvl| *lvl != ThinkingLevelUi::Off)
+            .unwrap_or(ThinkingLevelUi::Medium);
+
         if out.is_empty() {
-            ThinkingLevelUi::ALL.to_vec()
+            if !opt.supports_thinking {
+                return vec![ThinkingLevelUi::Off];
+            }
+            return if opt.reasoning_is_mandatory {
+                vec![fallback]
+            } else {
+                vec![ThinkingLevelUi::Off, fallback]
+            };
+        }
+
+        if opt.reasoning_is_mandatory {
+            out.retain(|lvl| *lvl != ThinkingLevelUi::Off);
+            if out.is_empty() {
+                out.push(fallback);
+            }
+        } else if !out.contains(&ThinkingLevelUi::Off) {
+            out.insert(0, ThinkingLevelUi::Off);
+        }
+        out
+    }
+
+    /// Reconcile a thinking level against a model's advertised capabilities,
+    /// preferring `default_reasoning_level` whenever the current level is invalid.
+    pub fn normalize_thinking_for_model(
+        current: ThinkingLevelUi,
+        opt: &ModelOption,
+    ) -> ThinkingLevelUi {
+        let allowed = Self::thinking_levels_for_model(opt);
+        if allowed.contains(&current) {
+            return current;
+        }
+        if let Some(default) = opt.default_reasoning_level {
+            if allowed.contains(&default) {
+                return default;
+            }
+        }
+        allowed.first().copied().unwrap_or(ThinkingLevelUi::Off)
+    }
+
+    /// Reconcile `self.thinking_level` against the currently active model and
+    /// return `Some(next)` when the level changed.
+    pub fn reconcile_thinking_level(&mut self) -> Option<ThinkingLevelUi> {
+        let opt = self.selected_model_option()?.clone();
+        let next = Self::normalize_thinking_for_model(self.thinking_level, &opt);
+        if next != self.thinking_level {
+            self.thinking_level = next;
+            Some(next)
         } else {
-            out
+            None
         }
     }
 
@@ -1096,6 +1161,7 @@ impl MitsuroUiState {
                 provider_id: "anthropic".to_string(),
                 key: None,
                 context_window: 1_000_000,
+                max_output: 64_000,
                 supports_thinking: true,
                 supported_reasoning_levels: vec![
                     ThinkingLevelUi::Low,
@@ -1103,6 +1169,9 @@ impl MitsuroUiState {
                     ThinkingLevelUi::High,
                     ThinkingLevelUi::XHigh,
                 ],
+                default_reasoning_level: Some(ThinkingLevelUi::Medium),
+                reasoning_is_mandatory: false,
+                reasoning_output_only: false,
                 supports_fast_mode: true,
             },
             ModelOption {
@@ -1112,6 +1181,7 @@ impl MitsuroUiState {
                 provider_id: "anthropic".to_string(),
                 key: None,
                 context_window: 1_000_000,
+                max_output: 128_000,
                 supports_thinking: true,
                 supported_reasoning_levels: vec![
                     ThinkingLevelUi::Low,
@@ -1119,6 +1189,9 @@ impl MitsuroUiState {
                     ThinkingLevelUi::High,
                     ThinkingLevelUi::XHigh,
                 ],
+                default_reasoning_level: Some(ThinkingLevelUi::Medium),
+                reasoning_is_mandatory: false,
+                reasoning_output_only: false,
                 supports_fast_mode: false,
             },
             ModelOption {
@@ -1127,7 +1200,8 @@ impl MitsuroUiState {
                 provider: "OpenAI".to_string(),
                 provider_id: "openai".to_string(),
                 key: None,
-                context_window: 1_050_000,
+                context_window: 272_000,
+                max_output: 128_000,
                 supports_thinking: true,
                 supported_reasoning_levels: vec![
                     ThinkingLevelUi::Low,
@@ -1135,6 +1209,9 @@ impl MitsuroUiState {
                     ThinkingLevelUi::High,
                     ThinkingLevelUi::XHigh,
                 ],
+                default_reasoning_level: Some(ThinkingLevelUi::High),
+                reasoning_is_mandatory: true,
+                reasoning_output_only: false,
                 supports_fast_mode: true,
             },
             ModelOption {
@@ -1143,7 +1220,8 @@ impl MitsuroUiState {
                 provider: "OpenAI".to_string(),
                 provider_id: "openai".to_string(),
                 key: None,
-                context_window: 1_050_000,
+                context_window: 500_000,
+                max_output: 128_000,
                 supports_thinking: true,
                 supported_reasoning_levels: vec![
                     ThinkingLevelUi::Low,
@@ -1151,6 +1229,9 @@ impl MitsuroUiState {
                     ThinkingLevelUi::High,
                     ThinkingLevelUi::XHigh,
                 ],
+                default_reasoning_level: Some(ThinkingLevelUi::High),
+                reasoning_is_mandatory: true,
+                reasoning_output_only: false,
                 supports_fast_mode: true,
             },
             ModelOption {
@@ -1160,6 +1241,7 @@ impl MitsuroUiState {
                 provider_id: "minimax".to_string(),
                 key: None,
                 context_window: 1_000_000,
+                max_output: 64_000,
                 supports_thinking: true,
                 supported_reasoning_levels: vec![
                     ThinkingLevelUi::Low,
@@ -1167,6 +1249,9 @@ impl MitsuroUiState {
                     ThinkingLevelUi::High,
                     ThinkingLevelUi::XHigh,
                 ],
+                default_reasoning_level: Some(ThinkingLevelUi::High),
+                reasoning_is_mandatory: false,
+                reasoning_output_only: false,
                 supports_fast_mode: true,
             },
             ModelOption {
@@ -1175,7 +1260,8 @@ impl MitsuroUiState {
                 provider: "Grok".to_string(),
                 provider_id: "grok".to_string(),
                 key: None,
-                context_window: 500_000,
+                context_window: 256_000,
+                max_output: 128_000,
                 supports_thinking: true,
                 supported_reasoning_levels: vec![
                     ThinkingLevelUi::Low,
@@ -1183,6 +1269,9 @@ impl MitsuroUiState {
                     ThinkingLevelUi::High,
                     ThinkingLevelUi::XHigh,
                 ],
+                default_reasoning_level: Some(ThinkingLevelUi::Medium),
+                reasoning_is_mandatory: false,
+                reasoning_output_only: false,
                 supports_fast_mode: false,
             },
             ModelOption {
@@ -1192,12 +1281,16 @@ impl MitsuroUiState {
                 provider_id: "z_ai".to_string(),
                 key: None,
                 context_window: 1_000_000,
+                max_output: 64_000,
                 supports_thinking: true,
                 supported_reasoning_levels: vec![
                     ThinkingLevelUi::Low,
                     ThinkingLevelUi::High,
                     ThinkingLevelUi::XHigh,
                 ],
+                default_reasoning_level: Some(ThinkingLevelUi::High),
+                reasoning_is_mandatory: false,
+                reasoning_output_only: false,
                 supports_fast_mode: false,
             },
         ];
@@ -1483,4 +1576,107 @@ pub fn folder_basename(path: &str) -> String {
         .find(|seg| !seg.is_empty())
         .unwrap_or(&clean)
         .to_string()
+}
+
+#[cfg(test)]
+mod thinking_parity_tests {
+    use super::*;
+
+    fn sample_model(
+        levels: Vec<ThinkingLevelUi>,
+        default_level: Option<ThinkingLevelUi>,
+        mandatory: bool,
+        output_only: bool,
+    ) -> ModelOption {
+        ModelOption {
+            id: "test-model".to_string(),
+            display_name: "Test Model".to_string(),
+            provider: "Test".to_string(),
+            provider_id: "test".to_string(),
+            key: None,
+            context_window: 256_000,
+            max_output: 128_000,
+            supports_thinking: true,
+            supported_reasoning_levels: levels,
+            default_reasoning_level: default_level,
+            reasoning_is_mandatory: mandatory,
+            reasoning_output_only: output_only,
+            supports_fast_mode: false,
+        }
+    }
+
+    #[test]
+    fn optional_reasoning_prepends_off_and_prefers_model_default() {
+        let grok = sample_model(
+            vec![
+                ThinkingLevelUi::Low,
+                ThinkingLevelUi::Medium,
+                ThinkingLevelUi::High,
+                ThinkingLevelUi::XHigh,
+            ],
+            Some(ThinkingLevelUi::Medium),
+            false,
+            false,
+        );
+        assert_eq!(
+            MitsuroUiState::thinking_levels_for_model(&grok),
+            vec![
+                ThinkingLevelUi::Off,
+                ThinkingLevelUi::Low,
+                ThinkingLevelUi::Medium,
+                ThinkingLevelUi::High,
+                ThinkingLevelUi::XHigh,
+            ]
+        );
+        assert_eq!(
+            MitsuroUiState::normalize_thinking_for_model(ThinkingLevelUi::Max, &grok),
+            ThinkingLevelUi::Medium
+        );
+    }
+
+    #[test]
+    fn mandatory_reasoning_excludes_off_and_clamps_to_default() {
+        let sol = sample_model(
+            vec![
+                ThinkingLevelUi::Low,
+                ThinkingLevelUi::Medium,
+                ThinkingLevelUi::High,
+                ThinkingLevelUi::XHigh,
+            ],
+            Some(ThinkingLevelUi::High),
+            true,
+            false,
+        );
+        assert_eq!(
+            MitsuroUiState::thinking_levels_for_model(&sol),
+            vec![
+                ThinkingLevelUi::Low,
+                ThinkingLevelUi::Medium,
+                ThinkingLevelUi::High,
+                ThinkingLevelUi::XHigh,
+            ]
+        );
+        assert_eq!(
+            MitsuroUiState::normalize_thinking_for_model(ThinkingLevelUi::Off, &sol),
+            ThinkingLevelUi::High
+        );
+    }
+
+    #[test]
+    fn output_only_reasoning_disables_explicit_effort_controls() {
+        let output_only = sample_model(
+            vec![ThinkingLevelUi::Medium],
+            Some(ThinkingLevelUi::Medium),
+            true,
+            true,
+        );
+        assert_eq!(
+            MitsuroUiState::thinking_levels_for_model(&output_only),
+            vec![ThinkingLevelUi::Off]
+        );
+        assert_eq!(
+            MitsuroUiState::normalize_thinking_for_model(ThinkingLevelUi::High, &output_only),
+            ThinkingLevelUi::Off
+        );
+    }
 }

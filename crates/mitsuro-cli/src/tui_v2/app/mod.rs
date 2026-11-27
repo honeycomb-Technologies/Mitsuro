@@ -91,6 +91,7 @@ pub struct PreviewApp {
     extension_toggle: Option<oneshot::Receiver<Result<(), String>>>,
     auth_events: Option<mpsc::UnboundedReceiver<crate::tui_support::utils::OAuthStatusUpdate>>,
     setup_events: Option<mpsc::UnboundedReceiver<SetupServiceUpdate>>,
+    child_wake_events: Option<mpsc::UnboundedReceiver<mitsuro_core::agent::ChildCompletionEvent>>,
     update_events: Option<mpsc::UnboundedReceiver<mitsuro_core::updater::UpdateStatus>>,
     home: Option<HomeSnapshot>,
     setup: Option<SetupSnapshot>,
@@ -132,6 +133,7 @@ impl PreviewApp {
             extension_toggle: None,
             auth_events: None,
             setup_events: None,
+            child_wake_events: None,
             update_events: None,
             home: None,
             setup: None,
@@ -156,7 +158,8 @@ impl PreviewApp {
     }
 
     async fn initialize() -> Result<Self> {
-        let (runtime, auth_events, setup_events) = RuntimeServices::initialize().await?;
+        let (runtime, auth_events, setup_events, child_wake_events) =
+            RuntimeServices::initialize().await?;
         let ready = runtime.is_ready();
         let home = runtime.home_snapshot();
         let setup = runtime.setup_snapshot().await;
@@ -188,6 +191,7 @@ impl PreviewApp {
             runtime: Some(runtime),
             auth_events: Some(auth_events),
             setup_events: Some(setup_events),
+            child_wake_events: Some(child_wake_events),
             update_events: Some(update_rx),
             home: Some(home),
             setup: Some(setup),
@@ -2624,6 +2628,62 @@ impl PreviewApp {
         sent
     }
 
+    fn handle_child_completion(&mut self, event: mitsuro_core::agent::ChildCompletionEvent) {
+        let Some(runtime) = self.runtime.as_mut() else {
+            return;
+        };
+        let is_active_parent =
+            runtime.current_session_id() == Some(event.parent_session_id.as_str());
+        if is_active_parent && matches!(self.state.agent_run, state::AgentRunState::Running) {
+            match runtime.queue_child_wake_steering(&event) {
+                Ok(None) => return,
+                Ok(Some(loop_input)) => {
+                    if self
+                        .loop_input
+                        .as_ref()
+                        .is_some_and(|sender| sender.send(loop_input).is_ok())
+                    {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        parent_session_id = %event.parent_session_id,
+                        child_session_id = %event.child_session_id,
+                        "Failed to queue background child completion steering"
+                    );
+                    return;
+                }
+            }
+        }
+
+        match runtime.deliver_idle_child_wake(&event) {
+            Ok(Some(started)) => {
+                self.loop_events = Some(started.events);
+                self.loop_input = Some(started.input);
+                let _ = reduce(
+                    &mut self.state,
+                    UiAction::AgentRunChanged(state::AgentRunState::Running),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    parent_session_id = %event.parent_session_id,
+                    child_session_id = %event.child_session_id,
+                    "Failed to resume TUI session after background child completion"
+                );
+                if is_active_parent {
+                    self.conversation.apply_event(LoopEvent::Error {
+                        error: format!("Background worker finished but could not resume: {error}"),
+                    });
+                }
+            }
+        }
+    }
+
     /// Apply a bounded burst before rendering and returning to terminal-first
     /// selection. The time limit is checked between handlers, not within one.
     fn handle_loop_event_batch(
@@ -3492,6 +3552,7 @@ pub async fn run_with_options(
             Loop(Option<LoopEvent>),
             Auth(Option<crate::tui_support::utils::OAuthStatusUpdate>),
             Setup(Option<SetupServiceUpdate>),
+            ChildWake(Option<mitsuro_core::agent::ChildCompletionEvent>),
             Compaction(Option<Result<(), String>>),
             ExtensionToggle(Option<Result<(), String>>),
             Update(Option<mitsuro_core::updater::UpdateStatus>),
@@ -3519,6 +3580,7 @@ pub async fn run_with_options(
             let loop_events = &mut app.loop_events;
             let auth_events = &mut app.auth_events;
             let setup_events = &mut app.setup_events;
+            let child_wake_events = &mut app.child_wake_events;
             let compaction = &mut app.compaction;
             let extension_toggle = &mut app.extension_toggle;
             let update_events = &mut app.update_events;
@@ -3545,6 +3607,12 @@ pub async fn run_with_options(
                         None => std::future::pending::<Option<SetupServiceUpdate>>().await,
                     }
                 } => NextEvent::Setup(event),
+                event = async {
+                    match child_wake_events.as_mut() {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending::<Option<mitsuro_core::agent::ChildCompletionEvent>>().await,
+                    }
+                } => NextEvent::ChildWake(event),
                 event = async {
                     match compaction.as_mut() {
                         Some(receiver) => receiver.await.ok(),
@@ -3615,6 +3683,14 @@ pub async fn run_with_options(
                     app.state.setup.step = SetupStep::Model;
                 }
                 Redraw::Full
+            }
+            NextEvent::ChildWake(Some(event)) => {
+                app.handle_child_completion(event);
+                Redraw::Full
+            }
+            NextEvent::ChildWake(None) => {
+                app.child_wake_events = None;
+                Redraw::None
             }
             NextEvent::Compaction(Some(result)) => {
                 app.compaction = None;
@@ -4139,6 +4215,7 @@ mod tests {
             extension_toggle: None,
             auth_events: None,
             setup_events: None,
+            child_wake_events: None,
             update_events: None,
             home: None,
             setup: None,

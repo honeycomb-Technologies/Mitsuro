@@ -9,13 +9,14 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use mitsuro_core::{
     agent::{
-        plan_handler::parse_plan_confirm_choice, run_compaction_pipeline, AgentCancellation,
-        AgentConfig, CompactionManager, CompactionRequest, CompactionTrigger, LoopEvent,
-        LoopInput, OrchestratorServices, RunProvenance, RunSpecBuilder,
+        effective_context_window_for_runtime, plan_handler::parse_plan_confirm_choice,
+        run_compaction_pipeline, AgentCancellation, AgentConfig, ChildCompletionEvent,
+        CompactionManager, CompactionRequest, CompactionTrigger, LoopEvent, LoopInput,
+        OrchestratorServices, RunProvenance, RunSpecBuilder,
     },
     ai::{
         client::{config::AnthropicAdaptiveEffort, AiClient, CallOptions, CodexReasoningEffort},
-        models::{ModelKey, ModelMetadata},
+        models::{ModelAuthScope, ModelKey, ModelMetadata},
         providers::{ProviderId, ReasoningControl, ReasoningEffort},
         types::{Content, ContextManagement, ModelMessage, Role, ThinkingConfig},
     },
@@ -257,6 +258,7 @@ impl RuntimeServices {
         Self,
         mpsc::UnboundedReceiver<OAuthStatusUpdate>,
         mpsc::UnboundedReceiver<SetupServiceUpdate>,
+        mpsc::UnboundedReceiver<ChildCompletionEvent>,
     )> {
         let working_dir = std::env::current_dir().context("resolve current working directory")?;
         let project_entries = index_project_entries(&working_dir);
@@ -274,6 +276,12 @@ impl RuntimeServices {
                 tracing::debug!(%error, "OAuth refresh was not required for TUI v2");
             }
         }
+
+        let (child_wake_tx, child_wake_events) = mpsc::unbounded_channel();
+        services
+            .tool_registry
+            .child_agent_registry()
+            .set_completion_sender(child_wake_tx);
 
         let cancellation = AgentCancellation::new();
         let initial_metadata = selected_metadata(
@@ -316,7 +324,103 @@ impl RuntimeServices {
             },
             oauth_events,
             setup_events,
+            child_wake_events,
         ))
+    }
+
+    pub fn current_session_id(&self) -> Option<&str> {
+        self.current_session_id.as_deref()
+    }
+
+    /// Durably queue a background `spawn_agent` completion wake for an actively
+    /// running parent turn. Returns `Ok(None)` when already queued/deduplicated.
+    pub fn queue_child_wake_steering(
+        &self,
+        event: &ChildCompletionEvent,
+    ) -> Result<Option<LoopInput>> {
+        let manager = self
+            .services
+            .session_manager
+            .as_ref()
+            .ok_or_else(|| anyhow!("Session storage is unavailable."))?;
+        let pending_id = format!("child-wake-{}", event.child_session_id);
+        let launch_workspace = event
+            .project_dir
+            .clone()
+            .unwrap_or_else(|| event.working_dir.clone());
+        let content = vec![Content::text(event.to_parent_steering_text())];
+        let content_json = serde_json::to_string(&content)?;
+        let inserted = manager.queue_pending_steering_once(
+            &event.parent_session_id,
+            &pending_id,
+            &content_json,
+        )?;
+        if !inserted {
+            return Ok(None);
+        }
+        Ok(Some(LoopInput::ChildWake {
+            pending_id,
+            launch_workspace,
+            content,
+        }))
+    }
+
+    /// Persist a background `spawn_agent` completion wake for an idle parent
+    /// session, and start a synthesis turn when that parent session is currently
+    /// open in this TUI.
+    pub fn deliver_idle_child_wake(
+        &mut self,
+        event: &ChildCompletionEvent,
+    ) -> Result<Option<StartedRun>> {
+        let manager = self
+            .services
+            .session_manager
+            .as_ref()
+            .ok_or_else(|| anyhow!("Session storage is unavailable."))?;
+        let pending_id = format!("child-wake-{}", event.child_session_id);
+        let launch_workspace = event
+            .project_dir
+            .clone()
+            .unwrap_or_else(|| event.working_dir.clone());
+        let content = vec![Content::text(event.to_parent_steering_text())];
+        let content_json = serde_json::to_string(&content)?;
+        if manager.has_pending_steering(&event.parent_session_id, &pending_id)? {
+            let _ = manager.promote_pending_child_wake(
+                &event.parent_session_id,
+                &pending_id,
+                &launch_workspace,
+            )?;
+        } else {
+            manager.save_message(&event.parent_session_id, "user", &content_json)?;
+        }
+
+        if self.current_session_id.as_deref() != Some(event.parent_session_id.as_str()) {
+            return Ok(None);
+        }
+
+        let title = manager
+            .get_session(&event.parent_session_id)?
+            .map_or_else(|| "Conversation".to_owned(), |session| session.title);
+        let metadata = self
+            .selected_metadata()
+            .ok_or_else(|| anyhow!("No exact model is selected."))?;
+        let client = create_ai_client(&self.services, &metadata).ok_or_else(|| {
+            anyhow!(
+                "No valid authentication is available for {}.",
+                metadata.display_name
+            )
+        })?;
+        let conversation = self.load_conversation(&event.parent_session_id)?;
+        let started = self.start_resolved_run(
+            event.parent_session_id.clone(),
+            title,
+            metadata,
+            client,
+            conversation,
+            None,
+            None,
+        )?;
+        Ok(Some(started))
     }
 
     pub fn prepare_input(
@@ -505,18 +609,19 @@ impl RuntimeServices {
             project_settings.disabled_tools.as_deref().unwrap_or(&[]),
         )
         .filter(self.services.cached_ai_tools.clone());
-        let reasoning_enabled = self
-            .reasoning_effort
-            .is_some_and(|effort| effort != ReasoningEffort::None)
-            && metadata.reasoning_control != Some(ReasoningControl::OutputOnly);
+        let reasoning_effort = (metadata.reasoning_control != Some(ReasoningControl::OutputOnly))
+            .then_some(self.reasoning_effort)
+            .flatten();
+        let reasoning_enabled =
+            reasoning_effort.is_some_and(|effort| effort != ReasoningEffort::None);
         let thinking = reasoning_enabled.then(ThinkingConfig::default);
         let codex_reasoning_effort = (metadata.reasoning_control
             == Some(ReasoningControl::OpenAiEffort))
-        .then(|| self.reasoning_effort.and_then(codex_effort))
+        .then(|| reasoning_effort.and_then(codex_effort))
         .flatten();
         let anthropic_adaptive_effort = (metadata.reasoning_control
             == Some(ReasoningControl::AnthropicAdaptive))
-        .then(|| self.reasoning_effort.and_then(anthropic_effort))
+        .then(|| reasoning_effort.and_then(anthropic_effort))
         .flatten();
         let context_management = match (reasoning_enabled, !tools.is_empty()) {
             (true, _) => Some(ContextManagement::default_for_thinking_and_tools()),
@@ -529,6 +634,7 @@ impl RuntimeServices {
             enable_caching: true,
             context_management,
             session_id: Some(session_id.clone()),
+            reasoning_effort,
             codex_reasoning_effort,
             codex_parallel_tool_calls: true,
             anthropic_adaptive_effort,
@@ -610,11 +716,15 @@ impl RuntimeServices {
         let working_dir = self.working_dir.clone();
         let project_dir = working_dir.to_string_lossy().into_owned();
         let db_path = paths::config_dir().join("mitsuro.db");
+        let effective_context = effective_context_window_for_runtime(
+            client.config().uses_chatgpt_codex_format(),
+            metadata.context_window,
+        );
         let manager = CompactionManager::for_model(
             metadata.provider,
             metadata.api_format,
             &metadata.id,
-            metadata.context_window,
+            effective_context,
         );
         let model = metadata.id;
         let (sender, receiver) = oneshot::channel();
@@ -954,6 +1064,17 @@ impl RuntimeServices {
         }
         if let Some(key) = session.model_key.as_ref() {
             if let Some(metadata) = self.services.model_registry.try_get_model_by_key(key) {
+                if let Some(client) = create_ai_client(&self.services, &metadata) {
+                    let registry = self.services.tool_registry.clone();
+                    let cancellation = self.cancellation.clone();
+                    futures::executor::block_on(register_agent_tool(
+                        &registry,
+                        Arc::new(client),
+                        cancellation,
+                    ));
+                    self.services.cached_ai_tools =
+                        futures::executor::block_on(registry.get_ai_tools_all());
+                }
                 self.reasoning_effort = default_reasoning_effort(&metadata);
                 self.active_provider = metadata.provider;
                 self.current_model = metadata.id;
@@ -1001,7 +1122,11 @@ impl RuntimeServices {
     /// Selected model context window size (0 when unknown).
     pub fn context_window(&self) -> usize {
         self.selected_metadata()
-            .map(|metadata| metadata.context_window)
+            .map(|metadata| {
+                let is_codex = metadata.provider == ProviderId::OpenAI
+                    && metadata.auth_scope == Some(ModelAuthScope::OAuth);
+                effective_context_window_for_runtime(is_codex, metadata.context_window)
+            })
             .unwrap_or(0)
     }
 
@@ -1356,7 +1481,11 @@ impl RuntimeServices {
             self.reasoning_effort = None;
             return self.controls_snapshot();
         }
-        let mut levels = metadata.supported_reasoning_levels;
+        let mut levels: Vec<ReasoningEffort> = metadata
+            .supported_reasoning_levels
+            .into_iter()
+            .filter(|level| *level != ReasoningEffort::Ultra)
+            .collect();
         if !metadata.reasoning_is_mandatory && !levels.contains(&ReasoningEffort::None) {
             levels.insert(0, ReasoningEffort::None);
         }
@@ -1937,5 +2066,29 @@ mod tests {
             );
         }
         assert_eq!(parse_theme_kind("krusty"), None);
+    }
+
+    #[test]
+    fn default_reasoning_and_codex_runtime_context_match_core_contracts() {
+        let mut grok = ModelMetadata::new("grok-4.7", "Grok 4.7", ProviderId::Grok)
+            .with_context(256_000, 128_000);
+        grok.supported_reasoning_levels = vec![
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+        ];
+        grok.default_reasoning_level = Some(ReasoningEffort::Medium);
+        assert_eq!(
+            default_reasoning_effort(&grok),
+            Some(ReasoningEffort::Medium)
+        );
+        assert_eq!(effective_context_window_for_runtime(false, 256_000), 256_000);
+        assert_eq!(effective_context_window_for_runtime(true, 500_000), 500_000);
+        assert_eq!(effective_context_window_for_runtime(true, 272_000), 272_000);
+        assert_eq!(
+            effective_context_window_for_runtime(true, 1_050_000),
+            872_000
+        );
     }
 }
