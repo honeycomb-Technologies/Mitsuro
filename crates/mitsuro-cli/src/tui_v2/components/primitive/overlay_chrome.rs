@@ -321,9 +321,9 @@ pub fn overlay_hints(kind: &OverlayKind, capability: CapabilityProfile) -> &'sta
         }
         OverlayKind::Connections => {
             if ascii {
-                "Up/Down choose | Enter continue | Esc close"
+                "Up/Down choose | Enter open | e edit | d disconnect | Esc close"
             } else {
-                "↑/↓ choose  ·  Enter continue  ·  Esc close"
+                "↑/↓ choose  ·  Enter open  ·  e edit  ·  d disconnect  ·  Esc close"
             }
         }
         OverlayKind::ThemeAppearance => {

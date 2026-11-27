@@ -416,7 +416,12 @@ impl PreviewApp {
         let Event::Key(key) = event else {
             return None;
         };
-        if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        let shift_char = matches!(key.code, KeyCode::Char(_))
+            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT);
+        if !key.modifiers.is_empty() && !shift_char {
             return None;
         }
         let suggestions = slash::suggestions(self.state.composer.text());
@@ -455,7 +460,12 @@ impl PreviewApp {
         let Event::Key(key) = event else {
             return None;
         };
-        if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        let shift_char = matches!(key.code, KeyCode::Char(_))
+            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT);
+        if !key.modifiers.is_empty() && !shift_char {
             return None;
         }
         let suggestions = file_search::suggestions(
@@ -557,7 +567,12 @@ impl PreviewApp {
         let Event::Key(key) = event else {
             return None;
         };
-        if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        let shift_char = matches!(key.code, KeyCode::Char(_))
+            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT);
+        if !key.modifiers.is_empty() && !shift_char {
             return None;
         }
         let Some(question) = questions
@@ -755,7 +770,12 @@ impl PreviewApp {
         let Event::Key(key) = event else {
             return None;
         };
-        if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        let shift_char = matches!(key.code, KeyCode::Char(_))
+            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT);
+        if !key.modifiers.is_empty() && !shift_char {
             return None;
         }
         match key.code {
@@ -1073,10 +1093,112 @@ impl PreviewApp {
         let Event::Key(key) = event else {
             return None;
         };
-        if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+        if key.kind != KeyEventKind::Press {
             return None;
         }
         let setup = self.setup.as_ref()?;
+        let in_text_entry = matches!(
+            self.state.setup.step,
+            SetupStep::Credential | SetupStep::OAuthPasteCode
+        );
+        if in_text_entry {
+            if key.modifiers == KeyModifiers::CONTROL
+                || key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+            {
+                let (width, rows) = self.composer_layout_metrics();
+                return match key.code {
+                    KeyCode::Char('u') | KeyCode::Char('U') => {
+                        self.state.composer.clear_to_line_start();
+                        Some(true)
+                    }
+                    KeyCode::Char('w') | KeyCode::Char('W') => {
+                        self.state.composer.delete_previous_word();
+                        Some(true)
+                    }
+                    KeyCode::Char('a') | KeyCode::Char('A') => {
+                        self.state.composer.move_to_line_start_width(width, rows);
+                        Some(true)
+                    }
+                    KeyCode::Char('e') | KeyCode::Char('E') => {
+                        self.state.composer.move_to_line_end_width(width, rows);
+                        Some(true)
+                    }
+                    KeyCode::Char('v') | KeyCode::Char('V') => {
+                        if let Some(text) =
+                            crate::tui_support::utils::clipboard::read_clipboard_text()
+                        {
+                            self.state.composer.insert(text.trim());
+                            Some(true)
+                        } else {
+                            Some(false)
+                        }
+                    }
+                    _ => None,
+                };
+            }
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return None;
+            }
+            let (width, rows) = self.composer_layout_metrics();
+            return match key.code {
+                KeyCode::Esc => {
+                    let single_method = setup
+                        .providers
+                        .get(self.state.setup.provider_index)
+                        .is_some_and(|provider| provider.auth_methods.len() <= 1);
+                    self.state.setup.step = if single_method {
+                        SetupStep::Provider
+                    } else {
+                        SetupStep::AuthMethod
+                    };
+                    self.state.setup.error = None;
+                    self.state.setup.oauth_message = None;
+                    self.state.setup.oauth_url = None;
+                    self.state.setup.device_code = None;
+                    self.state.composer.take_text();
+                    Some(true)
+                }
+                KeyCode::Backspace => {
+                    self.state.composer.backspace();
+                    Some(true)
+                }
+                KeyCode::Left => {
+                    self.state.composer.move_left_width(width, rows);
+                    Some(true)
+                }
+                KeyCode::Right => {
+                    self.state.composer.move_right_width(width, rows);
+                    Some(true)
+                }
+                KeyCode::Home => {
+                    self.state.composer.move_to_line_start_width(width, rows);
+                    Some(true)
+                }
+                KeyCode::End => {
+                    self.state.composer.move_to_line_end_width(width, rows);
+                    Some(true)
+                }
+                KeyCode::Char(character) => {
+                    self.state.composer.insert(&character.to_string());
+                    Some(true)
+                }
+                KeyCode::Enter => {
+                    self.advance_setup_flow();
+                    Some(true)
+                }
+                _ => None,
+            };
+        }
+
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return None;
+        }
         match key.code {
             KeyCode::Up | KeyCode::Down => {
                 let forward = key.code == KeyCode::Down;
@@ -1084,7 +1206,7 @@ impl PreviewApp {
                     SetupStep::Provider => {
                         self.state.setup.provider_index = cycle_index(
                             self.state.setup.provider_index,
-                            setup.providers.len().min(8),
+                            setup.providers.len(),
                             forward,
                         );
                     }
@@ -1100,7 +1222,7 @@ impl PreviewApp {
                         let count = setup
                             .providers
                             .get(self.state.setup.provider_index)
-                            .map_or(0, |provider| provider.models.len().min(8));
+                            .map_or(0, |provider| provider.models.len());
                         self.state.setup.model_index =
                             cycle_index(self.state.setup.model_index, count, forward);
                     }
@@ -1112,12 +1234,22 @@ impl PreviewApp {
                 Some(true)
             }
             KeyCode::Esc if self.state.setup.step != SetupStep::Provider => {
+                let single_method = setup
+                    .providers
+                    .get(self.state.setup.provider_index)
+                    .is_some_and(|provider| provider.auth_methods.len() <= 1);
                 self.state.setup.step = match self.state.setup.step {
                     SetupStep::AuthMethod | SetupStep::Model => SetupStep::Provider,
                     SetupStep::Credential
                     | SetupStep::OAuthWaiting
                     | SetupStep::OAuthPasteCode
-                    | SetupStep::CatalogLoading => SetupStep::AuthMethod,
+                    | SetupStep::CatalogLoading => {
+                        if single_method {
+                            SetupStep::Provider
+                        } else {
+                            SetupStep::AuthMethod
+                        }
+                    }
                     SetupStep::Provider => SetupStep::Provider,
                 };
                 self.state.setup.error = None;
@@ -1127,22 +1259,20 @@ impl PreviewApp {
                 self.state.composer.take_text();
                 Some(true)
             }
-            KeyCode::Backspace
-                if matches!(
-                    self.state.setup.step,
-                    SetupStep::Credential | SetupStep::OAuthPasteCode
-                ) =>
+            KeyCode::Char('e' | 'E')
+                if matches!(self.state.setup.step, SetupStep::Provider | SetupStep::Model) =>
             {
-                self.state.composer.backspace();
+                self.begin_edit_selected_provider();
                 Some(true)
             }
-            KeyCode::Char(character)
-                if matches!(
-                    self.state.setup.step,
-                    SetupStep::Credential | SetupStep::OAuthPasteCode
-                ) =>
+            KeyCode::Char('d' | 'D') if self.state.setup.step == SetupStep::Provider => {
+                self.disconnect_selected_provider();
+                Some(true)
+            }
+            KeyCode::Char('r' | 'R')
+                if matches!(self.state.setup.step, SetupStep::Provider | SetupStep::Model) =>
             {
-                self.state.composer.insert(&character.to_string());
+                self.refresh_selected_provider_catalog();
                 Some(true)
             }
             KeyCode::Enter => {
@@ -1151,6 +1281,96 @@ impl PreviewApp {
             }
             KeyCode::Char(_) | KeyCode::Backspace => Some(true),
             _ => None,
+        }
+    }
+
+    fn begin_edit_selected_provider(&mut self) {
+        let Some(provider) = self
+            .setup
+            .as_ref()
+            .and_then(|setup| setup.providers.get(self.state.setup.provider_index))
+            .cloned()
+        else {
+            return;
+        };
+        self.state.setup.error = None;
+        self.state.setup.oauth_message = None;
+        self.state.composer.take_text();
+        if provider.id.is_local() {
+            self.state.setup.selected_auth_method =
+                Some(mitsuro_core::auth::AuthMethod::LocalEndpoint);
+            if let Some(prefill) = self
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.default_or_saved_local_input(provider.id))
+                .or_else(|| provider.id.default_base_url().map(ToOwned::to_owned))
+            {
+                self.state.composer.insert(&prefill);
+            }
+            self.state.setup.step = SetupStep::Credential;
+        } else {
+            self.state.setup.auth_method_index = 0;
+            self.state.setup.step = SetupStep::AuthMethod;
+        }
+    }
+
+    fn disconnect_selected_provider(&mut self) {
+        let Some(provider) = self
+            .setup
+            .as_ref()
+            .and_then(|setup| setup.providers.get(self.state.setup.provider_index))
+            .cloned()
+        else {
+            return;
+        };
+        if !provider.connected {
+            return;
+        }
+        let Some(runtime) = self.runtime.as_mut() else {
+            if let Some(setup) = self.setup.as_mut() {
+                if let Some(entry) = setup.providers.get_mut(self.state.setup.provider_index) {
+                    entry.connected = false;
+                    if entry.id.is_local() {
+                        entry.models.clear();
+                    }
+                }
+            }
+            self.state.setup.error = None;
+            return;
+        };
+        match runtime.disconnect_provider(provider.id) {
+            Ok(()) => {
+                self.setup = Some(futures::executor::block_on(runtime.setup_snapshot()));
+                self.home = Some(runtime.home_snapshot());
+                self.controls = runtime.controls_snapshot();
+                self.state.setup.error = None;
+            }
+            Err(error) => {
+                self.state.setup.error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn refresh_selected_provider_catalog(&mut self) {
+        let Some(provider) = self
+            .setup
+            .as_ref()
+            .and_then(|setup| setup.providers.get(self.state.setup.provider_index))
+            .cloned()
+        else {
+            return;
+        };
+        if !provider.connected {
+            return;
+        }
+        let loading = self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.begin_catalog_refresh(provider.id));
+        if loading {
+            self.state.setup.error = None;
+            self.state.setup.oauth_message = Some(format!("Refreshing {} models…", provider.label));
+            self.state.setup.step = SetupStep::CatalogLoading;
         }
     }
 
@@ -1171,6 +1391,19 @@ impl PreviewApp {
                 if provider.connected {
                     if let Some(runtime) = &mut self.runtime {
                         runtime.activate_provider(provider.id);
+                    }
+                    if provider.models.is_empty() {
+                        let loading = self
+                            .runtime
+                            .as_ref()
+                            .is_some_and(|runtime| runtime.begin_catalog_refresh(provider.id));
+                        if loading {
+                            self.state.setup.oauth_message =
+                                Some(format!("Refreshing {} models…", provider.label));
+                            self.state.setup.step = SetupStep::CatalogLoading;
+                            self.state.setup.model_index = 0;
+                            return;
+                        }
                     }
                 }
                 self.state.setup.step = if provider.connected {
@@ -1193,6 +1426,19 @@ impl PreviewApp {
                 };
                 self.state.setup.selected_auth_method = Some(method);
                 if method == mitsuro_core::auth::AuthMethod::ApiKey {
+                    self.state.setup.step = SetupStep::Credential;
+                    return;
+                }
+                if method == mitsuro_core::auth::AuthMethod::LocalEndpoint {
+                    self.state.composer.take_text();
+                    if let Some(default_url) = self
+                        .runtime
+                        .as_ref()
+                        .and_then(|runtime| runtime.default_or_saved_local_input(provider.id))
+                        .or_else(|| provider.id.default_base_url().map(ToOwned::to_owned))
+                    {
+                        self.state.composer.insert(&default_url);
+                    }
                     self.state.setup.step = SetupStep::Credential;
                     return;
                 }
@@ -1280,7 +1526,9 @@ impl PreviewApp {
                         setup.selected_model = Some(model.label.clone());
                         if let Some(runtime) = &self.runtime {
                             self.home = Some(runtime.home_snapshot());
+                            self.controls = runtime.controls_snapshot();
                         }
+                        self.refresh_workspace_chrome();
                         self.state.setup = Default::default();
                         if let Some(overlay) = self.state.overlay.as_ref() {
                             let overlay_id = overlay.id;
@@ -2022,14 +2270,53 @@ impl PreviewApp {
     }
 
     fn scroll_overlay_picker(&mut self, direction: ScrollDirection) {
-        if self.state.overlay.is_none() {
+        let Some(kind) = self.state.overlay.as_ref().map(|overlay| overlay.kind.clone()) else {
             return;
-        }
+        };
         let delta: isize = match direction {
             ScrollDirection::Backward | ScrollDirection::Start => -1,
             ScrollDirection::Forward | ScrollDirection::End => 1,
         };
-        self.state.picker.selected = self.state.picker.selected.saturating_add_signed(delta);
+        if matches!(kind, OverlayKind::Connections) {
+            if let Some(setup) = self.setup.as_ref() {
+                match self.state.setup.step {
+                    SetupStep::Provider if !setup.providers.is_empty() => {
+                        let max = setup.providers.len().saturating_sub(1);
+                        self.state.setup.provider_index = self
+                            .state
+                            .setup
+                            .provider_index
+                            .saturating_add_signed(delta)
+                            .min(max);
+                    }
+                    SetupStep::Model => {
+                        if let Some(provider) = setup.providers.get(self.state.setup.provider_index)
+                        {
+                            let max = provider.models.len().saturating_sub(1);
+                            self.state.setup.model_index = self
+                                .state
+                                .setup
+                                .model_index
+                                .saturating_add_signed(delta)
+                                .min(max);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        let count = self.picker_item_count(&kind);
+        if count == 0 {
+            self.state.picker.selected = 0;
+            return;
+        }
+        self.state.picker.selected = self
+            .state
+            .picker
+            .selected
+            .saturating_add_signed(delta)
+            .min(count.saturating_sub(1));
     }
 
     fn selected_transcript_text(&self) -> Option<String> {
@@ -2221,6 +2508,15 @@ impl PreviewApp {
                     self.resolve_decision(target, action);
                 }
                 UiEffect::PrepareOverlay { id, kind } => {
+                    if matches!(kind, OverlayKind::Connections) {
+                        self.state.setup.step = SetupStep::Provider;
+                        self.state.setup.error = None;
+                        self.state.setup.oauth_message = None;
+                        self.state.setup.oauth_url = None;
+                        self.state.setup.device_code = None;
+                        self.state.setup.selected_auth_method = None;
+                        self.state.composer.take_text();
+                    }
                     if matches!(kind, OverlayKind::SessionPicker) {
                         if let Some(runtime) = &self.runtime {
                             self.sessions = runtime.session_snapshot();
@@ -2350,6 +2646,10 @@ impl PreviewApp {
         };
         if let Some(action) = action {
             self.dispatch(UiAction::Invoke(action));
+            if matches!(command, SlashCommand::Model) && !arguments.trim().is_empty() {
+                self.state.picker.query = arguments.trim().to_owned();
+                self.state.picker.selected = 0;
+            }
         }
     }
 
@@ -2864,6 +3164,9 @@ impl PreviewApp {
                 .get(self.state.setup.provider_index)
                 .map(|provider| provider.id)
         });
+        let waiting_for_provider = self.setup_flow_active()
+            && selected_provider == Some(provider)
+            && self.state.setup.step == SetupStep::CatalogLoading;
         let error = match result {
             Ok(models) => match &mut self.runtime {
                 Some(runtime) => runtime
@@ -2873,27 +3176,36 @@ impl PreviewApp {
                     .map(|error| error.to_string()),
                 None => Some("Runtime services are unavailable.".to_owned()),
             },
-            Err(error) => Some(format!(
-                "Connected, but the live model catalog could not refresh: {error}"
-            )),
+            Err(error) => {
+                if !waiting_for_provider {
+                    tracing::debug!(?provider, %error, "Background model catalog refresh skipped");
+                }
+                Some(error)
+            }
         };
         if let Some(runtime) = &self.runtime {
             self.setup = Some(runtime.setup_snapshot().await);
+            self.home = Some(runtime.home_snapshot());
+            self.controls = runtime.controls_snapshot();
+            self.refresh_workspace_chrome();
         }
-        if let Some(setup) = &self.setup {
-            if let Some(index) = setup
-                .providers
-                .iter()
-                .position(|candidate| candidate.id == provider)
-            {
-                self.state.setup.provider_index = index;
+        if waiting_for_provider {
+            if let Some(setup) = &self.setup {
+                if let Some(index) = setup
+                    .providers
+                    .iter()
+                    .position(|candidate| candidate.id == provider)
+                {
+                    self.state.setup.provider_index = index;
+                }
             }
-        }
-        if selected_provider == Some(provider) && self.state.setup.step == SetupStep::CatalogLoading
-        {
             self.state.setup.step = SetupStep::Model;
             self.state.setup.model_index = 0;
-            self.state.setup.oauth_message = Some("Model catalog ready.".to_owned());
+            self.state.setup.oauth_message = if error.is_some() {
+                None
+            } else {
+                Some("Model catalog ready.".to_owned())
+            };
             self.state.setup.error = error;
         }
     }
@@ -5276,6 +5588,118 @@ mod tests {
             Some("https://example.test/device")
         );
         assert!(app.state.setup.error.is_none());
+    }
+
+    #[test]
+    fn setup_credential_accepts_shifted_chars_cursor_keys_and_local_edit_disconnect() {
+        let mut app = PreviewApp::preview();
+        app.state.route = AppRoute::Home;
+        let mut fixture = setup_fixture();
+        fixture.providers.push(SetupProvider {
+            id: ProviderId::Exo,
+            label: "Exo".to_owned(),
+            connected: true,
+            auth_methods: ProviderId::Exo.auth_methods(),
+            models: (0..12)
+                .map(|idx| SetupModel {
+                    key: ModelKey::new(
+                        ProviderId::Exo,
+                        format!("qwen-{idx}"),
+                        ApiFormat::OpenAI,
+                    ),
+                    label: format!("Qwen {idx}"),
+                })
+                .collect(),
+        });
+        app.setup = Some(fixture);
+        app.dispatch(UiAction::Invoke(ActionId::OpenConnections));
+
+        // Navigate to Exo (index 2) and press 'e' to edit local endpoint directly.
+        app.state.setup.provider_index = 2;
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('e'),
+                KeyModifiers::NONE,
+            )))
+            .handled());
+        assert_eq!(app.state.setup.step, SetupStep::Credential);
+        assert_eq!(app.state.composer.text(), "http://127.0.0.1:52415");
+
+        // Ctrl+U clears, then Shift+':' and uppercase letters type cleanly.
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+            )))
+            .handled());
+        assert_eq!(app.state.composer.text(), "");
+        for (ch, mods) in [
+            ('h', KeyModifiers::NONE),
+            ('t', KeyModifiers::NONE),
+            ('t', KeyModifiers::NONE),
+            ('p', KeyModifiers::NONE),
+            (':', KeyModifiers::SHIFT),
+            ('/', KeyModifiers::NONE),
+            ('/', KeyModifiers::NONE),
+            ('A', KeyModifiers::SHIFT),
+        ] {
+            assert!(app
+                .handle_event(Event::Key(KeyEvent::new(KeyCode::Char(ch), mods)))
+                .handled());
+        }
+        assert_eq!(app.state.composer.text(), "http://A");
+
+        // Esc from single-method local provider returns directly to Provider list.
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .handled());
+        assert_eq!(app.state.setup.step, SetupStep::Provider);
+
+        // Model list supports > 8 models without truncating navigation.
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)))
+            .handled());
+        assert_eq!(app.state.setup.step, SetupStep::Model);
+        for _ in 0..10 {
+            assert!(app
+                .handle_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)))
+                .handled());
+        }
+        assert_eq!(app.state.setup.model_index, 10);
+
+        // Esc back to Provider and press 'd' to disconnect local provider cleanly.
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .handled());
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('d'),
+                KeyModifiers::NONE,
+            )))
+            .handled());
+        let exo = &app.setup.as_ref().unwrap().providers[2];
+        assert!(!exo.connected);
+        assert!(exo.models.is_empty());
+    }
+
+    #[test]
+    fn picker_accepts_shifted_search_chars_and_clamps_wheel_scroll() {
+        let mut app = PreviewApp::preview();
+        app.setup = Some(setup_fixture());
+        app.dispatch(UiAction::Invoke(ActionId::OpenModelPicker));
+
+        assert!(app
+            .handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('G'),
+                KeyModifiers::SHIFT,
+            )))
+            .handled());
+        assert_eq!(app.state.picker.query, "G");
+
+        for _ in 0..10 {
+            app.scroll_overlay_picker(ScrollDirection::Forward);
+        }
+        assert_eq!(app.state.picker.selected, 1);
     }
 
     #[test]

@@ -278,11 +278,15 @@ fn render_composer(
         .mouse
         .composer_selection_ordered()
         .or_else(|| state.composer.selection());
+    let is_local_endpoint = state.setup.selected_auth_method
+        == Some(mitsuro_core::auth::AuthMethod::LocalEndpoint);
     let focused = state.focus.is_composer() && (!setup || credential);
     InputField {
         value: state.composer.text(),
         placeholder: if state.setup.step == crate::tui_v2::app::state::SetupStep::OAuthPasteCode {
             " Paste the returned authorization code, then press Enter"
+        } else if credential && is_local_endpoint {
+            " Enter endpoint URL (e.g. http://127.0.0.1:52415), then press Enter"
         } else if credential {
             " Paste credential, then press Enter"
         } else if setup {
@@ -296,7 +300,7 @@ fn render_composer(
         } else {
             " Ask Agent…"
         },
-        masked: credential,
+        masked: credential && !is_local_endpoint,
         mask_symbol: if capability.glyph_mode == crate::tui_v2::model::capability::GlyphMode::Ascii
         {
             "*"

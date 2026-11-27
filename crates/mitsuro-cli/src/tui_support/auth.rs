@@ -47,6 +47,20 @@ pub fn create_client_config(
         return AiClientConfig::for_grok_with_metadata(metadata);
     }
 
+    // Local & self-hosted OpenAI-compatible providers resolve their saved/env root URL.
+    if provider.is_local() {
+        let root_url = credential_store
+            .resolve_endpoint(&provider)
+            .or_else(|| provider.default_base_url().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+        return AiClientConfig::for_local_provider(
+            provider,
+            &root_url,
+            model,
+            metadata.max_output,
+        );
+    }
+
     let provider_config = match get_provider(provider) {
         Some(config) => config,
         None => {
@@ -122,6 +136,7 @@ fn openai_resolution_for_catalog_identity(identity: CatalogCredential) -> OpenAI
         auth_type: match identity.kind {
             CatalogAuthKind::ApiKey => OpenAIAuthType::ApiKey,
             CatalogAuthKind::OAuth => OpenAIAuthType::ChatGptOAuth,
+            CatalogAuthKind::LocalEndpoint => OpenAIAuthType::None,
         },
         credential: Some(identity.credential().to_string()),
         account_id: identity.account_id,

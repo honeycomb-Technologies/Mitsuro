@@ -304,6 +304,46 @@ fn run_setup_wizard() -> Result<()> {
     };
 
     println!();
+    let mut store = CredentialStore::load().unwrap_or_default();
+    if provider.is_local() {
+        let default_url = provider
+            .default_base_url()
+            .unwrap_or("http://127.0.0.1:8080");
+        print!("  Endpoint URL for {} [{}]: ", provider, default_url);
+        io::stdout().flush()?;
+
+        let mut url_input = String::new();
+        io::stdin().read_line(&mut url_input)?;
+        let raw_url = url_input.trim();
+        let chosen_url = if raw_url.is_empty() {
+            default_url
+        } else {
+            raw_url
+        };
+        let normalized_url = mitsuro_core::ai::local_catalog::normalize_local_base_url(chosen_url)
+            .context("Invalid endpoint URL")?;
+
+        print!("  Optional API key for {} (press Enter to skip): ", provider);
+        io::stdout().flush()?;
+        let mut api_key = String::new();
+        io::stdin().read_line(&mut api_key)?;
+        let api_key = api_key.trim().to_string();
+
+        store.set_endpoint(provider, normalized_url.clone());
+        if !api_key.is_empty() {
+            store.set(provider, api_key);
+        }
+        store.save().context("Failed to save local provider config")?;
+
+        println!();
+        println!(
+            "  \x1b[32m✓\x1b[0m Local provider {} configured at {}",
+            provider, normalized_url
+        );
+        println!();
+        return Ok(());
+    }
+
     print!("  API key for {}: ", provider);
     io::stdout().flush()?;
 
@@ -315,7 +355,6 @@ fn run_setup_wizard() -> Result<()> {
         anyhow::bail!("API key cannot be empty");
     }
 
-    let mut store = CredentialStore::load().unwrap_or_default();
     store.set(provider, api_key);
     store.save().context("Failed to save credentials")?;
 

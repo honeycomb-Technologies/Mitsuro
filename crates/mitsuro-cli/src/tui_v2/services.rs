@@ -303,29 +303,32 @@ impl RuntimeServices {
         }
 
         let (setup_updates, setup_events) = mpsc::unbounded_channel();
-        Ok((
-            Self {
-                services,
-                process_registry,
-                working_dir,
-                project_entries,
-                current_model,
-                current_model_key,
-                active_provider,
-                permission_mode: PermissionMode::default(),
-                work_mode: WorkMode::Build,
-                reasoning_effort: initial_metadata.as_ref().and_then(default_reasoning_effort),
-                fast_mode: false,
-                agent_config: AgentConfig::default(),
-                cancellation,
-                current_session_id: None,
-                anthropic_verifier: None,
-                setup_updates,
-            },
-            oauth_events,
-            setup_events,
-            child_wake_events,
-        ))
+        let runtime = Self {
+            services,
+            process_registry,
+            working_dir,
+            project_entries,
+            current_model,
+            current_model_key,
+            active_provider,
+            permission_mode: PermissionMode::default(),
+            work_mode: WorkMode::Build,
+            reasoning_effort: initial_metadata.as_ref().and_then(default_reasoning_effort),
+            fast_mode: false,
+            agent_config: AgentConfig::default(),
+            cancellation,
+            current_session_id: None,
+            anthropic_verifier: None,
+            setup_updates,
+        };
+        // Non-blocking background sync of configured local providers so live
+        // loaded models (e.g. Exo instances) appear without slowing startup.
+        for provider in ProviderId::all() {
+            if provider.is_local() && runtime.services.credential_store.has_endpoint(provider) {
+                runtime.begin_catalog_refresh(*provider);
+            }
+        }
+        Ok((runtime, oauth_events, setup_events, child_wake_events))
     }
 
     pub fn current_session_id(&self) -> Option<&str> {
@@ -1174,6 +1177,9 @@ impl RuntimeServices {
     }
 
     pub fn connect_provider(&mut self, provider: ProviderId, credential: String) -> Result<()> {
+        if provider.is_local() {
+            return self.connect_local_provider(provider, credential);
+        }
         let credential = credential.trim();
         if credential.is_empty() {
             anyhow::bail!("Credential cannot be empty.");
@@ -1188,6 +1194,69 @@ impl RuntimeServices {
         Ok(())
     }
 
+    pub fn connect_local_provider(&mut self, provider: ProviderId, raw_input: String) -> Result<()> {
+        let parsed = parse_local_endpoint_input(&raw_input, provider.default_base_url())?;
+        self.services
+            .credential_store
+            .set_endpoint(provider, parsed.base_url);
+        if let Some(key_update) = parsed.api_key {
+            match key_update {
+                Some(key) => self.services.credential_store.set(provider, key),
+                None => {
+                    self.services
+                        .credential_store
+                        .set(provider, String::new());
+                }
+            }
+        }
+        self.services
+            .credential_store
+            .set_context_window(provider, parsed.context_window);
+        self.services.credential_store.save()?;
+        self.active_provider = provider;
+        self.current_model.clear();
+        self.current_model_key = None;
+        Ok(())
+    }
+
+    pub fn disconnect_provider(&mut self, provider: ProviderId) -> Result<()> {
+        self.services.credential_store.remove(&provider);
+        self.services.credential_store.save()?;
+        if provider.supports_oauth() {
+            let _ = OAuthTokenStore::remove_persisted(&provider);
+        }
+        if provider.is_local() {
+            futures::executor::block_on(self.services.model_registry.clear_provider(provider));
+        }
+        if let Some(preferences) = &self.services.preferences {
+            let _ = preferences.clear_model_cache(provider);
+        }
+        if self.active_provider == provider
+            || self
+                .current_model_key
+                .as_ref()
+                .is_some_and(|key| key.provider == provider)
+        {
+            self.current_model.clear();
+            self.current_model_key = None;
+            self.reasoning_effort = None;
+            self.fast_mode = false;
+        }
+        Ok(())
+    }
+
+    pub fn default_or_saved_local_input(&self, provider: ProviderId) -> Option<String> {
+        let url = self
+            .services
+            .credential_store
+            .resolve_endpoint(&provider)
+            .or_else(|| provider.default_base_url().map(ToOwned::to_owned))?;
+        match self.services.credential_store.get_context_window(&provider) {
+            Some(limit) => Some(format!("{url} ctx={limit}")),
+            None => Some(url),
+        }
+    }
+
     pub fn start_oauth_flow(
         &mut self,
         provider: ProviderId,
@@ -1196,6 +1265,9 @@ impl RuntimeServices {
         let status_tx = self.services.oauth_status_tx.clone();
         match method {
             AuthMethod::ApiKey => anyhow::bail!("API keys use the credential input flow."),
+            AuthMethod::LocalEndpoint => {
+                anyhow::bail!("Local endpoints use the endpoint URL input flow.")
+            }
             AuthMethod::OAuthBrowser if provider == ProviderId::Anthropic => {
                 let flow = PasteCodeOAuthFlow::new(anthropic_oauth_config());
                 let (authorization_url, verifier, _state) = flow.get_auth_url()?;
@@ -1542,6 +1614,7 @@ impl RuntimeServices {
             .resolve_legacy_key(slug)
             .await
             .map_err(|err| anyhow!("Could not resolve model '{slug}': {err:?}"))?;
+        self.activate_provider(key.provider);
         self.select_model(&key)
     }
 
@@ -1844,6 +1917,72 @@ fn attachment_from_content(
     }
 }
 
+struct ParsedLocalEndpointInput {
+    base_url: String,
+    /// `None` preserves existing key, `Some(None)` clears it, `Some(Some(k))` sets it.
+    api_key: Option<Option<String>>,
+    context_window: Option<usize>,
+}
+
+fn parse_local_endpoint_input(
+    raw_input: &str,
+    default_url: Option<&str>,
+) -> Result<ParsedLocalEndpointInput> {
+    let min_ctx = mitsuro_core::ai::local_catalog::MIN_LOCAL_CONTEXT_WINDOW;
+    let mut url_token: Option<&str> = None;
+    let mut api_key: Option<Option<String>> = None;
+    let mut context_window: Option<usize> = None;
+
+    for token in raw_input.split_whitespace() {
+        if let Some(value) = token
+            .strip_prefix("ctx=")
+            .or_else(|| token.strip_prefix("context="))
+        {
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("auto")
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed == "0"
+            {
+                context_window = None;
+            } else {
+                let parsed = trimmed.parse::<usize>().map_err(|_| {
+                    anyhow!("Invalid context limit '{trimmed}' (expected e.g. ctx=10240)")
+                })?;
+                if parsed < min_ctx {
+                    anyhow::bail!("Context limit must be at least {min_ctx} tokens.");
+                }
+                context_window = Some(parsed);
+            }
+        } else if let Some(value) = token
+            .strip_prefix("key=")
+            .or_else(|| token.strip_prefix("api_key="))
+        {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                api_key = Some(None);
+            } else {
+                api_key = Some(Some(trimmed.to_owned()));
+            }
+        } else if url_token.is_none() {
+            url_token = Some(token);
+        } else {
+            anyhow::bail!(
+                "Unexpected token '{token}'. Use: <url> [ctx=10240] [key=token]"
+            );
+        }
+    }
+
+    let effective = url_token
+        .or(default_url)
+        .ok_or_else(|| anyhow!("Endpoint URL cannot be empty."))?;
+    let base_url = mitsuro_core::ai::local_catalog::normalize_local_base_url(effective)?;
+    Ok(ParsedLocalEndpointInput {
+        base_url,
+        api_key,
+        context_window,
+    })
+}
+
 fn selected_metadata(
     services: &AppServices,
     key: Option<&ModelKey>,
@@ -2090,5 +2229,29 @@ mod tests {
             effective_context_window_for_runtime(true, 1_050_000),
             872_000
         );
+    }
+
+    #[test]
+    fn parse_local_endpoint_input_handles_url_ctx_and_optional_key() {
+        let bare = parse_local_endpoint_input("http://127.0.0.1:52415/v1/", None).unwrap();
+        assert_eq!(bare.base_url, "http://127.0.0.1:52415");
+        assert_eq!(bare.context_window, None);
+        assert_eq!(bare.api_key, None);
+
+        let with_opts = parse_local_endpoint_input(
+            "http://100.64.0.5:52415 ctx=10240 key=lan-secret",
+            None,
+        )
+        .unwrap();
+        assert_eq!(with_opts.base_url, "http://100.64.0.5:52415");
+        assert_eq!(with_opts.context_window, Some(10_240));
+        assert_eq!(with_opts.api_key, Some(Some("lan-secret".to_owned())));
+
+        let fallback_url =
+            parse_local_endpoint_input("ctx=12288", Some("http://127.0.0.1:52415")).unwrap();
+        assert_eq!(fallback_url.base_url, "http://127.0.0.1:52415");
+        assert_eq!(fallback_url.context_window, Some(12_288));
+
+        assert!(parse_local_endpoint_input("http://127.0.0.1:52415 ctx=512", None).is_err());
     }
 }
