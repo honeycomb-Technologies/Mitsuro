@@ -315,7 +315,12 @@ impl AiClient {
 
         let body =
             apply_request_body_transform(body, self.provider_id(), self.config().api_format, model);
-        let request = self.build_request(&self.config().api_url());
+        let mut request = self.build_request(&self.config().api_url());
+        if self.provider_id() == crate::ai::providers::ProviderId::Grok {
+            if let Some(conv_id) = normalized_prompt_cache_key(options) {
+                request = request.header("x-grok-conv-id", conv_id);
+            }
+        }
         let response = match request.json(&body).send().await {
             Ok(r) => r,
             Err(e) => {

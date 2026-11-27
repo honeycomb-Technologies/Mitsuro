@@ -112,6 +112,19 @@ fn responses_instructions(system_prompt: String, explicit_breakpoint: bool) -> V
     }])
 }
 
+fn grok_conv_id_header(
+    provider_id: ProviderId,
+    prompt_cache_key: Option<&str>,
+    options: &CallOptions,
+) -> Option<String> {
+    if provider_id != ProviderId::Grok {
+        return None;
+    }
+    prompt_cache_key
+        .map(ToOwned::to_owned)
+        .or_else(|| normalized_prompt_cache_key(options))
+}
+
 fn append_runtime_instructions(messages: &mut Vec<Value>, session_context: &str) {
     let context = session_context.trim();
     if context.is_empty() {
@@ -248,6 +261,7 @@ impl AiClient {
             body["reasoning"] = serde_json::json!({
                 "effort": effort
             });
+            body["include"] = serde_json::json!(["reasoning.encrypted_content"]);
         }
 
         if self.provider_id() == ProviderId::ZAi {
@@ -271,7 +285,7 @@ impl AiClient {
                 body["prompt_cache_retention"] = retention;
             }
         }
-        if responses_format {
+        if responses_format && self.provider_id() == ProviderId::OpenAI {
             body["text"] = serde_json::json!({"verbosity": "low"});
         }
 
@@ -318,7 +332,12 @@ impl AiClient {
 
         debug!("OpenAI request to: {}", self.config().api_url());
 
-        let request = self.build_request(&self.config().api_url());
+        let mut request = self.build_request(&self.config().api_url());
+        if let Some(conv_id) =
+            grok_conv_id_header(self.provider_id(), prompt_cache_key.as_deref(), options)
+        {
+            request = request.header("x-grok-conv-id", conv_id);
+        }
 
         info!("Sending OpenAI format request...");
         let response = request.json(&body).send().await?;
@@ -329,7 +348,7 @@ impl AiClient {
         info!("Starting OpenAI stream processing task");
         Ok(start_sse_stream(
             response,
-            OpenAIParser::new(),
+            OpenAIParser::for_provider(self.provider_id()),
             "OpenAI",
             self.provider_id(),
             self.config().api_format,
@@ -470,5 +489,33 @@ mod tests {
             .is_some_and(|text| text.contains("supersedes")
                 && text.contains("[ACTIVE PLAN]")
                 && text.contains("[HIVE COORDINATOR]")));
+    }
+
+    #[test]
+    fn grok_conv_id_header_is_emitted_only_for_grok_when_cache_key_exists() {
+        let enabled = CallOptions {
+            session_id: Some("session-grok-42".into()),
+            enable_caching: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            grok_conv_id_header(ProviderId::Grok, Some("session-grok-42"), &enabled).as_deref(),
+            Some("session-grok-42")
+        );
+        assert_eq!(
+            grok_conv_id_header(ProviderId::Grok, None, &enabled).as_deref(),
+            Some("session-grok-42")
+        );
+        assert_eq!(
+            grok_conv_id_header(ProviderId::OpenAI, Some("session-grok-42"), &enabled),
+            None
+        );
+
+        let disabled = CallOptions {
+            session_id: Some("session-grok-42".into()),
+            enable_caching: false,
+            ..Default::default()
+        };
+        assert_eq!(grok_conv_id_header(ProviderId::Grok, None, &disabled), None);
     }
 }

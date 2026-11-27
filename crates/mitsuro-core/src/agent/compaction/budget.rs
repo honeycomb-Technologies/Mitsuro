@@ -271,16 +271,19 @@ pub fn estimate_rendered_request_tokens(
     }
 }
 
-/// ChatGPT Codex transport currently has a smaller usable runtime window than
-/// some catalog entries advertise. All surfaces must use the same cap.
+/// ChatGPT Codex OAuth catalog entries advertise each model's recommended active
+/// `context_window` (for example 500k on `gpt-6.2-sol`, 272k on `gpt-6.2-astra`)
+/// with a `max_context_window` ceiling of 872k. Cap only offline API-key
+/// fallbacks (1.05M) at Codex's 872k ceiling so live catalog windows are
+/// honored verbatim instead of clamped below OpenAI's recommendation.
 pub fn effective_context_window_for_runtime(
     uses_chatgpt_codex: bool,
     resolved_context_window: usize,
 ) -> usize {
-    const CHATGPT_CODEX_EFFECTIVE_CONTEXT_WINDOW: usize = 256_000;
+    const CHATGPT_CODEX_MAX_CONTEXT_WINDOW: usize = 872_000;
 
     if uses_chatgpt_codex {
-        resolved_context_window.min(CHATGPT_CODEX_EFFECTIVE_CONTEXT_WINDOW)
+        resolved_context_window.min(CHATGPT_CODEX_MAX_CONTEXT_WINDOW)
     } else {
         resolved_context_window
     }

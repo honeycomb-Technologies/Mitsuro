@@ -9,11 +9,15 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use serde_json::Value;
 
+use crate::ai::providers::ProviderId;
 use crate::ai::retry::safe_provider_event_error;
 use crate::ai::sse::{SseEvent, SseParser, ToolCallAccumulator};
 
 /// OpenAI-compatible SSE parser for chat/completions format
 pub struct OpenAIParser {
+    /// Originating provider for provenance-tagging opaque Responses API
+    /// encrypted reasoning items.
+    provider_id: Option<ProviderId>,
     /// Track tool calls being accumulated
     tool_accumulators: std::sync::Mutex<HashMap<String, ToolCallAccumulator>>,
     /// Preserve tool call ordering for deterministic completion
@@ -23,6 +27,9 @@ pub struct OpenAIParser {
     /// Responses-compatible providers often emit both text-done and part-done
     /// events for one reasoning block. Only surface one completion.
     reasoning_completions_emitted: std::sync::Mutex<HashSet<String>>,
+    /// Deduplicate encrypted reasoning items emitted via `response.output_item.done`
+    /// and repeated in the final `response.completed` snapshot.
+    encrypted_reasoning_emitted: std::sync::Mutex<HashSet<String>>,
     /// Exact response text already emitted from streaming deltas. Responses
     /// final snapshots can repeat the whole message, so retain the prefix to
     /// recover only genuinely missing text without duplicating streamed output.
@@ -31,11 +38,21 @@ pub struct OpenAIParser {
 
 impl OpenAIParser {
     pub fn new() -> Self {
+        Self::with_provider(None)
+    }
+
+    pub fn for_provider(provider_id: ProviderId) -> Self {
+        Self::with_provider(Some(provider_id))
+    }
+
+    fn with_provider(provider_id: Option<ProviderId>) -> Self {
         Self {
+            provider_id,
             tool_accumulators: std::sync::Mutex::new(HashMap::new()),
             tool_order: std::sync::Mutex::new(Vec::new()),
             response_item_to_call: std::sync::Mutex::new(HashMap::new()),
             reasoning_completions_emitted: std::sync::Mutex::new(HashSet::new()),
+            encrypted_reasoning_emitted: std::sync::Mutex::new(HashSet::new()),
             emitted_response_text: std::sync::Mutex::new(String::new()),
         }
     }
@@ -112,6 +129,7 @@ impl SseParser for OpenAIParser {
         }
 
         let mut events = Vec::new();
+        events.extend(self.responses_snapshot_encrypted_reasoning(json)?);
         if let Some(delta) = self.final_response_snapshot_delta(json)? {
             events.push(SseEvent::TextDelta(delta));
         }
@@ -430,6 +448,52 @@ mod tests {
         assert!(matches!(first, SseEvent::ThinkingComplete { .. }));
         assert!(matches!(duplicate, SseEvent::Skip));
         assert!(matches!(second, SseEvent::ThinkingComplete { .. }));
+    }
+
+    #[tokio::test]
+    async fn responses_encrypted_reasoning_captured_once_across_item_done_and_completed() {
+        let parser = OpenAIParser::for_provider(crate::ai::providers::ProviderId::Grok);
+        let item = json!({
+            "id": "rs_grok_1",
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "thought"}],
+            "encrypted_content": "gAAA_encrypted_payload_1"
+        });
+        let item_done = json!({
+            "type": "response.output_item.done",
+            "item": item.clone()
+        });
+        let completed = json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [item]
+            }
+        });
+
+        let item_events = parser.parse_events(&item_done).await.unwrap();
+        assert_eq!(item_events.len(), 1);
+        assert!(matches!(
+            &item_events[0],
+            SseEvent::ThinkingComplete { thinking, signature, .. }
+                if thinking.is_empty()
+                    && signature == "mitsuro_responses_encrypted:grok:gAAA_encrypted_payload_1"
+        ));
+
+        let completed_events = parser.parse_events(&completed).await.unwrap();
+        assert_eq!(completed_events.len(), 1);
+        assert!(matches!(&completed_events[0], SseEvent::Finish { .. }));
+
+        // Snapshot-only path when output_item.done was absent still captures encrypted_content.
+        let snapshot_parser = OpenAIParser::for_provider(crate::ai::providers::ProviderId::Grok);
+        let snapshot_events = snapshot_parser.parse_events(&completed).await.unwrap();
+        assert_eq!(snapshot_events.len(), 2);
+        assert!(matches!(
+            &snapshot_events[0],
+            SseEvent::ThinkingComplete { signature, .. }
+                if signature == "mitsuro_responses_encrypted:grok:gAAA_encrypted_payload_1"
+        ));
+        assert!(matches!(&snapshot_events[1], SseEvent::Finish { .. }));
     }
 
     #[test]

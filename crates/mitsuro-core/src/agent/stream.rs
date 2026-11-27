@@ -112,7 +112,7 @@ pub(crate) async fn process_stream(
     let mut text_citations = Vec::new();
     let mut thinking_buffer = String::new();
     let mut current_thinking_buffer = String::new();
-    let mut thinking_blocks = Vec::new();
+    let mut thinking_blocks: Vec<ThinkingBlock> = Vec::new();
     let mut tool_calls = Vec::new();
     let mut recovery_tool_calls = Vec::new();
     let mut last_error = None;
@@ -221,6 +221,15 @@ pub(crate) async fn process_stream(
                     }
                     thinking.clone()
                 };
+                if completed_thinking.is_empty() && !signature.is_empty() {
+                    if let Some(last) = thinking_blocks
+                        .last_mut()
+                        .filter(|block| block.signature.is_empty())
+                    {
+                        last.signature = signature.clone();
+                        continue;
+                    }
+                }
                 if !completed_thinking.is_empty() || !signature.is_empty() {
                     thinking_blocks.push(ThinkingBlock {
                         thinking: completed_thinking.clone(),
@@ -774,6 +783,48 @@ mod tests {
         let result = process_stream(api_rx, &event_tx, Duration::from_secs(1), |_| {}).await;
 
         assert!(result.thinking_blocks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_encrypted_reasoning_signature_merges_into_preceding_summary_block() {
+        let (api_tx, api_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+
+        api_tx
+            .send(StreamPart::ThinkingDelta {
+                index: 0,
+                thinking: "planned design".to_string(),
+            })
+            .unwrap();
+        api_tx
+            .send(StreamPart::ThinkingComplete {
+                index: 0,
+                thinking: String::new(),
+                signature: String::new(),
+            })
+            .unwrap();
+        api_tx
+            .send(StreamPart::ThinkingComplete {
+                index: 0,
+                thinking: String::new(),
+                signature: "mitsuro_responses_encrypted:grok:cipher123".to_string(),
+            })
+            .unwrap();
+        api_tx
+            .send(StreamPart::Finish {
+                reason: crate::ai::types::FinishReason::Stop,
+            })
+            .unwrap();
+        drop(api_tx);
+
+        let result = process_stream(api_rx, &event_tx, Duration::from_secs(1), |_| {}).await;
+
+        assert_eq!(result.thinking_blocks.len(), 1);
+        assert_eq!(result.thinking_blocks[0].thinking, "planned design");
+        assert_eq!(
+            result.thinking_blocks[0].signature,
+            "mitsuro_responses_encrypted:grok:cipher123"
+        );
     }
 
     #[tokio::test]

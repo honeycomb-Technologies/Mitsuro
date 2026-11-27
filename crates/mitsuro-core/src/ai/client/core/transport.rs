@@ -16,12 +16,26 @@ const API_VERSION: &str = "2023-06-01";
 const OAUTH_BETA_HEADER: &str = "claude-code-20250219,oauth-2025-04-20";
 
 impl AiClient {
-    /// Create the HTTP client with configuration optimized for SSE streaming
+    /// Create the HTTP client with configuration optimized for SSE streaming.
+    ///
+    /// Uses `read_timeout` (per-chunk idle timeout) instead of a total wall-clock
+    /// `timeout` so actively streaming purposeful reasoning turns are never
+    /// force-killed while genuinely stalled/hung sockets still time out cleanly.
     pub(super) fn create_http_client() -> Client {
+        Self::create_http_client_with_timeouts(
+            constants::http::CONNECT_TIMEOUT,
+            constants::http::STREAM_TIMEOUT,
+        )
+    }
+
+    fn create_http_client_with_timeouts(
+        connect_timeout: std::time::Duration,
+        read_timeout: std::time::Duration,
+    ) -> Client {
         provider_http_client_builder()
             .user_agent("Mitsuro/1.0")
-            .connect_timeout(constants::http::CONNECT_TIMEOUT)
-            .timeout(constants::http::STREAM_TIMEOUT)
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
             .build()
             .unwrap_or_else(|e| {
                 error!(
@@ -219,5 +233,70 @@ mod tests {
             .expect("request evidence should arrive");
         assert_eq!(initial_path, "/initial");
         assert_eq!(followed_path, None);
+    }
+
+    #[tokio::test]
+    async fn streaming_client_allows_active_stream_beyond_read_timeout_but_aborts_stalled_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Active stream: sends 4 chunks spaced 90ms apart (360ms total > 200ms read_timeout).
+        let active_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let active_addr = active_listener.local_addr().unwrap();
+        let active_task = tokio::spawn(async move {
+            let (mut socket, _) = active_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = socket.read(&mut req_buf).await;
+            let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n";
+            socket.write_all(header.as_bytes()).await.unwrap();
+            for i in 0..4 {
+                tokio::time::sleep(Duration::from_millis(90)).await;
+                let chunk = format!("data: c{i}\n");
+                let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                socket.write_all(frame.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+            }
+            socket.write_all(b"0\r\n\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let client = AiClient::create_http_client_with_timeouts(
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        );
+        let body = client
+            .post(format!("http://{active_addr}/stream"))
+            .send()
+            .await
+            .expect("active stream response headers should arrive")
+            .text()
+            .await
+            .expect("actively streaming response must not be killed by read_timeout");
+        assert!(body.contains("data: c3"));
+        active_task.await.unwrap();
+
+        // 2. Stalled stream: sends headers and first chunk, then hangs silently past read_timeout.
+        let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled_listener.local_addr().unwrap();
+        let stalled_task = tokio::spawn(async move {
+            let (mut socket, _) = stalled_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = socket.read(&mut req_buf).await;
+            let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n";
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        });
+
+        let stalled_err = client
+            .post(format!("http://{stalled_addr}/stalled"))
+            .send()
+            .await
+            .expect("stalled headers arrive")
+            .text()
+            .await
+            .expect_err("truly silent stalled stream must time out");
+        assert!(stalled_err.is_timeout(), "expected timeout error, got {stalled_err}");
+        stalled_task.abort();
     }
 }

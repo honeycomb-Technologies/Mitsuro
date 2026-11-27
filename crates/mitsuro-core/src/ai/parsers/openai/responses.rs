@@ -1,12 +1,63 @@
 use serde_json::Value;
 
 use super::OpenAIParser;
+use crate::ai::format::openai::responses_input::encode_responses_encrypted_reasoning;
+use crate::ai::providers::ProviderId;
 use crate::ai::retry::safe_provider_code;
 use crate::ai::sse::SseEvent;
 use crate::ai::types::{Citation, FinishReason};
 use crate::ai::usage::parse_openai_responses_usage;
 
 impl OpenAIParser {
+    fn extract_encrypted_reasoning_event(&self, item: &Value) -> anyhow::Result<Option<SseEvent>> {
+        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+            return Ok(None);
+        }
+        let Some(encrypted) = item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(None);
+        };
+        let key = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("encrypted:{}", encrypted));
+        if !self.mark_encrypted_reasoning_emitted(key)? {
+            return Ok(None);
+        }
+        let provider = self.provider_id.unwrap_or(ProviderId::OpenAI);
+        tracing::debug!(
+            provider = %provider,
+            encrypted_bytes = encrypted.len(),
+            "Captured Responses API encrypted reasoning item"
+        );
+        Ok(Some(SseEvent::ThinkingComplete {
+            index: 0,
+            thinking: String::new(),
+            signature: encode_responses_encrypted_reasoning(provider, encrypted),
+        }))
+    }
+
+    pub(super) fn responses_snapshot_encrypted_reasoning(
+        &self,
+        json: &Value,
+    ) -> anyhow::Result<Vec<SseEvent>> {
+        let response = json.get("response").unwrap_or(json);
+        let Some(output) = response.get("output").and_then(Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        let mut events = Vec::new();
+        for item in output {
+            if let Some(event) = self.extract_encrypted_reasoning_event(item)? {
+                events.push(event);
+            }
+        }
+        Ok(events)
+    }
     pub(super) fn responses_snapshot_citations(json: &Value) -> Vec<Citation> {
         let mut citations = Vec::new();
         match json.get("type").and_then(Value::as_str) {
@@ -257,6 +308,11 @@ impl OpenAIParser {
             | "response.output_item.added"
             | "response.output_item.done" => {
                 if let Some(item) = json.get("item") {
+                    if event_type == "response.output_item.done" {
+                        if let Some(event) = self.extract_encrypted_reasoning_event(item)? {
+                            return Ok(event);
+                        }
+                    }
                     if item.get("type").and_then(|t| t.as_str()) == Some("web_search_call") {
                         let id = item
                             .get("id")

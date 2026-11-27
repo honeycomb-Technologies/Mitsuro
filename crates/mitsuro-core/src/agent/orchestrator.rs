@@ -3603,12 +3603,16 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_codex_runtime_uses_conservative_context_window() {
-        assert_eq!(effective_context_window_for_runtime(true, 400_000), 256_000);
-        assert_eq!(effective_context_window_for_runtime(true, 128_000), 128_000);
+    fn chatgpt_codex_runtime_honors_catalog_windows_up_to_codex_ceiling() {
+        assert_eq!(effective_context_window_for_runtime(true, 500_000), 500_000);
+        assert_eq!(effective_context_window_for_runtime(true, 272_000), 272_000);
         assert_eq!(
-            effective_context_window_for_runtime(false, 400_000),
-            400_000
+            effective_context_window_for_runtime(true, 1_050_000),
+            872_000
+        );
+        assert_eq!(
+            effective_context_window_for_runtime(false, 1_050_000),
+            1_050_000
         );
     }
 
