@@ -13,7 +13,7 @@ use serde_json::Value;
 use tracing::debug;
 
 use super::models::{ApiFormat, ModelCatalogSource, ModelMetadata};
-use super::providers::{ProviderId, ReasoningControl, ReasoningFormat};
+use super::providers::{ProviderId, ReasoningControl, ReasoningEffort, ReasoningFormat};
 
 const LOCAL_DISCOVERY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const LOCAL_DISCOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
@@ -360,12 +360,13 @@ fn parse_exo_model_cards(value: &Value) -> Vec<ModelMetadata> {
                         .any(|task| task.to_ascii_lowercase().contains("vision"))
                 })
             || is_likely_vision_model(id);
-        let explicit_thinking = capabilities
-            .iter()
-            .any(|cap| cap == "thinking" || cap == "reasoning")
-            .then_some(true);
+        let thinking_toggle = capabilities.iter().any(|cap| cap == "thinking_toggle");
+        let explicit_thinking = thinking_toggle
+            || capabilities
+                .iter()
+                .any(|cap| cap == "thinking" || cap == "reasoning");
 
-        out.push(build_local_model_metadata(
+        let mut model = build_local_model_metadata(
             ProviderId::Exo,
             id,
             display_name,
@@ -373,8 +374,18 @@ fn parse_exo_model_cards(value: &Value) -> Vec<ModelMetadata> {
             None,
             true,
             vision,
-            explicit_thinking,
-        ));
+            explicit_thinking.then_some(true),
+        );
+        if thinking_toggle {
+            model = model
+                .with_reasoning_levels(
+                    vec![ReasoningEffort::None, ReasoningEffort::High],
+                    Some(ReasoningEffort::High),
+                    false,
+                )
+                .with_reasoning_control(ReasoningControl::Boolean);
+        }
+        out.push(model);
     }
     out
 }
@@ -908,6 +919,81 @@ mod tests {
         assert!(normalize_local_base_url("not-a-url").is_err());
     }
 
+    #[test]
+    fn exo_discovery_requires_an_explicit_per_model_thinking_toggle() {
+        let models = parse_exo_model_cards(&serde_json::json!([
+            {"id": "model-a", "capabilities": ["thinking_toggle"]},
+            {"id": "model-b", "capabilities": ["thinking"]},
+            {"id": "qwen3"},
+            {"id": "model-c"}
+        ]));
+        let expected = [
+            Some(ReasoningControl::Boolean),
+            Some(ReasoningControl::OutputOnly),
+            Some(ReasoningControl::OutputOnly),
+            None,
+        ];
+        assert_eq!(models.len(), expected.len());
+        for (model, control) in models.iter().zip(expected) {
+            let runtime = model.resolve_runtime();
+            assert_eq!(
+                runtime.capabilities.reasoning_control, control,
+                "{}",
+                model.id
+            );
+            assert_eq!(runtime.capabilities.supports_thinking, control.is_some());
+            if control == Some(ReasoningControl::Boolean) {
+                assert_eq!(
+                    model.supported_reasoning_levels,
+                    vec![ReasoningEffort::None, ReasoningEffort::High]
+                );
+                assert_eq!(model.default_reasoning_level, Some(ReasoningEffort::High));
+                assert!(!model.reasoning_is_mandatory);
+            } else {
+                assert!(model.supported_reasoning_levels.is_empty());
+                assert_eq!(model.default_reasoning_level, None);
+            }
+            let initial = crate::ai::CallOptions::default().canonicalized_for_runtime(&runtime);
+            assert_eq!(initial.reasoning_control, control);
+            assert!(initial.thinking.is_none());
+            assert!(initial.reasoning_effort.is_none());
+            assert_eq!(
+                initial.exo_enable_thinking(ProviderId::Exo, ApiFormat::OpenAI),
+                None
+            );
+
+            let explicit_on = crate::ai::CallOptions {
+                reasoning_effort: Some(ReasoningEffort::High),
+                ..Default::default()
+            }
+            .canonicalized_for_runtime(&runtime);
+            let explicit_off = crate::ai::CallOptions {
+                reasoning_effort: Some(ReasoningEffort::None),
+                ..Default::default()
+            }
+            .canonicalized_for_runtime(&runtime);
+            if control == Some(ReasoningControl::Boolean) {
+                assert_eq!(
+                    explicit_on.exo_enable_thinking(ProviderId::Exo, ApiFormat::OpenAI),
+                    Some(true)
+                );
+                assert_eq!(
+                    explicit_off.exo_enable_thinking(ProviderId::Exo, ApiFormat::OpenAI),
+                    Some(false)
+                );
+            } else {
+                assert_eq!(
+                    explicit_on.exo_enable_thinking(ProviderId::Exo, ApiFormat::OpenAI),
+                    None
+                );
+                assert_eq!(
+                    explicit_off.exo_enable_thinking(ProviderId::Exo, ApiFormat::OpenAI),
+                    None
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn exo_discovery_parses_native_model_cards_with_context_length() {
         let server = Server::http("127.0.0.1:0").expect("bind mock exo");
@@ -1101,7 +1187,7 @@ mod tests {
             assert_eq!(req2.url(), "/api/show");
             req2.respond(
                 Response::from_string(
-                    r#"{"model_info":{"qwen3.context_length":65536},"capabilities":["completion","tools","thinking"]}"#,
+                    r#"{"model_info":{"qwen3.context_length":65536},"capabilities":["completion","tools","thinking","thinking_toggle"]}"#,
                 )
                 .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
             )
@@ -1118,6 +1204,10 @@ mod tests {
         assert_eq!(models[0].context_window, 65_536);
         assert!(models[0].supports_tools);
         assert!(models[0].supports_thinking);
+        assert_eq!(
+            models[0].reasoning_control,
+            Some(ReasoningControl::OutputOnly)
+        );
     }
 
     #[tokio::test]

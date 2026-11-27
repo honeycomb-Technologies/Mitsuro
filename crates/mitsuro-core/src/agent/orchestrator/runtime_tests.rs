@@ -4,7 +4,9 @@
 use super::*;
 use crate::ai::client::AiClientConfig;
 use crate::ai::models::{ApiFormat, ModelMetadata};
-use crate::ai::providers::{AuthHeader, ProviderId};
+use crate::ai::providers::{
+    AuthHeader, ProviderId, ReasoningControl, ReasoningEffort, ReasoningFormat,
+};
 use crate::tools::{AskUserQuestionTool, ReadTool, WorkflowUpdateTool, WriteTool};
 use crate::workflow::{
     CreateGoalInput, CriterionInput, PlanProposalInput, StartAttemptInput, StepProposalInput,
@@ -24,25 +26,28 @@ struct RuntimeFixture {
 
 impl RuntimeFixture {
     async fn new() -> anyhow::Result<Self> {
-        let temp = TempDir::new()?;
-        std::fs::write(temp.path().join("evidence.txt"), "one\ntwo\nthree\n")?;
-        let db_path = temp.path().join("runtime.db");
-        let sessions = SessionManager::new(Database::new(&db_path)?);
-        let session_id =
-            sessions.create_session("Runtime regression", Some("fixture-model"), None)?;
-        let server = Arc::new(Server::http("127.0.0.1:0").map_err(|e| anyhow::anyhow!(e))?);
         // Exercise request governance without depending on a changing bundled
         // catalog: unknown model names intentionally receive no tools.
         let mut model = ModelMetadata::new("fixture-model", "Fixture", ProviderId::ZAi)
             .with_transport(ApiFormat::OpenAI);
         model.supports_tools = true;
+        Self::with_model(model).await
+    }
+
+    async fn with_model(model: ModelMetadata) -> anyhow::Result<Self> {
+        let temp = TempDir::new()?;
+        std::fs::write(temp.path().join("evidence.txt"), "one\ntwo\nthree\n")?;
+        let db_path = temp.path().join("runtime.db");
+        let sessions = SessionManager::new(Database::new(&db_path)?);
+        let session_id = sessions.create_session("Runtime regression", Some(&model.id), None)?;
+        let server = Arc::new(Server::http("127.0.0.1:0").map_err(|e| anyhow::anyhow!(e))?);
         let client = AiClient::new_with_resolved_model(
             AiClientConfig {
-                model: "fixture-model".into(),
+                model: model.id.clone(),
                 max_tokens: 1024,
                 base_url: Some(format!("http://{}", server.server_addr())),
                 auth_header: AuthHeader::Bearer,
-                provider_id: ProviderId::ZAi,
+                provider_id: model.provider,
                 api_format: ApiFormat::OpenAI,
                 custom_headers: Default::default(),
             },
@@ -192,6 +197,18 @@ impl RuntimeFixture {
             tools: Some(self.services.tool_registry.get_ai_tools_all().await),
             ..Default::default()
         };
+        self.run_with_options(mode, max_turns, options).await
+    }
+
+    async fn run_with_options(
+        &self,
+        mode: WorkMode,
+        max_turns: usize,
+        options: CallOptions,
+    ) -> (
+        mpsc::UnboundedReceiver<LoopEvent>,
+        mpsc::UnboundedSender<LoopInput>,
+    ) {
         AgenticOrchestrator::new(
             self.services.clone(),
             OrchestratorConfig {
@@ -247,9 +264,13 @@ fn respond(request: Request, text: &str, tool: Option<(&str, &str, Value)>) {
 }
 
 fn respond_tools(request: Request, text: &str, tools: Vec<(&str, &str, Value)>) {
+    respond_delta(request, json!({"content":text}), tools);
+}
+
+fn respond_delta(request: Request, delta: Value, tools: Vec<(&str, &str, Value)>) {
     let mut body = format!(
         "data: {}\n\n",
-        json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]})
+        json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]})
     );
     let reason = if tools.is_empty() {
         "stop"
@@ -279,6 +300,167 @@ async fn finished(events: &mut mpsc::UnboundedReceiver<LoopEvent>) -> LoopStopRe
     })
     .await
     .expect("orchestrator should terminate")
+}
+
+// Inspect the serialized controls, not the options used to build them. A
+// nested enable_thinking (e.g. in chat_template_kwargs) is not an Exo switch.
+fn assert_exo_controls(mut body: Value, expected_enable_thinking: Option<bool>) {
+    let fields = body.as_object_mut().unwrap();
+    assert_eq!(
+        fields.remove("enable_thinking"),
+        expected_enable_thinking.map(Value::Bool)
+    );
+    for key in [
+        "thinking",
+        "reasoning_effort",
+        "reasoning",
+        "chat_template_kwargs",
+    ] {
+        assert!(!fields.contains_key(key), "unexpected Exo control: {key}");
+    }
+    assert!(!body.to_string().contains(r#""enable_thinking""#));
+}
+
+async fn check_exo_retry(
+    control: ReasoningControl,
+    first_delta: Value,
+    disable_thinking: bool,
+    retry_text: &str,
+) -> anyhow::Result<()> {
+    let model = ModelMetadata::new("fixture-exo", "Fixture Exo", ProviderId::Exo)
+        .with_transport(ApiFormat::OpenAI)
+        .with_thinking(ReasoningFormat::OpenAI)
+        .with_reasoning_control(control);
+    let fixture = RuntimeFixture::with_model(model).await?;
+    let (mut events, _inputs) = fixture.run(WorkMode::Build).await;
+    let (first, body) = fixture.request().await?;
+    assert_exo_controls(body, None);
+    respond_delta(first, first_delta, vec![]);
+    let (retry, body) = fixture.request().await?;
+    assert_exo_controls(body, disable_thinking.then_some(false));
+    respond(retry, retry_text, None);
+
+    let mut visible = String::new();
+    let mut errors = Vec::new();
+    let stop = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.recv().await {
+            match event {
+                LoopEvent::TextDelta { delta }
+                | LoopEvent::TextDeltaWithCitations { delta, .. } => visible.push_str(&delta),
+                LoopEvent::Error { error } => errors.push(error),
+                LoopEvent::Finished { stop_reason, .. } => return stop_reason,
+                _ => {}
+            }
+        }
+        panic!("orchestrator closed without Finished");
+    })
+    .await?;
+    assert_eq!(visible, retry_text);
+    if retry_text.is_empty() {
+        assert_eq!(stop, LoopStopReason::ProviderError);
+        assert_eq!(errors, [EMPTY_COMPLETION_ERROR]);
+    } else {
+        assert_eq!(stop, LoopStopReason::Completed);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    }
+    assert!(
+        fixture.server.try_recv()?.is_none(),
+        "unexpected third provider request"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exo_recovery_reasoning_only_retries_with_thinking_disabled() -> anyhow::Result<()> {
+    check_exo_retry(
+        ReasoningControl::Boolean,
+        json!({"reasoning_content":"internal only"}),
+        true,
+        "Recovered final.",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exo_recovery_second_empty_is_terminal() -> anyhow::Result<()> {
+    check_exo_retry(
+        ReasoningControl::Boolean,
+        json!({"reasoning_content":"internal only"}),
+        true,
+        "",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exo_recovery_output_only_omits_switch() -> anyhow::Result<()> {
+    check_exo_retry(
+        ReasoningControl::OutputOnly,
+        json!({"reasoning_content":"internal only"}),
+        false,
+        "Recovered final.",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exo_recovery_plain_empty_omits_switch() -> anyhow::Result<()> {
+    check_exo_retry(
+        ReasoningControl::Boolean,
+        json!({"content":""}),
+        false,
+        "Recovered final.",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exo_boolean_toggle_honors_explicit_on_off_and_recovery_override() -> anyhow::Result<()> {
+    let model = ModelMetadata::new("fixture-exo-toggle", "Fixture Exo Toggle", ProviderId::Exo)
+        .with_transport(ApiFormat::OpenAI)
+        .with_thinking(ReasoningFormat::OpenAI)
+        .with_reasoning_levels(
+            vec![ReasoningEffort::None, ReasoningEffort::High],
+            Some(ReasoningEffort::High),
+            false,
+        )
+        .with_reasoning_control(ReasoningControl::Boolean);
+
+    let fixture_on = RuntimeFixture::with_model(model.clone()).await?;
+    let on_options = CallOptions {
+        tools: Some(fixture_on.services.tool_registry.get_ai_tools_all().await),
+        reasoning_effort: Some(ReasoningEffort::High),
+        reasoning_format: Some(ReasoningFormat::OpenAI),
+        reasoning_control: Some(ReasoningControl::Boolean),
+        ..Default::default()
+    };
+    let (mut events, _inputs) = fixture_on
+        .run_with_options(WorkMode::Build, 8, on_options)
+        .await;
+    let (first, body) = fixture_on.request().await?;
+    assert_exo_controls(body, Some(true));
+    respond_delta(first, json!({"reasoning_content": "thinking only"}), vec![]);
+    let (retry, body) = fixture_on.request().await?;
+    assert_exo_controls(body, Some(false));
+    respond(retry, "Recovered after explicit-on.", None);
+    assert_eq!(finished(&mut events).await, LoopStopReason::Completed);
+
+    let fixture_off = RuntimeFixture::with_model(model).await?;
+    let off_options = CallOptions {
+        tools: Some(fixture_off.services.tool_registry.get_ai_tools_all().await),
+        reasoning_effort: Some(ReasoningEffort::None),
+        reasoning_format: Some(ReasoningFormat::OpenAI),
+        reasoning_control: Some(ReasoningControl::Boolean),
+        ..Default::default()
+    };
+    let (mut events, _inputs) = fixture_off
+        .run_with_options(WorkMode::Build, 8, off_options)
+        .await;
+    let (first, body) = fixture_off.request().await?;
+    assert_exo_controls(body, Some(false));
+    respond(first, "Answered with thinking off.", None);
+    assert_eq!(finished(&mut events).await, LoopStopReason::Completed);
+    Ok(())
 }
 
 fn has_tool(request: &Value, name: &str) -> bool {

@@ -810,9 +810,7 @@ pub(super) async fn setup_chat_session_with_guard(
         system_prompt: None,
         ..Default::default()
     };
-    if effective_thinking_level.is_enabled() {
-        apply_thinking_config(effective_thinking_level, &mut options);
-    }
+    apply_thinking_config(effective_thinking_level, &mut options);
 
     Ok(ChatSessionContext {
         ai_client,

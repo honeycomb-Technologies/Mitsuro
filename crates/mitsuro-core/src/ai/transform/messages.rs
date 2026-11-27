@@ -27,6 +27,22 @@ pub fn transform_message_for_provider(
     message.clone()
 }
 
+/// Apply request-scoped controls (such as Exo's explicit `enable_thinking`
+/// boolean switch) alongside the shared request-body transform, leaving
+/// unspecified calls unchanged.
+pub(crate) fn apply_request_body_transform_with_options(
+    mut body: Value,
+    provider_id: ProviderId,
+    api_format: ApiFormat,
+    model_id: &str,
+    options: &crate::ai::client::CallOptions,
+) -> Value {
+    if let Some(enable_thinking) = options.exo_enable_thinking(provider_id, api_format) {
+        body["enable_thinking"] = Value::Bool(enable_thinking);
+    }
+    apply_request_body_transform(body, provider_id, api_format, model_id)
+}
+
 /// Apply a final request-body transform immediately before dispatch.
 ///
 /// This keeps provider quirks out of the transport call-sites and gives us one

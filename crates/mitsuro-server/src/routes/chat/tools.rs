@@ -261,6 +261,11 @@ fn is_hive_only_tool(tool_name: &str) -> bool {
 
 pub(super) fn apply_thinking_config(thinking_level: ThinkingLevel, options: &mut CallOptions) {
     if !thinking_level.is_enabled() {
+        options.thinking = None;
+        options.codex_reasoning_effort = None;
+        options.anthropic_adaptive_effort = None;
+        options.reasoning_effort = (options.reasoning_control == Some(ReasoningControl::Boolean))
+            .then_some(mitsuro_core::ai::providers::ReasoningEffort::None);
         return;
     }
 
@@ -276,6 +281,7 @@ pub(super) fn apply_thinking_config(thinking_level: ThinkingLevel, options: &mut
         }
         Some(ReasoningControl::OutputOnly) => {
             options.thinking = None;
+            options.reasoning_effort = None;
         }
         Some(ReasoningControl::AnthropicBudget | ReasoningControl::Boolean) | None => {}
     }
@@ -667,5 +673,15 @@ mod tests {
         };
         apply_thinking_config(ThinkingLevel::High, &mut output_only);
         assert!(output_only.thinking.is_none());
+        apply_thinking_config(ThinkingLevel::Off, &mut output_only);
+        assert_eq!(output_only.reasoning_effort, None);
+
+        let mut boolean_off = CallOptions {
+            reasoning_control: Some(ReasoningControl::Boolean),
+            ..Default::default()
+        };
+        apply_thinking_config(ThinkingLevel::Off, &mut boolean_off);
+        assert!(boolean_off.thinking.is_none());
+        assert_eq!(boolean_off.reasoning_effort, Some(ReasoningEffort::None));
     }
 }

@@ -7,6 +7,7 @@ mod messages;
 mod params;
 mod sanitize;
 
+pub(crate) use messages::apply_request_body_transform_with_options;
 pub use messages::{apply_request_body_transform, transform_message_for_provider};
 pub use params::{
     build_provider_params, chat_template_args_for_model, supports_reasoning_effort,
@@ -270,5 +271,70 @@ mod tests {
             }
             other => panic!("unexpected part: {other:?}"),
         }
+    }
+
+    #[test]
+    fn request_transform_with_options_emits_exo_enable_thinking_only_for_explicit_boolean_or_recovery(
+    ) {
+        use crate::ai::client::CallOptions;
+        use crate::ai::providers::{ReasoningControl, ReasoningEffort};
+        use crate::ai::types::ThinkingConfig;
+
+        let base = json!({
+            "model": "mlx-community/Qwen3.5-9B-4bit",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        let unspecified = apply_request_body_transform_with_options(
+            base.clone(),
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+            &CallOptions {
+                reasoning_control: Some(ReasoningControl::Boolean),
+                ..Default::default()
+            },
+        );
+        assert!(unspecified.get("enable_thinking").is_none());
+
+        let explicit_on = apply_request_body_transform_with_options(
+            base.clone(),
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+            &CallOptions {
+                reasoning_control: Some(ReasoningControl::Boolean),
+                thinking: Some(ThinkingConfig::default()),
+                reasoning_effort: Some(ReasoningEffort::High),
+                ..Default::default()
+            },
+        );
+        assert_eq!(explicit_on["enable_thinking"], Value::Bool(true));
+
+        let explicit_off = apply_request_body_transform_with_options(
+            base.clone(),
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+            &CallOptions {
+                reasoning_control: Some(ReasoningControl::Boolean),
+                reasoning_effort: Some(ReasoningEffort::None),
+                ..Default::default()
+            },
+        );
+        assert_eq!(explicit_off["enable_thinking"], Value::Bool(false));
+
+        let output_only = apply_request_body_transform_with_options(
+            base,
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+            &CallOptions {
+                reasoning_control: Some(ReasoningControl::OutputOnly),
+                thinking: Some(ThinkingConfig::default()),
+                ..Default::default()
+            },
+        );
+        assert!(output_only.get("enable_thinking").is_none());
     }
 }

@@ -126,6 +126,12 @@ enum EmptyCompletionAction {
     Fail,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyCompletionRecovery {
+    InstructionOnly,
+    ReasoningOnly,
+}
+
 fn empty_completion_action(
     text: &str,
     tool_calls: &[AiToolCall],
@@ -434,7 +440,7 @@ fn reset_recovery_flags(
     delegation_nudge_tracker: &mut DelegationNudgeTracker,
     empty_stream_retry_attempted: &mut bool,
     empty_completion_retry_attempted: &mut bool,
-    empty_completion_recovery_pending: &mut bool,
+    empty_completion_recovery_pending: &mut Option<EmptyCompletionRecovery>,
     provider_tool_activity_seen: &mut bool,
     overflow_compact_retry_attempted: &mut bool,
     goal_final_continuation_attempted: &mut bool,
@@ -444,7 +450,7 @@ fn reset_recovery_flags(
     delegation_nudge_tracker.reset_for_steering();
     *empty_stream_retry_attempted = false;
     *empty_completion_retry_attempted = false;
-    *empty_completion_recovery_pending = false;
+    *empty_completion_recovery_pending = None;
     *provider_tool_activity_seen = false;
     *overflow_compact_retry_attempted = false;
     if !active_goal {
@@ -772,7 +778,7 @@ impl AgenticOrchestrator {
         let mut context_ledger = ContextLedger::from_conversation(&conversation);
         let mut empty_stream_retry_attempted = false;
         let mut empty_completion_retry_attempted = false;
-        let mut empty_completion_recovery_pending = false;
+        let mut empty_completion_recovery_pending = None;
         let mut provider_tool_activity_seen = false;
         let mut overflow_compact_retry_attempted = false;
         let mut stale_compaction_reload_attempted = false;
@@ -1075,7 +1081,7 @@ impl AgenticOrchestrator {
                 session_type,
                 user_id.as_deref(),
             );
-            if empty_completion_recovery_pending {
+            if empty_completion_recovery_pending.is_some() {
                 conversation_with_context.push(ModelMessage {
                     role: Role::System,
                     content: vec![Content::text(
@@ -1083,7 +1089,10 @@ impl AgenticOrchestrator {
                     )],
                 });
             }
-            let request_options = provider_options_for_turn(&options, loop_guard_landing.is_some());
+            let mut request_options =
+                provider_options_for_turn(&options, loop_guard_landing.is_some());
+            request_options.reasoning_only_recovery =
+                empty_completion_recovery_pending == Some(EmptyCompletionRecovery::ReasoningOnly);
             let request_estimate = super::estimate_rendered_request_tokens(
                 ai_client.as_ref(),
                 &conversation_with_context,
@@ -1635,7 +1644,7 @@ impl AgenticOrchestrator {
             // reasoning. That is a valid transport response but not a usable
             // assistant turn. Recover semantically once without replaying any
             // completed tool call or polluting canonical conversation history.
-            empty_completion_recovery_pending = false;
+            empty_completion_recovery_pending = None;
             let empty_completion =
                 if loop_guard_landing.is_some() || session_type == SessionType::Hive {
                     EmptyCompletionAction::None
@@ -1651,9 +1660,18 @@ impl AgenticOrchestrator {
             match empty_completion {
                 EmptyCompletionAction::Retry => {
                     empty_completion_retry_attempted = true;
-                    empty_completion_recovery_pending = true;
+                    let reasoning_only = !result.recovery_checkpoint.thinking.trim().is_empty()
+                        || result.usage.reasoning_tokens > 0;
+                    empty_completion_recovery_pending = Some(if reasoning_only {
+                        EmptyCompletionRecovery::ReasoningOnly
+                    } else {
+                        EmptyCompletionRecovery::InstructionOnly
+                    });
                     tracing::warn!(
                         session_id = %session_id,
+                        %provider_call_id,
+                        reasoning_only,
+                        reasoning_tokens = result.usage.reasoning_tokens,
                         "Provider completed without user-visible text or a tool call; requesting one semantic continuation"
                     );
                     clear_recovery_state(&db_path, &session_id);

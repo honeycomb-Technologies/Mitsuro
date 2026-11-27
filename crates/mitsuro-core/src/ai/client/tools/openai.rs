@@ -13,7 +13,7 @@ use crate::ai::format::openai::responses_input::convert_openai_tool_message_for_
 use crate::ai::format::response::{extract_text_from_content, normalize_openai_response};
 use crate::ai::models::ApiFormat;
 use crate::ai::providers::ReasoningControl;
-use crate::ai::transform::apply_request_body_transform;
+use crate::ai::transform::apply_request_body_transform_with_options;
 
 fn build_openai_tool_request_body(
     model: &str,
@@ -313,8 +313,13 @@ impl AiClient {
             append_zai_reasoning_config(&mut body, thinking_enabled);
         }
 
-        let body =
-            apply_request_body_transform(body, self.provider_id(), self.config().api_format, model);
+        let body = apply_request_body_transform_with_options(
+            body,
+            self.provider_id(),
+            self.config().api_format,
+            model,
+            options,
+        );
         let mut request = self.build_request(&self.config().api_url());
         if self.provider_id() == crate::ai::providers::ProviderId::Grok {
             if let Some(conv_id) = normalized_prompt_cache_key(options) {

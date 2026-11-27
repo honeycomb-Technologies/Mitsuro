@@ -17,7 +17,7 @@ use crate::ai::models::ApiFormat;
 use crate::ai::parsers::OpenAIParser;
 use crate::ai::providers::ProviderId;
 use crate::ai::streaming::StreamPart;
-use crate::ai::transform::apply_request_body_transform;
+use crate::ai::transform::apply_request_body_transform_with_options;
 use crate::ai::types::ModelMessage;
 
 fn append_openai_hosted_web_search_tool(
@@ -308,11 +308,12 @@ impl AiClient {
             Some(options),
             self.config().parallel_tool_call_transport(),
         );
-        let body = apply_request_body_transform(
+        let body = apply_request_body_transform_with_options(
             body,
             self.provider_id(),
             self.config().api_format,
             &self.config().model,
+            options,
         );
         log_request_metrics(
             "openai_stream",
@@ -374,6 +375,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::ai::transform::apply_request_body_transform;
     use crate::ai::types::WebSearchConfig;
 
     #[test]

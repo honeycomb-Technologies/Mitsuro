@@ -2229,6 +2229,28 @@ mod tests {
             effective_context_window_for_runtime(true, 1_050_000),
             872_000
         );
+
+        let mut exo_toggle = ModelMetadata::new(
+            "mlx-community/Qwen3.5-9B-4bit",
+            "Qwen3.5-9B-4bit",
+            ProviderId::Exo,
+        )
+        .with_transport(mitsuro_core::ai::models::ApiFormat::OpenAI)
+        .with_thinking(mitsuro_core::ai::providers::ReasoningFormat::OpenAI)
+        .with_reasoning_levels(
+            vec![ReasoningEffort::None, ReasoningEffort::High],
+            Some(ReasoningEffort::High),
+            false,
+        )
+        .with_reasoning_control(ReasoningControl::Boolean);
+        assert_eq!(
+            default_reasoning_effort(&exo_toggle),
+            Some(ReasoningEffort::High)
+        );
+        exo_toggle.reasoning_control = Some(ReasoningControl::OutputOnly);
+        exo_toggle.supported_reasoning_levels.clear();
+        exo_toggle.default_reasoning_level = None;
+        assert_eq!(default_reasoning_effort(&exo_toggle), None);
     }
 
     #[test]
