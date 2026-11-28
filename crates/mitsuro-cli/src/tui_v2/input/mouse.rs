@@ -61,6 +61,16 @@ pub enum MouseResolution {
         column: u16,
         row: u16,
     },
+    /// Click inside the top workspace session / subagent dock (screen coordinates).
+    SessionDockClick {
+        column: u16,
+        row: u16,
+    },
+    /// Click inside the bottom plugin / game dock (screen coordinates).
+    PluginDockClick {
+        column: u16,
+        row: u16,
+    },
 }
 
 pub fn resolve_mouse(snapshot: &LayoutSnapshot, event: MouseEvent) -> Option<MouseResolution> {
@@ -167,6 +177,18 @@ fn resolve_left_down(snapshot: &LayoutSnapshot, position: Position) -> Option<Mo
                         target.clone(),
                     )));
                 }
+            }
+            InteractionIntent::Focus(FocusTarget::PlanDock) => {
+                return Some(MouseResolution::SessionDockClick {
+                    column: position.x,
+                    row: position.y,
+                });
+            }
+            InteractionIntent::Focus(FocusTarget::PluginDock) => {
+                return Some(MouseResolution::PluginDockClick {
+                    column: position.x,
+                    row: position.y,
+                });
             }
             InteractionIntent::Focus(target) => {
                 return Some(MouseResolution::Action(UiAction::FocusChanged(

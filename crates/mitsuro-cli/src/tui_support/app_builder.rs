@@ -99,11 +99,10 @@ pub async fn init_services(
         &model_registry,
     );
 
-    // Skills manager
+    // Skills manager (defer disk scan to background startup warmup so frame 1 paints instantly)
     let global_skills_dir = paths::config_dir().join("skills");
     let project_skills_dir = Some(working_dir.join(".mitsuro").join("skills"));
-    let mut skills = SkillsManager::new(global_skills_dir, project_skills_dir);
-    skills.refresh();
+    let skills = SkillsManager::new(global_skills_dir, project_skills_dir);
     let skills_manager = Arc::new(RwLock::new(skills));
 
     // MCP manager and channels
@@ -222,18 +221,20 @@ fn init_plan_manager(db_path: &Path) -> Option<PlanManager> {
         }
     };
 
-    // Migrate legacy file-based plans
-    match plan_manager.migrate_legacy_plans() {
-        Ok((migrated, skipped)) if migrated > 0 => {
-            tracing::info!(
-                "Migrated {} legacy plans to database ({} skipped)",
-                migrated,
-                skipped
-            );
-        }
-        Ok(_) => {}
-        Err(e) => {
-            tracing::warn!("Failed to migrate legacy plans: {}", e);
+    // Migrate legacy file-based plans only if the legacy plans directory exists.
+    if paths::config_dir().join("plans").is_dir() {
+        match plan_manager.migrate_legacy_plans() {
+            Ok((migrated, skipped)) if migrated > 0 => {
+                tracing::info!(
+                    "Migrated {} legacy plans to database ({} skipped)",
+                    migrated,
+                    skipped
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("Failed to migrate legacy plans: {}", e);
+            }
         }
     }
 

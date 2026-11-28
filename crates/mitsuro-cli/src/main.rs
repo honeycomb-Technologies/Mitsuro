@@ -18,6 +18,7 @@ pub(crate) use mitsuro_core::{acp, agent, ai, paths, plan, process, storage, too
 
 mod oneshot;
 mod serve;
+mod skills_cmd;
 mod tui_support;
 mod tui_v2;
 mod update_cmd;
@@ -69,7 +70,7 @@ struct Cli {
     local: bool,
 
     /// Explicit Mitsuro server URL (overrides MITSURO_SERVER_URL)
-    #[arg(long = "server")]
+    #[arg(long = "server", global = true)]
     server: Option<String>,
 
     /// Emit machine-readable NDJSON events in one-shot mode
@@ -129,6 +130,23 @@ enum Commands {
     Threads {
         #[command(subcommand)]
         command: ThreadsCommand,
+    },
+
+    /// Manage local skills, discovery roots, and install from open Agent Skills registries
+    Skills {
+        #[command(subcommand)]
+        command: skills_cmd::SkillsCommand,
+    },
+
+    /// Internal isolated LibRetro dock worker process (spawned by Mitsuro TUI)
+    #[command(name = "__dock-retroarch", hide = true)]
+    DockRetroArch {
+        #[arg(long)]
+        core: PathBuf,
+        #[arg(long)]
+        rom: PathBuf,
+        #[arg(long)]
+        save_dir: PathBuf,
     },
 }
 
@@ -197,13 +215,20 @@ struct RunScheduleResponse {
     session_id: String,
 }
 
-fn server_url() -> String {
-    mitsuro_core::identity::env_var("MITSURO_SERVER_URL")
-        .unwrap_or_else(|_| "http://localhost:3000".to_string())
+fn server_url(explicit: Option<&str>) -> String {
+    explicit
+        .map(str::to_owned)
+        .or_else(|| mitsuro_core::identity::env_var("MITSURO_SERVER_URL").ok())
+        .unwrap_or_else(|| "http://localhost:3000".to_string())
+        .trim_end_matches('/')
+        .to_owned()
 }
 
-async fn run_schedules_command(command: SchedulesCommand) -> Result<()> {
-    let base = server_url();
+async fn run_schedules_command(
+    command: SchedulesCommand,
+    server_override: Option<&str>,
+) -> Result<()> {
+    let base = server_url(server_override);
     let client = reqwest::Client::new();
 
     match command {
@@ -325,10 +350,11 @@ fn restore_terminal() {
     let _ = std::io::stdout().flush();
 }
 
-async fn run_projects_command(command: ProjectsCommand, server_override: Option<&str>) -> Result<()> {
-    let base = server_override
-        .map(|u| u.trim_end_matches('/').to_string())
-        .unwrap_or_else(server_url);
+async fn run_projects_command(
+    command: ProjectsCommand,
+    server_override: Option<&str>,
+) -> Result<()> {
+    let base = server_url(server_override);
     let client = reqwest::Client::new();
     match command {
         ProjectsCommand::List => {
@@ -342,8 +368,8 @@ async fn run_projects_command(command: ProjectsCommand, server_override: Option<
                 return Ok(());
             }
             println!(
-                "{:<38} {:<20} {:<8} {}",
-                "PROJECT ID", "NAME", "THREADS", "ROOT PATH"
+                "{:<38} {:<20} {:<8} ROOT PATH",
+                "PROJECT ID", "NAME", "THREADS"
             );
             println!("{}", "-".repeat(100));
             for project in response.projects {
@@ -378,9 +404,7 @@ async fn run_projects_command(command: ProjectsCommand, server_override: Option<
 }
 
 async fn run_threads_command(command: ThreadsCommand, server_override: Option<&str>) -> Result<()> {
-    let base = server_override
-        .map(|u| u.trim_end_matches('/').to_string())
-        .unwrap_or_else(server_url);
+    let base = server_url(server_override);
     let client = reqwest::Client::new();
     match command {
         ThreadsCommand::Search { query, limit } => {
@@ -424,7 +448,7 @@ async fn main() -> Result<()> {
     }
 
     if let Some(Commands::Schedules { command }) = cli.command {
-        return run_schedules_command(command).await;
+        return run_schedules_command(command, cli.server.as_deref()).await;
     }
 
     if let Some(Commands::Projects { command }) = cli.command {
@@ -433,6 +457,23 @@ async fn main() -> Result<()> {
 
     if let Some(Commands::Threads { command }) = cli.command {
         return run_threads_command(command, cli.server.as_deref()).await;
+    }
+
+    if let Some(Commands::Skills { command }) = cli.command {
+        let working_dir = match cli.cwd {
+            Some(path) => path,
+            None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        return skills_cmd::run(command, &working_dir).await;
+    }
+
+    if let Some(Commands::DockRetroArch {
+        core,
+        rom,
+        save_dir,
+    }) = cli.command
+    {
+        return tui_v2::plugin_dock::retroarch_worker::run_worker(core, rom, save_dir);
     }
 
     if cli.command.is_none() {
@@ -521,6 +562,8 @@ async fn main() -> Result<()> {
             | Commands::Schedules { .. }
             | Commands::Projects { .. }
             | Commands::Threads { .. }
+            | Commands::Skills { .. }
+            | Commands::DockRetroArch { .. }
             | Commands::Update { .. },
         ) => {
             unreachable!()
@@ -530,15 +573,20 @@ async fn main() -> Result<()> {
                 .cwd
                 .clone()
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            let resume_session_id = cli
-                .resume
-                .as_deref()
-                .and_then(|arg| oneshot::resolve_local_resume_session(arg, &working_dir));
+            let resume_session_id = if cli.local {
+                cli.resume
+                    .as_deref()
+                    .and_then(|arg| oneshot::resolve_local_resume_session(arg, &working_dir))
+            } else {
+                cli.resume.clone()
+            };
             let options = tui_v2::TuiLaunchOptions {
                 cwd: cli.cwd,
                 resume_session_id,
                 model: cli.model,
                 yolo: cli.yolo,
+                local_only: cli.local,
+                server_url: cli.server.clone(),
             };
             match tui_v2::run_with_options(options).await? {
                 tui_v2::TuiOutcome::Quit => {}
@@ -582,6 +630,29 @@ mod cli_contract_tests {
                 desktop_managed: true,
             })
         ));
+    }
+
+    #[test]
+    fn oneshot_schedule_target_accepts_explicit_server_before_or_after_subcommand() {
+        for args in [
+            [
+                "mitsuro",
+                "--server",
+                "http://example.test/",
+                "schedules",
+                "list",
+            ],
+            [
+                "mitsuro",
+                "schedules",
+                "list",
+                "--server",
+                "http://example.test/",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(server_url(cli.server.as_deref()), "http://example.test");
+        }
     }
 
     #[test]
@@ -636,8 +707,7 @@ mod cli_contract_tests {
         assert!(parsed.local);
         assert!(parsed.json);
 
-        let projects =
-            Cli::try_parse_from(["mitsuro", "projects", "list"]).expect("projects list");
+        let projects = Cli::try_parse_from(["mitsuro", "projects", "list"]).expect("projects list");
         assert!(matches!(
             projects.command,
             Some(Commands::Projects {
@@ -652,6 +722,21 @@ mod cli_contract_tests {
             Some(Commands::Threads {
                 command: ThreadsCommand::Search { query, .. }
             }) if query == "Liquid Glass"
+        ));
+
+        let skills_install = Cli::try_parse_from([
+            "mitsuro",
+            "skills",
+            "install",
+            "openai/skills/skills/.curated/gh-fix-ci",
+            "--project",
+        ])
+        .expect("skills install");
+        assert!(matches!(
+            skills_install.command,
+            Some(Commands::Skills {
+                command: skills_cmd::SkillsCommand::Install { spec, project: true, .. }
+            }) if spec == "openai/skills/skills/.curated/gh-fix-ci"
         ));
     }
 }

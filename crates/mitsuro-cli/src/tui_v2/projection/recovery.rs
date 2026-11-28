@@ -15,6 +15,7 @@ use super::{tool_output::parse_tool_arguments, ConversationProjection};
 
 impl ConversationProjection {
     pub fn merge_recovery(&mut self, recovery: &SessionRecoveryState) {
+        self.bump_version();
         let turn_state = match recovery.status {
             RecoveryStatus::AwaitingInput => TurnState::AwaitingInput,
             RecoveryStatus::Interrupted => TurnState::Interrupted,

@@ -1,6 +1,7 @@
 //! Conversation projection transformed into measurable semantic rows.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
@@ -32,6 +33,7 @@ pub enum DisplayPartKind {
     Thinking {
         status: StatusKind,
         expanded: bool,
+        has_content: bool,
         lines: Vec<String>,
     },
     Tool(ToolDisplay),
@@ -45,7 +47,7 @@ pub enum DisplayPartKind {
 pub struct DisplayPart {
     pub id: PartId,
     pub revision: u64,
-    pub measurement_text: String,
+    pub measurement_text: Cow<'static, str>,
     pub kind: DisplayPartKind,
 }
 
@@ -71,7 +73,12 @@ impl ConversationDisplayList {
         viewport_height: u16,
         force_materialize: Option<&PartId>,
     ) -> Self {
-        let mut parts = Vec::new();
+        let estimated: usize = conversation
+            .turns
+            .iter()
+            .map(|t| usize::from(t.user.is_some()) + t.parts.len())
+            .sum();
+        let mut parts = Vec::with_capacity(estimated);
         for turn in &conversation.turns {
             if let Some(user) = &turn.user {
                 let mut text = user.text.clone();
@@ -98,10 +105,21 @@ impl ConversationDisplayList {
             .iter()
             .filter_map(|part| match &part.kind {
                 DisplayPartKind::Tool(tool) if tool.expandable => Some(part.id.clone()),
-                DisplayPartKind::Thinking { lines, .. } if !lines.is_empty() => {
+                DisplayPartKind::Thinking { has_content, .. } if *has_content => {
                     Some(part.id.clone())
                 }
                 _ => None,
+            })
+            .collect()
+    }
+
+    pub fn expandable_mask(&self) -> Vec<bool> {
+        self.parts
+            .iter()
+            .map(|part| match &part.kind {
+                DisplayPartKind::Tool(tool) => tool.expandable,
+                DisplayPartKind::Thinking { has_content, .. } => *has_content,
+                _ => false,
             })
             .collect()
     }
@@ -136,7 +154,10 @@ impl ConversationDisplayList {
         self.parts
             .iter()
             .map(|part| {
-                let expansion =
+                let is_user = matches!(part.kind, DisplayPartKind::User { .. });
+                let expansion = if is_user {
+                    ExpansionMode::UserBubble
+                } else {
                     artifacts
                         .get(&part.id)
                         .map_or(ExpansionMode::Collapsed, |artifact| {
@@ -147,8 +168,8 @@ impl ConversationDisplayList {
                             } else {
                                 ExpansionMode::Collapsed
                             }
-                        });
-                let is_user = matches!(part.kind, DisplayPartKind::User { .. });
+                        })
+                };
                 // User bubbles hug the right edge and expand left, with light
                 // horizontal chrome (border + a couple cols of side pad).
                 let measure_width = if is_user {
@@ -167,15 +188,10 @@ impl ConversationDisplayList {
                     },
                     text: &part.measurement_text,
                 };
-                let measured = if matches!(part.kind, DisplayPartKind::Agent { .. }) {
+                if matches!(part.kind, DisplayPartKind::Agent { .. }) {
                     cache.measure_markdown(request, semantic_theme)
                 } else {
                     cache.measure(request)
-                };
-                if is_user {
-                    Arc::new(with_user_bubble_chrome(measured.as_ref()))
-                } else {
-                    measured
                 }
             })
             .collect()
@@ -196,30 +212,6 @@ pub fn user_wrap_width(column_width: u16) -> u16 {
     // ~half the transcript column — compact chat bubble, not a full-width bar.
     let preferred = (column_width / 2).max(8);
     preferred.min(available).max(8)
-}
-
-/// Adds top/bottom border rows only (horizontal pad is paint-time).
-fn with_user_bubble_chrome(measured: &MeasuredPart) -> MeasuredPart {
-    use crate::tui_v2::layout::measure::MeasuredRow;
-
-    let empty = |source_start: usize| MeasuredRow {
-        text: String::new(),
-        source_start,
-        source_end: source_start,
-        column_offsets: vec![source_start],
-    };
-    let mut rows = Vec::with_capacity(measured.rows.len().saturating_add(2));
-    // top border, content…, bottom border
-    rows.push(empty(0));
-    rows.extend(measured.rows.iter().cloned());
-    let tail = measured.rows.last().map(|row| row.source_end).unwrap_or(0);
-    rows.push(empty(tail));
-    MeasuredPart {
-        key: measured.key.clone(),
-        rows,
-        markdown: None,
-        weight: measured.weight.saturating_add(2 * 8),
-    }
 }
 
 fn is_activity(kind: &DisplayPartKind) -> bool {
@@ -249,16 +241,21 @@ fn display_part(
             },
         ),
         TimelinePart::Thinking(thinking) => {
-            let lines = thinking
-                .content
-                .lines()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            // Collapsed by default; expand only via explicit UI state (click/toggle).
+            // Collapsed by default; only materialize owned lines when expanded or forced.
             let expanded = force_materialize.is_some_and(|id| id == &thinking.id)
                 || artifact_state
                     .get(&thinking.id)
                     .is_some_and(|state| state.expanded || state.fullscreen);
+            let has_content = !thinking.content.is_empty();
+            let lines = if expanded {
+                thinking
+                    .content
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             // Cap tall thoughts to a scrollable window (same spirit as bash).
             let rows = if expanded {
                 thinking_panel_rows(lines.len().max(1), viewport_height)
@@ -275,6 +272,7 @@ fn display_part(
                         StatusKind::Idle
                     },
                     expanded,
+                    has_content,
                     lines,
                 },
             )
@@ -348,7 +346,12 @@ fn display_part(
     }
 }
 
-fn display(id: PartId, measurement_text: String, kind: DisplayPartKind) -> DisplayPart {
+fn display(
+    id: PartId,
+    measurement_text: impl Into<Cow<'static, str>>,
+    kind: DisplayPartKind,
+) -> DisplayPart {
+    let measurement_text = measurement_text.into();
     let mut hasher = DefaultHasher::new();
     id.hash(&mut hasher);
     measurement_text.hash(&mut hasher);
@@ -390,15 +393,15 @@ fn thinking_panel_rows(content_rows: usize, viewport_height: u16) -> usize {
     content_rows.min(window).max(1)
 }
 
-fn expandable_measurement(_label: &str, expanded: bool, panel_rows: usize) -> String {
+fn expandable_measurement(_label: &str, expanded: bool, panel_rows: usize) -> Cow<'static, str> {
     if expanded {
         // Height is encoded as trailing newlines; the header label itself must
         // never wrap or collapsed/expanded tools grow phantom panel chrome rows.
-        format!("·{}", "\n".repeat(panel_rows))
+        Cow::Owned(format!("·{}", "\n".repeat(panel_rows)))
     } else {
         // Collapsed height is always one row. Do not measure the real summary —
         // long bash/write paths wrap and used to paint full-width ─ bars under
         // the header via render_panel_row.
-        "·".to_owned()
+        Cow::Borrowed("·")
     }
 }

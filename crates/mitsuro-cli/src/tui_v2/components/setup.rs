@@ -90,7 +90,13 @@ pub fn render(
                         Style::default().fg(theme.foreground_muted),
                     ));
                 }
-                for (index, provider) in setup.providers.iter().enumerate().skip(start).take(end - start) {
+                for (index, provider) in setup
+                    .providers
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(end - start)
+                {
                     let active = index == selected;
                     let status = if provider.connected {
                         if provider.id.is_local() {

@@ -64,6 +64,16 @@ pub(super) fn project_persisted_messages(
                     .id
                     .clone()
                     .unwrap_or_else(|| format!("message:{message_index}"));
+                if attachments.is_empty() {
+                    if let Some(completed) = mitsuro_core::agent::parse_child_completion_text(&text)
+                    {
+                        projection.push_child_completion_notice(
+                            &format!("child-complete:{message_id}"),
+                            &completed,
+                        );
+                        continue;
+                    }
+                }
                 projection.push_user_prompt(&message_id, text, attachments, false);
             }
             Role::Assistant => {

@@ -136,6 +136,7 @@ pub struct SelectionRow {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PartLayout {
+    pub part_index: usize,
     pub part_id: PartId,
     pub revision: u64,
     pub full_height: u32,

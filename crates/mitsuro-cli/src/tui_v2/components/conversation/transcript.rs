@@ -1,6 +1,6 @@
 //! Visible-only transcript renderer.
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use ratatui::{
     layout::{Alignment, Rect},
@@ -42,31 +42,35 @@ pub fn render_transcript(
     measured: &[Arc<MeasuredPart>],
     theme: SemanticTheme,
 ) {
-    // Animate every live/running row — parallel agent tools must all spin,
-    // not just the most recently started one.
-    let animated = display
-        .parts
-        .iter()
-        .filter(|part| match &part.kind {
-            DisplayPartKind::Tool(tool) => tool.status == StatusKind::Running,
-            DisplayPartKind::Thinking { status, .. } => *status == StatusKind::Running,
-            _ => false,
-        })
-        .map(|part| part.id.clone())
-        .collect::<HashSet<_>>();
     for part_layout in &layout.transcript.parts {
         let Some(display_part) = display
             .parts
-            .iter()
-            .find(|part| part.id == part_layout.part_id)
+            .get(part_layout.part_index)
+            .filter(|part| part.id == part_layout.part_id)
+            .or_else(|| {
+                display
+                    .parts
+                    .iter()
+                    .find(|part| part.id == part_layout.part_id)
+            })
         else {
             continue;
         };
         let Some(measured_part) = measured
-            .iter()
-            .find(|part| part.key.part_id == part_layout.part_id)
+            .get(part_layout.part_index)
+            .filter(|part| part.key.part_id == part_layout.part_id)
+            .or_else(|| {
+                measured
+                    .iter()
+                    .find(|part| part.key.part_id == part_layout.part_id)
+            })
         else {
             continue;
+        };
+        let animate = match &display_part.kind {
+            DisplayPartKind::Tool(tool) => tool.status == StatusKind::Running,
+            DisplayPartKind::Thinking { status, .. } => *status == StatusKind::Running,
+            _ => false,
         };
         render_part(
             frame,
@@ -75,7 +79,7 @@ pub fn render_transcript(
             measured_part,
             state,
             theme,
-            animated.contains(&part_layout.part_id),
+            animate,
         );
     }
     if state.transcript.unseen_parts > 0 {
@@ -223,7 +227,7 @@ fn render_part(
             ExpandableContent {
                 family: &tool.label,
                 summary: &tool.summary,
-                metadata: &tool.metadata,
+                metadata: tool.metadata,
                 status: tool.status,
                 expandable: tool.expandable,
                 expanded: tool.expanded,
@@ -238,17 +242,23 @@ fn render_part(
         DisplayPartKind::Thinking {
             status,
             expanded,
+            has_content,
             lines,
         } => {
-            let thinking_lines: Vec<crate::tui_v2::presentation::tool::ArtifactLine> = lines
-                .iter()
-                .map(|line| crate::tui_v2::presentation::tool::ArtifactLine {
-                    kind: crate::tui_v2::presentation::tool::ArtifactLineKind::Plain,
-                    text: line.clone(),
-                    chunks: Vec::new(),
-                    gutter: String::new(),
-                })
-                .collect();
+            let thinking_lines: Vec<crate::tui_v2::presentation::tool::ArtifactLine> = if *expanded
+            {
+                lines
+                    .iter()
+                    .map(|line| crate::tui_v2::presentation::tool::ArtifactLine {
+                        kind: crate::tui_v2::presentation::tool::ArtifactLineKind::Plain,
+                        text: line.clone(),
+                        chunks: Vec::new(),
+                        gutter: String::new(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             render_expandable(
                 frame,
                 layout,
@@ -258,7 +268,7 @@ fn render_part(
                     summary: "thinking",
                     metadata: "",
                     status: *status,
-                    expandable: !lines.is_empty(),
+                    expandable: *has_content,
                     expanded: *expanded,
                     panel_kind: crate::tui_v2::presentation::tool::ArtifactPanelKind::Generic,
                     lines: &thinking_lines,

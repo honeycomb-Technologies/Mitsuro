@@ -24,6 +24,7 @@ use super::{
 
 impl ConversationProjection {
     pub fn apply_event(&mut self, event: LoopEvent) {
+        self.bump_version();
         match event {
             LoopEvent::TextDelta { delta } => self.append_agent_text(&delta, Vec::new()),
             LoopEvent::TextDeltaWithCitations { delta, citations } => {
@@ -62,17 +63,23 @@ impl ConversationProjection {
                 output,
                 is_error,
             } => {
-                let tool = self.upsert_tool(
-                    &id,
-                    "",
-                    if is_error {
-                        ToolStatus::Failed
-                    } else {
-                        ToolStatus::Succeeded
-                    },
-                    false,
-                );
+                let background_child = if !is_error {
+                    super::tool_output::background_agent_child_id(&output)
+                } else {
+                    None
+                };
+                let status = if is_error {
+                    ToolStatus::Failed
+                } else if background_child.is_some() {
+                    ToolStatus::Running
+                } else {
+                    ToolStatus::Succeeded
+                };
+                let tool = self.upsert_tool(&id, "", status, false);
                 finalize_tool_output(&mut tool.artifact, &tool.name, &output);
+                if let Some(child_id) = background_child {
+                    tool.artifact.provenance.path = Some(child_id);
+                }
                 self.clear_pending_interaction(&id);
             }
             LoopEvent::AwaitingInput {
@@ -128,7 +135,12 @@ impl ConversationProjection {
             } => {
                 let ordinal = self.presentation().turns.len();
                 let id = pending_id.unwrap_or_else(|| format!("derived:{ordinal}"));
-                self.push_user_prompt(&format!("steering:{id}"), message, Vec::new(), true);
+                if let Some(completed) = mitsuro_core::agent::parse_child_completion_text(&message)
+                {
+                    self.push_child_completion_notice(&format!("child-complete:{id}"), &completed);
+                } else {
+                    self.push_user_prompt(&format!("steering:{id}"), message, Vec::new(), true);
+                }
             }
             LoopEvent::ServerToolStart { id, name } => {
                 self.upsert_tool(&id, &name, ToolStatus::Running, true);

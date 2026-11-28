@@ -76,7 +76,7 @@ pub async fn run(opts: OneShotOptions) -> Result<()> {
     run_local_fallback(&opts).await
 }
 
-async fn resolve_or_autostart_server(explicit_url: Option<&str>) -> Result<String> {
+pub(crate) async fn resolve_or_autostart_server(explicit_url: Option<&str>) -> Result<String> {
     if let Some(url) = explicit_url.map(str::trim).filter(|u| !u.is_empty()) {
         return Ok(url.trim_end_matches('/').to_string());
     }
@@ -90,13 +90,15 @@ async fn resolve_or_autostart_server(explicit_url: Option<&str>) -> Result<Strin
         return Ok(format!("http://127.0.0.1:{}", instance.port));
     }
 
-    // Auto-start a detached local loopback `mitsuro serve --desktop-managed`
+    // Auto-start a fully detached `mitsuro serve --desktop-managed` daemon so
+    // closing the terminal window (SIGHUP) or exiting TUI never kills the server.
     let exe = std::env::current_exe().context("resolving current mitsuro executable")?;
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["serve", "--desktop-managed"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    detach_daemon_command(&mut cmd);
     cmd.spawn()
         .context("auto-starting background `mitsuro serve --desktop-managed`")?;
 
@@ -112,6 +114,32 @@ async fn resolve_or_autostart_server(explicit_url: Option<&str>) -> Result<Strin
         "timed out waiting for auto-started mitsuro server to become healthy"
     ))
 }
+
+#[cfg(unix)]
+fn detach_daemon_command(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `setsid()` is async-signal-safe and detaches the spawned daemon
+    // into its own session/process group so terminal hangup cannot terminate it.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(windows)]
+fn detach_daemon_command(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn detach_daemon_command(_cmd: &mut std::process::Command) {}
 
 async fn run_against_server(base_url: &str, opts: &OneShotOptions) -> Result<()> {
     let client = reqwest::Client::builder()
@@ -183,11 +211,11 @@ async fn run_against_server(base_url: &str, opts: &OneShotOptions) -> Result<()>
 
     let mut active_session_id = session_id;
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     let mut printed_text = false;
-    let mut stream_error: Option<String> = None;
+    let mut outcome = StreamOutcome::default();
 
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -209,11 +237,11 @@ async fn run_against_server(base_url: &str, opts: &OneShotOptions) -> Result<()>
             next = stream.next() => {
                 let Some(chunk) = next else { break };
                 let bytes = chunk.context("reading SSE stream")?;
-                buffer.push_str(&String::from_utf8_lossy(&bytes));
+                buffer.extend_from_slice(&bytes);
 
-                while let Some(pos) = buffer.find('\n') {
-                    let line = buffer[..pos].trim_end_matches('\r').to_string();
-                    buffer.drain(..=pos);
+                while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+                    let line: Vec<_> = buffer.drain(..=pos).collect();
+                    let line = std::str::from_utf8(&line).context("invalid UTF-8 in SSE event")?;
                     let Some(payload) = line.strip_prefix("data:") else {
                         continue;
                     };
@@ -221,16 +249,15 @@ async fn run_against_server(base_url: &str, opts: &OneShotOptions) -> Result<()>
                     if payload.is_empty() || payload == "[DONE]" {
                         continue;
                     }
-                    let Ok(event) = serde_json::from_str::<Value>(payload) else {
-                        continue;
-                    };
+                    let event: Value = serde_json::from_str(payload).context("invalid SSE event JSON")?;
+                    outcome.observe(&event);
                     if let Some(sid) = event.get("session_id").and_then(Value::as_str) {
                         active_session_id = Some(sid.to_string());
                     }
 
                     if opts.json_output {
-                        let _ = writeln!(stdout, "{payload}");
-                        let _ = stdout.flush();
+                        writeln!(stdout, "{payload}")?;
+                        stdout.flush()?;
                         continue;
                     }
 
@@ -255,14 +282,6 @@ async fn run_against_server(base_url: &str, opts: &OneShotOptions) -> Result<()>
                                 "[approval required] {name} (re-run with --yolo for autonomous one-shot execution)"
                             );
                         }
-                        "error" => {
-                            let msg = event
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown server error")
-                                .to_string();
-                            stream_error = Some(msg);
-                        }
                         _ => {}
                     }
                 }
@@ -275,10 +294,48 @@ async fn run_against_server(base_url: &str, opts: &OneShotOptions) -> Result<()>
         let _ = stdout.flush();
     }
 
-    if let Some(err) = stream_error {
-        anyhow::bail!("{err}");
+    outcome.finish()
+}
+
+#[derive(Default)]
+struct StreamOutcome {
+    completed: bool,
+    error: Option<String>,
+}
+
+impl StreamOutcome {
+    fn observe(&mut self, event: &Value) {
+        match event["type"].as_str() {
+            Some("error") => {
+                self.error = Some(
+                    event["error"]
+                        .as_str()
+                        .unwrap_or("unknown server error")
+                        .into(),
+                )
+            }
+            Some("finish") => match event["stop_reason"].as_str() {
+                Some("completed") => self.completed = true,
+                reason => {
+                    self.error.get_or_insert_with(|| {
+                        format!("turn stopped: {}", reason.unwrap_or("unknown"))
+                    });
+                }
+            },
+            _ => {}
+        }
     }
-    Ok(())
+
+    fn finish(self) -> Result<()> {
+        if let Some(error) = self.error {
+            anyhow::bail!("{error}");
+        }
+        anyhow::ensure!(
+            self.completed,
+            "SSE stream ended before a completed finish event"
+        );
+        Ok(())
+    }
 }
 
 async fn find_latest_server_session(
@@ -309,6 +366,9 @@ async fn run_local_fallback(opts: &OneShotOptions) -> Result<()> {
     // In `--local` mode, spin up an ephemeral in-process loopback server bound
     // to port 0 so CLI one-shot shares the exact same canonical server pipeline
     // without requiring an external daemon.
+    let _reservation = server_instance::reserve_local_runtime().context(
+        "cannot reserve the database for a local turn; omit --local to use the running server",
+    )?;
     let mut working_dir = opts.working_dir.clone();
     if let Some(ref project_query) = opts.project {
         let db_path = paths::config_dir().join("mitsuro.db");
@@ -335,38 +395,29 @@ async fn run_local_fallback(opts: &OneShotOptions) -> Result<()> {
         database_path: None,
     };
 
-    let server_handle = tokio::spawn(async move {
-        let _ = mitsuro_server::start_desktop_managed_server_with_listener_and_shutdown(
-            config,
-            listener,
-            async move {
-                let _ = shutdown_rx.await;
-            },
-        )
-        .await;
-    });
-
+    let server = mitsuro_server::start_local_oneshot_with_listener_and_shutdown(
+        config,
+        listener,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    );
+    tokio::pin!(server);
     let base_url = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if client
-            .get(format!("{base_url}/health"))
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
     let mut local_opts = opts.clone();
     local_opts.working_dir = working_dir;
-    let outcome = run_against_server(&base_url, &local_opts).await;
-    let _ = shutdown_tx.send(());
-    let _ = server_handle.await;
-    outcome
+    local_opts.project = None; // Already resolved under the DB reservation.
+                               // The socket is pre-bound: the request can wait in the listener backlog
+                               // during initialization. Surface startup failures instead of probing health.
+    tokio::select! {
+        biased;
+        result = &mut server => { result?; anyhow::bail!("local server stopped before the turn finished") }
+        result = run_against_server(&base_url, &local_opts) => {
+            let _ = shutdown_tx.send(());
+            server.await?;
+            result
+        }
+    }
 }
 
 /// Resolve an initial session ID for TUI `--resume` directly from local SQLite.
@@ -387,4 +438,58 @@ pub fn resolve_local_resume_session(
         .and_then(|list| list.into_iter().next())
         .or_else(|| manager.list_sessions(None).ok()?.into_iter().next())
         .map(|s| s.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn mock_turn(body: &str, json_output: bool) -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            socket.read(&mut request).await.unwrap();
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let opts = OneShotOptions {
+            prompt: "test".into(),
+            working_dir: PathBuf::from("."),
+            project: None,
+            resume_session_id: None,
+            model: None,
+            yolo: false,
+            local_only: false,
+            server_url: None,
+            json_output,
+        };
+        let result = run_against_server(&base, &opts).await;
+        server.await?;
+        result
+    }
+
+    #[tokio::test]
+    async fn oneshot_both_renderers_require_completed_finish_and_preserve_errors() {
+        let completed = r#"data: {"type":"finish","stop_reason":"completed"}"#;
+        let error = r#"data: {"type":"error","error":"provider refused"}"#;
+        for json_output in [true, false] {
+            mock_turn(&format!("{completed}\n\n"), json_output)
+                .await
+                .unwrap();
+            let err = mock_turn(&format!("{error}\n\n{completed}\n\n"), json_output)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "provider refused");
+            assert!(mock_turn("data: [DONE]\n\n", json_output).await.is_err());
+            assert!(mock_turn(
+                "data: {\"type\":\"finish\",\"stop_reason\":\"user_abort\"}\n\n",
+                json_output
+            )
+            .await
+            .is_err());
+        }
+    }
 }

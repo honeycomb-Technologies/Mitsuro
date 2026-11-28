@@ -117,11 +117,32 @@ pub struct SetupUiState {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExtensionsTab {
+    #[default]
+    Installed,
+    Roots,
+    Registry,
+}
+
+impl ExtensionsTab {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Installed => Self::Roots,
+            Self::Roots => Self::Registry,
+            Self::Registry => Self::Installed,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PickerUiState {
     pub query: String,
     pub selected: usize,
     pub error: Option<String>,
+    pub extensions_tab: ExtensionsTab,
+    pub registry_loading: bool,
+    pub status_notice: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -450,6 +471,18 @@ impl ComposerUiState {
         self.refresh_assist();
     }
 
+    /// Apply a live draft typed on another connected surface without stealing focus.
+    pub fn apply_remote_draft(&mut self, text: &str, cursor_offset: Option<usize>) {
+        let (width, rows) = self.active_metrics(80, 6);
+        self.follow_cursor = true;
+        self.buffer.set_content_and_cursor(text, cursor_offset);
+        self.buffer.ensure_cursor_visible(width, rows);
+        self.autocomplete_open = false;
+        self.autocomplete_selected = 0;
+        self.file_search_open = false;
+        self.file_search_selected = 0;
+    }
+
     pub fn move_left_width(&mut self, width: usize, visible_rows: usize) {
         self.follow_cursor = true;
         self.field_width = width.max(1);
@@ -577,7 +610,11 @@ impl ComposerUiState {
     }
 
     fn refresh_assist(&mut self) {
-        self.autocomplete_open = !crate::tui_v2::input::slash::suggestions(self.text()).is_empty();
+        let trimmed = self.text().trim();
+        let slash_query = trimmed.starts_with('/')
+            && !trimmed.contains(char::is_whitespace)
+            && !trimmed.get(1..).is_some_and(|value| value.contains('/'));
+        self.autocomplete_open = slash_query;
         self.autocomplete_selected = 0;
         self.file_search_open = !self.autocomplete_open
             && crate::tui_v2::input::file_search::active_query(self.text(), self.cursor_byte())
@@ -599,6 +636,7 @@ pub struct UiState {
     pub focus: FocusTarget,
     pub transcript: TranscriptUiState,
     pub artifacts: BTreeMap<PartId, ArtifactUiState>,
+    pub artifacts_version: u64,
     pub composer: ComposerUiState,
     pub decision_dock: DecisionDockUiState,
     pub setup: SetupUiState,
@@ -618,6 +656,8 @@ pub struct UiState {
     pub title_edit: TitleEditState,
     /// Workspace chrome for the context bar (git diff + agent context fill).
     pub workspace: WorkspaceChromeState,
+    /// Label of another connected surface currently typing live into the active composer.
+    pub remote_typist: Option<String>,
     pub viewport: (u16, u16),
     next_overlay_sequence: u64,
 }
@@ -686,23 +726,26 @@ impl TitleEditState {
     }
 }
 
-/// Wide workspace dock: plan band over plugin well.
+/// Wide workspace dock: session/subagent/plan band over plugin well.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DockUiState {
-    /// Percent of dock height for the plan panel (20–80).
+    /// Percent of dock height for the top session panel (20–80).
     pub plan_ratio_percent: u8,
     /// Plugin well is the active interaction target.
     pub plugin_focused: bool,
-    /// Vertical scroll offset (rows) inside the plan dock body.
+    /// Vertical scroll offset (rows) inside the top session dock body.
     pub plan_scroll: u16,
+    /// Vertical scroll offset (rows) inside the subagent conversation inspector overlay.
+    pub subagent_scroll: u16,
 }
 
 impl Default for DockUiState {
     fn default() -> Self {
         Self {
-            plan_ratio_percent: 42,
+            plan_ratio_percent: 48,
             plugin_focused: false,
             plan_scroll: 0,
+            subagent_scroll: 0,
         }
     }
 }
@@ -727,6 +770,7 @@ impl UiState {
             focus: FocusTarget::Composer,
             transcript: TranscriptUiState::default(),
             artifacts: BTreeMap::new(),
+            artifacts_version: 0,
             composer: ComposerUiState::default(),
             decision_dock: DecisionDockUiState::default(),
             setup: SetupUiState::default(),
@@ -746,6 +790,7 @@ impl UiState {
             attachment_preview: None,
             title_edit: TitleEditState::default(),
             workspace: WorkspaceChromeState::default(),
+            remote_typist: None,
             viewport: (0, 0),
             next_overlay_sequence: 1,
         }
@@ -766,6 +811,10 @@ impl UiState {
                 .map(|notice| notice.new_version.clone()),
             _ => None,
         }
+    }
+
+    pub fn bump_artifacts_version(&mut self) {
+        self.artifacts_version = self.artifacts_version.wrapping_add(1);
     }
 
     pub(crate) fn take_overlay_sequence(&mut self) -> u64 {

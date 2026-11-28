@@ -8,9 +8,11 @@ mod input;
 mod layout;
 mod model;
 mod motion;
+pub(crate) mod plugin_dock;
 mod presentation;
 mod projection;
 mod render;
+mod server_bridge;
 mod services;
 mod terminal;
 
@@ -28,6 +30,8 @@ pub struct TuiLaunchOptions {
     pub resume_session_id: Option<String>,
     pub model: Option<String>,
     pub yolo: bool,
+    pub local_only: bool,
+    pub server_url: Option<String>,
 }
 
 /// How the TUI finished.

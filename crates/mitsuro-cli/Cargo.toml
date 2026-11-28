@@ -21,6 +21,9 @@ anyhow = "1.0"
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+toml = "0.8"
+base64 = "0.22"
+flate2 = "1.0"
 
 # Logging
 tracing = "0.1"
@@ -30,8 +33,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures = "0.3"
 tokio-stream = "0.1"
 
-# HTTP
+# HTTP / WebSocket
 reqwest = { version = "0.12", features = ["json", "stream"] }
+tokio-tungstenite = "0.24"
 
 # Terminal UI
 ratatui = "0.29"
@@ -72,6 +76,9 @@ syntect = { version = "5.2", default-features = false, features = [
   "default-fancy",
 ] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 tempfile = "3.14"
@@ -79,6 +86,10 @@ tempfile = "3.14"
 [[bin]]
 name = "mitsuro"
 path = "src/main.rs"
+
+[[bin]]
+name = "krusty"
+path = "src/bin/krusty.rs"
 
 [lints]
 workspace = true

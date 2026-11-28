@@ -58,9 +58,9 @@ pub fn suggestions<'a>(
         .iter()
         .filter(|entry| {
             if scoped {
-                entry.parent == parent
+                entry.search_parent() == parent || entry.parent() == parent
             } else if needle.is_empty() {
-                entry.parent.is_empty()
+                entry.parent().is_empty()
             } else {
                 true
             }
@@ -114,26 +114,26 @@ fn score(entry: &ProjectEntry, query: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(if entry.is_directory() { 20 } else { 1 });
     }
-    if entry.search_name == query {
+    let search_name = entry.search_name();
+    if search_name == query {
         return Some(500);
     }
-    if entry
-        .search_name
+    if search_name
         .rsplit_once('.')
         .is_some_and(|(stem, _)| stem == query)
     {
         return Some(475);
     }
-    if entry.search_name.starts_with(query) {
+    if search_name.starts_with(query) {
         return Some(400);
     }
-    if entry.search_name.contains(query) {
+    if search_name.contains(query) {
         return Some(300);
     }
     if entry.search_path.contains(query) {
         return Some(200);
     }
-    subsequence_score(&entry.search_name, query)
+    subsequence_score(search_name, query)
         .map(|score| score + 100)
         .or_else(|| subsequence_score(&entry.search_path, query))
 }
@@ -166,16 +166,7 @@ mod tests {
     use super::*;
 
     fn entry(path: &str, kind: ProjectEntryKind) -> ProjectEntry {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-        ProjectEntry {
-            path: path.to_owned(),
-            name: name.to_owned(),
-            parent: parent.to_owned(),
-            kind,
-            search_path: path.to_lowercase(),
-            search_name: name.to_lowercase(),
-        }
+        ProjectEntry::new(path.to_owned(), kind)
     }
 
     #[test]

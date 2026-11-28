@@ -92,6 +92,20 @@ impl ComposerBuffer {
         self.selection = None;
     }
 
+    /// Replace buffer contents from a remote live draft update while keeping
+    /// cursor/UTF-8 boundaries valid and clearing stale local selections.
+    pub fn set_content_and_cursor(&mut self, text: &str, cursor_offset: Option<usize>) {
+        self.content.clear();
+        self.content.push_str(text);
+        self.selection = None;
+        let target = cursor_offset.unwrap_or(self.content.len());
+        self.cursor = self
+            .content
+            .floor_char_boundary(target.min(self.content.len()));
+        self.viewport_offset = 0;
+        self.sync_preferred_column(self.wrap_width_hint());
+    }
+
     pub fn insert_str(&mut self, text: &str) {
         self.delete_selection_if_any();
         let at = self.cursor();

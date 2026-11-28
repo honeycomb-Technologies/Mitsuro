@@ -40,8 +40,21 @@ pub async fn run(port: u16, desktop_managed: bool) -> Result<()> {
         run_setup_wizard()?;
     }
 
+    if desktop_managed {
+        ignore_sighup_for_detached_daemon();
+    }
+
+    let remote_access_enabled = if desktop_managed {
+        let db_path = paths::config_dir().join("mitsuro.db");
+        mitsuro_server::remote_access::RemoteAccessConfig::load_persisted_readonly(&db_path)
+            .map(|cfg| cfg.enabled)
+            .unwrap_or(false)
+    } else {
+        true
+    };
+
     let requested_port = port;
-    let (port, listener) = reserve_server_listener(port, desktop_managed)?;
+    let (port, listener) = reserve_server_listener(port, desktop_managed, remote_access_enabled)?;
 
     if port != requested_port {
         println!(
@@ -57,9 +70,14 @@ pub async fn run(port: u16, desktop_managed: bool) -> Result<()> {
 
     print_banner(port, true);
 
-    // Setup Tailscale serve (non-blocking, best-effort)
+    // Setup Tailscale serve (best-effort; non-blocking when auto-started by TUI/Desktop
+    // so interface startup never stalls on Tailscale CLI checks).
     if !desktop_managed {
         print_tailscale_status(tailscale::setup_tailscale_serve(port));
+    } else if remote_access_enabled {
+        tokio::task::spawn_blocking(move || {
+            let _ = tailscale::setup_tailscale_serve(port);
+        });
     }
 
     init_server_tracing();
@@ -153,14 +171,27 @@ fn init_server_tracing() {
     }
 }
 
+#[cfg(unix)]
+fn ignore_sighup_for_detached_daemon() {
+    // SAFETY: Setting SIG_IGN on SIGHUP is async-signal-safe and ensures a
+    // daemon auto-started by TUI/Desktop survives terminal window closure.
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+}
+
+#[cfg(not(unix))]
+fn ignore_sighup_for_detached_daemon() {}
+
 fn reserve_server_listener(
     port: u16,
     desktop_managed: bool,
+    remote_access_enabled: bool,
 ) -> Result<(u16, tokio::net::TcpListener)> {
-    let address = server_bind_address(desktop_managed);
+    let address = server_bind_address(desktop_managed, remote_access_enabled);
     if desktop_managed {
         let listener = bind_listener(address, port)
-            .with_context(|| format!("Failed to bind desktop server to 127.0.0.1:{port}."))?;
+            .with_context(|| format!("Failed to bind desktop server to {address}:{port}."))?;
         return Ok((port, listener));
     }
 
@@ -173,8 +204,8 @@ fn reserve_server_listener(
     Ok((port, listener))
 }
 
-fn server_bind_address(desktop_managed: bool) -> Ipv4Addr {
-    if desktop_managed {
+fn server_bind_address(desktop_managed: bool, remote_access_enabled: bool) -> Ipv4Addr {
+    if desktop_managed && !remote_access_enabled {
         Ipv4Addr::LOCALHOST
     } else {
         Ipv4Addr::UNSPECIFIED
@@ -323,7 +354,10 @@ fn run_setup_wizard() -> Result<()> {
         let normalized_url = mitsuro_core::ai::local_catalog::normalize_local_base_url(chosen_url)
             .context("Invalid endpoint URL")?;
 
-        print!("  Optional API key for {} (press Enter to skip): ", provider);
+        print!(
+            "  Optional API key for {} (press Enter to skip): ",
+            provider
+        );
         io::stdout().flush()?;
         let mut api_key = String::new();
         io::stdin().read_line(&mut api_key)?;
@@ -333,7 +367,9 @@ fn run_setup_wizard() -> Result<()> {
         if !api_key.is_empty() {
             store.set(provider, api_key);
         }
-        store.save().context("Failed to save local provider config")?;
+        store
+            .save()
+            .context("Failed to save local provider config")?;
 
         println!();
         println!(
@@ -386,9 +422,11 @@ mod tests {
     }
 
     #[test]
-    fn desktop_managed_bind_policy_is_loopback_only() {
-        assert!(server_bind_address(true).is_loopback());
-        assert!(server_bind_address(false).is_unspecified());
+    fn desktop_managed_bind_policy_respects_remote_access_preference() {
+        assert!(server_bind_address(true, false).is_loopback());
+        assert!(server_bind_address(true, true).is_unspecified());
+        assert!(server_bind_address(false, false).is_unspecified());
+        assert!(server_bind_address(false, true).is_unspecified());
     }
 
     #[test]

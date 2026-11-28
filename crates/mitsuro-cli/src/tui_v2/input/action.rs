@@ -127,10 +127,7 @@ impl KeyChord {
         } else {
             self.symbol.matches(event.code)
         };
-        symbol_matches
-            && control_matches
-            && self.alt == has_alt
-            && self.shift == has_shift
+        symbol_matches && control_matches && self.alt == has_alt && self.shift == has_shift
     }
 
     pub fn label(self) -> String {

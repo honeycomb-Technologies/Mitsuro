@@ -1,11 +1,13 @@
 //! Stable artifact identity and local interaction state.
 
+use std::sync::Arc;
+
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct PartId(String);
+pub struct PartId(Arc<str>);
 
 impl PartId {
     pub fn from_semantic(value: impl Into<String>) -> Self {
-        Self(value.into())
+        Self(Arc::from(value.into()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -13,7 +15,7 @@ impl PartId {
     }
 
     pub fn scoped(scope: &str, family: &str, ordinal: usize) -> Self {
-        Self(format!("{scope}/{family}:{ordinal}"))
+        Self(Arc::from(format!("{scope}/{family}:{ordinal}")))
     }
 }
 

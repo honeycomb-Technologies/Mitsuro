@@ -47,18 +47,18 @@ pub fn create_client_config(
         return AiClientConfig::for_grok_with_metadata(metadata);
     }
 
+    // OpenCode Go & Console route each model to its native protocol-split path.
+    if provider.is_opencode() {
+        return AiClientConfig::for_opencode_with_metadata(metadata);
+    }
+
     // Local & self-hosted OpenAI-compatible providers resolve their saved/env root URL.
     if provider.is_local() {
         let root_url = credential_store
             .resolve_endpoint(&provider)
             .or_else(|| provider.default_base_url().map(ToOwned::to_owned))
             .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
-        return AiClientConfig::for_local_provider(
-            provider,
-            &root_url,
-            model,
-            metadata.max_output,
-        );
+        return AiClientConfig::for_local_provider(provider, &root_url, model, metadata.max_output);
     }
 
     let provider_config = match get_provider(provider) {
@@ -227,6 +227,32 @@ mod tests {
                 .get("x-grok-context-window")
                 .map(String::as_str),
             Some("196608")
+        );
+    }
+
+    #[test]
+    fn opencode_client_config_uses_exact_catalog_protocol() {
+        let claude = ModelMetadata::new("claude-opus-5-5", "Claude Opus 5.5", ProviderId::OpenCode)
+            .with_transport(ApiFormat::Anthropic)
+            .with_context(1_000_000, 64_000);
+        let config = create_client_config(&claude, &CredentialStore::default());
+        assert_eq!(config.provider_id, ProviderId::OpenCode);
+        assert_eq!(config.api_format, ApiFormat::Anthropic);
+        assert_eq!(config.max_tokens, 64_000);
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://opencode.ai/inference/anthropic/v1/messages")
+        );
+
+        let go_glm = ModelMetadata::new("glm-5.3", "GLM 5.3", ProviderId::OpenCodeGo)
+            .with_transport(ApiFormat::OpenAI)
+            .with_context(1_000_000, 131_072);
+        let go_config = create_client_config(&go_glm, &CredentialStore::default());
+        assert_eq!(go_config.provider_id, ProviderId::OpenCodeGo);
+        assert_eq!(go_config.api_format, ApiFormat::OpenAI);
+        assert_eq!(
+            go_config.base_url.as_deref(),
+            Some("https://opencode.ai/inference/go/openai/v1/chat/completions")
         );
     }
 

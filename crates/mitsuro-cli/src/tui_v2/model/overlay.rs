@@ -29,6 +29,10 @@ pub enum OverlayKind {
     FileArtifactInspector {
         part_id: PartId,
     },
+    /// Live / persisted child-agent conversation viewer opened from the Session sidebar.
+    SubagentInspector {
+        child_session_id: String,
+    },
     /// Composer bracket attachment preview (file path, clipboard image, etc.).
     AttachmentPreview,
 }
@@ -46,6 +50,7 @@ impl OverlayKind {
             Self::Processes => "Processes",
             Self::ExtensionsCenter => "Extensions",
             Self::FileArtifactInspector { .. } => "Artifact Inspector",
+            Self::SubagentInspector { .. } => "Subagent",
             Self::AttachmentPreview => "Attachment",
         }
     }

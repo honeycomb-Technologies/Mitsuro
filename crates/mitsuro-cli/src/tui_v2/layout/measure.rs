@@ -1,6 +1,9 @@
 //! Pure text measurement with an explicitly bounded cache.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use unicode_width::UnicodeWidthChar;
 
@@ -17,6 +20,7 @@ pub enum ExpansionMode {
     Collapsed,
     Expanded,
     Fullscreen,
+    UserBubble,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -99,6 +103,7 @@ impl MeasuredPart {
 #[derive(Debug)]
 pub struct MeasurementCache {
     entries: HashMap<MeasurementKey, CacheEntry>,
+    recency: VecDeque<(MeasurementKey, u64)>,
     weight: usize,
     max_entries: usize,
     max_weight: usize,
@@ -124,6 +129,7 @@ impl MeasurementCache {
     pub fn new(max_entries: usize, max_weight: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            recency: VecDeque::new(),
             weight: 0,
             max_entries,
             max_weight,
@@ -137,7 +143,12 @@ impl MeasurementCache {
             return measured;
         }
 
-        self.store(Arc::new(measure_uncached(request, None)), tick)
+        let is_bubble = request.key.expansion == ExpansionMode::UserBubble;
+        let mut measured = measure_uncached(request, None);
+        if is_bubble {
+            apply_user_bubble_chrome(&mut measured);
+        }
+        self.store(Arc::new(measured), tick)
     }
 
     pub fn measure_markdown(
@@ -168,7 +179,10 @@ impl MeasurementCache {
     fn cached(&mut self, key: &MeasurementKey, tick: u64) -> Option<Arc<MeasuredPart>> {
         let entry = self.entries.get_mut(key)?;
         entry.last_used = tick;
-        Some(entry.measured.clone())
+        if self.recency.len() < self.max_entries.saturating_mul(4).max(64) {
+            self.recency.push_back((key.clone(), tick));
+        }
+        Some(Arc::clone(&entry.measured))
     }
 
     fn store(&mut self, measured: Arc<MeasuredPart>, tick: u64) -> Arc<MeasuredPart> {
@@ -185,10 +199,11 @@ impl MeasurementCache {
         }
 
         self.weight = self.weight.saturating_add(measured.weight);
+        self.recency.push_back((measured.key.clone(), tick));
         self.entries.insert(
             measured.key.clone(),
             CacheEntry {
-                measured: measured.clone(),
+                measured: Arc::clone(&measured),
                 last_used: tick,
             },
         );
@@ -221,6 +236,19 @@ impl MeasurementCache {
     }
 
     fn evict_oldest(&mut self) -> bool {
+        while let Some((key, stamp)) = self.recency.pop_front() {
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.last_used == stamp)
+            {
+                if let Some(entry) = self.entries.remove(&key) {
+                    self.weight = self.weight.saturating_sub(entry.measured.weight);
+                    return true;
+                }
+            }
+        }
+        // Fallback if recency queue was saturated.
         let Some(key) = self
             .entries
             .iter()
@@ -234,6 +262,20 @@ impl MeasurementCache {
         }
         true
     }
+}
+
+/// Adds top/bottom border rows once on cache miss for right-aligned user bubbles.
+fn apply_user_bubble_chrome(measured: &mut MeasuredPart) {
+    let empty = |source_start: usize| MeasuredRow {
+        text: String::new(),
+        source_start,
+        source_end: source_start,
+        column_offsets: vec![source_start],
+    };
+    let tail = measured.rows.last().map(|row| row.source_end).unwrap_or(0);
+    measured.rows.insert(0, empty(0));
+    measured.rows.push(empty(tail));
+    measured.weight = measured.weight.saturating_add(16);
 }
 
 impl Default for MeasurementCache {

@@ -5,7 +5,12 @@ mod persisted;
 mod recovery;
 pub mod tool_output;
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_PROJECTION_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 use crate::tui_v2::model::{
     artifact::{ArtifactModel, PartId},
@@ -25,18 +30,21 @@ mod tests;
 /// Stateful projection boundary shared by persisted replay, recovery, and live
 /// loop events. The indexes are caches only; `presentation` remains canonical.
 pub struct ConversationProjection {
+    instance_id: u64,
     session_id: String,
     presentation: ConversationPresentation,
     current_turn: Option<usize>,
     active_text: Option<(usize, usize)>,
     active_thinking: Option<(usize, usize)>,
     tool_locations: HashMap<String, (usize, usize)>,
+    version: u64,
 }
 
 impl ConversationProjection {
     pub fn new(session_id: impl Into<String>) -> Self {
         let session_id = session_id.into();
         Self {
+            instance_id: NEXT_PROJECTION_INSTANCE.fetch_add(1, Ordering::Relaxed),
             presentation: ConversationPresentation {
                 metadata: crate::tui_v2::model::conversation::ConversationMetadata {
                     session_id: session_id.clone(),
@@ -49,6 +57,7 @@ impl ConversationProjection {
             active_text: None,
             active_thinking: None,
             tool_locations: HashMap::new(),
+            version: 1,
         }
     }
 
@@ -68,12 +77,37 @@ impl ConversationProjection {
         &self.presentation
     }
 
+    pub const fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub(super) fn bump_version(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
+
     pub fn set_title(&mut self, title: Option<String>) {
-        self.presentation.metadata.title = title;
+        if self.presentation.metadata.title != title {
+            self.presentation.metadata.title = title;
+            self.bump_version();
+        }
+    }
+
+    pub fn set_session_id(&mut self, session_id: impl Into<String>) {
+        let next = session_id.into();
+        if self.session_id != next {
+            self.session_id = next.clone();
+            self.presentation.metadata.session_id = next;
+            self.bump_version();
+        }
     }
 
     /// Restore context-window chrome after session open from durable token_count.
     pub fn set_usage_from_token_count(&mut self, token_count: Option<usize>) {
+        self.bump_version();
         let Some(tokens) = token_count.filter(|n| *n > 0) else {
             self.presentation.metadata.usage = None;
             return;
@@ -127,6 +161,7 @@ impl ConversationProjection {
         self.presentation.live_turn_id = Some(turn_id.clone());
         self.active_text = None;
         self.active_thinking = None;
+        self.bump_version();
         turn_id
     }
 
@@ -342,6 +377,85 @@ impl ConversationProjection {
         self.current_turn_mut().parts.push(part);
     }
 
+    /// Transition a live background `spawn_agent` tool part to its terminal
+    /// status once the child completes or is cancelled.
+    pub fn settle_background_agent(
+        &mut self,
+        child_session_id: &str,
+        success: bool,
+        summary: Option<&str>,
+    ) {
+        let mut changed = false;
+        for turn in &mut self.presentation.turns {
+            for part in &mut turn.parts {
+                if let TimelinePart::Tool(tool) = part {
+                    if tool_output::is_agent_tool(&tool.name)
+                        && tool.artifact.provenance.path.as_deref() == Some(child_session_id)
+                    {
+                        tool.status = if success {
+                            ToolStatus::Succeeded
+                        } else {
+                            ToolStatus::Failed
+                        };
+                        if let Some(summary) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+                            tool_output::append_tool_delta(
+                                &mut tool.artifact,
+                                &format!("\n──\n{summary}"),
+                            );
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.bump_version();
+        }
+    }
+
+    pub(super) fn push_child_completion_notice(
+        &mut self,
+        semantic_id: &str,
+        completed: &mitsuro_core::agent::ParsedChildCompletion,
+    ) {
+        self.settle_background_agent(
+            &completed.child_session_id,
+            completed.success,
+            (!completed.result.is_empty()).then_some(completed.result.as_str()),
+        );
+        let status_verb = if completed.success {
+            "completed"
+        } else {
+            "failed"
+        };
+        let detail = if !completed.mode.is_empty() && !completed.model.is_empty() {
+            format!(
+                "Agent {status_verb} ({}/{} · {} tools)",
+                completed.mode, completed.model, completed.tool_calls
+            )
+        } else {
+            format!("Agent {status_verb} ({} tools)", completed.tool_calls)
+        };
+        let expandable = (!completed.result.is_empty()).then(|| ArtifactModel {
+            content: crate::tui_v2::model::artifact::ArtifactContent::Text(
+                tool_output::bound_text(&completed.result, tool_output::LIVE_ARTIFACT_BYTES),
+            ),
+            ..ArtifactModel::default()
+        });
+        self.push_part(TimelinePart::Notice(
+            crate::tui_v2::model::conversation::NoticePart {
+                id: PartId::from_semantic(semantic_id),
+                message: detail,
+                level: if completed.success {
+                    crate::tui_v2::model::conversation::NoticeLevel::Success
+                } else {
+                    crate::tui_v2::model::conversation::NoticeLevel::Warning
+                },
+                expandable,
+            },
+        ));
+    }
+
     fn settle_streaming_parts(&mut self, status: ToolStatus) {
         for turn in &mut self.presentation.turns {
             for part in &mut turn.parts {
@@ -357,6 +471,14 @@ impl ConversationProjection {
                                 | ToolStatus::Running
                         ) =>
                     {
+                        // Background subagents outlive the parent turn that spawned them.
+                        if tool_output::is_agent_tool(&part.name)
+                            && part.status == ToolStatus::Running
+                            && part.artifact.provenance.path.is_some()
+                            && matches!(status, ToolStatus::Interrupted)
+                        {
+                            continue;
+                        }
                         // Keep AskUser / plan-confirm rows in Pending while the
                         // decision dock is open. Mapping them to AwaitingApproval
                         // made the row say "approval" and looked like a different

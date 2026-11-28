@@ -46,18 +46,31 @@ impl TerminalSession {
         Ok(Self { terminal })
     }
 
-    pub fn draw<F>(&mut self, render: F) -> io::Result<()>
+    /// Draw a frame and run `post_flush` (e.g. Kitty graphics APC writes) inside
+    /// the same DEC Mode 2026 synchronized update so pixel overlays never tear.
+    pub fn draw_with_post_flush<T, F, P>(
+        &mut self,
+        state: &mut T,
+        render: F,
+        post_flush: P,
+    ) -> io::Result<()>
     where
-        F: FnOnce(&mut ratatui::Frame),
+        F: FnOnce(&mut T, &mut ratatui::Frame),
+        P: FnOnce(&mut T, &mut dyn Write) -> io::Result<()>,
     {
         // Wrap the full diff + cursor reposition in DEC Mode 2026 synchronized
         // output and hide the cursor before cells flush. Without this, Ratatui
         // walks the visible hardware cursor across animated rows (like the
         // bottom working edge) and emits `Show` before `MoveTo(composer)`.
         begin_synchronized_frame(self.terminal.backend_mut())?;
-        let draw_result = self.terminal.draw(render).map(|_| ());
+        let draw_result = self.terminal.draw(|frame| render(state, frame)).map(|_| ());
+        let post_result = if draw_result.is_ok() {
+            post_flush(state, self.terminal.backend_mut())
+        } else {
+            Ok(())
+        };
         let end_result = end_synchronized_frame(self.terminal.backend_mut());
-        draw_result.and(end_result)
+        draw_result.and(post_result).and(end_result)
     }
 }
 
@@ -94,6 +107,11 @@ fn end_synchronized_frame(writer: &mut impl Write) -> io::Result<()> {
 }
 
 fn leave_terminal_modes(writer: &mut impl Write) -> io::Result<()> {
+    // Delete any Mitsuro plugin-dock Kitty images before leaving alt screen.
+    let _ = write!(
+        writer,
+        "\x1b_Ga=d,d=i,i=9001,q=2\x1b\\\x1b_Ga=d,d=i,i=9002,q=2\x1b\\"
+    );
     execute!(
         writer,
         EndSynchronizedUpdate,

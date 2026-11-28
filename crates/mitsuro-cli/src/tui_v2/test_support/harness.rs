@@ -91,7 +91,13 @@ impl RenderHarness {
                     &[],
                     None,
                     &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
                     &ControlSnapshot::default(),
+                    None,
                     None,
                 )
             })
@@ -129,7 +135,7 @@ impl RenderHarness {
             state.appearance.theme,
             state.capability,
         );
-        let expandable = display.expandable_ids();
+        let expandable_mask = display.expandable_mask();
         let spacing_before = display.spacing_before();
         let pass = self.layout_engine.layout(LayoutRequest {
             viewport,
@@ -148,7 +154,8 @@ impl RenderHarness {
             transcript: Some(crate::tui_v2::layout::engine::TranscriptRequest {
                 items: &measured,
                 spacing_before: &spacing_before,
-                expandable: &expandable,
+                expandable: &[],
+                expandable_mask: Some(&expandable_mask),
                 anchor: if state.transcript.follow_live {
                     AnchorMode::FollowLive
                 } else if let Some(anchor) = state.transcript.pending_anchor.clone() {
@@ -180,7 +187,13 @@ impl RenderHarness {
                     &[],
                     None,
                     &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
                     &ControlSnapshot::default(),
+                    None,
                     None,
                 )
             })

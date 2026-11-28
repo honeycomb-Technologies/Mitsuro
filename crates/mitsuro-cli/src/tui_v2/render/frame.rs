@@ -26,7 +26,7 @@ use crate::tui_v2::{
         },
         service_inspector::{
             render_appearance, render_extensions, render_plan, render_processes,
-            render_workspace_sidebar,
+            render_subagent_inspector, render_workspace_sidebar, SessionDockData,
         },
         session_picker::render as render_session_picker,
         setup::render as render_setup,
@@ -46,6 +46,7 @@ use crate::tui_v2::{
     },
 };
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_preview(
     frame: &mut Frame,
     state: &UiState,
@@ -58,9 +59,15 @@ pub fn render_preview(
     project_entries: &[ProjectEntry],
     processes: &[ProcessRow],
     plan: Option<&PlanSnapshot>,
+    subagents: &[mitsuro_core::agent::ChildAgentSnapshot],
+    subagent_messages: &[mitsuro_core::ai::types::ModelMessage],
+    skill_slash_items: &[crate::tui_v2::input::slash::SkillSlashItem],
+    skill_origins: &[mitsuro_core::skills::SkillOriginSummary],
+    registry_skills: &[mitsuro_core::skills::RemoteSkillEntry],
     extensions: &[ExtensionRow],
     controls: &ControlSnapshot,
     attachment_image: Option<&mut ratatui_image::protocol::StatefulProtocol>,
+    plugin_dock: Option<&mut crate::tui_v2::plugin_dock::PluginDockManager>,
 ) {
     let capability = state.capability;
     let area = layout.viewport;
@@ -130,7 +137,24 @@ pub fn render_preview(
         theme,
     );
     if layout.region(LayoutRegionId::Inspector).is_some() {
-        render_workspace_sidebar(frame, layout, state, plan, state.capability, theme);
+        let session_dock = SessionDockData {
+            home,
+            controls,
+            metadata: conversation.as_ref().map(|value| value.metadata),
+            plan,
+            subagents,
+        };
+        render_workspace_sidebar(
+            frame,
+            layout,
+            state,
+            &session_dock,
+            plugin_dock,
+            state.capability,
+            theme,
+        );
+    } else if let Some(dock) = plugin_dock {
+        dock.suppress_kitty_overlay();
     }
     // Bottom purple comet edge while the agent is running (Toad-style thin line).
     // Idle: leave the reserved row as canvas (no divider paint).
@@ -150,7 +174,7 @@ pub fn render_preview(
     }
     if let Some(autocomplete) = layout.region(LayoutRegionId::ComposerAutocomplete) {
         if state.composer.autocomplete_open {
-            render_slash_autocomplete(frame, autocomplete, state, theme);
+            render_slash_autocomplete(frame, autocomplete, state, skill_slash_items, theme);
         } else if state.composer.file_search_open {
             render_file_search(frame, autocomplete, state, project_entries, theme);
         }
@@ -164,6 +188,10 @@ pub fn render_preview(
         sessions,
         processes,
         plan,
+        subagents,
+        subagent_messages,
+        skill_origins,
+        registry_skills,
         extensions,
         conversation.as_ref(),
         theme,
@@ -200,7 +228,7 @@ fn render_fullscreen_artifact(
         return;
     };
     let (title, lines): (&str, Vec<String>) = match &part.kind {
-        DisplayPartKind::Tool(tool) => (tool.label.as_str(), tool.plain_lines()),
+        DisplayPartKind::Tool(tool) => (tool.label.as_ref(), tool.plain_lines()),
         DisplayPartKind::Thinking { lines, .. } => ("thinking", lines.clone()),
         _ => return,
     };
@@ -278,8 +306,8 @@ fn render_composer(
         .mouse
         .composer_selection_ordered()
         .or_else(|| state.composer.selection());
-    let is_local_endpoint = state.setup.selected_auth_method
-        == Some(mitsuro_core::auth::AuthMethod::LocalEndpoint);
+    let is_local_endpoint =
+        state.setup.selected_auth_method == Some(mitsuro_core::auth::AuthMethod::LocalEndpoint);
     let focused = state.focus.is_composer() && (!setup || credential);
     InputField {
         value: state.composer.text(),
@@ -392,6 +420,12 @@ fn render_status_line(
     let _ = metadata;
     let status = if let Some(notice) = &state.update {
         format!(" {}", notice.banner())
+    } else if let Some(typist) = &state.remote_typist {
+        if parts.is_empty() {
+            format!(" Live from {typist}")
+        } else {
+            format!(" Live from {typist}{separator}{}", parts.join(separator))
+        }
     } else if parts.is_empty() {
         String::new()
     } else {
@@ -401,6 +435,8 @@ fn render_status_line(
         Style::default().fg(theme.success).bg(theme.surface)
     } else if state.update.is_some() {
         Style::default().fg(theme.warning).bg(theme.surface)
+    } else if state.remote_typist.is_some() {
+        Style::default().fg(theme.accent).bg(theme.surface)
     } else {
         style
     };
@@ -453,6 +489,7 @@ fn render_resize_message(frame: &mut Frame, area: Rect, theme: SemanticTheme) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_overlay(
     frame: &mut Frame,
     layout: &LayoutSnapshot,
@@ -461,6 +498,10 @@ fn render_overlay(
     sessions: &[RecentSession],
     processes: &[ProcessRow],
     plan: Option<&PlanSnapshot>,
+    subagents: &[mitsuro_core::agent::ChildAgentSnapshot],
+    subagent_messages: &[mitsuro_core::ai::types::ModelMessage],
+    skill_origins: &[mitsuro_core::skills::SkillOriginSummary],
+    registry_skills: &[mitsuro_core::skills::RemoteSkillEntry],
     extensions: &[ExtensionRow],
     conversation: Option<&ConversationRenderData<'_>>,
     theme: SemanticTheme,
@@ -541,6 +582,8 @@ fn render_overlay(
                 frame,
                 chrome.body,
                 extensions,
+                skill_origins,
+                registry_skills,
                 &state.picker,
                 state.capability.glyph_mode,
                 theme,
@@ -561,6 +604,23 @@ fn render_overlay(
         }
         crate::tui_v2::model::overlay::OverlayKind::FileArtifactInspector { ref part_id } => {
             render_artifact_inspector(frame, chrome.body, state, conversation, part_id, theme);
+            return;
+        }
+        crate::tui_v2::model::overlay::OverlayKind::SubagentInspector {
+            ref child_session_id,
+        } => {
+            let snapshot = subagents
+                .iter()
+                .find(|snap| snap.child_session_id == *child_session_id);
+            render_subagent_inspector(
+                frame,
+                chrome.body,
+                snapshot,
+                subagent_messages,
+                state,
+                state.capability,
+                theme,
+            );
             return;
         }
         crate::tui_v2::model::overlay::OverlayKind::AttachmentPreview => {
