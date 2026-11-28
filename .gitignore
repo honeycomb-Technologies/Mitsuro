@@ -7,6 +7,10 @@
 target/
 .fastembed_cache/
 /.tmp/
+/.canvas-target/
+/.canvas-target-smoke/
+/.canvas-target-smoke-*/
+/.canvas-smoke/
 **/target/
 **/dist/
 **/.mitsuro-shadow/
@@ -52,6 +56,8 @@ frontend/node_modules
 frontend/build
 .expo/
 coverage/
+apps/mobile/modules/*/android/build/
+apps/mobile/modules/*/android/.gradle/
 
 # Lockfile policy: Bun only
 **/package-lock.json

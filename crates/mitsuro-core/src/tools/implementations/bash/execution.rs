@@ -406,7 +406,6 @@ pub(super) async fn execute_foreground(
                 {
                     use std::os::unix::process::ExitStatusExt;
                     match status.signal() {
-                        Some(2) | Some(15) => (0, false, false),
                         Some(sig) => {
                             tracing::debug!("Process killed by signal {}", sig);
                             (128 + sig, false, false)

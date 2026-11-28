@@ -6,6 +6,7 @@ mod files;
 mod git;
 mod models;
 mod sessions;
+mod terminal;
 mod tools;
 
 pub use self::chat::*;
@@ -14,4 +15,5 @@ pub use self::files::*;
 pub use self::git::*;
 pub use self::models::*;
 pub use self::sessions::*;
+pub use self::terminal::*;
 pub use self::tools::*;

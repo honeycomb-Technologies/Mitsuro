@@ -2,6 +2,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -124,6 +125,10 @@ pub fn load_skills_from_root(
     let mut candidates = Vec::new();
     let mut visited_entries = 0usize;
     let mut entry_limit_reported = false;
+    let mut visited_canonical = HashSet::new();
+    if let Ok(canonical_root) = fs::canonicalize(dir) {
+        visited_canonical.insert(canonical_root);
+    }
     discover_candidates(
         dir,
         0,
@@ -132,6 +137,7 @@ pub fn load_skills_from_root(
         &mut report.diagnostics,
         &mut visited_entries,
         &mut entry_limit_reported,
+        &mut visited_canonical,
     );
     candidates.sort();
     candidates.dedup();
@@ -189,6 +195,7 @@ pub fn load_skills_from_root(
     report
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_candidates(
     current: &Path,
     depth: usize,
@@ -197,6 +204,7 @@ fn discover_candidates(
     diagnostics: &mut Vec<SkillDiagnostic>,
     visited_entries: &mut usize,
     entry_limit_reported: &mut bool,
+    visited_canonical: &mut HashSet<PathBuf>,
 ) {
     if candidates.len() >= MAX_SKILLS_PER_ROOT {
         return;
@@ -275,28 +283,62 @@ fn discover_candidates(
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        // Never follow symlinks during discovery. This prevents loops and keeps
-        // registered roots honest about their filesystem boundary.
+        let entry_path = entry.path();
         if file_type.is_symlink() {
+            // Follow symlinked skill directories safely with cycle detection
+            // (used by Omarchy system links, npx skills, and project .mitsuro/skills links).
+            // Internal resource reads still enforce canonical containment inside the target dir.
+            let Ok(meta) = fs::metadata(&entry_path) else {
+                continue;
+            };
+            if meta.is_dir() && (depth == 0 || options.recursive) {
+                let Ok(canonical) = fs::canonicalize(&entry_path) else {
+                    continue;
+                };
+                if visited_canonical.insert(canonical) {
+                    discover_candidates(
+                        &entry_path,
+                        depth + 1,
+                        options,
+                        candidates,
+                        diagnostics,
+                        visited_entries,
+                        entry_limit_reported,
+                        visited_canonical,
+                    );
+                }
+            } else if meta.is_file()
+                && depth == 0
+                && options.direct_markdown
+                && entry_path.extension().and_then(|value| value.to_str()) == Some("md")
+            {
+                candidates.push(entry_path);
+            }
             continue;
         }
         if file_type.is_dir() {
             if depth == 0 || options.recursive {
+                if let Ok(canonical) = fs::canonicalize(&entry_path) {
+                    if !visited_canonical.insert(canonical) {
+                        continue;
+                    }
+                }
                 discover_candidates(
-                    &entry.path(),
+                    &entry_path,
                     depth + 1,
                     options,
                     candidates,
                     diagnostics,
                     visited_entries,
                     entry_limit_reported,
+                    visited_canonical,
                 );
             }
         } else if depth == 0
             && options.direct_markdown
-            && entry.path().extension().and_then(|value| value.to_str()) == Some("md")
+            && entry_path.extension().and_then(|value| value.to_str()) == Some("md")
         {
-            candidates.push(entry.path());
+            candidates.push(entry_path);
         }
     }
 }
@@ -427,65 +469,6 @@ pub(crate) fn read_utf8_file_bounded(path: &Path, max_bytes: usize, label: &str)
         .with_context(|| format!("{label} is not valid UTF-8: {}", path.display()))
 }
 
-pub fn ensure_skills_dir(dir: &Path) -> Result<()> {
-    if !dir.exists() {
-        fs::create_dir_all(dir)?;
-    }
-    Ok(())
-}
-
-/// Scaffold a valid Agent Skills directory.
-pub fn scaffold_skill(dir: &Path, name: &str, description: &str) -> Result<PathBuf> {
-    validate_skill_name(name)?;
-    let description = description.trim();
-    if !(1..=1024).contains(&description.chars().count()) {
-        return Err(anyhow!(
-            "Skill description must be between 1 and 1024 characters"
-        ));
-    }
-
-    let skill_dir = dir.join(name);
-    if skill_dir.exists() {
-        return Err(anyhow!("Skill '{name}' already exists"));
-    }
-    fs::create_dir_all(&skill_dir)?;
-
-    #[derive(Serialize)]
-    struct ScaffoldFrontmatter<'a> {
-        name: &'a str,
-        description: &'a str,
-        version: &'a str,
-    }
-    let frontmatter = ScaffoldFrontmatter {
-        name,
-        description,
-        version: "0.1.0",
-    };
-    let yaml = serde_yaml::to_string(&frontmatter)?;
-    let skill_content = format!(
-        "---\n{yaml}---\n\n# {}\n\n## Quick Start\n\n[Add quick start instructions here]\n\n## Usage\n\n[Add usage instructions here]\n\n## Examples\n\n[Add examples here]\n",
-        humanize_skill_name(name)
-    );
-    fs::write(skill_dir.join("SKILL.md"), skill_content)?;
-    Ok(skill_dir)
-}
-
-fn capitalize_first(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) => c.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
-fn humanize_skill_name(name: &str) -> String {
-    name.split('-')
-        .filter(|part| !part.is_empty())
-        .map(capitalize_first)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,15 +482,6 @@ mod tests {
             format!("---\nname: {name}\ndescription: Test skill\n---\nBody"),
         )
         .unwrap();
-    }
-
-    #[test]
-    fn scaffold_is_valid_and_yaml_safe() {
-        let temp = tempdir().unwrap();
-        let result = scaffold_skill(temp.path(), "test-skill", "A: test skill").unwrap();
-        let skill = load_skill(&result, SkillSource::Global).unwrap();
-        assert_eq!(skill.name, "test-skill");
-        assert_eq!(skill.description, "A: test skill");
     }
 
     #[test]
@@ -601,6 +575,36 @@ mod tests {
         fs::write(&outside, "secret").unwrap();
         symlink(&outside, skill_dir.join("escape.txt")).unwrap();
         assert!(load_skill_file(&skill_dir, "escape.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_skill_directory_is_discovered_and_cycles_do_not_loop() {
+        use std::os::unix::fs::symlink;
+        let temp = tempdir().unwrap();
+        let target_root = temp.path().join("shared");
+        write_skill(&target_root, "linked-skill", "linked-skill");
+        let skills_root = temp.path().join("skills");
+        fs::create_dir_all(&skills_root).unwrap();
+        symlink(
+            target_root.join("linked-skill"),
+            skills_root.join("linked-skill"),
+        )
+        .unwrap();
+        // Self-cycle symlink must not loop infinitely.
+        symlink(&skills_root, skills_root.join("self-loop")).unwrap();
+
+        let report = load_skills_from_root(
+            &skills_root,
+            SkillSource::Project,
+            "mitsuro",
+            SkillLoadOptions {
+                recursive: true,
+                direct_markdown: false,
+            },
+        );
+        assert_eq!(report.skills.len(), 1);
+        assert_eq!(report.skills[0].name, "linked-skill");
     }
 
     #[test]

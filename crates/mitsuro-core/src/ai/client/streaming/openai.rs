@@ -5,8 +5,8 @@ use tokio::sync::mpsc;
 use tracing::{debug, info};
 
 use super::super::config::{
-    normalized_prompt_cache_key, openai_prompt_cache_options, openai_prompt_cache_retention,
-    CallOptions, CodexReasoningEffort, OpenAiPromptCacheMode,
+    apply_parallel_tool_call_policy, normalized_prompt_cache_key, openai_prompt_cache_options,
+    openai_prompt_cache_retention, CallOptions, CodexReasoningEffort, OpenAiPromptCacheMode,
 };
 use super::super::core::AiClient;
 use super::super::RemoteAttemptPolicy;
@@ -17,7 +17,7 @@ use crate::ai::models::ApiFormat;
 use crate::ai::parsers::OpenAIParser;
 use crate::ai::providers::ProviderId;
 use crate::ai::streaming::StreamPart;
-use crate::ai::transform::apply_request_body_transform;
+use crate::ai::transform::apply_request_body_transform_with_options;
 use crate::ai::types::ModelMessage;
 
 fn append_openai_hosted_web_search_tool(
@@ -112,6 +112,19 @@ fn responses_instructions(system_prompt: String, explicit_breakpoint: bool) -> V
     }])
 }
 
+fn grok_conv_id_header(
+    provider_id: ProviderId,
+    prompt_cache_key: Option<&str>,
+    options: &CallOptions,
+) -> Option<String> {
+    if provider_id != ProviderId::Grok {
+        return None;
+    }
+    prompt_cache_key
+        .map(ToOwned::to_owned)
+        .or_else(|| normalized_prompt_cache_key(options))
+}
+
 fn append_runtime_instructions(messages: &mut Vec<Value>, session_context: &str) {
     let context = session_context.trim();
     if context.is_empty() {
@@ -130,6 +143,42 @@ fn append_runtime_instructions(messages: &mut Vec<Value>, session_context: &str)
     }));
 }
 
+/// Keep volatile runtime context out of Chat Completions `messages[0]` (`role: "system"`)
+/// so prefix/KV caches on OpenAI, Z.ai, Ollama, llama.cpp, vLLM, LM Studio, and Exo stay
+/// warm across tool iterations.
+fn append_chat_completions_runtime_context(messages: &mut Vec<Value>, session_context: &str) {
+    let context = session_context.trim();
+    if context.is_empty() {
+        return;
+    }
+    let wrapped = format!("[RUNTIME SESSION CONTEXT]\n{context}\n[/RUNTIME SESSION CONTEXT]");
+    if let Some(last) = messages.last_mut() {
+        if last.get("role").and_then(Value::as_str) == Some("user") {
+            match last.get_mut("content") {
+                Some(Value::String(existing)) => {
+                    if !existing.is_empty() {
+                        existing.push_str("\n\n");
+                    }
+                    existing.push_str(&wrapped);
+                    return;
+                }
+                Some(Value::Array(blocks)) => {
+                    blocks.push(serde_json::json!({
+                        "type": "text",
+                        "text": wrapped
+                    }));
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    messages.push(serde_json::json!({
+        "role": "user",
+        "content": wrapped
+    }));
+}
+
 impl AiClient {
     /// Streaming call using OpenAI format
     pub(super) async fn call_streaming_openai(
@@ -140,12 +189,7 @@ impl AiClient {
         attempt_policy: RemoteAttemptPolicy,
     ) -> Result<mpsc::UnboundedReceiver<StreamPart>> {
         // Check if we're using ChatGPT Codex API (OAuth) vs standard OpenAI API
-        let is_chatgpt_codex = self
-            .config()
-            .base_url
-            .as_ref()
-            .map(|url| url.contains("chatgpt.com"))
-            .unwrap_or(false);
+        let is_chatgpt_codex = self.config().uses_chatgpt_codex_format();
 
         if is_chatgpt_codex {
             info!(
@@ -186,11 +230,7 @@ impl AiClient {
             None
         };
         let supports_cache_options = prompt_cache_options.is_some();
-        let system_prompt = if responses_format {
-            stable_system_prompt(&prompt_sections)
-        } else {
-            prompt_sections.combined()
-        };
+        let system_prompt = stable_system_prompt(&prompt_sections);
 
         let max_tokens = options.max_tokens.unwrap_or(self.config().max_tokens);
 
@@ -214,21 +254,23 @@ impl AiClient {
         body[max_tokens_key] = serde_json::json!(max_tokens);
         body[messages_key] = serde_json::json!(openai_messages);
 
-        // Keep reusable instructions first. Volatile runtime directives remain
-        // developer-authority input at the tail so they cannot be overridden
-        // as user content while exact-prefix caching still reuses the stable
-        // prefix.
+        // Keep reusable instructions first. Volatile runtime directives stay at
+        // the tail for both Responses API and Chat Completions so prefix/KV caches
+        // stay warm across tool turns on cloud and local providers alike.
         if let Some(msgs) = body.get_mut(messages_key).and_then(|m| m.as_array_mut()) {
             if responses_format {
                 append_runtime_instructions(msgs, &prompt_sections.session_context);
             } else {
-                msgs.insert(
-                    0,
-                    serde_json::json!({
-                        "role": "system",
-                        "content": system_prompt
-                    }),
-                );
+                if !system_prompt.is_empty() {
+                    msgs.insert(
+                        0,
+                        serde_json::json!({
+                            "role": "system",
+                            "content": system_prompt
+                        }),
+                    );
+                }
+                append_chat_completions_runtime_context(msgs, &prompt_sections.session_context);
             }
         }
         if responses_format {
@@ -236,7 +278,7 @@ impl AiClient {
         }
 
         // Add temperature
-        if options.thinking.is_none() {
+        if options.thinking.is_none() || self.provider_id().is_local() {
             if let Some(temp) = options.temperature {
                 body["temperature"] = serde_json::json!(temp);
             }
@@ -253,10 +295,18 @@ impl AiClient {
             body["reasoning"] = serde_json::json!({
                 "effort": effort
             });
+            body["include"] = serde_json::json!(["reasoning.encrypted_content"]);
         }
 
         if self.provider_id() == ProviderId::ZAi {
             append_zai_reasoning_config(&mut body, options);
+        } else if self.provider_id().is_opencode()
+            && matches!(self.config().api_format, ApiFormat::OpenAI)
+            && options.thinking.is_some()
+        {
+            if let Some(effort) = options.codex_reasoning_effort {
+                body["reasoning_effort"] = serde_json::json!(effort.as_str());
+            }
         }
 
         if let Some(service_tier) = options.service_tier_for_provider(self.provider_id()) {
@@ -265,18 +315,22 @@ impl AiClient {
 
         append_stream_usage_options(&mut body, self.provider_id(), self.config().api_format);
 
-        if let Some(cache_key) = prompt_cache_key.as_deref() {
-            body["prompt_cache_key"] = serde_json::json!(cache_key);
-        }
-        if let Some(cache_options) = prompt_cache_options {
-            body["prompt_cache_options"] = cache_options;
-        }
-        if responses_format {
-            if let Some(retention) = openai_prompt_cache_retention(options, &self.config().model) {
-                body["prompt_cache_retention"] = retention;
+        if !self.provider_id().is_local() {
+            if let Some(cache_key) = prompt_cache_key.as_deref() {
+                body["prompt_cache_key"] = serde_json::json!(cache_key);
+            }
+            if let Some(cache_options) = prompt_cache_options {
+                body["prompt_cache_options"] = cache_options;
+            }
+            if responses_format {
+                if let Some(retention) =
+                    openai_prompt_cache_retention(options, &self.config().model)
+                {
+                    body["prompt_cache_retention"] = retention;
+                }
             }
         }
-        if responses_format {
+        if responses_format && self.provider_id() == ProviderId::OpenAI {
             body["text"] = serde_json::json!({"verbosity": "low"});
         }
 
@@ -291,11 +345,17 @@ impl AiClient {
             }
         }
         append_openai_hosted_web_search_tool(&mut body, options, self.config().api_format);
-        let body = apply_request_body_transform(
+        apply_parallel_tool_call_policy(
+            &mut body,
+            Some(options),
+            self.config().parallel_tool_call_transport(),
+        );
+        let body = apply_request_body_transform_with_options(
             body,
             self.provider_id(),
             self.config().api_format,
             &self.config().model,
+            options,
         );
         log_request_metrics(
             "openai_stream",
@@ -318,18 +378,36 @@ impl AiClient {
 
         debug!("OpenAI request to: {}", self.config().api_url());
 
-        let request = self.build_request(&self.config().api_url());
+        let session_id = options
+            .session_id
+            .as_deref()
+            .or(options.prompt_cache_key.as_deref());
+        let mut request = self.build_request_with_session(&self.config().api_url(), session_id);
+        if let Some(conv_id) =
+            grok_conv_id_header(self.provider_id(), prompt_cache_key.as_deref(), options)
+        {
+            request = request.header("x-grok-conv-id", conv_id);
+        }
 
         info!("Sending OpenAI format request...");
         let response = request.json(&body).send().await?;
-        let response =
+        let response = if self.provider_id().is_local() && !response.status().is_success() {
+            let err = crate::ai::retry::local_provider_http_error(
+                response,
+                self.provider_id(),
+                "API error",
+            )
+            .await;
+            return Err(err);
+        } else {
             ensure_success_stream_response(response, call_start, "API response", "API error")
-                .await?;
+                .await?
+        };
 
         info!("Starting OpenAI stream processing task");
         Ok(start_sse_stream(
             response,
-            OpenAIParser::new(),
+            OpenAIParser::for_provider(self.provider_id()),
             "OpenAI",
             self.provider_id(),
             self.config().api_format,
@@ -343,6 +421,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::ai::transform::apply_request_body_transform;
     use crate::ai::types::WebSearchConfig;
 
     #[test]
@@ -470,5 +549,61 @@ mod tests {
             .is_some_and(|text| text.contains("supersedes")
                 && text.contains("[ACTIVE PLAN]")
                 && text.contains("[HIVE COORDINATOR]")));
+    }
+
+    #[test]
+    fn grok_conv_id_header_is_emitted_only_for_grok_when_cache_key_exists() {
+        let enabled = CallOptions {
+            session_id: Some("session-grok-42".into()),
+            enable_caching: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            grok_conv_id_header(ProviderId::Grok, Some("session-grok-42"), &enabled).as_deref(),
+            Some("session-grok-42")
+        );
+        assert_eq!(
+            grok_conv_id_header(ProviderId::Grok, None, &enabled).as_deref(),
+            Some("session-grok-42")
+        );
+        assert_eq!(
+            grok_conv_id_header(ProviderId::OpenAI, Some("session-grok-42"), &enabled),
+            None
+        );
+
+        let disabled = CallOptions {
+            session_id: Some("session-grok-42".into()),
+            enable_caching: false,
+            ..Default::default()
+        };
+        assert_eq!(grok_conv_id_header(ProviderId::Grok, None, &disabled), None);
+    }
+
+    #[test]
+    fn chat_completions_appends_volatile_context_at_tail_preserving_system_prefix() {
+        let mut messages = vec![
+            json!({"role": "system", "content": "Stable system contract"}),
+            json!({"role": "user", "content": "Fix the build"}),
+        ];
+        append_chat_completions_runtime_context(&mut messages, "[ENVIRONMENT]\nDate: 2026-11-27");
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["content"], "Stable system contract");
+        let user_content = messages[1]["content"].as_str().unwrap();
+        assert!(user_content.starts_with("Fix the build"));
+        assert!(user_content.contains("[RUNTIME SESSION CONTEXT]"));
+        assert!(user_content.contains("Date: 2026-11-27"));
+
+        let mut after_tool = vec![
+            json!({"role": "system", "content": "Stable system contract"}),
+            json!({"role": "tool", "tool_call_id": "call-1", "content": "ok"}),
+        ];
+        append_chat_completions_runtime_context(&mut after_tool, "[ACTIVE PLAN]\nstep 1");
+        assert_eq!(after_tool.len(), 3);
+        assert_eq!(after_tool[2]["role"], "user");
+        assert!(after_tool[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[ACTIVE PLAN]"));
     }
 }

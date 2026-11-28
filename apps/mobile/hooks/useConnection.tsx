@@ -4,13 +4,14 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
+import { Platform } from "react-native";
 import * as SecureStore from "../platform/secure-store";
 import { platformFetch } from "../platform/fetch";
 import { MitsuroClient } from "@mitsuro/api";
-import { recordRequestDiagnostic } from "../diagnostics/mobileDiagnostics";
 import {
   deleteConnectionCredentials,
   honorPendingConnectionLogout,
@@ -109,15 +110,18 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     setError(null);
 
     try {
+      const surface = Platform.OS === "web"
+        ? "web"
+        : Platform.OS === "ios"
+        ? "ios"
+        : "android";
       const newClient = new MitsuroClient({
         baseUrl: url,
         token,
+        surface,
         ...(platformFetch
           ? { fetchImpl: platformFetch as unknown as typeof fetch }
           : {}),
-        requestObserver: ({ name, outcome, durationMs, code }) => {
-          recordRequestDiagnostic(name, outcome, durationMs, code);
-        },
       });
 
       // Verify connection with health check. Every await is followed by an
@@ -369,23 +373,38 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     if (connectionIntents.isCurrent(intent)) setLoaded(true);
   }, [connectionIntents, doConnect]);
 
+  const contextValue = useMemo<ConnectionContextValue>(
+    () => ({
+      client,
+      status,
+      isConnected: status === "connected",
+      isConfigured,
+      hasLoadedConnection: loaded,
+      serverUrl,
+      serverToken,
+      recoveryConnectionScope,
+      error,
+      connect,
+      disconnect,
+      reconnect,
+    }),
+    [
+      client,
+      connect,
+      disconnect,
+      error,
+      isConfigured,
+      loaded,
+      reconnect,
+      recoveryConnectionScope,
+      serverToken,
+      serverUrl,
+      status,
+    ],
+  );
+
   return (
-    <ConnectionContext.Provider
-      value={{
-        client,
-        status,
-        isConnected: status === "connected",
-        isConfigured,
-        hasLoadedConnection: loaded,
-        serverUrl,
-        serverToken,
-        recoveryConnectionScope,
-        error,
-        connect,
-        disconnect,
-        reconnect,
-      }}
-    >
+    <ConnectionContext.Provider value={contextValue}>
       {children}
     </ConnectionContext.Provider>
   );

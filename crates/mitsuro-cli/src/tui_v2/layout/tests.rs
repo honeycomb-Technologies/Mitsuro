@@ -57,6 +57,7 @@ fn new_content_indicator_owns_the_exact_follow_live_hit_target() {
                 items: &items,
                 spacing_before: &[],
                 expandable: &[],
+                expandable_mask: None,
                 anchor: AnchorMode::ScrollTop(0),
                 new_content_count: 3,
             }),
@@ -113,7 +114,8 @@ fn markdown_links_own_precise_visible_hit_targets() {
                 items: &items,
                 spacing_before: &[],
                 expandable: &[],
-                anchor: AnchorMode::Top,
+                expandable_mask: None,
+                anchor: AnchorMode::ScrollTop(0),
                 new_content_count: 0,
             }),
         })
@@ -197,6 +199,7 @@ fn resize_sequence_preserves_semantic_anchor() {
                 items: &items,
                 spacing_before: &[],
                 expandable: &[],
+                expandable_mask: None,
                 anchor: AnchorMode::Fixed(anchor.clone()),
                 new_content_count: 0,
             }),
@@ -243,7 +246,8 @@ fn hit_testing_and_selection_use_snapshot_geometry() {
                 items: &items,
                 spacing_before: &[],
                 expandable: &[],
-                anchor: AnchorMode::Top,
+                expandable_mask: None,
+                anchor: AnchorMode::ScrollTop(0),
                 new_content_count: 0,
             }),
         })
@@ -435,9 +439,7 @@ fn wide_inspector_splits_into_titleless_plan_and_plugin_docks() {
     );
     assert!(matches!(
         click,
-        Some(crate::tui_v2::input::mouse::MouseResolution::Action(
-            crate::tui_v2::app::reducer::UiAction::FocusChanged(FocusTarget::PlanDock)
-        ))
+        Some(crate::tui_v2::input::mouse::MouseResolution::SessionDockClick { .. })
     ));
 }
 

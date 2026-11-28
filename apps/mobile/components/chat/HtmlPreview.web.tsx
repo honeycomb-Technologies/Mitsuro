@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Code2, Copy, Eye } from "lucide-react-native";
+import { Code2, Copy, Eye, Maximize2 } from "lucide-react-native";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useThemeContext } from "../../hooks/useTheme";
 import * as Clipboard from "../../platform/clipboard";
@@ -7,11 +7,12 @@ import * as Haptics from "../../platform/haptics";
 
 interface HtmlPreviewProps {
   html: string;
+  onOpenArtifact?: () => void;
 }
 
 const HTML_IFRAME_SANDBOX = "allow-scripts";
 
-export function HtmlPreview({ html }: HtmlPreviewProps) {
+export function HtmlPreview({ html, onOpenArtifact }: HtmlPreviewProps) {
   const { theme } = useThemeContext();
   const t = theme.colors;
   const [showSource, setShowSource] = useState(false);
@@ -28,12 +29,12 @@ export function HtmlPreview({ html }: HtmlPreviewProps) {
     <View
       style={[
         styles.container,
-        { backgroundColor: t.card, borderColor: t.border },
+        { backgroundColor: t.surface, borderColor: `${t.warning}38` },
       ]}
     >
       <View style={[styles.header, { borderBottomColor: t.border }]}>
-        <Text style={[styles.label, { color: t.mutedForeground }]}>
-          HTML
+        <Text style={[styles.label, { color: t.warning }]}>
+          HTML ARTIFACT
         </Text>
         <View style={styles.actions}>
           <PreviewButton
@@ -64,6 +65,22 @@ export function HtmlPreview({ html }: HtmlPreviewProps) {
               {copied ? "Copied" : "Copy"}
             </Text>
           </Pressable>
+          {onOpenArtifact ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Open HTML artifact fullscreen"
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                onOpenArtifact();
+              }}
+              style={({ pressed }) => [
+                styles.action,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Maximize2 size={13} color={t.pulse} />
+            </Pressable>
+          ) : null}
         </View>
       </View>
 

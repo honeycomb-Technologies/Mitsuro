@@ -103,16 +103,6 @@ impl Tool for GrepTool {
         "Search file contents with ripgrep regex; filter by glob or type."
     }
 
-    fn prompt(&self) -> Option<&str> {
-        Some(
-            r#"Use instead of shell grep/rg for file-content search. Supports ripgrep regex syntax.
-
-Output modes: content (default), files_with_matches, count. Use head_limit to cap results and glob/type to filter files.
-
-Use multiline:true for multi-line patterns; -C for context; -i for case-insensitive search."#,
-        )
-    }
-
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
@@ -197,7 +187,7 @@ Use multiline:true for multi-line patterns; -C for context; -i for case-insensit
             cmd.arg("--type").arg(file_type);
         }
 
-        cmd.arg(&params.pattern);
+        cmd.arg("--").arg(&params.pattern);
 
         // Resolve and validate search path within sandbox
         match &params.path {
@@ -224,7 +214,7 @@ Use multiline:true for multi-line patterns; -C for context; -i for case-insensit
                     return ToolResult::error(format!("Search failed: {}", stderr));
                 }
 
-                parse_rg_json(&stdout, output_mode, head_limit)
+                parse_rg_json(&stdout, output_mode, head_limit, params.context.is_some())
             }
             Err(e) => ToolResult::error(format!(
                 "Failed to execute ripgrep: {}. Is 'rg' installed?",
@@ -235,11 +225,17 @@ Use multiline:true for multi-line patterns; -C for context; -i for case-insensit
 }
 
 /// Parse ripgrep JSON output into SDK-compatible format
-fn parse_rg_json(stdout: &str, output_mode: &str, head_limit: usize) -> ToolResult {
+fn parse_rg_json(
+    stdout: &str,
+    output_mode: &str,
+    head_limit: usize,
+    include_context: bool,
+) -> ToolResult {
     let mut matches: Vec<Value> = Vec::new();
-    let mut files_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut file_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    let mut match_count_collected = 0usize;
+    let mut files_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut file_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     let mut total_matches = 0;
 
     for line in stdout.lines() {
@@ -272,7 +268,8 @@ fn parse_rg_json(stdout: &str, output_mode: &str, head_limit: usize) -> ToolResu
             *file_counts.entry(file.to_string()).or_insert(0) += 1;
 
             // For content mode, collect match details
-            if output_mode == "content" && matches.len() < head_limit {
+            if output_mode == "content" && match_count_collected < head_limit {
+                match_count_collected += 1;
                 let line_number = data.get("line_number").and_then(|n| n.as_u64());
                 let line_text = data
                     .get("lines")
@@ -292,6 +289,35 @@ fn parse_rg_json(stdout: &str, output_mode: &str, head_limit: usize) -> ToolResu
 
                 matches.push(match_obj);
             }
+        } else if event_type == "context"
+            && include_context
+            && output_mode == "content"
+            && match_count_collected <= head_limit
+        {
+            let Some(data) = event.get("data") else {
+                continue;
+            };
+            let file = data
+                .get("path")
+                .and_then(|p| p.get("text"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            let line_number = data.get("line_number").and_then(|n| n.as_u64());
+            let line_text = data
+                .get("lines")
+                .and_then(|l| l.get("text"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim_end();
+            let mut context_obj = json!({
+                "file": file,
+                "line": line_text,
+                "context": true
+            });
+            if let Some(ln) = line_number {
+                context_obj["line_number"] = json!(ln);
+            }
+            matches.push(context_obj);
         }
     }
 

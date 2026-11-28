@@ -7,7 +7,7 @@ use serde::Serialize;
 use mitsuro_core::ai::providers::ProviderId;
 use mitsuro_core::auth::{clear_grok_cli_auth, OAuthTokenStore};
 
-use super::parse_provider;
+use super::{parse_provider, OAuthFlowKind, FLOW_TTL_SECS};
 use crate::ai_bootstrap::{
     invalidate_provider_model_catalog, spawn_provider_model_catalog_refresh,
 };
@@ -19,6 +19,9 @@ use crate::AppState;
 pub(super) struct OAuthStatusResponse {
     has_token: bool,
     flow_active: bool,
+    completed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 pub(super) fn provider_has_oauth_token(
@@ -46,15 +49,21 @@ pub(super) async fn oauth_status(
     let credentials = state.credential_store.read().await;
     let has_token = provider_has_oauth_token(provider_id, &oauth_store, &credentials);
 
-    let flow_active = state
-        .oauth_flows
-        .lock()
-        .await
-        .contains_key(provider_id.storage_key());
+    let flows = state.oauth_flows.lock().await;
+    let flow = flows.get(provider_id.storage_key());
+    let flow_active =
+        flow.is_some_and(|f| f.is_active(std::time::Duration::from_secs(FLOW_TTL_SECS)));
+    let completed = flow.is_some_and(|f| matches!(f.kind, OAuthFlowKind::Completed));
+    let error = flow.and_then(|f| match &f.kind {
+        OAuthFlowKind::Failed { message } => Some(message.clone()),
+        _ => None,
+    });
 
     Ok(Json(OAuthStatusResponse {
         has_token,
         flow_active,
+        completed,
+        error,
     }))
 }
 
@@ -102,5 +111,7 @@ pub(super) async fn revoke_oauth(
     Ok(Json(OAuthStatusResponse {
         has_token: false,
         flow_active: false,
+        completed: false,
+        error: None,
     }))
 }

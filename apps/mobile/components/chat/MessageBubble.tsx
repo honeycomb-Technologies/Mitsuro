@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Image, View, Text, Pressable, StyleSheet } from "react-native";
 import {
   Brain,
@@ -28,9 +28,10 @@ import {
   shouldExpandToolByPolicy,
 } from "./toolPresentation";
 import type { ChatMessage, ChatMessageAttachment, ToolCall } from "@mitsuro/api";
-import { beginMitsuroPerformanceSpan } from "@mitsuro/state";
+import { beginMitsuroPerformanceSpan, formatCitationSources, getMessageCopyText } from "@mitsuro/state";
 import * as Clipboard from "../../platform/clipboard";
 import * as Haptics from "../../platform/haptics";
+import { createMessageCopyAction, type MessageCopyFeedback } from "./messageCopyAction";
 
 interface MessageBubbleProps {
   message: ChatMessage;
@@ -66,7 +67,15 @@ export const MessageBubble = memo(function MessageBubble({
   const { theme } = useThemeContext();
   const t = theme.colors;
   const isUser = message.role === "user";
-  const [copied, setCopied] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<MessageCopyFeedback>(null);
+  const copyAction = useMemo(
+    () => createMessageCopyAction(Clipboard.setStringAsync, setCopyFeedback),
+    [sessionId, message.id],
+  );
+  useEffect(() => {
+    setCopyFeedback(null);
+    return copyAction.cancel;
+  }, [copyAction]);
 
   const assistantSegments = useMemo(
     () => {
@@ -82,16 +91,15 @@ export const MessageBubble = memo(function MessageBubble({
     },
     [isLast, isThinking, isUser, message],
   );
-  const handleCopy = () => {
-    const value = message.content.trim();
+  const handleCopy = async () => {
+    const value = getMessageCopyText(message).trim();
     if (!value) {
       return;
     }
 
-    Clipboard.setStringAsync(value);
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
+    if (await copyAction.copy(value)) {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    }
   };
 
   const renderToolSegment = (toolCall: ToolCall) => {
@@ -193,6 +201,9 @@ export const MessageBubble = memo(function MessageBubble({
               content={segment.content}
               isStreaming={isLast && isStreaming}
             />
+            {segment.citations?.length ? (
+              <MarkdownContent content={formatCitationSources(segment.citations)} />
+            ) : null}
           </Pressable>
         );
     }
@@ -232,17 +243,17 @@ export const MessageBubble = memo(function MessageBubble({
                 style={[
                   styles.userMessage,
                   {
-                    borderColor: t.userMessage,
-                    backgroundColor: t.background,
+                    borderColor: `${t.thinking}4c`,
+                    backgroundColor: t.userMessageBg,
                   },
                 ]}
               >
                 <MarkdownContent content={message.content} isUser />
               </Pressable>
             ) : null}
-            {copied ? (
+            {copyFeedback ? (
               <Text style={[styles.copyStatus, { color: t.mutedForeground }]}>
-                Copied
+                {copyFeedback}
               </Text>
             ) : null}
           </View>
@@ -250,11 +261,20 @@ export const MessageBubble = memo(function MessageBubble({
 
       {!isUser && (
         <View style={styles.assistantWrap}>
-          {assistantSegments.map(renderAssistantSegment)}
+          {assistantSegments.length > 0 ? (
+            assistantSegments.map(renderAssistantSegment)
+          ) : isLast && isStreaming ? (
+            <View style={styles.thinkingHeader}>
+              <DotEchoIndicator color={t.thinking} />
+              <Text style={[styles.thinkingLabel, { color: t.mutedForeground }]}>
+                Thinking…
+              </Text>
+            </View>
+          ) : null}
 
-          {copied ? (
+          {copyFeedback ? (
             <Text style={[styles.copyStatus, { color: t.mutedForeground }]}>
-              Copied
+              {copyFeedback}
             </Text>
           ) : null}
         </View>
@@ -262,6 +282,7 @@ export const MessageBubble = memo(function MessageBubble({
     </View>
   );
 }, (prev, next) => (
+  prev.sessionId === next.sessionId &&
   prev.isLast === next.isLast &&
   prev.isStreaming === next.isStreaming &&
   prev.isThinking === next.isThinking &&
@@ -296,14 +317,21 @@ function ToolClusterCard({
   const { theme } = useThemeContext();
   const t = theme.colors;
   const [expanded, setExpanded] = useState(false);
-  const runningCount = tools.filter((tool) => tool.status === "running").length;
+  const runningTools = tools.filter((tool) => tool.status === "running");
+  const runningCount = runningTools.length;
   const errorCount = tools.filter((tool) => tool.status === "error").length;
+  const uniqueLabels = [...new Set(tools.map((tool) => presentTool(tool).label))];
+  const previewLabels = uniqueLabels.slice(0, 3).join(", ");
+  const extraKinds = uniqueLabels.length > 3 ? `, +${uniqueLabels.length - 3}` : "";
   const label =
-    tools.length === 1
-      ? presentTool(tools[0]!).label
-      : `${tools.length} exploration actions`;
+    runningCount > 0 && isStreaming
+      ? runningCount === 1
+        ? `Running ${presentTool(runningTools[0]!).label}…`
+        : `Running ${presentTool(runningTools[0]!).label} (+${runningCount - 1} more)…`
+      : tools.length === 1
+        ? presentTool(tools[0]!).label
+        : `Explored ${tools.length} steps (${previewLabels}${extraKinds})`;
   const detail = [
-    runningCount > 0 ? `${runningCount} running` : null,
     errorCount > 0 ? `${errorCount} failed` : null,
   ]
     .filter(Boolean)
@@ -313,15 +341,31 @@ function ToolClusterCard({
     <View style={styles.toolCluster}>
       <Pressable
         onPress={() => setExpanded((current) => !current)}
-        style={styles.toolClusterHeader}
+        style={[
+          styles.toolClusterHeader,
+          {
+            backgroundColor: t.surface,
+            borderColor: runningCount > 0 && isStreaming ? `${t.pulse}48` : t.border,
+          },
+        ]}
       >
-        <Search size={14} color={t.mutedForeground} strokeWidth={1.6} />
-        <Text style={[styles.toolClusterTitle, { color: t.mutedForeground }]}>
+        {runningCount > 0 && isStreaming ? (
+          <DotEchoIndicator color={t.pulse} />
+        ) : (
+          <Search size={14} color={t.thinking} strokeWidth={1.8} />
+        )}
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.toolClusterTitle,
+            { color: runningCount > 0 && isStreaming ? t.foreground : t.mutedForeground },
+          ]}
+        >
           {label}
         </Text>
         {detail ? (
           <Text
-            style={[styles.toolClusterDetail, { color: t.mutedForeground }]}
+            style={[styles.toolClusterDetail, { color: t.error }]}
           >
             {detail}
           </Text>
@@ -333,7 +377,12 @@ function ToolClusterCard({
         )}
       </Pressable>
       {expanded ? (
-        <View style={styles.toolClusterBody}>
+        <View
+          style={[
+            styles.toolClusterBody,
+            { borderLeftColor: `${t.thinking}44` },
+          ]}
+        >
           {tools.map((toolCall) => {
             const toolStreaming = isStreaming && toolCall.status === "running";
             return (
@@ -458,37 +507,53 @@ function ThinkingBlock({
     <Pressable
       onPress={() => canExpand && setExpanded(!expanded)}
       disabled={!canExpand}
-      style={styles.thinkingBlock}
+      style={[
+        styles.thinkingBlock,
+        expanded && [
+          styles.thinkingBlockExpanded,
+          {
+            backgroundColor: t.thinkingBg,
+            borderColor: `${t.thinking}38`,
+          },
+        ],
+      ]}
     >
       <View style={styles.thinkingHeader}>
         {isStreaming ? (
-          <DotEchoIndicator color={t.thinking} />
+          <DotEchoIndicator color={t.pulse} />
         ) : (
-          <Brain size={14} color={t.mutedForeground} strokeWidth={1.8} />
+          <Brain size={14} color={t.thinking} strokeWidth={1.9} />
         )}
         <Text
           style={[
             styles.thinkingLabel,
-            { color: isStreaming ? t.foreground : t.mutedForeground },
+            { color: isStreaming ? t.foreground : t.thinking },
           ]}
         >
           {isStreaming ? "Thinking…" : "Thought"}
         </Text>
         {canExpand ? (
           expanded ? (
-            <ChevronDown size={14} color={t.mutedForeground} />
+            <ChevronDown size={14} color={t.thinking} />
           ) : (
             <ChevronRight size={14} color={t.mutedForeground} />
           )
         ) : null}
       </View>
       {expanded && (
-        <Text
-          style={[styles.thinkingContent, { color: t.mutedForeground }]}
-          selectable
+        <View
+          style={[
+            styles.thinkingBody,
+            { borderLeftColor: `${t.thinking}55` },
+          ]}
         >
-          {content}
-        </Text>
+          <Text
+            style={[styles.thinkingContent, { color: t.mutedForeground }]}
+            selectable
+          >
+            {content}
+          </Text>
+        </View>
       )}
     </Pressable>
   );
@@ -496,8 +561,8 @@ function ThinkingBlock({
 
 const styles = StyleSheet.create({
   container: {
-    marginTop: 4,
-    marginBottom: 10,
+    marginTop: 6,
+    marginBottom: 14,
   },
   containerUser: {
     alignItems: "flex-end",
@@ -508,7 +573,7 @@ const styles = StyleSheet.create({
   assistantWrap: {
     width: "100%",
     maxWidth: "100%",
-    gap: 10,
+    gap: 12,
   },
   userWrap: {
     maxWidth: "88%",
@@ -530,10 +595,11 @@ const styles = StyleSheet.create({
   userMessage: {
     alignSelf: "flex-end",
     maxWidth: "100%",
-    paddingVertical: 6,
-    paddingHorizontal: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
     borderWidth: 1,
-    borderRadius: 12,
+    borderRadius: 16,
+    borderBottomRightRadius: 6,
   },
   attachmentStrip: {
     flexDirection: "row",
@@ -584,37 +650,55 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 11,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   toolClusterTitle: {
     flex: 1,
-    fontSize: 12,
+    fontSize: 12.5,
     fontWeight: "600",
   },
   toolClusterDetail: {
     fontSize: 11,
-    fontWeight: "500",
+    fontWeight: "600",
   },
   toolClusterBody: {
-    marginTop: 6,
-    gap: 4,
+    marginTop: 8,
+    marginLeft: 10,
+    paddingLeft: 12,
+    borderLeftWidth: 1.5,
+    gap: 6,
   },
   thinkingBlock: {
-    paddingVertical: 3,
+    paddingVertical: 4,
+  },
+  thinkingBlockExpanded: {
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
   thinkingHeader: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 7,
   },
   thinkingLabel: {
     fontSize: 13,
     fontWeight: "600",
     flex: 1,
   },
+  thinkingBody: {
+    marginTop: 6,
+    marginLeft: 6,
+    paddingLeft: 12,
+    borderLeftWidth: 1.5,
+  },
   thinkingContent: {
     fontSize: 13,
     lineHeight: 19,
-    marginTop: 6,
     fontFamily: "Courier",
   },
 });

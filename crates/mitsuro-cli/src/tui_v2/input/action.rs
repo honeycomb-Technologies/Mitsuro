@@ -58,7 +58,6 @@ pub enum KeySymbol {
     Char(char),
     Esc,
     Enter,
-    Tab,
     Up,
     Down,
     Left,
@@ -114,10 +113,21 @@ impl KeyChord {
 
     pub fn matches(self, event: KeyEvent) -> bool {
         let modifiers = event.modifiers;
-        self.symbol.matches(event.code)
-            && self.control == modifiers.contains(KeyModifiers::CONTROL)
-            && self.alt == modifiers.contains(KeyModifiers::ALT)
-            && self.shift == modifiers.contains(KeyModifiers::SHIFT)
+        let has_control = modifiers.contains(KeyModifiers::CONTROL);
+        let has_super = modifiers.contains(KeyModifiers::SUPER);
+        let has_alt = modifiers.contains(KeyModifiers::ALT);
+        let has_shift = modifiers.contains(KeyModifiers::SHIFT);
+        let control_matches = if self.control {
+            has_control || (!self.alt && !self.shift && has_super)
+        } else {
+            !has_control && !has_super
+        };
+        let symbol_matches = if self.control || self.alt {
+            self.symbol.matches_case_insensitive(event.code)
+        } else {
+            self.symbol.matches(event.code)
+        };
+        symbol_matches && control_matches && self.alt == has_alt && self.shift == has_shift
     }
 
     pub fn label(self) -> String {
@@ -145,7 +155,6 @@ impl KeySymbol {
             (self, code),
             (Self::Esc, KeyCode::Esc)
                 | (Self::Enter, KeyCode::Enter)
-                | (Self::Tab, KeyCode::Tab)
                 | (Self::Up, KeyCode::Up)
                 | (Self::Down, KeyCode::Down)
                 | (Self::Left, KeyCode::Left)
@@ -155,13 +164,20 @@ impl KeySymbol {
         )
     }
 
+    const fn matches_case_insensitive(self, code: KeyCode) -> bool {
+        matches!(
+            (self, code),
+            (Self::Char(expected), KeyCode::Char(actual))
+                if expected.eq_ignore_ascii_case(&actual)
+        ) || self.matches(code)
+    }
+
     fn push_label(self, output: &mut String) {
         match self {
             Self::Char(' ') => output.push_str("Space"),
             Self::Char(character) => output.push(character.to_ascii_uppercase()),
             Self::Esc => output.push_str("Esc"),
             Self::Enter => output.push_str("Enter"),
-            Self::Tab => output.push_str("Tab"),
             Self::Up => output.push_str("Up"),
             Self::Down => output.push_str("Down"),
             Self::Left => output.push_str("Left"),
@@ -574,10 +590,6 @@ impl ActionRegistry {
             .filter(move |definition| definition.active_in(context))
     }
 
-    pub fn footer_hints(context: ActionContext, max_width: usize) -> String {
-        Self::footer_hints_with_separator(context, max_width, " · ")
-    }
-
     pub fn footer_hints_with_separator(
         context: ActionContext,
         max_width: usize,
@@ -666,8 +678,10 @@ mod tests {
             .find(|definition| definition.id == ActionId::OpenCommandPalette)
             .expect("palette action should be available");
         assert_eq!(definition.label, "Command palette");
-        assert!(ActionRegistry::footer_hints(ActionContext::Composer, 80)
-            .contains("Ctrl+K command palette"));
+        assert!(
+            ActionRegistry::footer_hints_with_separator(ActionContext::Composer, 80, " · ")
+                .contains("Ctrl+K command palette")
+        );
     }
 
     #[test]
@@ -680,11 +694,53 @@ mod tests {
     }
 
     #[test]
+    fn control_shortcuts_match_uppercase_super_and_punctuation_chords() {
+        assert_eq!(
+            ActionRegistry::action_for_key(
+                ActionContext::Composer,
+                KeyEvent::new(KeyCode::Char('K'), KeyModifiers::CONTROL),
+            ),
+            Some(ActionId::OpenCommandPalette)
+        );
+        assert_eq!(
+            ActionRegistry::action_for_key(
+                ActionContext::Composer,
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::SUPER),
+            ),
+            Some(ActionId::OpenCommandPalette)
+        );
+        assert_eq!(
+            ActionRegistry::action_for_key(
+                ActionContext::Composer,
+                KeyEvent::new(KeyCode::Char(','), KeyModifiers::CONTROL),
+            ),
+            Some(ActionId::OpenConnections)
+        );
+        assert_eq!(
+            ActionRegistry::action_for_key(
+                ActionContext::Composer,
+                KeyEvent::new(KeyCode::Char(','), KeyModifiers::SUPER),
+            ),
+            Some(ActionId::OpenConnections)
+        );
+        assert_eq!(
+            ActionRegistry::action_for_key(
+                ActionContext::DecisionDock,
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::SUPER),
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn footer_uses_only_complete_hints_that_fit() {
         assert_eq!(
-            ActionRegistry::footer_hints(ActionContext::Composer, 12),
+            ActionRegistry::footer_hints_with_separator(ActionContext::Composer, 12, " · "),
             "Ctrl+Q quit"
         );
-        assert!(!ActionRegistry::footer_hints(ActionContext::Composer, 20).ends_with('·'));
+        assert!(
+            !ActionRegistry::footer_hints_with_separator(ActionContext::Composer, 20, " · ")
+                .ends_with('·')
+        );
     }
 }

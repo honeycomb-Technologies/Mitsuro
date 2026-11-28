@@ -1,5 +1,5 @@
 #!/bin/sh
-# Copy cargo/mitsuro's SemVer into Expo marketing version fields.
+# Sync Expo marketing metadata to the product version.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
@@ -27,5 +27,5 @@ app_path.write_text(json.dumps(app, indent=2) + "\n")
 pkg = json.loads(pkg_path.read_text())
 pkg["version"] = version
 pkg_path.write_text(json.dumps(pkg, indent=2) + "\n")
-print(f"Synced Expo marketing version to {version}")
+print(f"Synced Expo metadata to {version}")
 PY

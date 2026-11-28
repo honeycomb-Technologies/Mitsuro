@@ -127,30 +127,17 @@ fn test_tool_policy_contracts() {
     assert!(execute_policy.requires_supervised_approval);
     assert!(!execute_policy.allowed_in_plan_mode);
 
-    for action in ["list", "status", "wait"] {
-        let policy = tool_policy_for_call("agent", &json!({ "action": action }));
-        assert_eq!(policy.category, ToolCategory::ReadOnly, "{action}");
-        assert!(policy.retry_timeout_once, "{action}");
-        assert!(!agent_call_starts_run(&json!({ "action": action })));
-    }
-    for action in ["message", "interrupt"] {
-        let policy = tool_policy_for_call("agent", &json!({ "action": action }));
-        assert_eq!(policy.category, ToolCategory::Interactive, "{action}");
-        assert!(!policy.requires_supervised_approval);
-    }
-    let followup_policy = tool_policy_for_call("agent", &json!({ "action": "followup" }));
-    assert_eq!(followup_policy.category, ToolCategory::Write);
-    assert!(followup_policy.requires_supervised_approval);
-    assert!(!followup_policy.retry_timeout_once);
-    assert!(!followup_policy.allowed_in_plan_mode);
-    assert!(!agent_call_starts_run(&json!({ "action": "followup" })));
-    assert!(agent_call_may_start_run(&json!({ "action": "followup" })));
-    let resume_policy = tool_policy_for_call("agent", &json!({ "action": "resume" }));
-    assert_eq!(resume_policy.category, ToolCategory::Write);
-    assert!(resume_policy.requires_supervised_approval);
-    assert!(!resume_policy.retry_timeout_once);
-    assert!(agent_call_starts_run(&json!({ "action": "resume" })));
-    assert!(agent_call_may_start_run(&json!({ "action": "resume" })));
+    let spawn_read_policy = tool_policy_for_call("spawn_agent", &json!({ "mode": "read" }));
+    assert_eq!(spawn_read_policy.category, ToolCategory::ReadOnly);
+    assert!(!spawn_read_policy.requires_supervised_approval);
+    assert!(!spawn_read_policy.retry_timeout_once);
+    assert!(spawn_read_policy.allowed_in_plan_mode);
+
+    let spawn_write_policy = tool_policy_for_call("spawn_agent", &json!({ "mode": "write" }));
+    assert_eq!(spawn_write_policy.category, ToolCategory::Write);
+    assert!(spawn_write_policy.requires_supervised_approval);
+    assert!(!spawn_write_policy.retry_timeout_once);
+    assert!(!spawn_write_policy.allowed_in_plan_mode);
 
     let deferred_read_policy = tool_policy_for_call(
         "tool_search",
@@ -221,8 +208,8 @@ fn test_tool_policy_contracts() {
     );
     assert_eq!(
         authorize_tool_call(
-            "agent",
-            &json!({ "action": "followup", "delegated_run_id": "run-build" }),
+            "spawn_agent",
+            &json!({ "mode": "write", "task": "edit code" }),
             PermissionMode::Supervised,
             false,
         ),
@@ -230,12 +217,21 @@ fn test_tool_policy_contracts() {
     );
     assert_eq!(
         authorize_tool_call(
-            "agent",
-            &json!({ "action": "followup", "delegated_run_id": "run-build" }),
+            "spawn_agent",
+            &json!({ "mode": "write", "task": "edit code" }),
             PermissionMode::Autonomous,
             true,
         ),
         ToolAuthorization::BlockedInPlanMode
+    );
+    assert_eq!(
+        authorize_tool_call(
+            "spawn_agent",
+            &json!({ "mode": "read", "task": "inspect code" }),
+            PermissionMode::Supervised,
+            true,
+        ),
+        ToolAuthorization::Execute
     );
 }
 
@@ -257,11 +253,21 @@ fn default_code_request_surface_is_small_and_deterministic() {
         "grep",
         "glob",
         "bash",
+        "edit",
         "apply_patch",
-        "agent",
+        "multiedit",
+        "list",
+        "git",
+        "processes",
+        "memory",
+        "skill",
+        "threads",
+        "search_compaction_segments",
+        "spawn_agent",
         "AskUserQuestion",
         "enter_plan_mode",
         "web_search",
+        "web_fetch",
     ];
     let tools = names.into_iter().map(ai_tool).collect();
     let filtered = ToolRequestPolicy::default().filter(tools);
@@ -271,18 +277,21 @@ fn default_code_request_surface_is_small_and_deterministic() {
         .collect::<Vec<_>>();
 
     assert!(filtered.len() <= DEFAULT_CODE_TOOL_LIMIT);
-    assert_eq!(filtered.len(), 8);
+    assert_eq!(filtered.len(), 11);
     assert_eq!(
         filtered_names,
         vec![
             "AskUserQuestion",
-            "agent",
-            "apply_patch",
             "bash",
+            "edit",
             "glob",
             "grep",
             "read",
+            "spawn_agent",
             "tool_search",
+            "web_fetch",
+            "web_search",
+            "write",
         ]
     );
 }
@@ -291,7 +300,7 @@ fn default_code_request_surface_is_small_and_deterministic() {
 fn autonomous_build_cannot_turn_authorized_work_into_plan_approval_stop() {
     let tools = vec![
         ai_tool("enter_plan_mode"),
-        ai_tool("agent"),
+        ai_tool("spawn_agent"),
         ai_tool("read"),
     ];
     let autonomous = ToolRequestPolicy::code(PermissionMode::Autonomous, false, false, true, &[])
@@ -304,19 +313,24 @@ fn autonomous_build_cannot_turn_authorized_work_into_plan_approval_stop() {
 }
 
 #[test]
-fn active_goal_surface_keeps_execution_and_strict_step_tools_reachable() {
+fn active_goal_surface_keeps_execution_and_strict_step_tools_without_truncation() {
     let tools = [
         "AskUserQuestion",
         "add_subtask",
-        "agent",
+        "spawn_agent",
         "apply_patch",
         "bash",
+        "edit",
+        "glob",
+        "grep",
         "read",
         "set_dependency",
         "set_work_mode",
         "task_complete",
         "task_start",
         "tool_search",
+        "web_fetch",
+        "web_search",
         "workflow_update",
         "write",
     ]
@@ -330,15 +344,22 @@ fn active_goal_surface_keeps_execution_and_strict_step_tools_reachable() {
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
 
-    assert_eq!(names.len(), 9);
+    assert_eq!(names.len(), 14);
     for required in [
         "AskUserQuestion",
-        "agent",
-        "apply_patch",
+        "bash",
+        "edit",
+        "glob",
+        "grep",
+        "read",
+        "spawn_agent",
         "task_start",
         "task_complete",
         "tool_search",
+        "web_fetch",
+        "web_search",
         "workflow_update",
+        "write",
     ] {
         assert!(
             names.iter().any(|name| name == required),
@@ -348,10 +369,10 @@ fn active_goal_surface_keeps_execution_and_strict_step_tools_reachable() {
 }
 
 #[test]
-fn non_gpt_models_receive_edit_and_write_instead_of_apply_patch() {
+fn all_providers_share_the_universal_edit_write_surface() {
     let tools = [
         "AskUserQuestion",
-        "agent",
+        "spawn_agent",
         "apply_patch",
         "bash",
         "edit",
@@ -364,22 +385,45 @@ fn non_gpt_models_receive_edit_and_write_instead_of_apply_patch() {
     ]
     .into_iter()
     .map(ai_tool)
-    .collect();
-    let policy = ToolRequestPolicy::default().with_mutation_surface(
-        MutationToolSurface::for_model(crate::ai::providers::ProviderId::Grok, "grok-4.5"),
-    );
-    let names = policy
+    .collect::<Vec<_>>();
+
+    for (provider, model) in [
+        (crate::ai::providers::ProviderId::OpenAI, "gpt-6.2-astra"),
+        (
+            crate::ai::providers::ProviderId::Anthropic,
+            "claude-opus-4-6",
+        ),
+        (crate::ai::providers::ProviderId::Grok, "grok-4.5"),
+        (
+            crate::ai::providers::ProviderId::OpenRouter,
+            "openai/gpt-5.4",
+        ),
+    ] {
+        let policy = ToolRequestPolicy::default()
+            .with_mutation_surface(MutationToolSurface::for_model(provider, model));
+        let names = policy
+            .filter(tools.clone())
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>();
+
+        assert_eq!(names.len(), 9, "provider={provider:?} model={model}");
+        assert!(names.iter().any(|name| name == "edit"));
+        assert!(names.iter().any(|name| name == "write"));
+        assert!(names.iter().any(|name| name == "glob"));
+        assert!(!names.iter().any(|name| name == "apply_patch"));
+        assert!(!names.iter().any(|name| name == "enter_plan_mode"));
+    }
+
+    let opt_in_patch = ToolRequestPolicy::default()
+        .with_mutation_surface(MutationToolSurface::ApplyPatch)
         .filter(tools)
         .into_iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
-
-    assert_eq!(names.len(), DEFAULT_CODE_TOOL_LIMIT - 1);
-    assert!(names.iter().any(|name| name == "edit"));
-    assert!(names.iter().any(|name| name == "write"));
-    assert!(names.iter().any(|name| name == "glob"));
-    assert!(!names.iter().any(|name| name == "apply_patch"));
-    assert!(!names.iter().any(|name| name == "enter_plan_mode"));
+    assert!(opt_in_patch.iter().any(|name| name == "apply_patch"));
+    assert!(!opt_in_patch.iter().any(|name| name == "edit"));
+    assert!(!opt_in_patch.iter().any(|name| name == "write"));
 }
 
 #[test]
@@ -944,109 +988,6 @@ struct TestTool;
 
 struct SlowBashLifecycleTool;
 
-struct LeaseHoldingTool {
-    db_path: PathBuf,
-}
-
-#[async_trait]
-impl Tool for LeaseHoldingTool {
-    fn name(&self) -> &str {
-        "lease_holding_test"
-    }
-
-    fn description(&self) -> &str {
-        "test durable delegated-run cancellation on registry timeout"
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({"type": "object"})
-    }
-
-    async fn execute(&self, _params: Value, _ctx: &ToolContext) -> ToolResult {
-        use crate::agent::DelegatedRunStage;
-        use crate::storage::{
-            Database, DelegatedRunLease, DelegatedRunRole, DelegatedRunScope,
-            DelegatedRunStartInput, DelegatedRunStore, DelegationCompletionPolicy,
-            DelegationExecutionMode, DelegationFailurePolicy, DelegationGovernance,
-            DelegationGroupContract, DelegationGroupStartInput, DelegationStore,
-            DelegationTaskSpec, DelegationWriterMode,
-        };
-
-        let store = DelegatedRunStore::new(Database::new(&self.db_path).expect("lease database"));
-        let mut lease = DelegatedRunLease::new(store);
-        lease
-            .create_run(&DelegatedRunStartInput {
-                delegated_run_id: "registry-timeout-run".to_string(),
-                parent_session_id: "registry-timeout-session".to_string(),
-                parent_tool_call_id: Some("registry-timeout-call".to_string()),
-                role: DelegatedRunRole::Explore,
-                stage: DelegatedRunStage::Running,
-                provider: None,
-                model: None,
-                resumable: true,
-                resumed_from_run_id: None,
-                target_scope: vec![DelegatedRunScope {
-                    label: "workspace".to_string(),
-                    path: ".".to_string(),
-                    kind: "workspace".to_string(),
-                }],
-            })
-            .expect("create timeout run");
-
-        let policy = DelegationPolicy::for_subagent_explore(PermissionMode::Autonomous, None);
-        let group_store = DelegationStore::new(
-            Database::new(&self.db_path).expect("timeout delegation-group database"),
-        );
-        group_store
-            .create_group(&DelegationGroupStartInput {
-                delegation_group_id: "registry-timeout-run".to_string(),
-                parent_session_id: "registry-timeout-session".to_string(),
-                parent_tool_call_id: Some("registry-timeout-call".to_string()),
-                contract: DelegationGroupContract {
-                    execution_mode: DelegationExecutionMode::Foreground,
-                    completion_policy: DelegationCompletionPolicy::AllSettled,
-                    failure_policy: DelegationFailurePolicy::Continue,
-                    governance: DelegationGovernance {
-                        permission_mode: PermissionMode::Autonomous,
-                        reasoning_effort: None,
-                        delegated_turn_budget: None,
-                        max_parallelism: 1,
-                        execution_tool_allowlist: policy.execution_tool_allowlist.clone(),
-                        delegation_policy: policy.clone(),
-                    },
-                },
-                tasks: vec![DelegationTaskSpec {
-                    delegation_task_id: "registry-timeout-task".to_string(),
-                    task_key: "timeout".to_string(),
-                    objective: "remain active until the registry timeout".to_string(),
-                    role: DelegatedRunRole::Explore,
-                    target_scope: vec![],
-                    max_attempts: 2,
-                    depends_on: vec![],
-                    write_intent: vec![],
-                    task_policy: Some(policy),
-                    writer_mode: DelegationWriterMode::Shared,
-                    attempt_workspace: None,
-                    workspace_baseline: None,
-                    executor_envelope: None,
-                }],
-            })
-            .expect("create timeout group");
-        group_store
-            .queue_group("registry-timeout-run")
-            .expect("queue timeout group");
-        group_store
-            .claim_task("registry-timeout-task", "timeout-owner", 60_000)
-            .expect("claim timeout task")
-            .expect("timeout task lease");
-        assert!(group_store
-            .mark_task_running("registry-timeout-task", "timeout-owner", "provider/model",)
-            .expect("start timeout task"));
-        std::future::pending::<()>().await;
-        ToolResult::success("unreachable")
-    }
-}
-
 #[async_trait]
 impl Tool for SlowBashLifecycleTool {
     fn name(&self) -> &str {
@@ -1160,28 +1101,18 @@ fn foreground_agent_run_uses_lifecycle_instead_of_generic_outer_timeout() {
     use super::runtime::should_apply_outer_timeout;
 
     assert!(!should_apply_outer_timeout(
-        "agent",
-        &json!({"tasks": [{"id": "build", "instructions": "work"}]}),
-        None,
-    ));
-    assert!(!should_apply_outer_timeout(
-        "agent",
-        &json!({"action": "resume", "delegated_run_id": "run-1"}),
+        "spawn_agent",
+        &json!({"task": "inspect crate"}),
         None,
     ));
     assert!(should_apply_outer_timeout(
-        "agent",
-        &json!({"run_in_background": true, "prompt": "work"}),
+        "spawn_agent",
+        &json!({"task": "inspect crate", "background": true}),
         None,
     ));
     assert!(should_apply_outer_timeout(
-        "agent",
-        &json!({"action": "wait", "delegated_run_id": "run-1"}),
-        None,
-    ));
-    assert!(should_apply_outer_timeout(
-        "agent",
-        &json!({"prompt": "bounded work"}),
+        "spawn_agent",
+        &json!({"task": "bounded work"}),
         Some(std::time::Duration::from_secs(30)),
     ));
 }
@@ -1217,87 +1148,6 @@ async fn registry_short_bash_timeout_leaves_room_for_inner_cleanup() {
 
     assert!(!result.is_error, "{}", result.output);
     assert_eq!(result.output, "cleanup complete");
-}
-
-#[tokio::test]
-async fn registry_timeout_drops_lease_and_cancels_durable_run() {
-    use crate::agent::DelegatedRunStage;
-    use crate::storage::{
-        Database, DelegatedRunStore, DelegationGroupState, DelegationStore, DelegationTaskState,
-    };
-    use rusqlite::params;
-    use tempfile::TempDir;
-
-    let temp = TempDir::new().expect("temp dir");
-    let db_path = temp.path().join("registry-timeout.db");
-    let db = Database::new(&db_path).expect("timeout database");
-    let now = chrono::Utc::now().to_rfc3339();
-    db.conn()
-        .execute(
-            "INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
-            params!["registry-timeout-session", "Registry Timeout", now, now],
-        )
-        .expect("seed parent session");
-    drop(db);
-
-    let registry = ToolRegistry::with_default_timeout(std::time::Duration::from_millis(1));
-    registry
-        .register(Arc::new(LeaseHoldingTool {
-            db_path: db_path.clone(),
-        }))
-        .await;
-
-    let result = registry
-        .execute("lease_holding_test", json!({}), &create_test_context())
-        .await
-        .expect("lease test tool should be registered");
-    assert!(result.is_error);
-    assert_eq!(
-        serde_json::from_str::<Value>(&result.output).unwrap()["error"]["code"],
-        "timeout"
-    );
-
-    let store = DelegatedRunStore::new(Database::new(&db_path).expect("reopen timeout database"));
-    let record = store
-        .get_run("registry-timeout-run")
-        .expect("load timed-out run")
-        .expect("timed-out run exists");
-    assert_eq!(record.stage, DelegatedRunStage::Cancelled);
-    assert_eq!(
-        record.artifact.unwrap()["outcome_reason"],
-        "caller_aborted_before_terminal"
-    );
-
-    let group_store =
-        DelegationStore::new(Database::new(&db_path).expect("reopen timeout group database"));
-    let group = group_store
-        .get_group("registry-timeout-run")
-        .expect("load timed-out group")
-        .expect("timed-out group exists");
-    assert_eq!(group.state, DelegationGroupState::Cancelled);
-    assert_eq!(group.tasks[0].state, DelegationTaskState::Cancelled);
-    assert!(group_store
-        .claim_task("registry-timeout-task", "late-owner", 60_000)
-        .expect("cancelled task remains readable")
-        .is_none());
-
-    let attempt_db = Database::new(&db_path).expect("reopen timeout attempt database");
-    let (task_owner, task_expiry, attempt_state): (Option<String>, Option<i64>, String) =
-        attempt_db
-            .conn()
-            .query_row(
-                "SELECT tasks.lease_owner_id, tasks.lease_expires_at_ms, attempts.state
-               FROM delegation_tasks AS tasks
-               JOIN delegation_attempts AS attempts
-                 ON attempts.delegation_task_id = tasks.delegation_task_id
-              WHERE tasks.delegation_task_id = ?1",
-                params!["registry-timeout-task"],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .expect("load timed-out task and attempt");
-    assert!(task_owner.is_none());
-    assert!(task_expiry.is_none());
-    assert_eq!(attempt_state, "cancelled");
 }
 
 #[test]

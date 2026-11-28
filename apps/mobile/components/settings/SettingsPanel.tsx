@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Pressable, ScrollView, Text, View } from "react-native";
 import {
 	Bell,
@@ -29,7 +29,6 @@ import {
 	AboutSection,
 	AppearanceSection,
 	ConnectionSection,
-	DiagnosticsSection,
 	NotificationsSection,
 	PreviewSection,
 	ProvidersSection,
@@ -46,7 +45,6 @@ import {
 	toErrorMessage,
 } from "./shared";
 import { styles } from "./styles";
-import { useMobileDiagnostics } from "../../diagnostics/MobileDiagnosticsProvider";
 
 interface SettingsPanelProps {
 	active?: boolean;
@@ -103,41 +101,6 @@ function SettingsDisclosure({
 	);
 }
 
-function DevelopmentDiagnosticsDisclosure({
-	isConnected,
-	expanded,
-	onPress,
-}: {
-	isConnected: boolean;
-	expanded: boolean;
-	onPress: () => void;
-}) {
-	const diagnostics = useMobileDiagnostics();
-
-	return (
-		<SettingsDisclosure
-			title="Diagnostics"
-			summary={diagnostics.mode === "stress" ? "Recording" : "Idle"}
-			expanded={expanded}
-			onPress={onPress}
-		>
-			<DiagnosticsSection
-				mode={diagnostics.mode}
-				runId={diagnostics.runId}
-				eventCount={diagnostics.eventCount}
-				nativePayloadCount={diagnostics.nativePayloadCount}
-				approximateBytes={diagnostics.approximateBytes}
-				uploadState={diagnostics.uploadState}
-				completionPending={diagnostics.completionPending}
-				isConnected={isConnected}
-				onStart={() => diagnostics.startStressRun(10 * 60 * 1000)}
-				onStopAndUpload={() => void diagnostics.stopStressRun()}
-				onUpload={() => void diagnostics.flush(false)}
-			/>
-		</SettingsDisclosure>
-	);
-}
-
 export function SettingsPanel({
 	active = true,
 	onClose,
@@ -170,6 +133,9 @@ export function SettingsPanel({
 
 	const [providers, setProviders] = useState<ProviderStatus[]>([]);
 	const [providerForms, setProviderForms] = useState<ProviderFormState>({});
+	const [providerUrlForms, setProviderUrlForms] = useState<ProviderFormState>({});
+	const [providerContextForms, setProviderContextForms] =
+		useState<ProviderFormState>({});
 	const [providersLoading, setProvidersLoading] = useState(false);
 	const [providerBusyKey, setProviderBusyKey] = useState<string | null>(null);
 	const [providerMessage, setProviderMessage] = useState<string | null>(null);
@@ -221,6 +187,17 @@ export function SettingsPanel({
 		try {
 			const nextProviders = await client.getCredentials();
 			setProviders(nextProviders);
+			setProviderUrlForms((current) => {
+				const next = { ...current };
+				for (const provider of nextProviders) {
+					if (!provider.is_local) continue;
+					if (!next[provider.id]) {
+						next[provider.id] =
+							provider.base_url ?? provider.default_base_url ?? "";
+					}
+				}
+				return next;
+			});
 			setProviderMessage(null);
 		} catch (err) {
 			setProviderMessage(
@@ -275,13 +252,29 @@ export function SettingsPanel({
 		}
 	}, [client]);
 
+	const refreshInFlightRef = useRef<Promise<void> | null>(null);
+	const lastAutoRefreshAtRef = useRef(0);
+
 	const refreshOperationalState = useCallback(async () => {
 		if (!client || !isConnected) return;
-		await Promise.all([
+		if (refreshInFlightRef.current) {
+			return refreshInFlightRef.current;
+		}
+		const run = Promise.all([
 			loadProviders(),
 			loadSkills(),
 			loadPreview(),
-		]);
+		])
+			.then(() => {
+				lastAutoRefreshAtRef.current = Date.now();
+			})
+			.finally(() => {
+				if (refreshInFlightRef.current === run) {
+					refreshInFlightRef.current = null;
+				}
+			});
+		refreshInFlightRef.current = run;
+		return run;
 	}, [
 		client,
 		isConnected,
@@ -292,6 +285,7 @@ export function SettingsPanel({
 
 	useEffect(() => {
 		if (!active || !client || !isConnected) return;
+		if (Date.now() - lastAutoRefreshAtRef.current < 15_000) return;
 		void refreshOperationalState();
 	}, [active, client, isConnected, refreshOperationalState]);
 
@@ -356,47 +350,137 @@ export function SettingsPanel({
 		[],
 	);
 
+	const updateProviderUrlForm = useCallback(
+		(providerId: string, value: string) => {
+			setProviderUrlForms((current) => ({ ...current, [providerId]: value }));
+		},
+		[],
+	);
+
+	const updateProviderContextForm = useCallback(
+		(providerId: string, value: string) => {
+			setProviderContextForms((current) => ({
+				...current,
+				[providerId]: value,
+			}));
+		},
+		[],
+	);
+
 	const handleSaveCredential = useCallback(
 		async (providerId: string) => {
 			if (!client) return;
-			const apiKey = providerForms[providerId]?.trim();
-			if (!apiKey) return;
+			const provider = providers.find((item) => item.id === providerId);
+			const isLocal = Boolean(provider?.is_local);
+			const apiKey = providerForms[providerId]?.trim() ?? "";
+			const baseUrl =
+				providerUrlForms[providerId]?.trim() ||
+				provider?.base_url ||
+				provider?.default_base_url ||
+				"";
+			if (!isLocal && !apiKey) return;
+			if (isLocal && !baseUrl) return;
+
+			let contextWindow: number | null | undefined;
+			if (isLocal) {
+				const rawCtx = (
+					providerContextForms[providerId] ??
+					(provider?.context_window != null
+						? String(provider.context_window)
+						: "")
+				).trim();
+				if (rawCtx.length === 0) {
+					contextWindow = null;
+				} else {
+					const parsed = Number.parseInt(rawCtx, 10);
+					if (!Number.isFinite(parsed) || parsed < 4096 || String(parsed) !== rawCtx) {
+						setProviderMessage(
+							"Context window limit must be an integer of at least 4096 tokens.",
+						);
+						return;
+					}
+					contextWindow = parsed;
+				}
+			}
 
 			setProviderBusyKey(`save:${providerId}`);
 			try {
-				await client.setCredential(providerId, apiKey);
-				setProviderMessage(`${providerId} API key saved.`);
+				const result = await client.setCredential(
+					providerId,
+					apiKey,
+					isLocal ? baseUrl : undefined,
+					isLocal ? contextWindow : undefined,
+				);
+				if (isLocal) {
+					if (result.connection_error) {
+						setProviderMessage(
+							`${result.name} endpoint saved, but could not reach daemon: ${result.connection_error}`,
+						);
+					} else {
+						const count = result.discovered_models ?? 0;
+						setProviderMessage(
+							`${result.name} connected (${count} model${count === 1 ? "" : "s"} discovered).`,
+						);
+					}
+					setProviderUrlForms((current) => ({
+						...current,
+						[providerId]: result.base_url ?? baseUrl,
+					}));
+					setProviderContextForms((current) => ({
+						...current,
+						[providerId]:
+							result.context_window != null
+								? String(result.context_window)
+								: "",
+					}));
+				} else {
+					setProviderMessage(`${result.name} API key saved.`);
+				}
 				setProviderForms((current) => ({ ...current, [providerId]: "" }));
+				await client.refreshModels().catch(() => null);
 				await loadProviders();
 			} catch (err) {
 				setProviderMessage(
-					toErrorMessage(err, `Failed to save ${providerId} credential.`),
+					toErrorMessage(err, `Failed to save ${providerId} configuration.`),
 				);
 			} finally {
 				setProviderBusyKey(null);
 			}
 		},
-		[client, loadProviders, providerForms],
+		[
+			client,
+			loadProviders,
+			providerContextForms,
+			providerForms,
+			providerUrlForms,
+			providers,
+		],
 	);
 
 	const handleDeleteCredential = useCallback(
 		async (providerId: string) => {
 			if (!client) return;
+			const provider = providers.find((item) => item.id === providerId);
 
 			setProviderBusyKey(`delete:${providerId}`);
 			try {
 				await client.deleteCredential(providerId);
-				setProviderMessage(`${providerId} API key removed.`);
+				setProviderMessage(
+					provider?.is_local
+						? `${provider.name} disconnected.`
+						: `${provider?.name ?? providerId} API key removed.`,
+				);
+				await client.refreshModels().catch(() => null);
 				await loadProviders();
 			} catch (err) {
 				setProviderMessage(
-					toErrorMessage(err, `Failed to delete ${providerId} credential.`),
+					toErrorMessage(err, `Failed to disconnect ${providerId}.`),
 				);
 			} finally {
 				setProviderBusyKey(null);
 			}
 		},
-		[client, loadProviders],
+		[client, loadProviders, providers],
 	);
 
 	const handleStartOAuth = useCallback(
@@ -433,6 +517,7 @@ export function SettingsPanel({
 					if (status.has_token) {
 						setProviderMessage(`${flow.provider} OAuth connected.`);
 						setActiveOAuthFlow(null);
+						await client.refreshModels().catch(() => null);
 						await loadProviders();
 					} else {
 						setProviderMessage(`${flow.provider} OAuth is still pending.`);
@@ -461,6 +546,7 @@ export function SettingsPanel({
 			setProviderMessage(`${activeOAuthFlow.provider} OAuth connected.`);
 			setActiveOAuthFlow(null);
 			setOauthCode("");
+			await client.refreshModels().catch(() => null);
 			await loadProviders();
 		} catch (err) {
 			setProviderMessage(toErrorMessage(err, "Failed to exchange OAuth code."));
@@ -481,6 +567,7 @@ export function SettingsPanel({
 					setActiveOAuthFlow(null);
 					setOauthCode("");
 				}
+				await client.refreshModels().catch(() => null);
 				await loadProviders();
 			} catch (err) {
 				setProviderMessage(
@@ -492,6 +579,26 @@ export function SettingsPanel({
 		},
 		[activeOAuthFlow?.provider, client, loadProviders],
 	);
+
+	const handleRefreshModels = useCallback(async () => {
+		if (!client) return;
+		setProviderBusyKey("refresh:models");
+		setProviderMessage(null);
+		try {
+			const catalog = await client.refreshModels();
+			await loadProviders();
+			const count = catalog.models.length;
+			setProviderMessage(
+				`Model catalog refreshed (${count} model${count === 1 ? "" : "s"} available).`,
+			);
+		} catch (err) {
+			setProviderMessage(
+				toErrorMessage(err, "Failed to refresh model catalog."),
+			);
+		} finally {
+			setProviderBusyKey(null);
+		}
+	}, [client, loadProviders]);
 
 	const handleUpdatePreviewToggle = useCallback(
 		async (patch: PreviewSettingsPatch) => {
@@ -640,11 +747,15 @@ export function SettingsPanel({
 					providersLoading={providersLoading}
 					providers={providers}
 					providerForms={providerForms}
+					providerUrlForms={providerUrlForms}
+					providerContextForms={providerContextForms}
 					providerBusyKey={providerBusyKey}
 					providerMessage={providerMessage}
 					activeOAuthFlow={activeOAuthFlow}
 					oauthCode={oauthCode}
 					onProviderFormChange={updateProviderForm}
+					onProviderUrlFormChange={updateProviderUrlForm}
+					onProviderContextFormChange={updateProviderContextForm}
 					onSaveCredential={(providerId) => void handleSaveCredential(providerId)}
 					onDeleteCredential={(providerId) =>
 						void handleDeleteCredential(providerId)
@@ -653,6 +764,7 @@ export function SettingsPanel({
 					onExchangeOAuthCode={() => void handleExchangeOAuthCode()}
 					onRevokeOAuth={(providerId) => void handleRevokeOAuth(providerId)}
 					onOauthCodeChange={setOauthCode}
+					onRefreshModels={() => void handleRefreshModels()}
 				/>
 			</SettingsDisclosure>
 
@@ -723,14 +835,6 @@ export function SettingsPanel({
 					onSelect={(level) => void changeNotificationLevel(level)}
 				/>
 			</SettingsDisclosure>
-
-			{__DEV__ ? (
-				<DevelopmentDiagnosticsDisclosure
-					isConnected={isConnected}
-					expanded={openSection === "diagnostics"}
-					onPress={() => toggleDisclosure("diagnostics")}
-				/>
-			) : null}
 
 			<SettingsDisclosure
 				title="About"

@@ -1,8 +1,12 @@
-//! Processes tool - Manage background processes
+//! Processes tool - Manage background processes, listening ports, and readiness checks
+
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::net::TcpStream;
 
 use crate::process::{ProcessInfo, ProcessStatus};
 use crate::tools::registry::Tool;
@@ -11,6 +15,8 @@ use crate::tools::{parse_params, ToolContext, ToolResult};
 pub struct ProcessesTool;
 
 const MODEL_OUTPUT_TAIL_CHARS: usize = 8_000;
+const MAX_WAIT_READY_SECS: u64 = 30;
+const DEFAULT_WAIT_READY_SECS: u64 = 10;
 
 fn bounded_output_for_model(output: String, already_truncated: bool) -> (String, bool) {
     if output.chars().count() <= MODEL_OUTPUT_TAIL_CHARS {
@@ -45,6 +51,12 @@ struct Params {
     action: String,
     #[serde(default)]
     process_id: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    pattern: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
 }
 
 #[async_trait]
@@ -54,7 +66,7 @@ impl Tool for ProcessesTool {
     }
 
     fn description(&self) -> &str {
-        "Manage background processes. Actions: list (show all), kill (stop by ID), status (check by ID and read its recent output)."
+        "Manage background processes and inspect local ports. Actions: list, status, kill, ports (list listening TCP ports with PIDs), wait_ready (wait for a process output pattern or localhost TCP port to become ready)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -63,12 +75,28 @@ impl Tool for ProcessesTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "kill", "status"],
+                    "enum": ["list", "kill", "status", "ports", "wait_ready"],
                     "description": "Action to perform"
                 },
                 "process_id": {
                     "type": "string",
-                    "description": "Process ID (required for kill/status)"
+                    "description": "Process ID (required for kill/status; optional for wait_ready)"
+                },
+                "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535,
+                    "description": "Local TCP port to check for action='wait_ready'"
+                },
+                "pattern": {
+                    "type": "string",
+                    "description": "Output substring to wait for in process logs for action='wait_ready'"
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "description": "Maximum seconds to wait in action='wait_ready' (default 10, max 30)"
                 }
             },
             "required": ["action"],
@@ -81,6 +109,10 @@ impl Tool for ProcessesTool {
             Ok(p) => p,
             Err(e) => return e,
         };
+
+        if params.action == "ports" {
+            return list_listening_ports().await;
+        }
 
         let Some(registry) = &ctx.process_registry else {
             return ToolResult::error("Process registry not available");
@@ -169,8 +201,158 @@ impl Tool for ProcessesTool {
                     None => ToolResult::error("Process not found"),
                 }
             }
-            _ => ToolResult::invalid_parameters("Unknown action. Use 'list', 'kill', or 'status'"),
+            "wait_ready" => {
+                wait_for_ready(
+                    registry,
+                    user_id,
+                    params.process_id.as_deref(),
+                    params.port,
+                    params.pattern.as_deref(),
+                    params
+                        .timeout_secs
+                        .unwrap_or(DEFAULT_WAIT_READY_SECS)
+                        .clamp(1, MAX_WAIT_READY_SECS),
+                )
+                .await
+            }
+            _ => ToolResult::invalid_parameters(
+                "Unknown action. Use 'list', 'kill', 'status', 'ports', or 'wait_ready'",
+            ),
         }
+    }
+}
+
+async fn list_listening_ports() -> ToolResult {
+    let result = tokio::task::spawn_blocking(|| {
+        let af_flags = AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6;
+        let proto_flags = ProtocolFlags::TCP;
+        let sockets = get_sockets_info(af_flags, proto_flags)?;
+        let mut ports: Vec<Value> = sockets
+            .into_iter()
+            .filter_map(|si| match si.protocol_socket_info {
+                ProtocolSocketInfo::Tcp(tcp) if tcp.state == TcpState::Listen => Some(json!({
+                    "port": tcp.local_port,
+                    "address": tcp.local_addr.to_string(),
+                    "pids": si.associated_pids,
+                    "protocol": "tcp",
+                })),
+                _ => None,
+            })
+            .collect();
+        ports.sort_by_key(|entry| entry["port"].as_u64().unwrap_or(0));
+        Ok::<Vec<Value>, netstat2::error::Error>(ports)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(ports)) => ToolResult::success_data(json!({
+            "ports": ports,
+            "count": ports.len(),
+        })),
+        Ok(Err(err)) => ToolResult::error(format!("failed to inspect listening ports: {err}")),
+        Err(err) => ToolResult::error(format!("port inspection task failed: {err}")),
+    }
+}
+
+async fn wait_for_ready(
+    registry: &crate::process::ProcessRegistry,
+    user_id: Option<&str>,
+    process_id: Option<&str>,
+    port: Option<u16>,
+    pattern: Option<&str>,
+    timeout_secs: u64,
+) -> ToolResult {
+    if port.is_none() && pattern.is_none() {
+        return ToolResult::invalid_parameters(
+            "'wait_ready' requires at least 'port' or 'pattern'",
+        );
+    }
+    if pattern.is_some() && process_id.is_none() {
+        return ToolResult::invalid_parameters("'wait_ready' with 'pattern' requires 'process_id'");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let started = Instant::now();
+    loop {
+        if let Some(pid) = process_id {
+            let process = match user_id {
+                Some(uid) => registry.get_for_user(uid, pid).await,
+                None => registry.get(pid).await,
+            };
+            let Some(info) = process else {
+                return ToolResult::error_with_code("process_not_found", "Process not found");
+            };
+            if !info.is_active() {
+                let output = match user_id {
+                    Some(uid) => registry.output_for_user(uid, pid).await,
+                    None => registry.output(pid).await,
+                }
+                .unwrap_or_default();
+                let (tail, truncated) = bounded_output_for_model(output.0, output.1);
+                return ToolResult::error_with_details(
+                    "process_exited_before_ready",
+                    format!(
+                        "Process exited with status '{}' before ready",
+                        info.display_status()
+                    ),
+                    Some(json!({
+                        "process_id": pid,
+                        "status": info.display_status(),
+                        "exit_code": process_exit_code(&info),
+                        "output_tail": tail,
+                        "output_truncated": truncated,
+                    })),
+                    None,
+                );
+            }
+            if let Some(needle) = pattern {
+                let output = match user_id {
+                    Some(uid) => registry.output_for_user(uid, pid).await,
+                    None => registry.output(pid).await,
+                }
+                .unwrap_or_default();
+                if output.0.contains(needle) {
+                    return ToolResult::success_data(json!({
+                        "ready": true,
+                        "matched": "pattern",
+                        "process_id": pid,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }));
+                }
+            }
+        }
+
+        if let Some(target_port) = port {
+            let addr = format!("127.0.0.1:{target_port}");
+            if tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(&addr))
+                .await
+                .is_ok_and(|res| res.is_ok())
+            {
+                return ToolResult::success_data(json!({
+                    "ready": true,
+                    "matched": "port",
+                    "port": target_port,
+                    "process_id": process_id,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                }));
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return ToolResult::error_with_details(
+                "wait_ready_timeout",
+                format!("Timed out after {timeout_secs}s waiting for readiness"),
+                Some(json!({
+                    "ready": false,
+                    "port": port,
+                    "pattern": pattern,
+                    "process_id": process_id,
+                })),
+                None,
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 }
 

@@ -209,7 +209,7 @@ pub struct AcpEnvConfig {
 /// 3. Mitsuro's stored credentials (~/.mitsuro/tokens/credentials.json)
 ///
 /// Environment variable options:
-/// - MITSURO_PROVIDER: minimax, openrouter, zai, openai, anthropic, grok
+/// - MITSURO_PROVIDER: minimax, openrouter, opencode_go, opencode, zai, openai, anthropic, grok
 /// - MITSURO_MODEL: Override the default model for the provider
 /// - MITSURO_API_KEY: Generic API key (used with MITSURO_PROVIDER)
 fn detect_api_key_from_env() -> Option<AcpEnvConfig> {
@@ -219,20 +219,27 @@ fn detect_api_key_from_env() -> Option<AcpEnvConfig> {
 
     // Check for explicit provider configuration first
     if let Ok(provider_str) = crate::identity::env_var("MITSURO_PROVIDER") {
-        let provider = match provider_str.to_lowercase().as_str() {
-            "minimax" => Some(ProviderId::MiniMax),
-            "openrouter" => Some(ProviderId::OpenRouter),
-            "zai" | "z.ai" => Some(ProviderId::ZAi),
-            "openai" => Some(ProviderId::OpenAI),
-            "anthropic" => Some(ProviderId::Anthropic),
-            "grok" | "xai" | "x.ai" | "x_ai" => Some(ProviderId::Grok),
-            _ => None,
-        };
+        let provider = ProviderId::parse_key(&provider_str);
 
         if let Some(provider) = provider {
-            // Look for MITSURO_API_KEY/provider env for API-key providers; Grok uses X-sub auth.
+            // Look for MITSURO_API_KEY/provider env for API-key providers; Grok uses X-sub auth;
+            // local providers use their configured endpoint plus optional API key.
             let api_key = if provider == ProviderId::Grok {
                 get_provider_auth_from_store(provider)
+            } else if provider.is_local() {
+                get_provider_auth_from_store(provider).or_else(|| {
+                    provider
+                        .endpoint_env_var()
+                        .and_then(|var| std::env::var(var).ok())
+                        .filter(|value| !value.trim().is_empty())
+                        .map(|_| {
+                            crate::identity::env_var("MITSURO_API_KEY")
+                                .ok()
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| get_provider_api_key(provider))
+                                .unwrap_or_default()
+                        })
+                })
             } else {
                 crate::identity::env_var("MITSURO_API_KEY")
                     .ok()
@@ -255,6 +262,8 @@ fn detect_api_key_from_env() -> Option<AcpEnvConfig> {
     let providers_and_vars = [
         (ProviderId::MiniMax, "MINIMAX_API_KEY"),
         (ProviderId::OpenRouter, "OPENROUTER_API_KEY"),
+        (ProviderId::OpenCodeGo, "OPENCODE_GO_API_KEY"),
+        (ProviderId::OpenCode, "OPENCODE_API_KEY"),
         (ProviderId::ZAi, "ZAI_API_KEY"),
         (ProviderId::OpenAI, "OPENAI_API_KEY"),
         (ProviderId::Anthropic, "ANTHROPIC_API_KEY"),
@@ -347,15 +356,19 @@ fn get_provider_auth_from_store(provider: ProviderId) -> Option<String> {
 
 /// Get API key for a specific provider from environment
 fn get_provider_api_key(provider: ProviderId) -> Option<String> {
-    let env_var = match provider {
-        ProviderId::MiniMax => "MINIMAX_API_KEY",
-        ProviderId::OpenRouter => "OPENROUTER_API_KEY",
-        ProviderId::ZAi => "ZAI_API_KEY",
-        ProviderId::Anthropic => "ANTHROPIC_API_KEY",
-        ProviderId::OpenAI => "OPENAI_API_KEY",
-        ProviderId::Grok => "GROK_ACCESS_TOKEN",
-    };
-    std::env::var(env_var).ok().filter(|s| !s.is_empty())
+    let env_var = provider.api_key_env_var();
+    std::env::var(env_var)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| match provider {
+            ProviderId::OpenCodeGo => std::env::var("OPENCODE_API_KEY")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            ProviderId::OpenCode => std::env::var("OPENCODE_CONSOLE_API_KEY")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        })
 }
 
 /// Check if we should run in ACP mode

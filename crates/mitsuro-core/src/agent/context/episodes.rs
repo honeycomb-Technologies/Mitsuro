@@ -1,19 +1,17 @@
-use std::path::Path;
-
 use tracing::warn;
 
 use crate::agent::context_ledger::ContextLedger;
 use crate::ai::types::ModelMessage;
-use crate::storage::{EpisodeSearch, EpisodeStore};
+use crate::storage::{Database, EpisodeSearch, EpisodeStore};
 
-use super::{open_context_database, truncate_utf8, truncate_utf8_bytes};
+use super::{truncate_utf8, truncate_utf8_bytes};
 
 const MAX_EPISODES: usize = 3;
 const MAX_EPISODE_PREVIEW_CHARS: usize = 420;
 const MAX_EPISODE_CONTEXT_BYTES: usize = 2 * 1024;
 
 pub(super) fn build_episode_context(
-    db_path: &Path,
+    db: Option<&Database>,
     project_dir: Option<&str>,
     user_id: Option<&str>,
     worker_id: Option<&str>,
@@ -28,10 +26,10 @@ pub(super) fn build_episode_context(
         return String::new();
     }
 
-    let Some(db) = open_context_database(db_path, "building Hive episodic recall context") else {
+    let Some(db) = db else {
         return String::new();
     };
-    let store = EpisodeStore::new(&db);
+    let store = EpisodeStore::new(db);
     let mut search = EpisodeSearch::new(&objective, user_id);
     search.project_dir = project_dir;
     search.worker_id = worker_id;

@@ -7,6 +7,7 @@ mod messages;
 mod params;
 mod sanitize;
 
+pub(crate) use messages::apply_request_body_transform_with_options;
 pub use messages::{apply_request_body_transform, transform_message_for_provider};
 pub use params::{
     build_provider_params, chat_template_args_for_model, supports_reasoning_effort,
@@ -189,6 +190,65 @@ mod tests {
     }
 
     #[test]
+    fn request_transform_sets_coding_sampling_defaults_for_local_openai_providers() {
+        let body = json!({
+            "model": "mlx-community/Qwen3.5-9B-4bit",
+            "messages": [{"role": "user", "content": "write pong"}]
+        });
+
+        let transformed = apply_request_body_transform(
+            body,
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+        );
+
+        assert_eq!(transformed["presence_penalty"], json!(0.0));
+        assert_eq!(transformed["temperature"], json!(0.6));
+    }
+
+    #[test]
+    fn request_transform_preserves_explicit_local_sampling_overrides_and_skips_cloud() {
+        let local_override = apply_request_body_transform(
+            json!({
+                "model": "mlx-community/Qwen3.5-9B-4bit",
+                "presence_penalty": 0.2,
+                "temperature": 0.25,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+        );
+        assert_eq!(local_override["presence_penalty"], json!(0.2));
+        assert_eq!(local_override["temperature"], json!(0.25));
+
+        let cloud = apply_request_body_transform(
+            json!({
+                "model": "gpt-4.1",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            ProviderId::OpenAI,
+            ApiFormat::OpenAI,
+            "gpt-4.1",
+        );
+        assert!(cloud.get("presence_penalty").is_none());
+        assert!(cloud.get("temperature").is_none());
+
+        let reasoning_proxy = apply_request_body_transform(
+            json!({
+                "model": "openai/o3-mini",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            ProviderId::OpenAiCompatible,
+            ApiFormat::OpenAI,
+            "openai/o3-mini",
+        );
+        assert!(reasoning_proxy.get("presence_penalty").is_none());
+        assert!(reasoning_proxy.get("temperature").is_none());
+    }
+
+    #[test]
     fn stream_part_transform_sanitizes_tool_ids() {
         let part = StreamPart::ToolCallComplete {
             tool_call: AiToolCall {
@@ -211,5 +271,70 @@ mod tests {
             }
             other => panic!("unexpected part: {other:?}"),
         }
+    }
+
+    #[test]
+    fn request_transform_with_options_emits_exo_enable_thinking_only_for_explicit_boolean_or_recovery(
+    ) {
+        use crate::ai::client::CallOptions;
+        use crate::ai::providers::{ReasoningControl, ReasoningEffort};
+        use crate::ai::types::ThinkingConfig;
+
+        let base = json!({
+            "model": "mlx-community/Qwen3.5-9B-4bit",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        let unspecified = apply_request_body_transform_with_options(
+            base.clone(),
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+            &CallOptions {
+                reasoning_control: Some(ReasoningControl::Boolean),
+                ..Default::default()
+            },
+        );
+        assert!(unspecified.get("enable_thinking").is_none());
+
+        let explicit_on = apply_request_body_transform_with_options(
+            base.clone(),
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+            &CallOptions {
+                reasoning_control: Some(ReasoningControl::Boolean),
+                thinking: Some(ThinkingConfig::default()),
+                reasoning_effort: Some(ReasoningEffort::High),
+                ..Default::default()
+            },
+        );
+        assert_eq!(explicit_on["enable_thinking"], Value::Bool(true));
+
+        let explicit_off = apply_request_body_transform_with_options(
+            base.clone(),
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+            &CallOptions {
+                reasoning_control: Some(ReasoningControl::Boolean),
+                reasoning_effort: Some(ReasoningEffort::None),
+                ..Default::default()
+            },
+        );
+        assert_eq!(explicit_off["enable_thinking"], Value::Bool(false));
+
+        let output_only = apply_request_body_transform_with_options(
+            base,
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+            &CallOptions {
+                reasoning_control: Some(ReasoningControl::OutputOnly),
+                thinking: Some(ThinkingConfig::default()),
+                ..Default::default()
+            },
+        );
+        assert!(output_only.get("enable_thinking").is_none());
     }
 }

@@ -45,7 +45,7 @@ impl AiClient {
                 }
             };
             let payload = match message {
-                Message::Text(text) => text.to_string(),
+                Message::Text(text) => text,
                 Message::Binary(bytes) => String::from_utf8_lossy(&bytes).to_string(),
                 Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
                 Message::Close(frame) => {

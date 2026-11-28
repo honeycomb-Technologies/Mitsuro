@@ -23,26 +23,6 @@ impl Tool for AskUserQuestionTool {
         "Ask blocking questions and present 2-4 options when useful."
     }
 
-    fn prompt(&self) -> Option<&str> {
-        Some(
-            r#"Use sparingly — only when you genuinely cannot proceed without user input. If you can make a reasonable judgment call, do so instead of asking.
-
-When to ask:
-- Requirements are ambiguous and guessing wrong wastes significant effort
-- Multiple valid approaches exist and user preference matters
-- You need confirmation before a destructive or irreversible action
-
-When NOT to ask:
-- Routine decisions (file naming, import ordering, formatting)
-- Questions you could answer by reading the codebase
-- Confirmation of actions the user already requested
-
-Keep questions under 500 characters. Provide 2-4 distinct options with brief trade-off descriptions. For simple yes/no, just ask in chat text instead.
-
-Questions timeout after 5 minutes if the user doesn't respond."#,
-        )
-    }
-
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",

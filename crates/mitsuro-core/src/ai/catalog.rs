@@ -2,7 +2,10 @@
 
 use std::collections::HashSet;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use reqwest::RequestBuilder;
+use serde::de::DeserializeOwned;
+use tracing::debug;
 
 use crate::auth::{
     resolve_anthropic_auth, resolve_grok_auth, resolve_openai_auth, AnthropicAuthType,
@@ -15,10 +18,67 @@ use super::providers::{get_provider, ProviderId};
 
 pub(crate) const MAX_CATALOG_PAGES: usize = 100;
 
+/// A provider model-catalog page: raw entries plus the cursor contract.
+pub(crate) trait CatalogPage {
+    type Entry;
+    fn entries(self) -> Vec<Self::Entry>;
+    fn has_more(&self) -> bool;
+    fn last_id(&self) -> Option<&str>;
+}
+
+/// Fetch every page of a cursor-paginated provider model catalog.
+///
+/// Shared by providers whose `/models` endpoints share the same page contract
+/// (`data` + `has_more` + `last_id`). A partial catalog is unsafe to publish
+/// because it would replace the last-known-good snapshot, so any pagination
+/// failure aborts the whole refresh.
+pub(crate) async fn fetch_catalog_pages<P, F>(
+    provider: &'static str,
+    mut build_request: impl FnMut(Option<&str>) -> RequestBuilder,
+    mut parse_entry: F,
+) -> Result<Vec<ModelMetadata>>
+where
+    P: DeserializeOwned + CatalogPage,
+    F: FnMut(P::Entry) -> Option<ModelMetadata>,
+{
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = HashSet::new();
+    let mut models = Vec::new();
+    let mut page_count = 0usize;
+    loop {
+        page_count += 1;
+        if page_count > MAX_CATALOG_PAGES {
+            bail!("{provider} model catalog exceeded {MAX_CATALOG_PAGES} pages");
+        }
+        let response = build_request(cursor.as_deref()).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response.text().await.unwrap_or_default();
+            bail!("{provider} models API error: {status} - {detail}");
+        }
+
+        let page = response.json::<P>().await?;
+        let next_cursor =
+            next_catalog_cursor(provider, page.has_more(), page.last_id(), &mut seen_cursors)?;
+        models.extend(page.entries().into_iter().filter_map(&mut parse_entry));
+
+        match next_cursor {
+            Some(next_cursor) => cursor = Some(next_cursor),
+            None => break,
+        }
+    }
+
+    models.sort_by(|left, right| left.id.cmp(&right.id));
+    models.dedup_by(|left, right| left.id == right.id);
+    debug!(count = models.len(), "Fetched {provider} model catalog");
+    Ok(models)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogAuthKind {
     ApiKey,
     OAuth,
+    LocalEndpoint,
 }
 
 /// Authentication context for account-scoped model discovery.
@@ -30,6 +90,8 @@ pub struct CatalogCredential {
     credential: String,
     pub kind: CatalogAuthKind,
     pub account_id: Option<String>,
+    pub base_url: Option<String>,
+    pub context_window_override: Option<usize>,
 }
 
 impl CatalogCredential {
@@ -38,6 +100,8 @@ impl CatalogCredential {
             credential,
             kind: CatalogAuthKind::ApiKey,
             account_id: None,
+            base_url: None,
+            context_window_override: None,
         }
     }
 
@@ -46,11 +110,32 @@ impl CatalogCredential {
             credential,
             kind: CatalogAuthKind::OAuth,
             account_id,
+            base_url: None,
+            context_window_override: None,
         }
+    }
+
+    pub fn local_endpoint(base_url: String, api_key: Option<String>) -> Self {
+        Self {
+            credential: api_key.unwrap_or_default(),
+            kind: CatalogAuthKind::LocalEndpoint,
+            account_id: None,
+            base_url: Some(base_url),
+            context_window_override: None,
+        }
+    }
+
+    pub fn with_context_window_override(mut self, context_window_override: Option<usize>) -> Self {
+        self.context_window_override = context_window_override;
+        self
     }
 
     pub fn credential(&self) -> &str {
         &self.credential
+    }
+
+    pub fn base_url(&self) -> Option<&str> {
+        self.base_url.as_deref()
     }
 }
 
@@ -108,17 +193,6 @@ pub fn credentials_for_dynamic_models(
     credentials_for_dynamic_models_with_env(provider, credentials, env_credential)
 }
 
-/// Backwards-compatible single catalog identity for callers that only need to
-/// decide whether a refresh is possible.
-pub fn credential_for_dynamic_models(
-    provider: ProviderId,
-    credentials: &CredentialStore,
-) -> Option<CatalogCredential> {
-    credentials_for_dynamic_models(provider, credentials)
-        .into_iter()
-        .next()
-}
-
 fn credentials_for_dynamic_models_with_env(
     provider: ProviderId,
     credentials: &CredentialStore,
@@ -129,6 +203,21 @@ fn credentials_for_dynamic_models_with_env(
             .get(&ProviderId::OpenRouter)
             .cloned()
             .or_else(|| env("OPENROUTER_API_KEY"))
+            .map(CatalogCredential::api_key)
+            .into_iter()
+            .collect(),
+        ProviderId::OpenCodeGo => credentials
+            .get(&ProviderId::OpenCodeGo)
+            .cloned()
+            .or_else(|| env("OPENCODE_GO_API_KEY"))
+            .map(CatalogCredential::api_key)
+            .into_iter()
+            .collect(),
+        ProviderId::OpenCode => credentials
+            .get(&ProviderId::OpenCode)
+            .cloned()
+            .or_else(|| env("OPENCODE_API_KEY"))
+            .or_else(|| env("OPENCODE_CONSOLE_API_KEY"))
             .map(CatalogCredential::api_key)
             .into_iter()
             .collect(),
@@ -185,7 +274,33 @@ fn credentials_for_dynamic_models_with_env(
             .map(|credential| CatalogCredential::oauth(credential, None))
             .into_iter()
             .collect(),
-        ProviderId::ZAi => Vec::new(),
+        ProviderId::ZAi => credentials
+            .get(&ProviderId::ZAi)
+            .cloned()
+            .or_else(|| env("Z_AI_API_KEY"))
+            .map(CatalogCredential::api_key)
+            .into_iter()
+            .collect(),
+        local if local.is_local() => {
+            let base_url = credentials
+                .get_endpoint(&local)
+                .cloned()
+                .or_else(|| local.endpoint_env_var().and_then(&env));
+            let api_key = credentials
+                .get(&local)
+                .cloned()
+                .filter(|key| !key.trim().is_empty())
+                .or_else(|| env(local.api_key_env_var()));
+            let context_window_override = credentials.get_context_window(&local);
+            base_url
+                .map(|url| {
+                    CatalogCredential::local_endpoint(url, api_key)
+                        .with_context_window_override(context_window_override)
+                })
+                .into_iter()
+                .collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -203,6 +318,9 @@ pub async fn fetch_dynamic_models(
 ) -> Result<Vec<ModelMetadata>> {
     match provider {
         ProviderId::OpenRouter => super::openrouter::fetch_models(auth.credential()).await,
+        ProviderId::OpenCodeGo | ProviderId::OpenCode => {
+            super::opencode_catalog::fetch_models(provider, auth.credential()).await
+        }
         ProviderId::OpenAI if auth.kind == CatalogAuthKind::OAuth => {
             super::openai::fetch_chatgpt_models(auth.credential(), auth.account_id.as_deref()).await
         }
@@ -216,7 +334,22 @@ pub async fn fetch_dynamic_models(
         }
         ProviderId::MiniMax => super::minimax_catalog::fetch_models(auth.credential()).await,
         ProviderId::Grok => super::grok::fetch_models(auth.credential()).await,
-        ProviderId::ZAi => anyhow::bail!("Z.ai does not expose a model-list endpoint"),
+        ProviderId::ZAi => super::zai_catalog::fetch_models(auth.credential()).await,
+        local if local.is_local() => {
+            let base_url = auth
+                .base_url()
+                .or_else(|| local.default_base_url())
+                .ok_or_else(|| anyhow::anyhow!("Missing endpoint URL for {local}"))?;
+            let api_key = (!auth.credential().trim().is_empty()).then_some(auth.credential());
+            super::local_catalog::fetch_models_with_options(
+                local,
+                base_url,
+                api_key,
+                auth.context_window_override,
+            )
+            .await
+        }
+        other => bail!("Dynamic model discovery is not implemented for {other}"),
     }
 }
 
@@ -301,27 +434,54 @@ mod tests {
     }
 
     #[test]
-    fn static_zai_provider_has_no_runtime_catalog_identity() {
+    fn zai_api_catalog_reads_stored_or_env_key() {
         let mut credentials = CredentialStore::default();
         credentials.set(ProviderId::ZAi, "zai-key".to_string());
 
-        assert!(
-            credentials_for_dynamic_models_with_env(ProviderId::ZAi, &credentials, |_| Some(
-                "env-key".to_string()
-            ),)
-            .is_empty()
-        );
+        let auth = credentials_for_dynamic_models_with_env(ProviderId::ZAi, &credentials, |_| None);
+        assert_eq!(auth.len(), 1);
+        assert_eq!(auth[0].kind, CatalogAuthKind::ApiKey);
+        assert_eq!(auth[0].credential(), "zai-key");
     }
 
     #[test]
-    fn dynamic_provider_list_includes_new_direct_catalogs() {
+    fn dynamic_provider_list_includes_all_cloud_providers() {
         let providers = super::dynamic_model_providers();
         assert!(providers.contains(&ProviderId::OpenRouter));
+        assert!(providers.contains(&ProviderId::OpenCodeGo));
+        assert!(providers.contains(&ProviderId::OpenCode));
         assert!(providers.contains(&ProviderId::OpenAI));
         assert!(providers.contains(&ProviderId::Grok));
         assert!(providers.contains(&ProviderId::MiniMax));
         assert!(providers.contains(&ProviderId::Anthropic));
-        assert!(!providers.contains(&ProviderId::ZAi));
+        assert!(providers.contains(&ProviderId::ZAi));
+    }
+
+    #[test]
+    fn opencode_catalogs_read_stored_and_env_keys() {
+        let mut credentials = CredentialStore::default();
+        credentials.set(ProviderId::OpenCodeGo, "oc_sk_go".to_string());
+        credentials.set(ProviderId::OpenCode, "oc_sk_console".to_string());
+
+        let go_auth =
+            credentials_for_dynamic_models_with_env(ProviderId::OpenCodeGo, &credentials, |_| None);
+        assert_eq!(go_auth.len(), 1);
+        assert_eq!(go_auth[0].kind, CatalogAuthKind::ApiKey);
+        assert_eq!(go_auth[0].credential(), "oc_sk_go");
+
+        let console_auth =
+            credentials_for_dynamic_models_with_env(ProviderId::OpenCode, &credentials, |_| None);
+        assert_eq!(console_auth.len(), 1);
+        assert_eq!(console_auth[0].kind, CatalogAuthKind::ApiKey);
+        assert_eq!(console_auth[0].credential(), "oc_sk_console");
+
+        let empty = CredentialStore::default();
+        let env_console =
+            credentials_for_dynamic_models_with_env(ProviderId::OpenCode, &empty, |key| {
+                (key == "OPENCODE_API_KEY").then(|| "oc_sk_env".to_string())
+            });
+        assert_eq!(env_console.len(), 1);
+        assert_eq!(env_console[0].credential(), "oc_sk_env");
     }
 
     #[test]

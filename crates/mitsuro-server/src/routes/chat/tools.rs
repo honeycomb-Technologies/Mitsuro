@@ -1,22 +1,14 @@
 use std::collections::HashSet;
 
 use mitsuro_core::ai::client::{AnthropicAdaptiveEffort, CallOptions, CodexReasoningEffort};
-use mitsuro_core::ai::providers::{ProviderId, ReasoningControl};
+use mitsuro_core::ai::providers::ReasoningControl;
 use mitsuro_core::ai::types::{AiTool, ThinkingConfig};
-use mitsuro_core::storage::{SessionType, WorkMode};
-use mitsuro_core::tools::registry::{MutationToolSurface, PermissionMode, ToolRequestPolicy};
+use mitsuro_core::storage::SessionType;
 
 use crate::types::ThinkingLevel;
 
-/// Tools exclusive to Hive sessions -- excluded from Code sessions.
-const HIVE_ONLY_TOOLS: &[&str] = &[
-    "send_user_message",
-    "sleep",
-    "autonomous_task",
-    "report",
-    "post_to_group",
-    "send_to_worker",
-];
+/// Tools excluded from interactive Code sessions.
+const HIVE_ONLY_TOOLS: &[&str] = &["send_user_message"];
 
 /// Return true only when a Code turn is deterministically non-tool-bearing.
 ///
@@ -191,26 +183,7 @@ pub(super) fn filter_tools_for_session_type(
 /// Build the canonical direct Code tool surface for an effective work mode.
 /// This is used both during session setup and immediately after an HTTP mode
 /// override so per-turn allowlist validation never runs against stale schemas.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn filter_code_tools_for_mode(
-    tools: Vec<AiTool>,
-    permission_mode: PermissionMode,
-    work_mode: WorkMode,
-    has_active_plan: bool,
-    disabled_tools: &[String],
-    provider: ProviderId,
-    model: &str,
-) -> Vec<AiTool> {
-    ToolRequestPolicy::code(
-        permission_mode,
-        work_mode == WorkMode::Plan,
-        has_active_plan,
-        true,
-        disabled_tools,
-    )
-    .with_mutation_surface(MutationToolSurface::for_model(provider, model))
-    .filter(tools)
-}
+pub(super) use mitsuro_core::tools::registry::filter_code_tools_for_mode;
 
 /// Restrict an already-governed request tool surface to an explicit per-turn
 /// allowlist. The client can only remove tools: names that were not selected by
@@ -262,6 +235,7 @@ pub(super) fn restrict_tools_to_allowlist(
         options.web_fetch = None;
     }
     if options.tools.as_ref().is_none_or(|tools| tools.len() <= 1) {
+        options.parallel_tool_calls = Some(false);
         options.codex_parallel_tool_calls = false;
     }
     Ok(requested_names)
@@ -276,27 +250,22 @@ fn filter_tools_inner(tools: Vec<AiTool>, session_type: SessionType) -> Vec<AiTo
 
 fn tool_allowed_for_session(tool_name: &str, session_type: SessionType) -> bool {
     match session_type {
-        SessionType::Code => !is_hive_only_tool(tool_name),
-        SessionType::Chat => is_base_chat_tool(tool_name),
+        SessionType::Code | SessionType::Chat => !is_hive_only_tool(tool_name),
         SessionType::Hive => true,
     }
-}
-
-fn is_base_chat_tool(tool_name: &str) -> bool {
-    matches!(tool_name, "web_search" | "web_fetch")
 }
 
 fn is_hive_only_tool(tool_name: &str) -> bool {
     HIVE_ONLY_TOOLS.contains(&tool_name)
 }
 
-pub(super) fn chat_system_prompt() -> String {
-    "You are Agent inside Mitsuro, a friendly conversational assistant. This is a chat session. You may use web_search and web_fetch for web research whenever they would improve accuracy or usefulness. Present the result directly in the conversation rather than creating a separate report or paper. You do not have direct file, shell, git, or local code-editing tools in this session. Do not claim capabilities you do not have. If the user needs hands-on coding or workspace changes, suggest starting a Code conversation. Be helpful, natural, and conversational."
-        .to_string()
-}
-
 pub(super) fn apply_thinking_config(thinking_level: ThinkingLevel, options: &mut CallOptions) {
     if !thinking_level.is_enabled() {
+        options.thinking = None;
+        options.codex_reasoning_effort = None;
+        options.anthropic_adaptive_effort = None;
+        options.reasoning_effort = (options.reasoning_control == Some(ReasoningControl::Boolean))
+            .then_some(mitsuro_core::ai::providers::ReasoningEffort::None);
         return;
     }
 
@@ -312,6 +281,7 @@ pub(super) fn apply_thinking_config(thinking_level: ThinkingLevel, options: &mut
         }
         Some(ReasoningControl::OutputOnly) => {
             options.thinking = None;
+            options.reasoning_effort = None;
         }
         Some(ReasoningControl::AnthropicBudget | ReasoningControl::Boolean) | None => {}
     }
@@ -347,6 +317,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use mitsuro_core::ai::providers::ProviderId;
+    use mitsuro_core::storage::WorkMode;
+    use mitsuro_core::tools::registry::PermissionMode;
 
     fn tool(name: &str) -> AiTool {
         AiTool {
@@ -355,15 +328,6 @@ mod tests {
             input_schema: json!({"type": "object"}),
             prompt: None,
         }
-    }
-
-    #[test]
-    fn chat_system_prompt_matches_default_chat_tool_policy() {
-        let prompt = chat_system_prompt();
-
-        assert!(prompt.contains("web_search and web_fetch"));
-        assert!(prompt.contains("directly in the conversation"));
-        assert!(prompt.contains("starting a Code conversation"));
     }
 
     #[test]
@@ -424,13 +388,14 @@ mod tests {
     }
 
     #[test]
-    fn chat_policy_only_allows_conversational_web_tools() {
+    fn legacy_chat_sessions_receive_unified_code_tool_surface() {
         let filtered = filter_tools_inner(
             vec![
                 tool("web_search"),
                 tool("web_fetch"),
-                tool("agent"),
+                tool("spawn_agent"),
                 tool("bash"),
+                tool("send_user_message"),
             ],
             SessionType::Chat,
         );
@@ -439,13 +404,16 @@ mod tests {
             .into_iter()
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
-        assert_eq!(names, vec!["web_search", "web_fetch"]);
+        assert_eq!(
+            names,
+            vec!["web_search", "web_fetch", "spawn_agent", "bash"]
+        );
     }
 
     #[test]
     fn code_policy_excludes_hive_only_tools() {
         let filtered = filter_tools_inner(
-            vec![tool("bash"), tool("sleep"), tool("report")],
+            vec![tool("bash"), tool("send_user_message")],
             SessionType::Code,
         );
 
@@ -611,6 +579,7 @@ mod tests {
         assert!(execution_scope.is_empty());
         assert!(options.tools.is_none());
         assert!(!options.codex_parallel_tool_calls);
+        assert_eq!(options.parallel_tool_calls, Some(false));
 
         let mut options = CallOptions {
             tools: Some(vec![tool("read")]),
@@ -707,5 +676,15 @@ mod tests {
         };
         apply_thinking_config(ThinkingLevel::High, &mut output_only);
         assert!(output_only.thinking.is_none());
+        apply_thinking_config(ThinkingLevel::Off, &mut output_only);
+        assert_eq!(output_only.reasoning_effort, None);
+
+        let mut boolean_off = CallOptions {
+            reasoning_control: Some(ReasoningControl::Boolean),
+            ..Default::default()
+        };
+        apply_thinking_config(ThinkingLevel::Off, &mut boolean_off);
+        assert!(boolean_off.thinking.is_none());
+        assert_eq!(boolean_off.reasoning_effort, Some(ReasoningEffort::None));
     }
 }

@@ -103,13 +103,25 @@ export function MitsuroLineBeam({
         offsetY: entry.offsetY,
       }));
 
+    const rawHighlight = lineSpec.line.whiteHighlight[theme];
+    const whiteHighlightStops: GradientStop[] = rawHighlight.stops.map(
+      ([position, alpha]) => ({
+        r: rawHighlight.color[0],
+        g: rawHighlight.color[1],
+        b: rawHighlight.color[2],
+        a: alpha,
+        pos: position / 100,
+      }),
+    );
+
     return {
       strokeBlobs: parsePalette(lineSpec.palettes.line.violet[theme]),
       innerBlobs: parsePalette(lineSpec.palettes.lineInner.violet),
       bloom: lineSpec.line.bloomGradients.violet[
         theme
       ] as BloomGradientDefinition[],
-      whiteHighlight: lineSpec.line.whiteHighlight[theme],
+      whiteHighlight: rawHighlight,
+      whiteHighlightStops,
     };
   }, [theme]);
 
@@ -152,13 +164,7 @@ export function MitsuroLineBeam({
         highlight.h * values.h,
         beamX,
         height + highlight.yOffset,
-        highlight.stops.map(([position, alpha]) => ({
-          r: highlight.color[0],
-          g: highlight.color[1],
-          b: highlight.color[2],
-          a: alpha,
-          pos: position / 100,
-        })),
+        staticData.whiteHighlightStops,
       ),
     );
     for (const entry of staticData.strokeBlobs) {

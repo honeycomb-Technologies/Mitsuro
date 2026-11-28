@@ -2,6 +2,7 @@
 
 mod content;
 mod interactions;
+pub(crate) mod queue_dispatch;
 mod session;
 mod stream;
 mod stream_notify;
@@ -19,7 +20,7 @@ use axum::{
 };
 use mitsuro_core::ai::providers::ReasoningEffort;
 use mitsuro_core::ai::types::{ModelMessage, Role};
-use mitsuro_core::storage::{Database, SessionType};
+use mitsuro_core::storage::{Database, SessionType, WorkMode};
 use mitsuro_core::tools::registry::PermissionMode;
 use mitsuro_core::SessionManager;
 use tokio_stream::wrappers::ReceiverStream;
@@ -27,9 +28,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use self::content::{build_user_content, content_blocks_include_images, validate_content_blocks};
 pub(crate) use self::interactions::deliver_steering_with_rollover;
 pub(crate) use self::interactions::submit_tool_approval;
-use self::interactions::{
-    hive_control_error, hive_response_sse, steer, tool_approval, tool_result,
-};
+use self::interactions::{steer, tool_approval, tool_result};
 #[cfg(test)]
 use self::session::{prepare_chat_contract_for_test, select_model_for_chat_request};
 use self::session::{
@@ -37,9 +36,7 @@ use self::session::{
     setup_chat_session_with_guard, ChatSessionContext, RequestedModel,
 };
 #[cfg(test)]
-use self::stream::{
-    forward_loop_event, run_delegated_progress_bridge, run_orchestrator_event_bridge,
-};
+use self::stream::{forward_loop_event, run_orchestrator_event_bridge};
 use self::stream::{start_orchestrator_detached, start_orchestrator_sse};
 use self::tools::{restrict_tools_to_allowlist, should_suppress_code_tools};
 use super::session_access::{current_user_id, load_owned_session};
@@ -126,34 +123,14 @@ async fn chat(
     user: Option<CurrentUser>,
     headers: HeaderMap,
     Json(req): Json<ChatRequest>,
-) -> Result<Sse<ReceiverStream<Result<Event, Infallible>>>, AppError> {
+) -> Result<(HeaderMap, Sse<ReceiverStream<Result<Event, Infallible>>>), AppError> {
     validate_content_blocks(&req.content)?;
 
     let user_id = current_user_id(user.as_ref()).map(ToOwned::to_owned);
-    let idempotency_key = super::hive::idempotency_key_from_headers(&headers)?;
     let requested_model =
         RequestedModel::from_request_parts(req.model.as_deref(), req.model_key.as_ref())?;
-    let requested_session_type = req.session_type.unwrap_or(SessionType::Code);
-    if req.session_id.is_none() && requested_session_type == SessionType::Hive {
-        return Err(AppError::Conflict(
-            "Create Hive sessions through POST /hive/dispatch before sending chat messages".into(),
-        ));
-    }
-    if let Some(session_id) = req.session_id.as_deref() {
-        let manager = SessionManager::new(Database::new(&state.db_path)?);
-        let existing = load_owned_session(&manager, session_id, user.as_ref())?;
-        if existing.session_type == SessionType::Hive
-            && (req.model.is_some()
-                || req.model_key.is_some()
-                || req.target_branch.is_some()
-                || req.mode.is_some()
-                || req.permission_mode.is_some())
-        {
-            return Err(AppError::Conflict(
-                "Hive model, branch, work mode, and permission mode are daemon-owned; send the message without mutation overrides".into(),
-            ));
-        }
-    }
+    let requested_session_type =
+        validate_chat_session_request(&state, &req, user.as_ref(), &headers).await?;
     let requires_vision = content_blocks_include_images(&req.content);
     let prepared = prepare_chat_route_session(
         &state,
@@ -168,57 +145,6 @@ async fn chat(
     let is_first_message = prepared.is_first_message;
     let pending_model_update = prepared.pending_model_update;
 
-    let session_manager = SessionManager::new(Database::new(&state.db_path)?);
-    let session = load_owned_session(&session_manager, &session_id, user.as_ref())?;
-    if session.session_type == SessionType::Hive {
-        if !req.content.is_empty() {
-            return Err(AppError::BadRequest(
-                "Hive daemon messages currently support text content only".to_string(),
-            ));
-        }
-        let message = req.message.trim();
-        if message.is_empty() {
-            return Err(AppError::BadRequest(
-                "A Hive message cannot be empty".to_string(),
-            ));
-        }
-        let receiver = if state.hive_runtime.is_daemon_backed() {
-            state
-                .hive_runtime
-                .begin_daemon_chat_turn_for_user(
-                    state.db_path.as_ref().clone(),
-                    &session_id,
-                    message,
-                    user_id.as_deref(),
-                    is_first_message,
-                    idempotency_key.as_deref(),
-                )
-                .await
-                .map_err(hive_control_error)?
-        } else {
-            // Preserve the embedded runner used by focused tests. Its message
-            // method persists and starts the run itself, unlike daemon IPC.
-            let receiver = state
-                .hive_runtime
-                .subscribe_for_user(&session_id, user_id.as_deref())
-                .await
-                .map_err(hive_control_error)?;
-            state
-                .hive_runtime
-                .send_message_for_user(
-                    state.clone(),
-                    session_id,
-                    message,
-                    user_id.as_deref(),
-                    idempotency_key.as_deref(),
-                )
-                .await
-                .map_err(hive_control_error)?;
-            receiver
-        };
-        return Ok(hive_response_sse(receiver));
-    }
-
     let mut ctx = setup_chat_session(
         &state,
         user.as_ref(),
@@ -230,39 +156,184 @@ async fn chat(
     )
     .await?;
 
-    if let Some(model_override) = pending_model_update {
-        if model_override.is_none() {
-            ctx.session_manager
-                .update_session_model_selection(&session_id, None, None)?;
-        } else {
-            let runtime = ctx.ai_client.resolved_model();
-            if let Some(metadata) = state.model_registry.get_model_by_key(&runtime.key).await {
-                ctx.session_manager.update_session_model_selection(
-                    &session_id,
-                    Some(&runtime.key),
-                    metadata.catalog_revision.as_deref(),
-                )?;
-                persist_current_model_key_selection(
-                    &state.model_registry,
-                    state.db_path.as_ref().as_path(),
+    apply_pending_model_update(&state, &mut ctx, pending_model_update, user_id.as_deref()).await?;
+
+    let (permission_mode, work_mode) =
+        resolve_run_modes(&state, &mut ctx, &req, &session_id).await?;
+
+    apply_code_turn_tool_policy(&state, &mut ctx, &req).await?;
+
+    let user_content = build_user_content(&req.message, &req.content)?;
+    let user_content_value = serde_json::to_value(&user_content)?;
+    let user_content_json = serde_json::to_string(&user_content)?;
+    let (origin_client_id, origin_surface) = crate::sync_hub::extract_client_origin(&headers);
+    let working_dir_str = ctx.working_dir.to_string_lossy().to_string();
+
+    ctx.conversation.push(ModelMessage {
+        role: Role::User,
+        content: user_content,
+    });
+    ctx.session_manager
+        .save_message(&session_id, "user", &user_content_json)?;
+
+    ctx.session_manager
+        .update_session_permission_mode(&session_id, permission_mode)?;
+
+    let _ = mitsuro_core::storage::SessionDraftStore::new(ctx.session_manager.db())
+        .record_active_session(
+            user_id.as_deref(),
+            &session_id,
+            Some(&working_dir_str),
+            origin_surface.as_deref(),
+        );
+
+    // Clear both the session draft and any pre-creation scratchpad draft atomically.
+    state
+        .sync_hub
+        .clear_draft(
+            &state.db_pool,
+            &session_id,
+            Some(&session_id),
+            user_id.as_deref(),
+            origin_client_id.as_deref(),
+            origin_surface.as_deref(),
+        )
+        .await;
+    if let Some(ref extra_key) = req.draft_key {
+        let trimmed = extra_key.trim();
+        if !trimmed.is_empty() && trimmed != session_id {
+            state
+                .sync_hub
+                .clear_draft(
+                    &state.db_pool,
+                    trimmed,
+                    None,
                     user_id.as_deref(),
-                    &runtime.key,
+                    origin_client_id.as_deref(),
+                    origin_surface.as_deref(),
                 )
-                .await?;
-            } else if let Some(model) = model_override.as_deref() {
-                ctx.session_manager
-                    .update_session_model(&session_id, Some(model))?;
-                persist_current_model_selection(
-                    &state.model_registry,
-                    state.db_path.as_ref().as_path(),
-                    user_id.as_deref(),
-                    model,
-                )
-                .await?;
-            }
+                .await;
         }
     }
 
+    if let Ok(Some(session_info)) = ctx.session_manager.get_session(&session_id) {
+        let mut summary = crate::sync_hub::session_info_to_sync_summary(&session_info, false);
+        summary.agent_state = "streaming".to_string();
+        if is_first_message {
+            state
+                .sync_hub
+                .emit_session_created(user_id.clone(), summary);
+        } else {
+            state
+                .sync_hub
+                .emit_session_updated(user_id.clone(), summary);
+        }
+    }
+    state.sync_hub.emit_active_context_changed(
+        user_id.clone(),
+        origin_client_id.clone(),
+        session_id.clone(),
+        Some(working_dir_str),
+        origin_surface.clone(),
+    );
+    state
+        .sync_hub
+        .emit_user_message_added(
+            &session_id,
+            user_id.clone(),
+            origin_client_id,
+            origin_surface,
+            user_content_value,
+        )
+        .await;
+
+    let sse =
+        start_orchestrator_sse(&state, ctx, work_mode, permission_mode, is_first_message).await?;
+    let mut response_headers = HeaderMap::new();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&session_id) {
+        response_headers.insert("x-session-id", value);
+    }
+    Ok((response_headers, sse))
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────
+
+/// Validate the session-targeting parts of a chat request and return the
+/// effective requested session type.
+async fn validate_chat_session_request(
+    state: &AppState,
+    req: &ChatRequest,
+    user: Option<&CurrentUser>,
+    headers: &HeaderMap,
+) -> Result<SessionType, AppError> {
+    let requested_session_type = req.session_type.unwrap_or(SessionType::Code);
+    if let Some(session_id) = req.session_id.as_deref() {
+        let manager = SessionManager::new(Database::new(&state.db_path)?);
+        let existing = load_owned_session(&manager, session_id, user)?;
+        crate::control_leases::authorize_code_agent_mutation(
+            state,
+            session_id,
+            existing.session_type,
+            headers,
+        )
+        .await?;
+    }
+    Ok(requested_session_type)
+}
+
+/// Persist an explicit per-request model override on top of the resolved
+/// session selection.
+async fn apply_pending_model_update(
+    state: &AppState,
+    ctx: &mut ChatSessionContext,
+    pending_model_update: Option<Option<String>>,
+    user_id: Option<&str>,
+) -> Result<(), AppError> {
+    let Some(model_override) = pending_model_update else {
+        return Ok(());
+    };
+    let session_id = &ctx.session_id;
+    if model_override.is_none() {
+        ctx.session_manager
+            .update_session_model_selection(session_id, None, None)?;
+        return Ok(());
+    }
+    let runtime = ctx.ai_client.resolved_model();
+    if let Some(metadata) = state.model_registry.get_model_by_key(&runtime.key).await {
+        ctx.session_manager.update_session_model_selection(
+            session_id,
+            Some(&runtime.key),
+            metadata.catalog_revision.as_deref(),
+        )?;
+        persist_current_model_key_selection(
+            &state.model_registry,
+            state.db_path.as_ref().as_path(),
+            user_id,
+            &runtime.key,
+        )
+        .await?;
+    } else if let Some(model) = model_override.as_deref() {
+        ctx.session_manager
+            .update_session_model(session_id, Some(model))?;
+        persist_current_model_selection(
+            &state.model_registry,
+            state.db_path.as_ref().as_path(),
+            user_id,
+            model,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Resolve the effective permission and work modes for this turn, applying
+/// requested mode transitions to the governed tool surface.
+async fn resolve_run_modes(
+    state: &AppState,
+    ctx: &mut ChatSessionContext,
+    req: &ChatRequest,
+    session_id: &str,
+) -> Result<(PermissionMode, WorkMode), AppError> {
     // Hive sessions always run in autonomous mode (classifier provides safety gate).
     // Resolve this before a mode refresh so the rebuilt schema uses the same
     // permission contract that execution will enforce.
@@ -281,20 +352,31 @@ async fn chat(
         }
         if requested_mode != work_mode {
             ctx.session_manager
-                .update_session_work_mode(&session_id, requested_mode)?;
+                .update_session_work_mode(session_id, requested_mode)?;
             work_mode = requested_mode;
-            refresh_chat_code_tool_surface(&state, &mut ctx, work_mode, permission_mode).await;
+            refresh_chat_code_tool_surface(state, ctx, work_mode, permission_mode).await;
         }
     }
+    Ok((permission_mode, work_mode))
+}
 
+/// Apply this turn's Code tool-surface policy: deterministic suppression for
+/// non-tool turns and explicit per-turn allowlist restriction.
+async fn apply_code_turn_tool_policy(
+    state: &AppState,
+    ctx: &mut ChatSessionContext,
+    req: &ChatRequest,
+) -> Result<(), AppError> {
+    let _ = state;
     if ctx.session_type == SessionType::Code
         && should_suppress_code_tools(&req.message, !req.content.is_empty())
     {
         tracing::info!(
-            session_id = %session_id,
+            session_id = %ctx.session_id,
             "Suppressing coding tools for a deterministic non-tool turn"
         );
         ctx.options.tools = None;
+        ctx.options.parallel_tool_calls = Some(false);
         ctx.options.codex_parallel_tool_calls = false;
     }
 
@@ -304,24 +386,8 @@ async fn chat(
                 .map_err(AppError::BadRequest)?,
         );
     }
-
-    let user_content = build_user_content(&req.message, &req.content)?;
-    let user_content_json = serde_json::to_string(&user_content)?;
-
-    ctx.conversation.push(ModelMessage {
-        role: Role::User,
-        content: user_content,
-    });
-    ctx.session_manager
-        .save_message(&session_id, "user", &user_content_json)?;
-
-    ctx.session_manager
-        .update_session_permission_mode(&session_id, permission_mode)?;
-
-    start_orchestrator_sse(&state, ctx, work_mode, permission_mode, is_first_message).await
+    Ok(())
 }
-
-// ── Helpers ──────────────────────────────────────────────────────────
 
 /// Tools allowed in Chat sessions — conversation only, no file/bash/code tools.
 /// Web search/fetch are the only tools; research behavior is automatic.

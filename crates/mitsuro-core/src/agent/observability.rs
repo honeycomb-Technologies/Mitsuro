@@ -8,7 +8,6 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -93,7 +92,6 @@ enum ProviderCallTraceTarget {
 pub struct ProviderCallTraceContext {
     target: ProviderCallTraceTarget,
     turn: usize,
-    provider_governor: Option<Arc<super::WorkerProviderCallGovernor>>,
 }
 
 /// Content-free terminal classification for provider attempts that do not use
@@ -125,7 +123,6 @@ impl ProviderCallTraceContext {
         Self {
             target: ProviderCallTraceTarget::Channel(tx),
             turn,
-            provider_governor: None,
         }
     }
 
@@ -143,8 +140,6 @@ impl ProviderCallTraceContext {
     }
 
     /// Build a one-shot trace writer attributed to a stable caller-owned run.
-    /// Hive uses this for provider calls that intentionally bypass the full
-    /// agent loop but still belong to an exact durable run or review claim.
     pub fn standalone_with_run_id(
         db_path: impl Into<PathBuf>,
         session_id: impl Into<String>,
@@ -158,27 +153,7 @@ impl ProviderCallTraceContext {
                 run_id: run_id.into(),
             },
             turn,
-            provider_governor: None,
         }
-    }
-
-    /// Attach the exact run-scoped Worker provider capability. Clones passed
-    /// into compaction, classifiers, or delegated work inherit this same root
-    /// origin and lease; they still need a distinct deterministic child slot.
-    pub fn with_provider_governor(
-        mut self,
-        provider_governor: Option<Arc<super::WorkerProviderCallGovernor>>,
-    ) -> Self {
-        self.provider_governor = provider_governor;
-        self
-    }
-
-    pub(crate) fn provider_governor(&self) -> Option<&Arc<super::WorkerProviderCallGovernor>> {
-        self.provider_governor.as_ref()
-    }
-
-    pub(crate) const fn turn(&self) -> usize {
-        self.turn
     }
 
     /// The stable runtime-trace run id when this context writes directly.
@@ -293,69 +268,6 @@ impl ProviderCallTraceContext {
         provider_call_id
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn record_delegated_call(
-        &self,
-        operation: &str,
-        provider: ProviderId,
-        model: &str,
-        reasoning_effort: Option<ReasoningEffort>,
-        delegated_run_id: Option<&str>,
-        delegated_task_id: &str,
-        delegated_turn: usize,
-        started_at: Instant,
-        outcome: &str,
-        usage: Option<Usage>,
-    ) {
-        self.record_delegated_call_with_id(
-            uuid::Uuid::new_v4().to_string(),
-            operation,
-            provider,
-            model,
-            reasoning_effort,
-            delegated_run_id,
-            delegated_task_id,
-            delegated_turn,
-            started_at,
-            outcome,
-            usage,
-        )
-        .await;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn record_delegated_call_with_id(
-        &self,
-        provider_call_id: String,
-        operation: &str,
-        provider: ProviderId,
-        model: &str,
-        reasoning_effort: Option<ReasoningEffort>,
-        delegated_run_id: Option<&str>,
-        delegated_task_id: &str,
-        delegated_turn: usize,
-        started_at: Instant,
-        outcome: &str,
-        usage: Option<Usage>,
-    ) {
-        self.emit(ProviderCallTrace {
-            provider_call_id,
-            turn: self.turn,
-            call_kind: "delegated".to_string(),
-            operation: operation.to_string(),
-            provider: provider.storage_key().to_string(),
-            model: model.to_string(),
-            reasoning_effort,
-            outcome: outcome.to_string(),
-            usage,
-            duration_ms: duration_millis(started_at.elapsed()),
-            delegated_run_id: delegated_run_id.map(ToOwned::to_owned),
-            delegated_task_id: Some(delegated_task_id.to_string()),
-            delegated_turn: Some(delegated_turn),
-        })
-        .await;
-    }
-
     async fn emit(&self, trace: ProviderCallTrace) {
         match &self.target {
             ProviderCallTraceTarget::Channel(tx) => {
@@ -409,10 +321,6 @@ pub(crate) async fn forward_runtime_traces(
     mut source_rx: mpsc::UnboundedReceiver<LoopEvent>,
     mut provider_call_rx: mpsc::UnboundedReceiver<ProviderCallTrace>,
     sink_tx: mpsc::UnboundedSender<LoopEvent>,
-    extension_dispatch: Option<(
-        std::sync::Arc<crate::extensions::AgentExtensionManager>,
-        crate::extensions::ExtensionCallContext,
-    )>,
 ) {
     let (writer_tx, writer_rx) = std_mpsc::channel();
     let writer_db_path = db_path.clone();
@@ -437,17 +345,6 @@ pub(crate) async fn forward_runtime_traces(
                 // UI/SSE delivery comes first and never waits for trace I/O.
                 if sink_open && sink_tx.send(event.clone()).is_err() {
                     sink_open = false;
-                }
-
-                if let Some((manager, context)) = extension_dispatch.as_ref() {
-                    if manager.observes_loop_event(&event) {
-                        let manager = manager.clone();
-                        let context = context.clone();
-                        let extension_event = event.clone();
-                        tokio::spawn(async move {
-                            manager.dispatch_event(extension_event, context).await;
-                        });
-                    }
                 }
 
                 let mut trace_event =
@@ -649,7 +546,7 @@ mod tests {
     };
     use crate::agent::loop_events::{LoopEvent, LoopStopReason};
     use crate::ai::client::SimpleCallResult;
-    use crate::ai::providers::{ProviderId, ReasoningEffort};
+    use crate::ai::providers::ProviderId;
     use crate::ai::types::Usage;
     use crate::storage::{Database, RuntimeTraceEvent, RuntimeTraceStore};
 
@@ -744,7 +641,6 @@ mod tests {
             source_rx,
             provider_call_rx,
             sink_tx,
-            None,
         ));
 
         source_tx
@@ -797,7 +693,6 @@ mod tests {
             source_rx,
             provider_call_rx,
             sink_tx,
-            None,
         ));
 
         let input_snapshot = LoopEvent::Usage {
@@ -936,31 +831,10 @@ mod tests {
             )
             .await;
 
-        context
-            .record_delegated_call(
-                "delegated_agent_turn",
-                ProviderId::Grok,
-                "grok-4.5",
-                Some(ReasoningEffort::High),
-                Some("delegated-run-1"),
-                "builder-1",
-                3,
-                Instant::now(),
-                "completed",
-                Some(Usage {
-                    prompt_tokens: 1_000,
-                    completion_tokens: 100,
-                    reasoning_tokens: 25,
-                    total_tokens: 1_100,
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: 900,
-                }),
-            )
-            .await;
         let events = RuntimeTraceStore::new(&db)
             .list_events(&session_id, None)
             .expect("traces should load");
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 2);
         assert_eq!(events[0].call_kind.as_deref(), Some("auxiliary"));
         assert_eq!(events[0].operation.as_deref(), Some("compaction_summary"));
         assert_eq!(events[0].payload["usage_available"], true);
@@ -971,13 +845,6 @@ mod tests {
         );
         assert_eq!(events[1].payload["usage_available"], false);
         assert!(events[1].payload["total_tokens"].is_null());
-        assert_eq!(events[2].call_kind.as_deref(), Some("delegated"));
-        assert_eq!(events[2].payload["provider"], "grok");
-        assert_eq!(events[2].payload["delegated_run_id"], "delegated-run-1");
-        assert_eq!(events[2].payload["delegated_task_id"], "builder-1");
-        assert_eq!(events[2].payload["delegated_turn"], 3);
-        assert_eq!(events[2].payload["cache_read_input_tokens"], 900);
-        assert_eq!(events[2].payload["input_tokens"], 1_900);
     }
 
     #[tokio::test]

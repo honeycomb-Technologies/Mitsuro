@@ -45,21 +45,21 @@ impl DelegationMode {
     pub fn prompt_contract(self) -> String {
         let guidance = match self {
             Self::ExplicitOnly => {
-                "Use the agent tool only when the user explicitly requests delegation or asks to continue an existing delegated run. Otherwise work directly."
+                "Use `spawn_agent` only when the user explicitly requests delegation. Otherwise work directly."
             }
             Self::Balanced => {
-                "Delegate substantial independent work when parallelism, a fresh focused context, or background execution clearly improves the outcome. Work directly for simple, tightly coupled, or sequential tasks."
+                "Use `spawn_agent` for substantial independent work when parallel read-only inspection, a fresh focused context, Oracle deep reasoning, or background execution clearly improves the outcome. Work directly for simple or tightly coupled tasks."
             }
             Self::Proactive => {
-                "Actively identify substantial independent work that benefits from parallel agents, fresh context, or background execution. Do not delegate trivial, tightly coupled, or coordination-heavy work."
+                "Actively identify substantial independent work that benefits from parallel `spawn_agent` calls, fresh context, or background execution. Do not delegate trivial or tightly coupled tasks."
             }
             Self::Orchestrator => {
-                "For substantial decomposable objectives, coordinate through focused agents early. Keep tightly coupled decisions in the parent, avoid duplicate work, and do not delegate trivial actions."
+                "For substantial decomposable objectives, coordinate through focused `spawn_agent` calls early. Keep tightly coupled decisions in the parent, avoid duplicate work, and do not delegate trivial actions."
             }
         };
 
         format!(
-            "[DELEGATION MODE: {}]\n{} The parent must coordinate, inspect evidence, and verify delegated results. For one decomposable operation, prefer one agent spawn with a structured tasks graph over several separate spawn calls: give every task a stable id, bounded instructions, minimum capabilities, scope, declared write_intent, and real depends_on edges. Independent ready tasks may run concurrently. Tasks that must consume another task's edits, or that intentionally touch the same mutable files, must be dependency-ordered instead of described as parallel. A delegated max_turns budget includes one final tool-free handoff turn reserved by the runtime, so size the preceding tool-work phases accordingly and omit a per-task override when the inherited group budget is appropriate. Do not create multiple agents merely to multiply activity.",
+            "[DELEGATION MODE: {}]\n{} The parent coordinates, inspects evidence, and verifies child results. Use `mode: \"read\"` for parallel exploration, `mode: \"write\"` (with optional `worktree: true`) for isolated edits, and `model: \"fast\"` or `\"oracle\"` when speed or deeper reasoning helps.",
             self.as_str().to_ascii_uppercase(),
             guidance
         )
@@ -111,51 +111,6 @@ pub struct ProjectHiveSettings {
     pub max_turns_per_tick: Option<usize>,
 }
 
-/// Repository-owned restrictions for executable agent extensions after a
-/// separate user-owned project trust grant. Patterns use the standard glob
-/// grammar (`review-*`, `acme.*`, or `*`). Deny wins over allow; this structure
-/// can never grant execution authority by itself.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct ProjectAgentExtensionSettings {
-    /// Disable all executable extensions for this project when false.
-    pub enabled: Option<bool>,
-    /// Optional allowlist. An empty list allows every extension not denied.
-    pub allow: Vec<String>,
-    /// Explicit denylist evaluated before allow.
-    pub deny: Vec<String>,
-}
-
-impl ProjectAgentExtensionSettings {
-    fn is_empty(&self) -> bool {
-        self.enabled.is_none() && self.allow.is_empty() && self.deny.is_empty()
-    }
-
-    pub fn allows(&self, extension_id: &str) -> bool {
-        if self.enabled == Some(false) {
-            return false;
-        }
-        if self
-            .deny
-            .iter()
-            .any(|pattern| extension_pattern_matches(pattern, extension_id))
-        {
-            return false;
-        }
-        self.allow.is_empty()
-            || self
-                .allow
-                .iter()
-                .any(|pattern| extension_pattern_matches(pattern, extension_id))
-    }
-}
-
-fn extension_pattern_matches(pattern: &str, extension_id: &str) -> bool {
-    glob::Pattern::new(pattern)
-        .map(|pattern| pattern.matches(extension_id))
-        .unwrap_or_else(|_| pattern == extension_id)
-}
-
 impl ProjectHiveSettings {
     fn is_empty(&self) -> bool {
         self.tick_interval_secs.is_none()
@@ -200,10 +155,6 @@ pub struct ProjectSettings {
     /// Optional Hive-specific cadence settings.
     #[serde(alias = "mako")]
     pub hive: Option<ProjectHiveSettings>,
-
-    /// Trust/enablement policy for executable agent extensions.
-    #[serde(alias = "agentExtensions")]
-    pub agent_extensions: Option<ProjectAgentExtensionSettings>,
 }
 
 impl ProjectSettings {
@@ -213,12 +164,9 @@ impl ProjectSettings {
     /// matching the graceful-degradation pattern used by MCP config loading.
     pub fn load(project_dir: &Path) -> Self {
         let path = project_dir.join(".mitsuro").join("settings.json");
-        let legacy_path =
-            crate::identity::legacy_project_state_dir(project_dir).join("settings.json");
-        let read_path = if path.is_file() { &path } else { &legacy_path };
-        match std::fs::read_to_string(read_path) {
+        match std::fs::read_to_string(&path) {
             Ok(content) => serde_json::from_str(&content).unwrap_or_else(|e| {
-                tracing::warn!("Failed to parse {}: {}", read_path.display(), e);
+                tracing::warn!("Failed to parse {}: {}", path.display(), e);
                 Self::default()
             }),
             Err(_) => Self::default(),
@@ -236,10 +184,6 @@ impl ProjectSettings {
             && self.conventions.is_none()
             && self.disabled_tools.is_none()
             && self.hive.as_ref().is_none_or(ProjectHiveSettings::is_empty)
-            && self
-                .agent_extensions
-                .as_ref()
-                .is_none_or(ProjectAgentExtensionSettings::is_empty)
     }
 
     /// Resolve Hive settings for read-only/status surfaces.
@@ -299,12 +243,6 @@ impl ProjectSettings {
             .hive_settings()
     }
 
-    pub fn allows_agent_extension(&self, extension_id: &str) -> bool {
-        self.agent_extensions
-            .as_ref()
-            .is_none_or(|settings| settings.allows(extension_id))
-    }
-
     /// Load Hive settings for an execution boundary. Unlike the status helper,
     /// this preserves validation failure so the caller can refuse the run.
     pub fn load_hive_settings_checked(
@@ -360,10 +298,11 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn delegation_guidance_budgets_child_finalization() {
+    fn delegation_guidance_describes_spawn_agent_contract() {
         let contract = DelegationMode::Orchestrator.prompt_contract();
-        assert!(contract.contains("final tool-free handoff turn"));
-        assert!(contract.contains("reserved by the runtime"));
+        assert!(contract.contains("spawn_agent"));
+        assert!(contract.contains(r#"mode: "read""#));
+        assert!(contract.contains(r#"mode: "write""#));
     }
 
     #[test]
@@ -590,18 +529,5 @@ mod tests {
         assert!(settings.max_turns_per_tick <= MAX_HIVE_MAX_TURNS_PER_TICK);
         assert!(settings.max_ticks <= MAX_HIVE_MAX_TICKS);
         assert!(settings.tick_interval_secs <= MAX_HIVE_TICK_INTERVAL_SECS);
-    }
-
-    #[test]
-    fn agent_extension_policy_supports_allow_and_deny_globs() {
-        let settings = ProjectAgentExtensionSettings {
-            enabled: Some(true),
-            allow: vec!["acme-*".to_string()],
-            deny: vec!["acme-dangerous".to_string()],
-        };
-
-        assert!(settings.allows("acme-review"));
-        assert!(!settings.allows("acme-dangerous"));
-        assert!(!settings.allows("other"));
     }
 }

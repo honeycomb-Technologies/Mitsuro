@@ -59,11 +59,11 @@ pub const DEFAULT_OIDC_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 
 /// Recommended default client version header value.
 ///
-/// The Grok CLI chat proxy currently rejects versions older than 0.1.202, and
-/// expects this header to be a CLI-compatible version string rather than an
-/// arbitrary product name. Identify your harness with an additional header if
-/// needed, but keep `x-grok-client-version` semver-like.
-pub const DEFAULT_CLIENT_VERSION: &str = "0.2.33";
+/// The Grok CLI chat proxy enforces a minimum CLI version (426 Upgrade Required
+/// when stale) and expects a CLI-compatible semver version string. Identify your
+/// harness with `x-grok-client-identifier`, and keep `x-grok-client-version`
+/// aligned with the current official `grok` CLI release.
+pub const DEFAULT_CLIENT_VERSION: &str = "1.0.92";
 
 /// Convenience entry point: load (or obtain) credentials and return a ready-to-use
 /// authenticated HTTP client.

@@ -114,10 +114,17 @@ impl CompactionManager {
         fixed_overhead_tokens: usize,
         attempt: u32,
     ) -> usize {
-        let target_history_budget = self
-            .target_tokens
-            .saturating_sub(fixed_overhead_tokens)
-            .saturating_sub(DEFAULT_RESERVE_TOKENS);
+        // Large cloud context windows reserve a fixed 16k headroom for the
+        // summary + next reply; smaller local windows (e.g. 10k-16k on 12GB
+        // GPUs) scale the reserve to 1/3 of the remaining history budget so
+        // compaction keeps a coherent recent tail instead of saturating to 1.
+        let available_history = self.target_tokens.saturating_sub(fixed_overhead_tokens);
+        let effective_reserve = if self.target_tokens >= DEFAULT_RESERVE_TOKENS.saturating_mul(2) {
+            DEFAULT_RESERVE_TOKENS
+        } else {
+            available_history / 3
+        };
+        let target_history_budget = available_history.saturating_sub(effective_reserve);
         let raw_tail_cap = raw_conversation_tokens.saturating_sub(1).max(1);
         let default_tail = DEFAULT_KEEP_RECENT_TOKENS.min(raw_tail_cap).max(1);
         let base_tail = target_history_budget
@@ -271,16 +278,19 @@ pub fn estimate_rendered_request_tokens(
     }
 }
 
-/// ChatGPT Codex transport currently has a smaller usable runtime window than
-/// some catalog entries advertise. All surfaces must use the same cap.
+/// ChatGPT Codex OAuth catalog entries advertise each model's recommended active
+/// `context_window` (for example 500k on `gpt-6.2-sol`, 272k on `gpt-6.2-astra`)
+/// with a `max_context_window` ceiling of 872k. Cap only offline API-key
+/// fallbacks (1.05M) at Codex's 872k ceiling so live catalog windows are
+/// honored verbatim instead of clamped below OpenAI's recommendation.
 pub fn effective_context_window_for_runtime(
     uses_chatgpt_codex: bool,
     resolved_context_window: usize,
 ) -> usize {
-    const CHATGPT_CODEX_EFFECTIVE_CONTEXT_WINDOW: usize = 256_000;
+    const CHATGPT_CODEX_MAX_CONTEXT_WINDOW: usize = 872_000;
 
     if uses_chatgpt_codex {
-        resolved_context_window.min(CHATGPT_CODEX_EFFECTIVE_CONTEXT_WINDOW)
+        resolved_context_window.min(CHATGPT_CODEX_MAX_CONTEXT_WINDOW)
     } else {
         resolved_context_window
     }
@@ -440,7 +450,7 @@ pub fn estimate_with_usage(
 
 fn content_char_len(content: &Content) -> usize {
     match content {
-        Content::Text { text } => text.len(),
+        Content::Text { text, citations } => crate::ai::format::provider_text_len(text, citations),
         Content::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
         Content::ToolResult { output, .. } => output.to_string().len(),
         Content::Image { .. } => 1_000,
@@ -459,13 +469,41 @@ mod tests {
     use crate::ai::types::{AiTool, Content, DocumentSource, ModelMessage, Role};
 
     #[test]
+    fn citation_context_counts_toward_the_actual_rendered_history_budget() {
+        let citations = vec![crate::ai::types::Citation {
+            url: "https://example.com/docs".into(),
+            title: "Docs".into(),
+            cited_text: "Reference detail ".repeat(300),
+        }];
+        let expected_bytes = crate::ai::format::provider_text("Answer", &citations).len();
+        let messages = vec![ModelMessage {
+            role: Role::Assistant,
+            content: vec![Content::Text {
+                text: "Answer".into(),
+                citations,
+            }],
+        }];
+        assert_eq!(estimate_tokens(&messages), expected_bytes / 4);
+        assert!(estimate_tokens(&messages) > "Answer".len() / 4);
+        let client = AiClient::new(
+            AiClientConfig {
+                model: "gpt-5.5".into(),
+                provider_id: ProviderId::OpenAI,
+                api_format: ApiFormat::OpenAIResponses,
+                ..Default::default()
+            },
+            "test-key".into(),
+        );
+        let request = estimate_rendered_request_tokens(&client, &messages, &CallOptions::default());
+        assert_eq!(request.message_tokens, expected_bytes / 4 + 4);
+    }
+
+    #[test]
     fn estimate_tokens_counts_mixed_content() {
         let messages = vec![
             ModelMessage {
                 role: Role::User,
-                content: vec![Content::Text {
-                    text: "abcdabcd".to_string(),
-                }],
+                content: vec![Content::text("abcdabcd".to_string())],
             },
             ModelMessage {
                 role: Role::Assistant,
@@ -504,6 +542,24 @@ mod tests {
     }
 
     #[test]
+    fn small_local_context_window_scales_reserve_instead_of_saturating_to_one() {
+        let manager = CompactionManager::for_model(
+            ProviderId::Exo,
+            ApiFormat::OpenAI,
+            "mlx-community/Qwen3.5-9B-4bit",
+            10_240,
+        );
+        assert_eq!(manager.trigger_tokens(), 8_602);
+        assert_eq!(manager.target_tokens(), 6_554);
+
+        let keep = manager.keep_recent_tokens_for_attempt(8_800, 3_600, 5_000, 0);
+        assert!(
+            keep > 500 && keep < 1_554,
+            "small local window should retain a usable tail budget, got {keep}"
+        );
+    }
+
+    #[test]
     fn rendered_request_estimate_includes_fixed_prompt_and_wire_tools() {
         let client = AiClient::new(
             AiClientConfig {
@@ -516,9 +572,7 @@ mod tests {
         );
         let messages = vec![ModelMessage {
             role: Role::User,
-            content: vec![Content::Text {
-                text: "hello".to_string(),
-            }],
+            content: vec![Content::text("hello".to_string())],
         }];
         let without_tools =
             estimate_rendered_request_tokens(&client, &messages, &CallOptions::default());
@@ -579,9 +633,7 @@ mod tests {
         );
         let user_message = ModelMessage {
             role: Role::User,
-            content: vec![Content::Text {
-                text: "hello".to_string(),
-            }],
+            content: vec![Content::text("hello".to_string())],
         };
         let without_identity = estimate_rendered_request_tokens(
             &client,
@@ -593,9 +645,7 @@ mod tests {
             &[
                 ModelMessage {
                     role: Role::System,
-                    content: vec![Content::Text {
-                        text: hive_identity.clone(),
-                    }],
+                    content: vec![Content::text(hive_identity.clone())],
                 },
                 user_message,
             ],

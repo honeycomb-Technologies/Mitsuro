@@ -9,14 +9,14 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use mitsuro_core::{
     agent::{
-        plan_handler::parse_plan_confirm_choice, run_compaction_pipeline, AgentCancellation,
-        AgentConfig, CompactionManager, CompactionRequest, CompactionTrigger,
-        DelegatedProgressEvent, LoopEvent, LoopInput, OrchestratorServices, RunProvenance,
-        RunSpecBuilder,
+        effective_context_window_for_runtime, plan_handler::parse_plan_confirm_choice,
+        run_compaction_pipeline, AgentCancellation, AgentConfig, ChildAgentSnapshot,
+        ChildCompletionEvent, CompactionManager, CompactionRequest, CompactionTrigger, LoopEvent,
+        LoopInput, OrchestratorServices, RunProvenance, RunSpecBuilder,
     },
     ai::{
         client::{config::AnthropicAdaptiveEffort, AiClient, CallOptions, CodexReasoningEffort},
-        models::{ModelKey, ModelMetadata},
+        models::{ModelAuthScope, ModelKey, ModelMetadata},
         providers::{ProviderId, ReasoningControl, ReasoningEffort},
         types::{Content, ContextManagement, ModelMessage, Role, ThinkingConfig},
     },
@@ -24,11 +24,10 @@ use mitsuro_core::{
         anthropic_oauth_config, openai_oauth_config, AuthMethod, BrowserOAuthFlow, DeviceCodeFlow,
         OAuthTokenStore, PasteCodeOAuthFlow, PkceVerifier,
     },
-    extensions::ExtensionCallContext,
     process::ProcessRegistry,
     storage::{
-        Database, DelegationGroupRecord, DelegationStore, PendingInteractionSnapshot,
-        ProjectSettings, SessionManager, SessionRecoveryState, SessionType, WorkMode,
+        Database, PendingInteractionSnapshot, ProjectSettings, SessionManager,
+        SessionRecoveryState, SessionType, WorkMode,
     },
     tools::{
         load_from_clipboard_rgba, load_from_path, load_from_url, register_agent_tool,
@@ -138,8 +137,6 @@ pub struct LoadedSession {
     pub recovery: Option<SessionRecoveryState>,
     /// Last persisted agent context size (sessions.token_count).
     pub token_count: Option<usize>,
-    /// Canonical delegated work projected independently from transcript replay.
-    pub delegation_groups: Vec<DelegationGroupRecord>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -175,9 +172,12 @@ pub struct ExtensionRow {
     pub category: String,
     pub id: String,
     pub name: String,
+    pub origin: String,
+    pub description: String,
     pub status: String,
     pub enabled: bool,
     pub toggleable: bool,
+    pub skill_source: Option<mitsuro_core::skills::SkillSource>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -189,29 +189,48 @@ pub enum ProjectEntryKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectEntry {
     pub path: String,
-    pub name: String,
-    pub parent: String,
-    pub kind: ProjectEntryKind,
     pub search_path: String,
-    pub search_name: String,
+    name_offset: usize,
+    search_name_offset: usize,
+    pub kind: ProjectEntryKind,
 }
 
 impl ProjectEntry {
-    fn new(path: String, kind: ProjectEntryKind) -> Self {
-        let name = Path::new(&path)
-            .file_name()
-            .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
-        let parent = Path::new(&path)
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map_or_else(String::new, |parent| parent.to_string_lossy().into_owned());
+    pub(crate) fn new(path: String, kind: ProjectEntryKind) -> Self {
+        let search_path = path.to_lowercase();
+        let name_offset = path.rfind('/').map_or(0, |idx| idx + 1);
+        let search_name_offset = search_path.rfind('/').map_or(0, |idx| idx + 1);
         Self {
-            search_path: path.to_lowercase(),
-            search_name: name.to_lowercase(),
             path,
-            name,
-            parent,
+            search_path,
+            name_offset,
+            search_name_offset,
             kind,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn name(&self) -> &str {
+        &self.path[self.name_offset..]
+    }
+
+    pub fn parent(&self) -> &str {
+        if self.name_offset == 0 {
+            ""
+        } else {
+            &self.path[..self.name_offset - 1]
+        }
+    }
+
+    pub fn search_name(&self) -> &str {
+        &self.search_path[self.search_name_offset..]
+    }
+
+    pub fn search_parent(&self) -> &str {
+        if self.search_name_offset == 0 {
+            ""
+        } else {
+            &self.search_path[..self.search_name_offset - 1]
         }
     }
 
@@ -220,14 +239,22 @@ impl ProjectEntry {
     }
 }
 
+/// Non-blocking startup payload populated off-thread right after frame 1 paints.
+pub struct StartupWarmup {
+    pub project_entries: Vec<ProjectEntry>,
+    pub extensions: Vec<ExtensionRow>,
+    pub skill_slash_items: Vec<crate::tui_v2::input::slash::SkillSlashItem>,
+    pub skill_origins: Vec<mitsuro_core::skills::SkillOriginSummary>,
+    pub dock_manifests: Vec<crate::tui_v2::plugin_dock::protocol::DockPluginManifest>,
+    pub dock_gb_summary: String,
+}
+
 /// Channels and canonical identity for one running turn.
 pub struct StartedRun {
     pub session_id: String,
     pub title: String,
     pub events: mpsc::UnboundedReceiver<LoopEvent>,
     pub input: mpsc::UnboundedSender<LoopInput>,
-    /// Live sub-agent / explore-build progress while the parent turn runs.
-    pub delegated_progress: mpsc::UnboundedReceiver<DelegatedProgressEvent>,
 }
 
 pub struct PreparedInput {
@@ -263,25 +290,34 @@ impl RuntimeServices {
         Self,
         mpsc::UnboundedReceiver<OAuthStatusUpdate>,
         mpsc::UnboundedReceiver<SetupServiceUpdate>,
+        mpsc::UnboundedReceiver<ChildCompletionEvent>,
+        mpsc::UnboundedReceiver<ChildAgentSnapshot>,
     )> {
         let working_dir = std::env::current_dir().context("resolve current working directory")?;
-        let project_entries = index_project_entries(&working_dir);
         let (
             mut services,
-            mut legacy_channels,
+            oauth_events,
             process_registry,
             current_model,
             current_model_key,
-            _legacy_theme,
-            _legacy_theme_name,
             active_provider,
         ) = crate::tui_support::app_builder::init_services(&working_dir).await;
 
         if active_provider.supports_oauth() {
-            if let Err(error) = mitsuro_core::auth::refresh_oauth_token(active_provider).await {
-                tracing::debug!(%error, "OAuth refresh was not required for TUI v2");
-            }
+            // Refresh OAuth in the background so slow/offline networks never stall startup.
+            let oauth_provider = active_provider;
+            tokio::spawn(async move {
+                if let Err(error) = mitsuro_core::auth::refresh_oauth_token(oauth_provider).await {
+                    tracing::debug!(%error, "OAuth refresh was not required for TUI v2");
+                }
+            });
         }
+
+        let (child_wake_tx, child_wake_events) = mpsc::unbounded_channel();
+        let (child_progress_tx, child_progress_events) = mpsc::unbounded_channel();
+        let child_registry = services.tool_registry.child_agent_registry();
+        child_registry.set_completion_sender(child_wake_tx);
+        child_registry.set_progress_sender(child_progress_tx);
 
         let cancellation = AgentCancellation::new();
         let initial_metadata = selected_metadata(
@@ -302,33 +338,216 @@ impl RuntimeServices {
             }
         }
 
-        let oauth_events = legacy_channels
-            .oauth_status
-            .take()
-            .ok_or_else(|| anyhow!("OAuth status channel was not initialized."))?;
         let (setup_updates, setup_events) = mpsc::unbounded_channel();
+        let runtime = Self {
+            services,
+            process_registry,
+            working_dir,
+            project_entries: Vec::new(),
+            current_model,
+            current_model_key,
+            active_provider,
+            permission_mode: PermissionMode::default(),
+            work_mode: WorkMode::Build,
+            reasoning_effort: initial_metadata.as_ref().and_then(default_reasoning_effort),
+            fast_mode: false,
+            agent_config: AgentConfig::default(),
+            cancellation,
+            current_session_id: None,
+            anthropic_verifier: None,
+            setup_updates,
+        };
+        // Non-blocking background sync of configured local providers so live
+        // loaded models (e.g. Exo instances) appear without slowing startup.
+        for provider in ProviderId::all() {
+            if provider.is_local() && runtime.services.credential_store.has_endpoint(provider) {
+                runtime.begin_catalog_refresh(*provider);
+            }
+        }
         Ok((
-            Self {
-                services,
-                process_registry,
-                working_dir,
-                project_entries,
-                current_model,
-                current_model_key,
-                active_provider,
-                permission_mode: PermissionMode::default(),
-                work_mode: WorkMode::Build,
-                reasoning_effort: initial_metadata.as_ref().and_then(default_reasoning_effort),
-                fast_mode: false,
-                agent_config: AgentConfig::default(),
-                cancellation,
-                current_session_id: None,
-                anthropic_verifier: None,
-                setup_updates,
-            },
+            runtime,
             oauth_events,
             setup_events,
+            child_wake_events,
+            child_progress_events,
         ))
+    }
+
+    pub fn subagent_snapshots_for_current_session(&self) -> Vec<ChildAgentSnapshot> {
+        let Some(session_id) = self.current_session_id.as_deref() else {
+            return Vec::new();
+        };
+        self.services
+            .tool_registry
+            .child_agent_registry()
+            .snapshots_for_parent(session_id)
+    }
+
+    pub fn cancel_subagent(&self, child_session_id: &str) -> bool {
+        self.services
+            .tool_registry
+            .child_agent_registry()
+            .cancel_child(child_session_id)
+    }
+
+    pub fn load_subagent_messages(&self, child_session_id: &str) -> Vec<ModelMessage> {
+        self.load_conversation(child_session_id).unwrap_or_default()
+    }
+
+    pub fn current_session_id(&self) -> Option<&str> {
+        self.current_session_id.as_deref()
+    }
+
+    pub fn current_model(&self) -> Option<&str> {
+        (!self.current_model.trim().is_empty()).then_some(self.current_model.as_str())
+    }
+
+    pub fn current_model_key(&self) -> Option<ModelKey> {
+        self.current_model_key.clone()
+    }
+
+    pub fn current_work_mode(&self) -> WorkMode {
+        self.work_mode
+    }
+
+    pub fn current_permission_mode(&self) -> PermissionMode {
+        self.permission_mode
+    }
+
+    pub fn current_fast_mode(&self) -> bool {
+        self.fast_mode
+    }
+
+    pub fn current_thinking_level_str(&self) -> &'static str {
+        match self.reasoning_effort {
+            None | Some(ReasoningEffort::None) => "off",
+            Some(ReasoningEffort::Minimal) => "minimal",
+            Some(ReasoningEffort::Low) => "low",
+            Some(ReasoningEffort::Medium) => "medium",
+            Some(ReasoningEffort::High) => "high",
+            Some(ReasoningEffort::XHigh) => "xhigh",
+            Some(ReasoningEffort::Max) => "max",
+            Some(ReasoningEffort::Ultra) => "ultra",
+        }
+    }
+
+    /// Synchronize local helper context (working dir, session id, modes) when
+    /// a session is opened or bound via the server bridge.
+    pub fn sync_external_session_context(
+        &mut self,
+        session_id: Option<&str>,
+        working_dir: Option<&str>,
+        work_mode: Option<WorkMode>,
+        permission_mode: Option<PermissionMode>,
+    ) {
+        self.current_session_id = session_id.map(ToOwned::to_owned);
+        if let Some(mode) = work_mode {
+            self.work_mode = mode;
+        }
+        if let Some(permission) = permission_mode {
+            self.permission_mode = permission;
+        }
+        if let Some(dir) = working_dir
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+        {
+            if dir != self.working_dir {
+                self.working_dir = dir;
+                self.project_entries = index_project_entries(&self.working_dir);
+            }
+        }
+    }
+
+    /// Durably queue a background `spawn_agent` completion wake for an actively
+    /// running parent turn. Returns `Ok(None)` when already queued/deduplicated.
+    pub fn queue_child_wake_steering(
+        &self,
+        event: &ChildCompletionEvent,
+    ) -> Result<Option<LoopInput>> {
+        let manager = self
+            .services
+            .session_manager
+            .as_ref()
+            .ok_or_else(|| anyhow!("Session storage is unavailable."))?;
+        let pending_id = format!("child-wake-{}", event.child_session_id);
+        let launch_workspace = event
+            .project_dir
+            .clone()
+            .unwrap_or_else(|| event.working_dir.clone());
+        let content = vec![Content::text(event.to_parent_steering_text())];
+        let content_json = serde_json::to_string(&content)?;
+        let inserted = manager.queue_pending_steering_once(
+            &event.parent_session_id,
+            &pending_id,
+            &content_json,
+        )?;
+        if !inserted {
+            return Ok(None);
+        }
+        Ok(Some(LoopInput::ChildWake {
+            pending_id,
+            launch_workspace,
+            content,
+        }))
+    }
+
+    /// Persist a background `spawn_agent` completion wake for an idle parent
+    /// session, and start a synthesis turn when that parent session is currently
+    /// open in this TUI.
+    pub fn deliver_idle_child_wake(
+        &mut self,
+        event: &ChildCompletionEvent,
+    ) -> Result<Option<StartedRun>> {
+        let manager = self
+            .services
+            .session_manager
+            .as_ref()
+            .ok_or_else(|| anyhow!("Session storage is unavailable."))?;
+        let pending_id = format!("child-wake-{}", event.child_session_id);
+        let launch_workspace = event
+            .project_dir
+            .clone()
+            .unwrap_or_else(|| event.working_dir.clone());
+        let content = vec![Content::text(event.to_parent_steering_text())];
+        let content_json = serde_json::to_string(&content)?;
+        if manager.has_pending_steering(&event.parent_session_id, &pending_id)? {
+            let _ = manager.promote_pending_child_wake(
+                &event.parent_session_id,
+                &pending_id,
+                &launch_workspace,
+            )?;
+        } else {
+            manager.save_message(&event.parent_session_id, "user", &content_json)?;
+        }
+
+        if self.current_session_id.as_deref() != Some(event.parent_session_id.as_str()) {
+            return Ok(None);
+        }
+
+        let title = manager
+            .get_session(&event.parent_session_id)?
+            .map_or_else(|| "Conversation".to_owned(), |session| session.title);
+        let metadata = self
+            .selected_metadata()
+            .ok_or_else(|| anyhow!("No exact model is selected."))?;
+        let client = create_ai_client(&self.services, &metadata).ok_or_else(|| {
+            anyhow!(
+                "No valid authentication is available for {}.",
+                metadata.display_name
+            )
+        })?;
+        let conversation = self.load_conversation(&event.parent_session_id)?;
+        let started = self.start_resolved_run(
+            event.parent_session_id.clone(),
+            title,
+            metadata,
+            client,
+            conversation,
+            None,
+            None,
+        )?;
+        Ok(Some(started))
     }
 
     pub fn prepare_input(
@@ -517,18 +736,19 @@ impl RuntimeServices {
             project_settings.disabled_tools.as_deref().unwrap_or(&[]),
         )
         .filter(self.services.cached_ai_tools.clone());
-        let reasoning_enabled = self
-            .reasoning_effort
-            .is_some_and(|effort| effort != ReasoningEffort::None)
-            && metadata.reasoning_control != Some(ReasoningControl::OutputOnly);
+        let reasoning_effort = (metadata.reasoning_control != Some(ReasoningControl::OutputOnly))
+            .then_some(self.reasoning_effort)
+            .flatten();
+        let reasoning_enabled =
+            reasoning_effort.is_some_and(|effort| effort != ReasoningEffort::None);
         let thinking = reasoning_enabled.then(ThinkingConfig::default);
         let codex_reasoning_effort = (metadata.reasoning_control
             == Some(ReasoningControl::OpenAiEffort))
-        .then(|| self.reasoning_effort.and_then(codex_effort))
+        .then(|| reasoning_effort.and_then(codex_effort))
         .flatten();
         let anthropic_adaptive_effort = (metadata.reasoning_control
             == Some(ReasoningControl::AnthropicAdaptive))
-        .then(|| self.reasoning_effort.and_then(anthropic_effort))
+        .then(|| reasoning_effort.and_then(anthropic_effort))
         .flatten();
         let context_management = match (reasoning_enabled, !tools.is_empty()) {
             (true, _) => Some(ContextManagement::default_for_thinking_and_tools()),
@@ -541,6 +761,7 @@ impl RuntimeServices {
             enable_caching: true,
             context_management,
             session_id: Some(session_id.clone()),
+            reasoning_effort,
             codex_reasoning_effort,
             codex_parallel_tool_calls: true,
             anthropic_adaptive_effort,
@@ -553,8 +774,6 @@ impl RuntimeServices {
         let mode_aware_code_tools = options.tools.is_some();
         let db_path = paths::config_dir().join("mitsuro.db");
         let ai_client = Arc::new(client);
-        let (delegated_progress_tx, delegated_progress_rx) =
-            mpsc::unbounded_channel::<DelegatedProgressEvent>();
         let run_spec = RunSpecBuilder::new(
             RunProvenance::Tui,
             session_id.clone(),
@@ -569,7 +788,6 @@ impl RuntimeServices {
         .initial_work_mode(self.work_mode)
         .mode_aware_code_tools(mode_aware_code_tools)
         .generate_title(message_to_persist.is_some() && conversation.len() <= 1)
-        .delegated_progress_tx(Some(delegated_progress_tx))
         .call_options(options)
         .build(ai_client.as_ref())?;
         let runtime = OrchestratorServices {
@@ -591,7 +809,6 @@ impl RuntimeServices {
             title,
             events,
             input,
-            delegated_progress: delegated_progress_rx,
         })
     }
 
@@ -626,11 +843,15 @@ impl RuntimeServices {
         let working_dir = self.working_dir.clone();
         let project_dir = working_dir.to_string_lossy().into_owned();
         let db_path = paths::config_dir().join("mitsuro.db");
+        let effective_context = effective_context_window_for_runtime(
+            client.config().uses_chatgpt_codex_format(),
+            metadata.context_window,
+        );
         let manager = CompactionManager::for_model(
             metadata.provider,
             metadata.api_format,
             &metadata.id,
-            metadata.context_window,
+            effective_context,
         );
         let model = metadata.id;
         let (sender, receiver) = oneshot::channel();
@@ -670,39 +891,44 @@ impl RuntimeServices {
         self.open_session(&session_id)
     }
 
-    pub fn begin_extension_command(
-        &self,
-        command: String,
-        arguments: String,
-    ) -> Result<oneshot::Receiver<Result<String, String>>> {
+    pub fn load_current_session_tree(&self) -> Result<mitsuro_core::storage::SessionTree> {
+        let session_id = self
+            .current_session_id
+            .as_deref()
+            .ok_or_else(|| anyhow!("No active conversation."))?;
         let manager = self
             .services
-            .tool_registry
-            .agent_extension_manager()
-            .ok_or_else(|| anyhow!("Unknown command: /{command}"))?;
-        let context = ExtensionCallContext::for_turn(
-            self.working_dir.clone(),
-            Some(self.working_dir.clone()),
-            self.current_session_id.clone(),
-            Some(self.current_model.clone()),
-            format!("{:?}", self.permission_mode).to_ascii_lowercase(),
-            self.work_mode == WorkMode::Plan,
-        );
-        let (sender, receiver) = oneshot::channel();
-        tokio::spawn(async move {
-            let result = manager
-                .execute_command(&command, &arguments, &context)
-                .await
-                .map(|value| match value {
-                    serde_json::Value::String(output) => output,
-                    output => {
-                        serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string())
-                    }
-                })
-                .map_err(|error| error.to_string());
-            let _ = sender.send(result);
-        });
-        Ok(receiver)
+            .session_manager
+            .as_ref()
+            .ok_or_else(|| anyhow!("Session storage is unavailable."))?;
+        manager.load_session_tree(session_id)
+    }
+
+    pub fn switch_current_session_branch(
+        &mut self,
+        target_message_id: i64,
+        summarize_abandoned: bool,
+    ) -> Result<(mitsuro_core::storage::BranchSwitchResult, LoadedSession)> {
+        let session_id = self
+            .current_session_id
+            .clone()
+            .ok_or_else(|| anyhow!("No active conversation."))?;
+        let switched = {
+            let manager = self
+                .services
+                .session_manager
+                .as_ref()
+                .ok_or_else(|| anyhow!("Session storage is unavailable."))?;
+            let summary = if summarize_abandoned {
+                manager.summarize_abandoned_branch(&session_id, target_message_id)?
+            } else {
+                None
+            };
+            manager.switch_session_branch(&session_id, target_message_id, summary.as_deref())?
+        };
+        mitsuro_core::ai::client::cancel_session_cache_keepalive(&session_id);
+        let loaded = self.open_session(&session_id)?;
+        Ok((switched, loaded))
     }
 
     pub fn home_snapshot(&self) -> HomeSnapshot {
@@ -722,15 +948,7 @@ impl RuntimeServices {
                 model: session.model,
             })
             .collect();
-        let branch = std::process::Command::new("git")
-            .args(["branch", "--show-current"])
-            .current_dir(&self.working_dir)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-            .map(|branch| branch.trim().to_owned())
-            .filter(|branch| !branch.is_empty());
+        let branch = read_git_branch_fast(&self.working_dir);
         HomeSnapshot {
             project: self
                 .working_dir
@@ -791,6 +1009,130 @@ impl RuntimeServices {
 
     pub fn project_entry_snapshot(&self) -> Vec<ProjectEntry> {
         self.project_entries.clone()
+    }
+
+    pub fn set_project_entries(&mut self, entries: Vec<ProjectEntry>) {
+        self.project_entries = entries;
+    }
+
+    /// Run filesystem-heavy startup work (file index, skills refresh, plugin dock
+    /// discovery) on background threads so frame 1 paints with minimal latency.
+    pub fn begin_startup_warmup(&self) -> oneshot::Receiver<StartupWarmup> {
+        let working_dir = self.working_dir.clone();
+        let mcp_manager = self.services.mcp_manager.clone();
+        let skills_manager = self.services.skills_manager.clone();
+        let user_hook_manager = self.services.user_hook_manager.clone();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let cwd_for_fs = working_dir.clone();
+            let fs_task = tokio::task::spawn_blocking(move || {
+                let entries = index_project_entries(&cwd_for_fs);
+                let manifests = crate::tui_v2::plugin_dock::protocol::discover_external_plugins(
+                    Some(&cwd_for_fs),
+                );
+                let gb_summary = crate::tui_v2::plugin_dock::emulator::launcher_summary();
+                (entries, manifests, gb_summary)
+            });
+
+            // Single-pass skills refresh + MCP + hooks snapshot.
+            let (extensions, skill_slash_items, skill_origins) = {
+                let mut rows = Vec::new();
+                for server in mcp_manager.list_servers().await {
+                    let connected =
+                        matches!(server.status, mitsuro_core::mcp::McpServerStatus::Connected);
+                    rows.push(ExtensionRow {
+                        category: "MCP".to_owned(),
+                        id: server.name.clone(),
+                        name: server.name,
+                        origin: "mcp".to_owned(),
+                        description: String::new(),
+                        status: server.status.to_string(),
+                        enabled: connected,
+                        toggleable: server.enabled,
+                        skill_source: None,
+                    });
+                }
+                let (skills, origins) = {
+                    let mut guard = skills_manager.write().await;
+                    guard.refresh();
+                    let list = guard.list_skills();
+                    let origins = guard.list_origins();
+                    (list, origins)
+                };
+                let slash_items: Vec<_> = skills
+                    .iter()
+                    .filter(|skill| skill.permission != mitsuro_core::skills::SkillPermission::Deny)
+                    .map(|skill| crate::tui_v2::input::slash::SkillSlashItem {
+                        name: skill.name.clone(),
+                        description: skill.description.clone(),
+                        origin: skill.origin.clone(),
+                    })
+                    .collect();
+                rows.extend(skills.into_iter().map(|skill| ExtensionRow {
+                    category: "Skill".to_owned(),
+                    id: skill.name.clone(),
+                    name: skill.name,
+                    origin: skill.origin,
+                    description: skill.description,
+                    status: if skill.enabled {
+                        skill.permission.to_string()
+                    } else {
+                        "disabled".to_owned()
+                    },
+                    enabled: skill.enabled,
+                    toggleable: true,
+                    skill_source: Some(skill.source),
+                }));
+                let hooks = user_hook_manager.read().await;
+                rows.extend(hooks.hooks().iter().map(|hook| {
+                    ExtensionRow {
+                        category: "Hook".to_owned(),
+                        id: hook.id.clone(),
+                        name: format!("{} · {}", hook.hook_type, hook.tool_pattern),
+                        origin: if hook.is_package_hook() {
+                            "package".to_owned()
+                        } else {
+                            "user".to_owned()
+                        },
+                        description: String::new(),
+                        status: if hook.is_package_hook() {
+                            if hook.enabled {
+                                "enabled by package"
+                            } else {
+                                "disabled by package"
+                            }
+                        } else if hook.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        }
+                        .to_owned(),
+                        enabled: hook.enabled,
+                        toggleable: !hook.is_package_hook(),
+                        skill_source: None,
+                    }
+                }));
+                rows.sort_by(|left, right| {
+                    left.category
+                        .cmp(&right.category)
+                        .then_with(|| left.name.cmp(&right.name))
+                });
+                (rows, slash_items, origins)
+            };
+
+            let (project_entries, dock_manifests, dock_gb_summary) = fs_task
+                .await
+                .unwrap_or_else(|_| (Vec::new(), Vec::new(), "gb/gbc".to_owned()));
+            let _ = tx.send(StartupWarmup {
+                project_entries,
+                extensions,
+                skill_slash_items,
+                skill_origins,
+                dock_manifests,
+                dock_gb_summary,
+            });
+        });
+        rx
     }
 
     pub fn plan_snapshot(&self) -> Option<PlanSnapshot> {
@@ -883,32 +1225,18 @@ impl RuntimeServices {
 
     pub async fn extension_snapshot(&self) -> Vec<ExtensionRow> {
         let mut rows = Vec::new();
-        if let Some(manager) = self.services.tool_registry.agent_extension_manager() {
-            if let Ok(status) = manager.project_trust_status() {
-                rows.push(ExtensionRow {
-                    category: "Agent".to_owned(),
-                    id: "project-agent-extensions".to_owned(),
-                    name: "Project extensions".to_owned(),
-                    status: if status.trusted {
-                        "trusted"
-                    } else {
-                        "not trusted"
-                    }
-                    .to_owned(),
-                    enabled: status.trusted,
-                    toggleable: true,
-                });
-            }
-        }
         for server in self.services.mcp_manager.list_servers().await {
             let connected = matches!(server.status, mitsuro_core::mcp::McpServerStatus::Connected);
             rows.push(ExtensionRow {
                 category: "MCP".to_owned(),
                 id: server.name.clone(),
                 name: server.name,
+                origin: "mcp".to_owned(),
+                description: String::new(),
                 status: server.status.to_string(),
                 enabled: connected,
                 toggleable: server.enabled,
+                skill_source: None,
             });
         }
         let skills = self.services.skills_manager.write().await.list_skills();
@@ -916,6 +1244,8 @@ impl RuntimeServices {
             category: "Skill".to_owned(),
             id: skill.name.clone(),
             name: skill.name,
+            origin: skill.origin,
+            description: skill.description,
             status: if skill.enabled {
                 skill.permission.to_string()
             } else {
@@ -923,29 +1253,20 @@ impl RuntimeServices {
             },
             enabled: skill.enabled,
             toggleable: true,
+            skill_source: Some(skill.source),
         }));
-        if let Some(manager) = &self.services.plugin_manager {
-            if let Ok(plugins) = manager.list_installed_plugins().await {
-                rows.extend(plugins.into_iter().map(|plugin| ExtensionRow {
-                    category: "Plugin".to_owned(),
-                    id: plugin.id,
-                    name: plugin.name,
-                    status: if plugin.enabled {
-                        plugin.version
-                    } else {
-                        "disabled".to_owned()
-                    },
-                    enabled: plugin.enabled,
-                    toggleable: true,
-                }));
-            }
-        }
         let hooks = self.services.user_hook_manager.read().await;
         rows.extend(hooks.hooks().iter().map(|hook| {
             ExtensionRow {
                 category: "Hook".to_owned(),
                 id: hook.id.clone(),
                 name: format!("{} · {}", hook.hook_type, hook.tool_pattern),
+                origin: if hook.is_package_hook() {
+                    "package".to_owned()
+                } else {
+                    "user".to_owned()
+                },
+                description: String::new(),
                 status: if hook.is_package_hook() {
                     if hook.enabled {
                         "enabled by package"
@@ -960,6 +1281,7 @@ impl RuntimeServices {
                 .to_owned(),
                 enabled: hook.enabled,
                 toggleable: !hook.is_package_hook(),
+                skill_source: None,
             }
         }));
         rows.sort_by(|left, right| {
@@ -970,37 +1292,136 @@ impl RuntimeServices {
         rows
     }
 
+    pub fn skill_slash_items(&self) -> Vec<crate::tui_v2::input::slash::SkillSlashItem> {
+        let skills =
+            futures::executor::block_on(self.services.skills_manager.write()).list_skills();
+        skills
+            .into_iter()
+            .filter(|skill| skill.permission != mitsuro_core::skills::SkillPermission::Deny)
+            .map(|skill| crate::tui_v2::input::slash::SkillSlashItem {
+                name: skill.name,
+                description: skill.description,
+                origin: skill.origin,
+            })
+            .collect()
+    }
+
+    pub fn skill_origins_snapshot(&self) -> Vec<mitsuro_core::skills::SkillOriginSummary> {
+        futures::executor::block_on(self.services.skills_manager.write()).list_origins()
+    }
+
+    pub fn toggle_skill_origin(&mut self, origin: &str, enabled: bool) -> Result<()> {
+        futures::executor::block_on(self.services.skills_manager.write()).set_origin_enabled(
+            origin,
+            enabled,
+            mitsuro_core::skills::SkillWriteScope::Global,
+        )
+    }
+
+    /// Resolve an explicit user `/<skill-name> [args]` invocation into
+    /// `(prompt_payload, clean_display_override)` without advertising unrelated skills.
+    pub fn resolve_skill_invocation(
+        &self,
+        skill_name: &str,
+        arguments: &str,
+    ) -> Result<(String, String)> {
+        let (info, body) = futures::executor::block_on(self.services.skills_manager.write())
+            .load_skill_for_user(skill_name)?;
+        let base_dir = info
+            .path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| info.path.display().to_string());
+        let trimmed_args = arguments.trim();
+        let display = if trimmed_args.is_empty() {
+            format!("/{}", info.name)
+        } else {
+            format!("/{} {}", info.name, trimmed_args)
+        };
+        let mut prompt = format!(
+            "<skill name=\"{}\" origin=\"{}\" base_dir=\"{}\">\n{}\n</skill>",
+            info.name,
+            info.origin,
+            base_dir,
+            body.trim()
+        );
+        if !trimmed_args.is_empty() {
+            prompt.push_str("\n\nUser request:\n");
+            prompt.push_str(trimmed_args);
+        } else {
+            prompt.push_str("\n\nApply the skill instructions above to the current conversation.");
+        }
+        Ok((prompt, display))
+    }
+
+    pub fn begin_registry_browse(
+        &self,
+        experimental: bool,
+    ) -> oneshot::Receiver<Result<Vec<mitsuro_core::skills::RemoteSkillEntry>, String>> {
+        let skills_manager = self.services.skills_manager.clone();
+        let (sender, receiver) = oneshot::channel();
+        tokio::spawn(async move {
+            let installed: HashSet<String> = skills_manager
+                .write()
+                .await
+                .list_skills()
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            let client = reqwest::Client::new();
+            let result =
+                mitsuro_core::skills::list_openai_registry(&client, experimental, &installed)
+                    .await
+                    .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        receiver
+    }
+
+    pub fn begin_registry_install(
+        &self,
+        spec: String,
+    ) -> oneshot::Receiver<Result<mitsuro_core::skills::InstalledSkillReport, String>> {
+        let skills_manager = self.services.skills_manager.clone();
+        let (sender, receiver) = oneshot::channel();
+        tokio::spawn(async move {
+            let parsed = match mitsuro_core::skills::parse_install_spec(&spec) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let _ = sender.send(Err(error.to_string()));
+                    return;
+                }
+            };
+            let client = reqwest::Client::new();
+            let mut guard = skills_manager.write().await;
+            let result = mitsuro_core::skills::install_skill_from_spec(
+                &client,
+                &mut guard,
+                &parsed,
+                mitsuro_core::skills::SkillWriteScope::Global,
+                true,
+            )
+            .await
+            .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        receiver
+    }
+
     pub fn toggle_extension(&mut self, extension: &ExtensionRow) -> Result<()> {
         if !extension.toggleable {
             anyhow::bail!("{} is informational in this view.", extension.name);
         }
         match extension.category.as_str() {
-            "Agent" => {
-                let manager = self
-                    .services
-                    .tool_registry
-                    .agent_extension_manager()
-                    .ok_or_else(|| anyhow!("Agent extension host is unavailable."))?;
-                futures::executor::block_on(manager.set_project_trusted_and_refresh(
-                    !extension.enabled,
-                    &self.services.tool_registry,
-                ))?;
-                self.services.cached_ai_tools =
-                    futures::executor::block_on(self.services.tool_registry.get_ai_tools_all());
-            }
             "Skill" => {
+                let scope = match extension.skill_source {
+                    Some(mitsuro_core::skills::SkillSource::Project) => {
+                        mitsuro_core::skills::SkillWriteScope::Project
+                    }
+                    _ => mitsuro_core::skills::SkillWriteScope::Global,
+                };
                 futures::executor::block_on(self.services.skills_manager.write())
-                    .set_skill_enabled(&extension.id, !extension.enabled)?;
-            }
-            "Plugin" => {
-                let manager = self
-                    .services
-                    .plugin_manager
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("Plugin manager is unavailable."))?;
-                futures::executor::block_on(
-                    manager.set_plugin_enabled(&extension.id, !extension.enabled),
-                )?;
+                    .set_skill_enabled_in_scope(&extension.id, !extension.enabled, scope)?;
             }
             "Hook" => {
                 let database = Database::new(&paths::config_dir().join("mitsuro.db"))?;
@@ -1061,6 +1482,17 @@ impl RuntimeServices {
         }
         if let Some(key) = session.model_key.as_ref() {
             if let Some(metadata) = self.services.model_registry.try_get_model_by_key(key) {
+                if let Some(client) = create_ai_client(&self.services, &metadata) {
+                    let registry = self.services.tool_registry.clone();
+                    let cancellation = self.cancellation.clone();
+                    futures::executor::block_on(register_agent_tool(
+                        &registry,
+                        Arc::new(client),
+                        cancellation,
+                    ));
+                    self.services.cached_ai_tools =
+                        futures::executor::block_on(registry.get_ai_tools_all());
+                }
                 self.reasoning_effort = default_reasoning_effort(&metadata);
                 self.active_provider = metadata.provider;
                 self.current_model = metadata.id;
@@ -1070,9 +1502,6 @@ impl RuntimeServices {
         }
         let messages = self.load_conversation(session_id)?;
         let recovery = manager.load_recovery_state(session_id)?;
-        let delegation_groups =
-            DelegationStore::new(Database::new(&paths::config_dir().join("mitsuro.db"))?)
-                .list_groups_for_session(session_id, 100)?;
         self.current_session_id = Some(session.id.clone());
         self.work_mode = session.work_mode;
         self.permission_mode = session.permission_mode;
@@ -1094,7 +1523,6 @@ impl RuntimeServices {
             messages,
             recovery,
             token_count: session.token_count,
-            delegation_groups,
         })
     }
 
@@ -1112,7 +1540,11 @@ impl RuntimeServices {
     /// Selected model context window size (0 when unknown).
     pub fn context_window(&self) -> usize {
         self.selected_metadata()
-            .map(|metadata| metadata.context_window)
+            .map(|metadata| {
+                let is_codex = metadata.provider == ProviderId::OpenAI
+                    && metadata.auth_scope == Some(ModelAuthScope::OAuth);
+                effective_context_window_for_runtime(is_codex, metadata.context_window)
+            })
             .unwrap_or(0)
     }
 
@@ -1160,6 +1592,9 @@ impl RuntimeServices {
     }
 
     pub fn connect_provider(&mut self, provider: ProviderId, credential: String) -> Result<()> {
+        if provider.is_local() {
+            return self.connect_local_provider(provider, credential);
+        }
         let credential = credential.trim();
         if credential.is_empty() {
             anyhow::bail!("Credential cannot be empty.");
@@ -1174,6 +1609,71 @@ impl RuntimeServices {
         Ok(())
     }
 
+    pub fn connect_local_provider(
+        &mut self,
+        provider: ProviderId,
+        raw_input: String,
+    ) -> Result<()> {
+        let parsed = parse_local_endpoint_input(&raw_input, provider.default_base_url())?;
+        self.services
+            .credential_store
+            .set_endpoint(provider, parsed.base_url);
+        if let Some(key_update) = parsed.api_key {
+            match key_update {
+                Some(key) => self.services.credential_store.set(provider, key),
+                None => {
+                    self.services.credential_store.set(provider, String::new());
+                }
+            }
+        }
+        self.services
+            .credential_store
+            .set_context_window(provider, parsed.context_window);
+        self.services.credential_store.save()?;
+        self.active_provider = provider;
+        self.current_model.clear();
+        self.current_model_key = None;
+        Ok(())
+    }
+
+    pub fn disconnect_provider(&mut self, provider: ProviderId) -> Result<()> {
+        self.services.credential_store.remove(&provider);
+        self.services.credential_store.save()?;
+        if provider.supports_oauth() {
+            let _ = OAuthTokenStore::remove_persisted(&provider);
+        }
+        if provider.is_local() {
+            futures::executor::block_on(self.services.model_registry.clear_provider(provider));
+        }
+        if let Some(preferences) = &self.services.preferences {
+            let _ = preferences.clear_model_cache(provider);
+        }
+        if self.active_provider == provider
+            || self
+                .current_model_key
+                .as_ref()
+                .is_some_and(|key| key.provider == provider)
+        {
+            self.current_model.clear();
+            self.current_model_key = None;
+            self.reasoning_effort = None;
+            self.fast_mode = false;
+        }
+        Ok(())
+    }
+
+    pub fn default_or_saved_local_input(&self, provider: ProviderId) -> Option<String> {
+        let url = self
+            .services
+            .credential_store
+            .resolve_endpoint(&provider)
+            .or_else(|| provider.default_base_url().map(ToOwned::to_owned))?;
+        match self.services.credential_store.get_context_window(&provider) {
+            Some(limit) => Some(format!("{url} ctx={limit}")),
+            None => Some(url),
+        }
+    }
+
     pub fn start_oauth_flow(
         &mut self,
         provider: ProviderId,
@@ -1182,6 +1682,9 @@ impl RuntimeServices {
         let status_tx = self.services.oauth_status_tx.clone();
         match method {
             AuthMethod::ApiKey => anyhow::bail!("API keys use the credential input flow."),
+            AuthMethod::LocalEndpoint => {
+                anyhow::bail!("Local endpoints use the endpoint URL input flow.")
+            }
             AuthMethod::OAuthBrowser if provider == ProviderId::Anthropic => {
                 let flow = PasteCodeOAuthFlow::new(anthropic_oauth_config());
                 let (authorization_url, verifier, _state) = flow.get_auth_url()?;
@@ -1467,7 +1970,11 @@ impl RuntimeServices {
             self.reasoning_effort = None;
             return self.controls_snapshot();
         }
-        let mut levels = metadata.supported_reasoning_levels;
+        let mut levels: Vec<ReasoningEffort> = metadata
+            .supported_reasoning_levels
+            .into_iter()
+            .filter(|level| *level != ReasoningEffort::Ultra)
+            .collect();
         if !metadata.reasoning_is_mandatory && !levels.contains(&ReasoningEffort::None) {
             levels.insert(0, ReasoningEffort::None);
         }
@@ -1495,10 +2002,15 @@ impl RuntimeServices {
     }
 
     pub fn toggle_permission_mode(&mut self) -> ControlSnapshot {
-        self.permission_mode = match self.permission_mode {
+        let next = match self.permission_mode {
             PermissionMode::Supervised => PermissionMode::Autonomous,
             PermissionMode::Autonomous => PermissionMode::Supervised,
         };
+        self.set_permission_mode(next)
+    }
+
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) -> ControlSnapshot {
+        self.permission_mode = mode;
         if let (Some(manager), Some(session_id)) = (
             self.services.session_manager.as_ref(),
             self.current_session_id.as_deref(),
@@ -1510,6 +2022,17 @@ impl RuntimeServices {
             }
         }
         self.controls_snapshot()
+    }
+
+    pub async fn select_model_by_slug(&mut self, slug: &str) -> Result<()> {
+        let key = self
+            .services
+            .model_registry
+            .resolve_legacy_key(slug)
+            .await
+            .map_err(|err| anyhow!("Could not resolve model '{slug}': {err:?}"))?;
+        self.activate_provider(key.provider);
+        self.select_model(&key)
     }
 
     pub fn toggle_work_mode(&mut self) -> WorkMode {
@@ -1598,7 +2121,7 @@ impl RuntimeServices {
                 message.role == Role::User
                     && matches!(
                         message.content.as_slice(),
-                        [Content::Text { text: existing }] if existing == text
+                        [Content::Text { text: existing, .. }] if existing == text
                     )
             });
         if already_persisted {
@@ -1609,9 +2132,7 @@ impl RuntimeServices {
             session_id,
             &ModelMessage {
                 role: Role::User,
-                content: vec![Content::Text {
-                    text: text.to_owned(),
-                }],
+                content: vec![Content::text(text.to_owned())],
             },
         )
     }
@@ -1638,6 +2159,38 @@ impl RuntimeServices {
         }
         Ok(messages)
     }
+}
+
+/// Read current git branch directly from `.git/HEAD` without spawning a subprocess.
+fn read_git_branch_fast(start: &Path) -> Option<String> {
+    let mut dir = Some(start);
+    while let Some(current) = dir {
+        let dot_git = current.join(".git");
+        let head_path = if dot_git.is_dir() {
+            dot_git.join("HEAD")
+        } else if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir = content.trim().strip_prefix("gitdir:")?.trim();
+            let resolved = Path::new(gitdir);
+            if resolved.is_absolute() {
+                resolved.join("HEAD")
+            } else {
+                current.join(resolved).join("HEAD")
+            }
+        } else {
+            dir = current.parent();
+            continue;
+        };
+        let head = std::fs::read_to_string(head_path).ok()?;
+        let trimmed = head.trim();
+        if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+            if !branch.is_empty() {
+                return Some(branch.to_owned());
+            }
+        }
+        return None;
+    }
+    None
 }
 
 fn index_project_entries(root: &Path) -> Vec<ProjectEntry> {
@@ -1693,9 +2246,7 @@ fn prepare_user_input(
 ) -> Result<PreparedInput> {
     if !has_image_references(text) {
         return Ok(PreparedInput {
-            content: vec![Content::Text {
-                text: text.to_owned(),
-            }],
+            content: vec![Content::text(text.to_owned())],
             display_text: text.to_owned(),
             attachments: Vec::new(),
             consumed_clipboard_ids: Vec::new(),
@@ -1712,7 +2263,7 @@ fn prepare_user_input(
             InputSegment::Text(value) => {
                 if !value.is_empty() {
                     text_parts.push(value.clone());
-                    content.push(Content::Text { text: value });
+                    content.push(Content::text(value));
                 }
             }
             InputSegment::ImagePath(path) => {
@@ -1760,7 +2311,7 @@ fn prepare_user_input(
                 } else {
                     let value = format!("[{reference}]");
                     text_parts.push(value.clone());
-                    content.push(Content::Text { text: value });
+                    content.push(Content::text(value));
                 }
             }
         }
@@ -1815,6 +2366,70 @@ fn attachment_from_content(
     }
 }
 
+struct ParsedLocalEndpointInput {
+    base_url: String,
+    /// `None` preserves existing key, `Some(None)` clears it, `Some(Some(k))` sets it.
+    api_key: Option<Option<String>>,
+    context_window: Option<usize>,
+}
+
+fn parse_local_endpoint_input(
+    raw_input: &str,
+    default_url: Option<&str>,
+) -> Result<ParsedLocalEndpointInput> {
+    let min_ctx = mitsuro_core::ai::local_catalog::MIN_LOCAL_CONTEXT_WINDOW;
+    let mut url_token: Option<&str> = None;
+    let mut api_key: Option<Option<String>> = None;
+    let mut context_window: Option<usize> = None;
+
+    for token in raw_input.split_whitespace() {
+        if let Some(value) = token
+            .strip_prefix("ctx=")
+            .or_else(|| token.strip_prefix("context="))
+        {
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("auto")
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed == "0"
+            {
+                context_window = None;
+            } else {
+                let parsed = trimmed.parse::<usize>().map_err(|_| {
+                    anyhow!("Invalid context limit '{trimmed}' (expected e.g. ctx=10240)")
+                })?;
+                if parsed < min_ctx {
+                    anyhow::bail!("Context limit must be at least {min_ctx} tokens.");
+                }
+                context_window = Some(parsed);
+            }
+        } else if let Some(value) = token
+            .strip_prefix("key=")
+            .or_else(|| token.strip_prefix("api_key="))
+        {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                api_key = Some(None);
+            } else {
+                api_key = Some(Some(trimmed.to_owned()));
+            }
+        } else if url_token.is_none() {
+            url_token = Some(token);
+        } else {
+            anyhow::bail!("Unexpected token '{token}'. Use: <url> [ctx=10240] [key=token]");
+        }
+    }
+
+    let effective = url_token
+        .or(default_url)
+        .ok_or_else(|| anyhow!("Endpoint URL cannot be empty."))?;
+    let base_url = mitsuro_core::ai::local_catalog::normalize_local_base_url(effective)?;
+    Ok(ParsedLocalEndpointInput {
+        base_url,
+        api_key,
+        context_window,
+    })
+}
+
 fn selected_metadata(
     services: &AppServices,
     key: Option<&ModelKey>,
@@ -1838,6 +2453,21 @@ fn create_ai_client(services: &AppServices, metadata: &ModelMetadata) -> Option<
         .credential
     } else if metadata.provider == ProviderId::Grok {
         mitsuro_core::auth::resolve_grok_auth(&services.credential_store).credential
+    } else if metadata.provider.is_opencode() {
+        services
+            .credential_store
+            .get_auth(&metadata.provider)
+            .or_else(|| {
+                std::env::var(metadata.provider.api_key_env_var())
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .or_else(|| {
+                (metadata.provider == ProviderId::OpenCode)
+                    .then(|| std::env::var("OPENCODE_CONSOLE_API_KEY").ok())
+                    .flatten()
+                    .filter(|value| !value.trim().is_empty())
+            })
     } else {
         services.credential_store.get_auth(&metadata.provider)
     }?;
@@ -1948,7 +2578,7 @@ mod tests {
         assert_eq!(files[0].path, "src");
         assert!(files[0].is_directory());
         assert_eq!(files[1].path, "src/main.rs");
-        assert_eq!(files[1].name, "main.rs");
+        assert_eq!(files[1].name(), "main.rs");
         assert!(!Path::new(&files[1].path).is_absolute());
         assert!(files.len() <= MAX_PROJECT_FILE_INDEX);
     }
@@ -2037,5 +2667,76 @@ mod tests {
             );
         }
         assert_eq!(parse_theme_kind("krusty"), None);
+    }
+
+    #[test]
+    fn default_reasoning_and_codex_runtime_context_match_core_contracts() {
+        let mut grok = ModelMetadata::new("grok-4.7", "Grok 4.7", ProviderId::Grok)
+            .with_context(256_000, 128_000);
+        grok.supported_reasoning_levels = vec![
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+        ];
+        grok.default_reasoning_level = Some(ReasoningEffort::Medium);
+        assert_eq!(
+            default_reasoning_effort(&grok),
+            Some(ReasoningEffort::Medium)
+        );
+        assert_eq!(
+            effective_context_window_for_runtime(false, 256_000),
+            256_000
+        );
+        assert_eq!(effective_context_window_for_runtime(true, 500_000), 500_000);
+        assert_eq!(effective_context_window_for_runtime(true, 272_000), 272_000);
+        assert_eq!(
+            effective_context_window_for_runtime(true, 1_050_000),
+            872_000
+        );
+
+        let mut exo_toggle = ModelMetadata::new(
+            "mlx-community/Qwen3.5-9B-4bit",
+            "Qwen3.5-9B-4bit",
+            ProviderId::Exo,
+        )
+        .with_transport(mitsuro_core::ai::models::ApiFormat::OpenAI)
+        .with_thinking(mitsuro_core::ai::providers::ReasoningFormat::OpenAI)
+        .with_reasoning_levels(
+            vec![ReasoningEffort::None, ReasoningEffort::High],
+            Some(ReasoningEffort::High),
+            false,
+        )
+        .with_reasoning_control(ReasoningControl::Boolean);
+        assert_eq!(
+            default_reasoning_effort(&exo_toggle),
+            Some(ReasoningEffort::High)
+        );
+        exo_toggle.reasoning_control = Some(ReasoningControl::OutputOnly);
+        exo_toggle.supported_reasoning_levels.clear();
+        exo_toggle.default_reasoning_level = None;
+        assert_eq!(default_reasoning_effort(&exo_toggle), None);
+    }
+
+    #[test]
+    fn parse_local_endpoint_input_handles_url_ctx_and_optional_key() {
+        let bare = parse_local_endpoint_input("http://127.0.0.1:52415/v1/", None).unwrap();
+        assert_eq!(bare.base_url, "http://127.0.0.1:52415");
+        assert_eq!(bare.context_window, None);
+        assert_eq!(bare.api_key, None);
+
+        let with_opts =
+            parse_local_endpoint_input("http://100.64.0.5:52415 ctx=10240 key=lan-secret", None)
+                .unwrap();
+        assert_eq!(with_opts.base_url, "http://100.64.0.5:52415");
+        assert_eq!(with_opts.context_window, Some(10_240));
+        assert_eq!(with_opts.api_key, Some(Some("lan-secret".to_owned())));
+
+        let fallback_url =
+            parse_local_endpoint_input("ctx=12288", Some("http://127.0.0.1:52415")).unwrap();
+        assert_eq!(fallback_url.base_url, "http://127.0.0.1:52415");
+        assert_eq!(fallback_url.context_window, Some(12_288));
+
+        assert!(parse_local_endpoint_input("http://127.0.0.1:52415 ctx=512", None).is_err());
     }
 }

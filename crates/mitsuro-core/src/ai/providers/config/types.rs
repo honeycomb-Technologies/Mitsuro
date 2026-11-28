@@ -22,15 +22,31 @@ pub enum ProviderId {
     #[default]
     MiniMax,
     OpenRouter,
+    /// OpenCode Go flat-rate subscription gateway (`https://opencode.ai/inference/go`).
+    OpenCodeGo,
+    /// OpenCode Console pay-as-you-go managed inference (`https://opencode.ai/inference`).
+    OpenCode,
     ZAi,
     Anthropic,
     OpenAI,
     Grok,
+    /// Exo distributed local cluster (default http://127.0.0.1:52415).
+    Exo,
+    /// Ollama local runtime (default http://127.0.0.1:11434).
+    Ollama,
+    /// LM Studio local server / CLI daemon (default http://127.0.0.1:1234).
+    LmStudio,
+    /// llama.cpp `llama-server` (default http://127.0.0.1:8080).
+    LlamaCpp,
+    /// vLLM OpenAI-compatible GPU server (default http://127.0.0.1:8000).
+    Vllm,
+    /// Generic OpenAI-compatible local/self-hosted server (MLX-LM, SGLang, LiteLLM, etc.).
+    OpenAiCompatible,
 }
 
 impl ProviderId {
     /// Get all available provider IDs.
-    /// Order: MiniMax first (default), then smallest to largest, OpenRouter last.
+    /// Order: Cloud providers first, followed by local & self-hosted providers.
     pub fn all() -> &'static [ProviderId] {
         &[
             ProviderId::MiniMax,
@@ -39,7 +55,39 @@ impl ProviderId {
             ProviderId::Grok,
             ProviderId::ZAi,
             ProviderId::OpenRouter,
+            ProviderId::OpenCodeGo,
+            ProviderId::OpenCode,
+            ProviderId::Exo,
+            ProviderId::Ollama,
+            ProviderId::LmStudio,
+            ProviderId::LlamaCpp,
+            ProviderId::Vllm,
+            ProviderId::OpenAiCompatible,
         ]
+    }
+
+    /// Parse a canonical storage key or common user alias into a `ProviderId`.
+    pub fn parse_key(raw: &str) -> Option<ProviderId> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "minimax" => Some(ProviderId::MiniMax),
+            "openrouter" => Some(ProviderId::OpenRouter),
+            "opencode_go" | "opencode-go" | "opencodego" => Some(ProviderId::OpenCodeGo),
+            "opencode" | "opencode_console" | "opencode-console" | "opencodeconsole"
+            | "opencode_zen" | "opencode-zen" | "opencodezen" => Some(ProviderId::OpenCode),
+            "z_ai" | "zai" | "z.ai" => Some(ProviderId::ZAi),
+            "openai" => Some(ProviderId::OpenAI),
+            "anthropic" => Some(ProviderId::Anthropic),
+            "grok" | "xai" | "x_ai" | "x.ai" => Some(ProviderId::Grok),
+            "exo" => Some(ProviderId::Exo),
+            "ollama" => Some(ProviderId::Ollama),
+            "lm_studio" | "lmstudio" | "lm-studio" => Some(ProviderId::LmStudio),
+            "llama_cpp" | "llamacpp" | "llama-cpp" | "llama.cpp" | "llama-server"
+            | "llama_server" => Some(ProviderId::LlamaCpp),
+            "vllm" => Some(ProviderId::Vllm),
+            "openai_compatible" | "openai-compatible" | "openai_compat" | "openai-compat"
+            | "custom_local" | "local" | "mlx" => Some(ProviderId::OpenAiCompatible),
+            _ => None,
+        }
     }
 
     /// Get the storage key for this provider (used in credentials.json).
@@ -47,10 +95,83 @@ impl ProviderId {
         match self {
             ProviderId::MiniMax => "minimax",
             ProviderId::OpenRouter => "openrouter",
+            ProviderId::OpenCodeGo => "opencode_go",
+            ProviderId::OpenCode => "opencode",
             ProviderId::ZAi => "z_ai",
             ProviderId::Anthropic => "anthropic",
             ProviderId::OpenAI => "openai",
             ProviderId::Grok => "grok",
+            ProviderId::Exo => "exo",
+            ProviderId::Ollama => "ollama",
+            ProviderId::LmStudio => "lm_studio",
+            ProviderId::LlamaCpp => "llama_cpp",
+            ProviderId::Vllm => "vllm",
+            ProviderId::OpenAiCompatible => "openai_compatible",
+        }
+    }
+
+    /// Whether this provider routes through OpenCode's managed inference gateway
+    /// (OpenCode Go subscription or OpenCode Console pay-as-you-go).
+    pub fn is_opencode(&self) -> bool {
+        matches!(self, ProviderId::OpenCodeGo | ProviderId::OpenCode)
+    }
+
+    /// Whether this provider runs on a user-configured local or self-hosted HTTP endpoint.
+    pub fn is_local(&self) -> bool {
+        matches!(
+            self,
+            ProviderId::Exo
+                | ProviderId::Ollama
+                | ProviderId::LmStudio
+                | ProviderId::LlamaCpp
+                | ProviderId::Vllm
+                | ProviderId::OpenAiCompatible
+        )
+    }
+
+    /// Default root HTTP endpoint URL for local/self-hosted providers.
+    pub fn default_base_url(&self) -> Option<&'static str> {
+        match self {
+            ProviderId::Exo => Some("http://127.0.0.1:52415"),
+            ProviderId::Ollama => Some("http://127.0.0.1:11434"),
+            ProviderId::LmStudio => Some("http://127.0.0.1:1234"),
+            ProviderId::LlamaCpp => Some("http://127.0.0.1:8080"),
+            ProviderId::Vllm => Some("http://127.0.0.1:8000"),
+            ProviderId::OpenAiCompatible => Some("http://127.0.0.1:8080"),
+            _ => None,
+        }
+    }
+
+    /// Environment variable for overriding a local/self-hosted provider's base URL.
+    pub fn endpoint_env_var(&self) -> Option<&'static str> {
+        match self {
+            ProviderId::Exo => Some("EXO_BASE_URL"),
+            ProviderId::Ollama => Some("OLLAMA_BASE_URL"),
+            ProviderId::LmStudio => Some("LM_STUDIO_BASE_URL"),
+            ProviderId::LlamaCpp => Some("LLAMA_CPP_BASE_URL"),
+            ProviderId::Vllm => Some("VLLM_BASE_URL"),
+            ProviderId::OpenAiCompatible => Some("OPENAI_COMPATIBLE_BASE_URL"),
+            _ => None,
+        }
+    }
+
+    /// Environment variable for this provider's API key (optional for local providers).
+    pub fn api_key_env_var(&self) -> &'static str {
+        match self {
+            ProviderId::MiniMax => "MINIMAX_API_KEY",
+            ProviderId::OpenRouter => "OPENROUTER_API_KEY",
+            ProviderId::OpenCodeGo => "OPENCODE_GO_API_KEY",
+            ProviderId::OpenCode => "OPENCODE_API_KEY",
+            ProviderId::ZAi => "Z_AI_API_KEY",
+            ProviderId::Anthropic => "ANTHROPIC_API_KEY",
+            ProviderId::OpenAI => "OPENAI_API_KEY",
+            ProviderId::Grok => "GROK_ACCESS_TOKEN",
+            ProviderId::Exo => "EXO_API_KEY",
+            ProviderId::Ollama => "OLLAMA_API_KEY",
+            ProviderId::LmStudio => "LM_STUDIO_API_KEY",
+            ProviderId::LlamaCpp => "LLAMA_CPP_API_KEY",
+            ProviderId::Vllm => "VLLM_API_KEY",
+            ProviderId::OpenAiCompatible => "OPENAI_COMPATIBLE_API_KEY",
         }
     }
 
@@ -65,6 +186,9 @@ impl ProviderId {
     /// Get the authentication methods supported by this provider.
     pub fn auth_methods(&self) -> Vec<crate::auth::AuthMethod> {
         use crate::auth::AuthMethod;
+        if self.is_local() {
+            return vec![AuthMethod::LocalEndpoint];
+        }
         match self {
             ProviderId::OpenAI => vec![
                 AuthMethod::OAuthBrowser,
@@ -83,10 +207,18 @@ impl fmt::Display for ProviderId {
         match self {
             ProviderId::MiniMax => write!(f, "MiniMax"),
             ProviderId::OpenRouter => write!(f, "OpenRouter"),
+            ProviderId::OpenCodeGo => write!(f, "OpenCode Go"),
+            ProviderId::OpenCode => write!(f, "OpenCode Console"),
             ProviderId::ZAi => write!(f, "Z.ai"),
             ProviderId::Anthropic => write!(f, "Anthropic"),
             ProviderId::OpenAI => write!(f, "OpenAI"),
             ProviderId::Grok => write!(f, "Grok"),
+            ProviderId::Exo => write!(f, "Exo"),
+            ProviderId::Ollama => write!(f, "Ollama"),
+            ProviderId::LmStudio => write!(f, "LM Studio"),
+            ProviderId::LlamaCpp => write!(f, "llama.cpp"),
+            ProviderId::Vllm => write!(f, "vLLM"),
+            ProviderId::OpenAiCompatible => write!(f, "OpenAI-Compatible"),
         }
     }
 }
@@ -99,6 +231,8 @@ pub enum AuthHeader {
     XApiKey,
     /// Use `Authorization: Bearer <key>` header (OpenAI style).
     Bearer,
+    /// Use `x-goog-api-key: <key>` header (Google Gemini style).
+    GoogleApiKey,
 }
 
 /// Different reasoning/thinking formats used by various providers.
@@ -309,10 +443,20 @@ impl ProviderConfig {
             &first.id
         } else {
             match self.id {
-                ProviderId::OpenRouter => "openai/gpt-5.6-sol",
-                ProviderId::OpenAI => "gpt-5.6-sol",
-                ProviderId::Grok => "grok-build",
-                _ => "MiniMax-M3",
+                ProviderId::OpenRouter => "openai/gpt-6.2-sol",
+                ProviderId::OpenCodeGo => "glm-5.3",
+                ProviderId::OpenCode => "claude-opus-5-5",
+                ProviderId::OpenAI => "gpt-6.2-sol",
+                ProviderId::Grok => "grok-4.7",
+                ProviderId::Anthropic => "claude-opus-5-5",
+                ProviderId::ZAi => "glm-5.4",
+                ProviderId::MiniMax => "MiniMax-M3.1-Flash",
+                ProviderId::Exo
+                | ProviderId::Ollama
+                | ProviderId::LmStudio
+                | ProviderId::LlamaCpp
+                | ProviderId::Vllm
+                | ProviderId::OpenAiCompatible => "",
             }
         }
     }

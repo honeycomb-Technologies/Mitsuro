@@ -11,7 +11,7 @@ mod overflow;
 mod pipeline;
 mod summarize;
 
-pub use overflow::is_context_overflow_error;
+pub use overflow::{is_context_overflow_error, is_local_gpu_oom_error};
 
 pub use budget::{
     effective_context_window_for_runtime, estimate_rendered_request_tokens, CompactionManager,

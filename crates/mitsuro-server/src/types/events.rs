@@ -1,11 +1,6 @@
-use mitsuro_core::agent::subagent::AgentProgressStatus;
-use mitsuro_core::agent::{
-    DelegatedProgressEvent, DelegatedRunStage as CoreDelegatedRunStage,
-    DelegatedToolKind as CoreDelegatedToolKind, ProgressGuardTelemetry, ProviderRequestSnapshot,
-    RunBudgetSource,
-};
+use mitsuro_core::agent::{ProgressGuardTelemetry, ProviderRequestSnapshot, RunBudgetSource};
 use mitsuro_core::ai::types::{Citation, WebFetchContent, WebSearchResult};
-use mitsuro_core::storage::{DelegationEventRecord, RuntimeTraceEvent};
+use mitsuro_core::storage::RuntimeTraceEvent;
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
@@ -16,95 +11,6 @@ use serde::{Deserialize, Serialize};
 pub struct PlanItem {
     pub content: String,
     pub completed: bool,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DelegatedToolKind {
-    Explore,
-    Plan,
-    Verify,
-    Build,
-}
-
-impl From<CoreDelegatedToolKind> for DelegatedToolKind {
-    fn from(value: CoreDelegatedToolKind) -> Self {
-        match value {
-            CoreDelegatedToolKind::Explore => Self::Explore,
-            CoreDelegatedToolKind::Plan => Self::Plan,
-            CoreDelegatedToolKind::Verify => Self::Verify,
-            CoreDelegatedToolKind::Build => Self::Build,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DelegatedProgressStatus {
-    Created,
-    Queued,
-    Leased,
-    Running,
-    Retrying,
-    Complete,
-    Degraded,
-    Cancelled,
-    Failed,
-}
-
-impl From<&AgentProgressStatus> for DelegatedProgressStatus {
-    fn from(value: &AgentProgressStatus) -> Self {
-        match value {
-            AgentProgressStatus::Created => Self::Created,
-            AgentProgressStatus::Queued => Self::Queued,
-            AgentProgressStatus::Leased => Self::Leased,
-            AgentProgressStatus::Running => Self::Running,
-            AgentProgressStatus::Retrying => Self::Retrying,
-            AgentProgressStatus::Complete => Self::Complete,
-            AgentProgressStatus::Degraded => Self::Degraded,
-            AgentProgressStatus::Failed => Self::Failed,
-            AgentProgressStatus::Cancelled => Self::Cancelled,
-        }
-    }
-}
-
-impl DelegatedProgressStatus {
-    pub(crate) fn from_progress(
-        status: &AgentProgressStatus,
-        stage: CoreDelegatedRunStage,
-    ) -> Self {
-        match (status, stage) {
-            (AgentProgressStatus::Failed, CoreDelegatedRunStage::Degraded) => Self::Degraded,
-            (AgentProgressStatus::Failed, CoreDelegatedRunStage::Cancelled) => Self::Cancelled,
-            _ => Self::from(status),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DelegatedRunStage {
-    Created,
-    Running,
-    Synthesizing,
-    Complete,
-    Degraded,
-    Failed,
-    Cancelled,
-}
-
-impl From<CoreDelegatedRunStage> for DelegatedRunStage {
-    fn from(value: CoreDelegatedRunStage) -> Self {
-        match value {
-            CoreDelegatedRunStage::Created => Self::Created,
-            CoreDelegatedRunStage::Running => Self::Running,
-            CoreDelegatedRunStage::Synthesizing => Self::Synthesizing,
-            CoreDelegatedRunStage::Complete => Self::Complete,
-            CoreDelegatedRunStage::Degraded => Self::Degraded,
-            CoreDelegatedRunStage::Failed => Self::Failed,
-            CoreDelegatedRunStage::Cancelled => Self::Cancelled,
-        }
-    }
 }
 
 // ============================================================================
@@ -144,28 +50,6 @@ pub enum AgenticEvent {
     ToolExecuting { id: String, name: String },
     /// Streaming output delta from a tool (e.g., bash)
     ToolOutputDelta { id: String, delta: String },
-    /// Live delegated progress from explore/build sub-agents.
-    DelegatedProgress {
-        delegated_run_id: String,
-        tool_call_id: String,
-        kind: DelegatedToolKind,
-        stage: DelegatedRunStage,
-        parent_session_id: String,
-        task_id: String,
-        agent_name: String,
-        status: DelegatedProgressStatus,
-        tool_count: usize,
-        tokens: usize,
-        current_action: Option<String>,
-        completion_summary: Option<String>,
-        lines_added: usize,
-        lines_removed: usize,
-        completed_plan_task: Option<String>,
-    },
-    /// One append-only, durable delegation lifecycle event. This is an
-    /// immediate delivery optimization; reconnecting clients replay the same
-    /// event IDs from the session-state endpoint.
-    DelegationEvent { event: DelegationEventRecord },
     /// Tool execution result
     ToolResult {
         id: String,
@@ -271,18 +155,6 @@ pub enum AgenticEvent {
     },
     /// Some non-terminal stream events were dropped because the client fell behind.
     Lagged { skipped: usize },
-    /// A durable Hive daemon event that does not have a legacy chat-event mapping.
-    ///
-    /// Keeping the daemon sequence and raw payload makes controller lifecycle
-    /// events replayable without forcing older clients to understand them.
-    HiveControllerEvent {
-        session_id: Option<String>,
-        run_id: Option<String>,
-        sequence: Option<i64>,
-        emitted_at_unix_ms: i64,
-        event_type: String,
-        payload: serde_json::Value,
-    },
     /// Agentic loop finished
     Finish {
         session_id: String,
@@ -359,47 +231,9 @@ pub enum AgenticEvent {
         reason: String,
         stage: u8,
     },
-    /// A teammate was spawned
-    TeammateSpawned { name: String, role: String },
-    /// A teammate completed a task
-    TeammateTaskCompleted {
-        name: String,
-        task_id: String,
-        result: String,
-    },
-    /// A teammate failed a task
-    TeammateTaskFailed {
-        name: String,
-        task_id: String,
-        error: String,
-    },
-    /// A teammate was cancelled
-    TeammateCancelled { name: String },
 }
 
 impl AgenticEvent {
-    pub fn delegated_progress(event: DelegatedProgressEvent) -> Self {
-        let stage = event.stage;
-        let progress = event.progress;
-        Self::DelegatedProgress {
-            delegated_run_id: event.delegated_run_id,
-            tool_call_id: event.tool_call_id,
-            kind: DelegatedToolKind::from(event.kind),
-            stage: DelegatedRunStage::from(stage),
-            parent_session_id: event.parent_session_id,
-            task_id: progress.task_id,
-            agent_name: progress.name,
-            status: DelegatedProgressStatus::from_progress(&progress.status, stage),
-            tool_count: progress.tool_count,
-            tokens: progress.tokens,
-            current_action: progress.current_action,
-            completion_summary: progress.completion_summary,
-            lines_added: progress.lines_added,
-            lines_removed: progress.lines_removed,
-            completed_plan_task: progress.completed_plan_task,
-        }
-    }
-
     pub fn from_runtime_trace(event: RuntimeTraceEvent) -> Option<Self> {
         let payload = event.payload;
         match event.event_type.as_str() {
@@ -729,26 +563,6 @@ impl From<mitsuro_core::agent::LoopEvent> for AgenticEvent {
                 reason,
                 stage,
             },
-            LoopEvent::TeammateSpawned { name, role } => Self::TeammateSpawned { name, role },
-            LoopEvent::TeammateTaskCompleted {
-                name,
-                task_id,
-                result,
-            } => Self::TeammateTaskCompleted {
-                name,
-                task_id,
-                result,
-            },
-            LoopEvent::TeammateTaskFailed {
-                name,
-                task_id,
-                error,
-            } => Self::TeammateTaskFailed {
-                name,
-                task_id,
-                error,
-            },
-            LoopEvent::TeammateCancelled { name } => Self::TeammateCancelled { name },
         }
     }
 }
@@ -775,15 +589,11 @@ mod tests {
         let messages = vec![
             ModelMessage {
                 role: Role::System,
-                content: vec![Content::Text {
-                    text: SYSTEM_SECRET.to_string(),
-                }],
+                content: vec![Content::text(SYSTEM_SECRET.to_string())],
             },
             ModelMessage {
                 role: Role::User,
-                content: vec![Content::Text {
-                    text: USER_SECRET.to_string(),
-                }],
+                content: vec![Content::text(USER_SECRET.to_string())],
             },
         ];
         let diagnostics = client.request_diagnostics(

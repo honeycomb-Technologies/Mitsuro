@@ -352,26 +352,6 @@ pub enum LoopEvent {
         reason: String,
         stage: u8,
     },
-
-    /// A teammate was spawned.
-    TeammateSpawned { name: String, role: String },
-
-    /// A teammate completed a task.
-    TeammateTaskCompleted {
-        name: String,
-        task_id: String,
-        result: String,
-    },
-
-    /// A teammate failed a task.
-    TeammateTaskFailed {
-        name: String,
-        task_id: String,
-        error: String,
-    },
-
-    /// A teammate was cancelled.
-    TeammateCancelled { name: String },
 }
 
 /// Simple plan task info for event transport.
@@ -404,6 +384,15 @@ pub enum LoopInput {
         /// input before enqueueing it. `None` is reserved for in-process
         /// surfaces whose lifecycle is already owned by the caller.
         pending_id: Option<String>,
+        content: Vec<Content>,
+    },
+
+    /// A durable background child-agent completion wake carrying the child's
+    /// launch workspace so the orchestrator can promote the reserved
+    /// `child-wake-*` pending row only while the parent remains in that project.
+    ChildWake {
+        pending_id: String,
+        launch_workspace: std::path::PathBuf,
         content: Vec<Content>,
     },
 
@@ -440,6 +429,7 @@ pub(crate) struct LoopInputInbox {
 #[derive(Debug)]
 pub(crate) struct PendingSteering {
     pub(crate) pending_id: Option<String>,
+    pub(crate) launch_workspace: Option<std::path::PathBuf>,
     pub(crate) content: Vec<Content>,
     pub(crate) already_persisted: bool,
 }
@@ -476,12 +466,24 @@ impl LoopInputInbox {
                     content,
                 }) => self.steering.push_back(PendingSteering {
                     pending_id,
+                    launch_workspace: None,
+                    content,
+                    already_persisted: false,
+                }),
+                Some(LoopInput::ChildWake {
+                    pending_id,
+                    launch_workspace,
+                    content,
+                }) => self.steering.push_back(PendingSteering {
+                    pending_id: Some(pending_id),
+                    launch_workspace: Some(launch_workspace),
                     content,
                     already_persisted: false,
                 }),
                 Some(LoopInput::PersistedUserMessage { content }) => {
                     self.steering.push_back(PendingSteering {
                         pending_id: None,
+                        launch_workspace: None,
                         content,
                         already_persisted: true,
                     })
@@ -514,12 +516,24 @@ impl LoopInputInbox {
                     content,
                 }) => self.steering.push_back(PendingSteering {
                     pending_id,
+                    launch_workspace: None,
+                    content,
+                    already_persisted: false,
+                }),
+                Some(LoopInput::ChildWake {
+                    pending_id,
+                    launch_workspace,
+                    content,
+                }) => self.steering.push_back(PendingSteering {
+                    pending_id: Some(pending_id),
+                    launch_workspace: Some(launch_workspace),
                     content,
                     already_persisted: false,
                 }),
                 Some(LoopInput::PersistedUserMessage { content }) => {
                     self.steering.push_back(PendingSteering {
                         pending_id: None,
+                        launch_workspace: None,
                         content,
                         already_persisted: true,
                     })
@@ -574,12 +588,24 @@ impl LoopInputInbox {
                     content,
                 }) => self.steering.push_back(PendingSteering {
                     pending_id,
+                    launch_workspace: None,
+                    content,
+                    already_persisted: false,
+                }),
+                Some(LoopInput::ChildWake {
+                    pending_id,
+                    launch_workspace,
+                    content,
+                }) => self.steering.push_back(PendingSteering {
+                    pending_id: Some(pending_id),
+                    launch_workspace: Some(launch_workspace),
                     content,
                     already_persisted: false,
                 }),
                 Some(LoopInput::PersistedUserMessage { content }) => {
                     self.steering.push_back(PendingSteering {
                         pending_id: None,
+                        launch_workspace: None,
                         content,
                         already_persisted: true,
                     })
@@ -607,12 +633,24 @@ impl LoopInputInbox {
                     content,
                 }) => self.steering.push_back(PendingSteering {
                     pending_id,
+                    launch_workspace: None,
+                    content,
+                    already_persisted: false,
+                }),
+                Ok(LoopInput::ChildWake {
+                    pending_id,
+                    launch_workspace,
+                    content,
+                }) => self.steering.push_back(PendingSteering {
+                    pending_id: Some(pending_id),
+                    launch_workspace: Some(launch_workspace),
                     content,
                     already_persisted: false,
                 }),
                 Ok(LoopInput::PersistedUserMessage { content }) => {
                     self.steering.push_back(PendingSteering {
                         pending_id: None,
+                        launch_workspace: None,
                         content,
                         already_persisted: true,
                     })
@@ -646,6 +684,11 @@ impl LoopInputInbox {
         true
     }
 
+    pub(crate) fn has_pending_steering(&mut self) -> bool {
+        self.collect_ready();
+        !self.steering.is_empty()
+    }
+
     pub(crate) fn take_steering(&mut self) -> Vec<PendingSteering> {
         self.steering.drain(..).collect()
     }
@@ -665,9 +708,7 @@ mod input_tests {
     use super::*;
 
     fn text(value: &str) -> Vec<Content> {
-        vec![Content::Text {
-            text: value.to_string(),
-        }]
+        vec![Content::text(value.to_string())]
     }
 
     #[tokio::test]
@@ -695,11 +736,11 @@ mod input_tests {
         assert_eq!(steering.len(), 2);
         assert!(matches!(
             &steering[0].content[0],
-            Content::Text { text } if text == "first"
+            Content::Text { text, .. } if text == "first"
         ));
         assert!(matches!(
             &steering[1].content[0],
-            Content::Text { text } if text == "second"
+            Content::Text { text, .. } if text == "second"
         ));
     }
 

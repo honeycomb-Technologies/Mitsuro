@@ -259,7 +259,17 @@ impl ModelMetadata {
                 ProviderId::Anthropic | ProviderId::MiniMax | ProviderId::OpenRouter => {
                     ApiFormat::Anthropic
                 }
-                ProviderId::OpenAI | ProviderId::ZAi => ApiFormat::OpenAI,
+                ProviderId::OpenCodeGo | ProviderId::OpenCode => {
+                    crate::ai::opencode_catalog::detect_opencode_api_format(id)
+                }
+                ProviderId::OpenAI
+                | ProviderId::ZAi
+                | ProviderId::Exo
+                | ProviderId::Ollama
+                | ProviderId::LmStudio
+                | ProviderId::LlamaCpp
+                | ProviderId::Vllm
+                | ProviderId::OpenAiCompatible => ApiFormat::OpenAI,
                 ProviderId::Grok => ApiFormat::OpenAIResponses,
             },
             catalog_source: ModelCatalogSource::Legacy,
@@ -275,7 +285,6 @@ impl ModelMetadata {
         self.api_format = api_format;
         self
     }
-
     pub fn with_catalog_provenance(
         mut self,
         source: ModelCatalogSource,
@@ -354,37 +363,21 @@ impl ModelMetadata {
         self.fast_mode = Some(fast_mode);
         self
     }
-
-    /// Get pricing tier indicator for UI
-    pub fn pricing_tier(&self) -> &'static str {
-        match self.input_price {
-            Some(p) if p < 0.5 => "¢",
-            Some(p) if p < 3.0 => "$",
-            Some(p) if p < 10.0 => "$$",
-            Some(_) => "$$$",
-            None => "",
-        }
-    }
-
-    /// Format context window for display (e.g., "200K", "1M")
-    pub fn context_display(&self) -> String {
-        if self.context_window >= 1_000_000 {
-            format!("{}M", self.context_window / 1_000_000)
-        } else if self.context_window >= 1_000 {
-            format!("{}K", self.context_window / 1_000)
-        } else {
-            format!("{}", self.context_window)
-        }
-    }
 }
 
 /// Provider-specific TTL for dynamic model catalog refresh.
 pub fn dynamic_model_cache_ttl(provider: ProviderId) -> u64 {
+    if provider.is_local() {
+        return 60;
+    }
     match provider {
         // Match the official Codex catalog manager's five-minute freshness
         // window so newly entitled ChatGPT models appear promptly.
         ProviderId::OpenAI => 5 * 60,
-        ProviderId::Anthropic | ProviderId::MiniMax => 6 * 60 * 60,
+        ProviderId::Anthropic
+        | ProviderId::MiniMax
+        | ProviderId::OpenCodeGo
+        | ProviderId::OpenCode => 6 * 60 * 60,
         ProviderId::OpenRouter => 12 * 60 * 60,
         _ => 24 * 60 * 60,
     }

@@ -1,6 +1,7 @@
 import type { SessionType } from "@mitsuro/api";
 
-const MODE_ORDER: SessionType[] = ["chat", "code", "hive"];
+// Mitsuro consolidated interactive sessions into unified Code mode.
+const MODE_ORDER: SessionType[] = ["code"];
 const SWIPE_DISTANCE = 64;
 const SWIPE_VELOCITY = 700;
 

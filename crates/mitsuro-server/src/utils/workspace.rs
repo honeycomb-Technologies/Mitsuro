@@ -141,7 +141,15 @@ pub fn resolve_session_working_dir(
 }
 
 fn resolve_workspace_path(workspace_base: &Path, raw: &str) -> PathBuf {
-    let candidate = PathBuf::from(raw);
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return dirs::home_dir().unwrap_or_else(|| workspace_base.to_path_buf());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = dirs::home_dir().unwrap_or_else(|| workspace_base.to_path_buf());
+        return home.join(rest);
+    }
+    let candidate = PathBuf::from(trimmed);
     if candidate.is_absolute() {
         candidate
     } else {

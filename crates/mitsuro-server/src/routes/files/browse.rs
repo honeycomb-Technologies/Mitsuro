@@ -7,6 +7,7 @@ use super::policy::FilesPolicy;
 use crate::auth::CurrentUser;
 use crate::error::AppError;
 use crate::types::{BrowseEntry, BrowseQuery, BrowseResponse};
+use crate::utils::paths::validate_path_within;
 use crate::utils::workspace::resolve_scoped_workspace_path;
 
 pub(super) async fn browse_directories(
@@ -14,25 +15,20 @@ pub(super) async fn browse_directories(
     Query(query): Query<BrowseQuery>,
 ) -> Result<Json<BrowseResponse>, AppError> {
     let canonical_home = resolve_browse_home(user.as_ref())?;
-    let canonical_current = resolve_browse_root(&canonical_home, query.path.as_deref())?;
+    let current = resolve_browse_root(&canonical_home, query.path.as_deref())?;
 
-    if !canonical_current.is_dir() {
+    if !current.is_dir() {
         return Err(AppError::BadRequest(format!(
             "Path is not a directory: {}",
-            canonical_current.display()
+            current.display()
         )));
     }
 
-    let parent = if canonical_current != canonical_home {
-        canonical_current.parent().map(|p| p.display().to_string())
-    } else {
-        None
-    };
-
-    let directories = list_visible_directories(&canonical_current, FilesPolicy::default()).await?;
+    let parent = compute_browse_parent(&canonical_home, &current);
+    let directories = list_visible_directories(&current, FilesPolicy::default()).await?;
 
     Ok(Json(BrowseResponse {
-        current: canonical_current.display().to_string(),
+        current: current.display().to_string(),
         parent,
         directories,
     }))
@@ -50,17 +46,38 @@ fn resolve_browse_home(user: Option<&CurrentUser>) -> Result<PathBuf, AppError> 
 
 fn resolve_browse_root(home: &Path, requested: Option<&str>) -> Result<PathBuf, AppError> {
     let current_path = resolve_scoped_workspace_path(requested, home, home)?;
+    if !current_path.exists() {
+        return Err(AppError::NotFound(format!(
+            "Directory not found: {}",
+            current_path.display()
+        )));
+    }
     let canonical_current = current_path.canonicalize().map_err(|_| {
         AppError::NotFound(format!("Directory not found: {}", current_path.display()))
     })?;
 
-    if !canonical_current.starts_with(home) {
-        return Err(AppError::BadRequest(
-            "Path must be within home directory".to_string(),
-        ));
-    }
+    validate_path_within(home, &canonical_current)?;
 
-    Ok(canonical_current)
+    // Preserve logical home-scoped paths (e.g. `/home/user/Work` when `Work` is
+    // a symlink to `/mnt/data/Work`) so `parent` navigation returns smoothly to
+    // home rather than getting stuck at `/mnt/data`.
+    if current_path.starts_with(home) {
+        Ok(current_path)
+    } else {
+        Ok(canonical_current)
+    }
+}
+
+fn compute_browse_parent(home: &Path, current: &Path) -> Option<String> {
+    if current == home {
+        return None;
+    }
+    let parent = current.parent()?;
+    if validate_path_within(home, parent).is_ok() {
+        Some(parent.display().to_string())
+    } else {
+        Some(home.display().to_string())
+    }
 }
 
 async fn list_visible_directories(
@@ -77,8 +94,8 @@ async fn list_visible_directories(
         .await
         .map_err(|e| AppError::Internal(format!("Failed to read entry: {}", e)))?
     {
-        let path = entry.path();
-        if !path.is_dir() {
+        let entry_path = entry.path();
+        if !entry_path.is_dir() {
             continue;
         }
 
@@ -89,7 +106,7 @@ async fn list_visible_directories(
 
         directories.push(BrowseEntry {
             name,
-            path: path.display().to_string(),
+            path: entry_path.display().to_string(),
         });
     }
 

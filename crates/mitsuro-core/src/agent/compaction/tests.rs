@@ -14,9 +14,7 @@ use crate::storage::{
 fn text_message(role: Role, text: &str) -> ModelMessage {
     ModelMessage {
         role,
-        content: vec![Content::Text {
-            text: text.to_string(),
-        }],
+        content: vec![Content::text(text.to_string())],
     }
 }
 
@@ -120,13 +118,13 @@ async fn run_compaction_pipeline_replaces_history_in_place() {
         .compacted_conversation
         .iter()
         .any(|message| message.content.iter().any(|content| {
-            matches!(content, Content::Text { text } if text.contains("Conversation Compacted"))
+            matches!(content, Content::Text { text, .. } if text.contains("Conversation Compacted"))
         })));
     let summary_text = result.compacted_conversation[1]
         .content
         .iter()
         .find_map(|content| match content {
-            Content::Text { text } => Some(text.as_str()),
+            Content::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .expect("summary text");
@@ -365,7 +363,7 @@ async fn compaction_carries_prior_semantics_without_raw_nesting_or_plan_duplicat
         .iter()
         .flat_map(|message| &message.content)
         .filter_map(|content| match content {
-            Content::Text { text } => Some(text.as_str()),
+            Content::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -410,6 +408,21 @@ async fn two_compactions_preserve_bounded_structured_prior_semantics() {
     })
     .await
     .expect("first compaction");
+
+    assert_eq!(
+        first.compacted_conversation[1].role,
+        Role::Assistant,
+        "generated context must not impersonate a user instruction"
+    );
+    assert!(super::cut_point::is_compaction_summary(
+        &first.compacted_conversation[1]
+    ));
+    let mut legacy = first.compacted_conversation[1].clone();
+    legacy.role = Role::User;
+    assert!(
+        super::cut_point::is_compaction_summary(&legacy),
+        "existing checkpoints remain readable"
+    );
 
     let appended = vec![
         text_message(Role::User, "new objective after first compaction"),
@@ -465,7 +478,7 @@ async fn two_compactions_preserve_bounded_structured_prior_semantics() {
         .iter()
         .flat_map(|message| &message.content)
         .filter_map(|content| match content {
-            Content::Text { text } => Some(text.as_str()),
+            Content::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -516,9 +529,7 @@ fn microcompact_strips_old_thinking_blocks() {
                     thinking: format!("reasoning {index}"),
                     signature: String::new(),
                 },
-                Content::Text {
-                    text: format!("answer {index}"),
-                },
+                Content::text(format!("answer {index}")),
             ],
         });
     }
@@ -547,7 +558,7 @@ fn microcompact_truncates_unicode_tool_results_safely() {
             is_error: None,
         }],
     });
-    for index in 0..7 {
+    for index in 0..13 {
         conversation.push(text_message(Role::Assistant, &format!("assistant {index}")));
     }
 
@@ -561,4 +572,178 @@ fn microcompact_truncates_unicode_tool_results_safely() {
         .and_then(|value| value.as_str())
         .expect("truncated result");
     assert!(truncated.contains("[microcompact truncated]"));
+}
+
+#[tokio::test]
+async fn compaction_preserves_citations_on_retained_text_in_durable_storage() {
+    let temp = TempDir::new().unwrap();
+    let (db_path, session_id, mut conversation) =
+        create_persisted_conversation(&temp, "cited-tail");
+    let citation = crate::ai::types::Citation {
+        url: "https://example.org/evidence".into(),
+        title: "Evidence".into(),
+        cited_text: "verified finding".into(),
+    };
+    let cited = ModelMessage {
+        role: Role::Assistant,
+        content: vec![Content::Text {
+            text: "Verified finding with source.".into(),
+            citations: vec![citation.clone()],
+        }],
+    };
+    SessionManager::new(Database::new(&db_path).unwrap())
+        .save_message(
+            &session_id,
+            "assistant",
+            &serde_json::to_string(&cited.content).unwrap(),
+        )
+        .unwrap();
+    conversation.push(cited);
+    let result = run_compaction_pipeline(CompactionRequest {
+        db_path: &db_path,
+        session_id: &session_id,
+        conversation: &conversation,
+        working_dir: temp.path(),
+        ai_client: None,
+        model: None,
+        trigger: CompactionTrigger::Manual {
+            preservation_hints: None,
+            direction: None,
+        },
+        compaction_manager: CompactionManager::default(),
+        request_budget: None,
+        last_usage_prompt_tokens: None,
+        messages_after_usage: 0,
+        project_dir: None,
+        user_id: None,
+        summary_override: Some(crate::agent::SummarizationResult {
+            work_summary: "Prior work".into(),
+            key_decisions: Vec::new(),
+            pending_tasks: Vec::new(),
+            important_files: Vec::new(),
+        }),
+    })
+    .await
+    .unwrap();
+    let has_source = |messages: &[ModelMessage]| {
+        messages.iter().flat_map(|message| &message.content).any(|content| matches!(content,
+        Content::Text { text, citations } if text == "Verified finding with source." && citations == &vec![citation.clone()]
+    ))
+    };
+    assert!(has_source(&result.compacted_conversation));
+    let db = Database::new(&db_path).unwrap();
+    let reloaded = MessageStore::new(&db)
+        .load_session_message_records(&session_id)
+        .unwrap()
+        .into_iter()
+        .map(|record| ModelMessage {
+            role: if record.role == "assistant" {
+                Role::Assistant
+            } else {
+                Role::User
+            },
+            content: serde_json::from_str(&record.content_json).unwrap(),
+        })
+        .collect::<Vec<_>>();
+    assert!(has_source(&reloaded));
+}
+
+#[tokio::test]
+async fn lossless_tree_compaction_preserves_pre_compaction_nodes_for_branching() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("tree-compaction.db");
+    let db = Database::new(&db_path).unwrap();
+    let sessions = SessionManager::new(db);
+    let session_id = sessions
+        .create_session("Tree Compaction", Some("claude-sonnet-4"), None)
+        .unwrap();
+
+    let mut conversation = Vec::new();
+    for idx in 1..=8 {
+        let user = ModelMessage {
+            role: Role::User,
+            content: vec![Content::text(format!(
+                "Turn {idx} user prompt with substantial detail {}",
+                "a".repeat(200)
+            ))],
+        };
+        let assistant = ModelMessage {
+            role: Role::Assistant,
+            content: vec![Content::text(format!(
+                "Turn {idx} assistant analysis {}",
+                "b".repeat(200)
+            ))],
+        };
+        sessions
+            .save_message(
+                &session_id,
+                "user",
+                &serde_json::to_string(&user.content).unwrap(),
+            )
+            .unwrap();
+        sessions
+            .save_message(
+                &session_id,
+                "assistant",
+                &serde_json::to_string(&assistant.content).unwrap(),
+            )
+            .unwrap();
+        conversation.push(user);
+        conversation.push(assistant);
+    }
+
+    let before_tree = sessions.load_session_tree(&session_id).unwrap();
+    assert_eq!(before_tree.nodes.len(), 16);
+    let early_node_id = before_tree.nodes[3].id;
+    drop(sessions);
+
+    let result = run_compaction_pipeline(CompactionRequest {
+        db_path: &db_path,
+        session_id: &session_id,
+        conversation: &conversation,
+        working_dir: temp.path(),
+        ai_client: None,
+        model: None,
+        trigger: CompactionTrigger::Manual {
+            preservation_hints: None,
+            direction: None,
+        },
+        compaction_manager: CompactionManager::default(),
+        request_budget: None,
+        last_usage_prompt_tokens: None,
+        messages_after_usage: 0,
+        project_dir: None,
+        user_id: None,
+        summary_override: Some(crate::agent::SummarizationResult {
+            work_summary: "Summarized early turns".into(),
+            key_decisions: Vec::new(),
+            pending_tasks: Vec::new(),
+            important_files: Vec::new(),
+        }),
+    })
+    .await
+    .unwrap();
+    assert!(result.replaced_messages > 0);
+
+    let sessions = SessionManager::new(Database::new(&db_path).unwrap());
+    let active_after = sessions.load_session_messages(&session_id).unwrap();
+    assert_eq!(active_after.len(), result.compacted_conversation.len());
+    assert!(active_after.len() < 16);
+
+    // Pre-compaction messages are still intact in the tree alongside the compaction node.
+    let after_tree = sessions.load_session_tree(&session_id).unwrap();
+    assert!(after_tree.nodes.len() > 16);
+    assert!(after_tree.nodes.iter().any(|n| n.id == early_node_id));
+    assert!(after_tree.nodes.iter().any(|n| n.entry_kind
+        == crate::storage::MessageEntryKind::Compaction
+        && n.on_active_branch));
+
+    // Rewinding via tree switch back to a pre-compaction turn restores its exact prefix.
+    let switched = sessions
+        .switch_session_branch(&session_id, early_node_id, None)
+        .unwrap();
+    assert_eq!(switched.active_message_count, 4);
+    let rewound = sessions.load_session_messages(&session_id).unwrap();
+    assert_eq!(rewound.len(), 4);
+    assert!(rewound[0].1.contains("Turn 1 user prompt"));
 }

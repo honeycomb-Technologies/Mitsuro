@@ -7,16 +7,20 @@
 //!
 //! Each method routes to the appropriate format handler based on the provider's API format.
 
+pub mod cache_keepalive;
 pub mod config;
 pub mod core;
 mod remote_attempt_policy;
 pub mod request_builder;
 pub mod simple;
 pub mod streaming;
-pub mod thinking;
 pub mod tools;
 
 // Re-export main types
+pub use cache_keepalive::{
+    arm_session_cache_keepalive, cancel_session_cache_keepalive, CacheKeepaliveGuard,
+    CacheKeepaliveSnapshot, PromptCacheKeepaliveRegistry,
+};
 pub use config::{
     supports_openai_xhigh_reasoning, AiClientConfig, AnthropicAdaptiveEffort, CallOptions,
     CodexReasoningEffort, PromptCacheRetention,

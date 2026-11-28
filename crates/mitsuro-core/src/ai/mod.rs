@@ -11,8 +11,11 @@ pub mod context_policy;
 pub mod format;
 pub mod format_detection;
 pub mod grok;
+pub mod local_catalog;
 pub mod minimax_catalog;
+pub mod opencode_catalog;
 pub mod retry;
+pub mod zai_catalog;
 
 // Provider-specific configuration
 pub mod glm;
@@ -26,7 +29,7 @@ pub mod parsers;
 pub mod providers;
 pub mod reasoning;
 pub mod sse;
-pub mod stream_buffer;
+pub mod stream_smoothing;
 pub mod streaming;
 pub mod title;
 pub mod transform;

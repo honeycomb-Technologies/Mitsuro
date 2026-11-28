@@ -43,10 +43,6 @@ impl RenderHarness {
         }
     }
 
-    pub fn render(self, capability: CapabilityProfile) -> BufferSnapshot {
-        self.render_with_layout(capability).buffer
-    }
-
     pub fn resize(&mut self, width: u16, height: u16) {
         self.terminal.backend_mut().resize(width, height);
     }
@@ -95,7 +91,13 @@ impl RenderHarness {
                     &[],
                     None,
                     &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
                     &ControlSnapshot::default(),
+                    None,
                     None,
                 )
             })
@@ -119,7 +121,11 @@ impl RenderHarness {
             ConversationDisplayList::build(conversation, &state.artifacts, viewport.height);
         let transcript_width = crate::tui_v2::layout::responsive::compose_route(viewport, false, 1)
             .map(|geometry| {
-                crate::tui_v2::layout::responsive::transcript_column(geometry.primary).width
+                crate::tui_v2::layout::responsive::transcript_column_with_dock(
+                    geometry.primary,
+                    false,
+                )
+                .width
             })
             .unwrap_or(viewport.width.max(1));
         let measured = display.measure(
@@ -129,7 +135,7 @@ impl RenderHarness {
             state.appearance.theme,
             state.capability,
         );
-        let expandable = display.expandable_ids();
+        let expandable_mask = display.expandable_mask();
         let spacing_before = display.spacing_before();
         let pass = self.layout_engine.layout(LayoutRequest {
             viewport,
@@ -148,7 +154,8 @@ impl RenderHarness {
             transcript: Some(crate::tui_v2::layout::engine::TranscriptRequest {
                 items: &measured,
                 spacing_before: &spacing_before,
-                expandable: &expandable,
+                expandable: &[],
+                expandable_mask: Some(&expandable_mask),
                 anchor: if state.transcript.follow_live {
                     AnchorMode::FollowLive
                 } else if let Some(anchor) = state.transcript.pending_anchor.clone() {
@@ -180,7 +187,13 @@ impl RenderHarness {
                     &[],
                     None,
                     &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
                     &ControlSnapshot::default(),
+                    None,
                     None,
                 )
             })

@@ -2,11 +2,69 @@ use std::collections::HashSet;
 
 use crate::agent::context_ledger::{ContextLedger, ContinuationDecision, NonResumableReason};
 use crate::agent::stream;
+use crate::ai::types::Content;
 use crate::storage::{
     PartialAssistantState, PendingInteractionSnapshot, RecoveryDecision,
     RecoveryNonResumableReason, RecoveryStatus, RecoveryToolCall, SessionRecoveryState,
+    ToolRecoveryDisposition,
 };
-use crate::tools::registry::PermissionMode;
+use crate::tools::registry::{tool_call_is_replay_safe, PermissionMode};
+
+/// Deterministic recovery partition for an interrupted `ToolExecuting` batch.
+///
+/// - `replay_calls`: Pure read-only calls (`ToolRecoveryDisposition::ReplaySafe`)
+///   that are safe to re-execute automatically on restart.
+/// - `interrupted_results`: Structured synthetic error results for mutating or
+///   unknown calls (`ToolRecoveryDisposition::InterruptedUnsafe`) so autonomous
+///   runs can inspect workspace state and recover without double-executing side
+///   effects.
+#[derive(Debug, Clone)]
+pub struct InterruptedToolRecoveryPlan {
+    pub replay_calls: Vec<RecoveryToolCall>,
+    pub interrupted_results: Vec<Content>,
+}
+
+/// Partition interrupted tool calls into safe auto-replay vs. structured
+/// `interrupted_by_restart` synthetic results.
+pub fn plan_interrupted_tool_recovery(
+    recovery: &SessionRecoveryState,
+) -> InterruptedToolRecoveryPlan {
+    let mut replay_calls = Vec::new();
+    let mut interrupted_results = Vec::new();
+
+    for call in &recovery.partial_assistant.tool_calls {
+        let disposition = if tool_call_is_replay_safe(&call.name, &call.arguments.value) {
+            ToolRecoveryDisposition::ReplaySafe
+        } else {
+            ToolRecoveryDisposition::InterruptedUnsafe
+        };
+
+        match disposition {
+            ToolRecoveryDisposition::ReplaySafe => replay_calls.push(call.clone()),
+            ToolRecoveryDisposition::InterruptedUnsafe => {
+                interrupted_results.push(Content::ToolResult {
+                    tool_use_id: call.id.clone(),
+                    output: serde_json::json!({
+                        "ok": false,
+                        "error": {
+                            "code": "interrupted_by_restart",
+                            "message": format!(
+                                "Process restarted while '{}' was running; inspect workspace state before retrying.",
+                                call.name
+                            )
+                        }
+                    }),
+                    is_error: Some(true),
+                });
+            }
+        }
+    }
+
+    InterruptedToolRecoveryPlan {
+        replay_calls,
+        interrupted_results,
+    }
+}
 
 use super::super::loop_events::LoopStopReason;
 
@@ -30,6 +88,7 @@ pub(super) fn build_partial_assistant_state(
 ) -> PartialAssistantState {
     PartialAssistantState {
         text: checkpoint.text.clone(),
+        citations: checkpoint.citations.clone(),
         thinking: checkpoint.thinking.clone(),
         tool_calls: checkpoint
             .tool_calls
@@ -80,8 +139,16 @@ fn recovery_decision(
     status: &RecoveryStatus,
     partial_assistant: &PartialAssistantState,
 ) -> RecoveryDecision {
+    let all_tools_replay_safe = !partial_assistant.tool_calls.is_empty()
+        && partial_assistant
+            .tool_calls
+            .iter()
+            .all(|call| tool_call_is_replay_safe(&call.name, &call.arguments.value));
+
     let override_reason = match status {
-        RecoveryStatus::ToolExecuting => Some(RecoveryNonResumableReason::ToolExecutionInProgress),
+        RecoveryStatus::ToolExecuting if !all_tools_replay_safe => {
+            Some(RecoveryNonResumableReason::ToolExecutionInProgress)
+        }
         RecoveryStatus::AwaitingInput => Some(RecoveryNonResumableReason::AwaitingHumanInput),
         RecoveryStatus::Streaming | RecoveryStatus::Interrupted
             if !partial_assistant.tool_calls.is_empty() =>
@@ -123,9 +190,7 @@ mod tests {
     fn ledger_with_objective(objective: &str) -> ContextLedger {
         ContextLedger::from_conversation(&[ModelMessage {
             role: Role::User,
-            content: vec![Content::Text {
-                text: objective.to_string(),
-            }],
+            content: vec![Content::text(objective.to_string())],
         }])
     }
 
@@ -143,6 +208,7 @@ mod tests {
             }]
         });
         let partial = PartialAssistantState {
+            citations: Vec::new(),
             text: "I need one decision.".to_string(),
             thinking: String::new(),
             tool_calls: vec![RecoveryToolCall::from_call_parts(
@@ -214,6 +280,7 @@ mod tests {
             None,
             None,
             PartialAssistantState {
+                citations: Vec::new(),
                 text: String::new(),
                 thinking: String::new(),
                 tool_calls: vec![RecoveryToolCall::summary("partial-1", "bash")],
@@ -225,5 +292,61 @@ mod tests {
                 reason: RecoveryNonResumableReason::PendingToolCall
             }
         );
+    }
+
+    #[test]
+    fn tool_executing_with_only_replay_safe_calls_is_resumable() {
+        let ledger = ledger_with_objective("audit codebase");
+        let replay_safe = build_recovery_state(
+            &ledger,
+            RecoveryStatus::ToolExecuting,
+            None,
+            None,
+            PartialAssistantState {
+                tool_calls: vec![
+                    RecoveryToolCall::from_call_parts("r1", "read", &json!({"file_path": "a.rs"})),
+                    RecoveryToolCall::from_call_parts("g1", "grep", &json!({"pattern": "foo"})),
+                ],
+                ..Default::default()
+            },
+        );
+        assert!(replay_safe.is_resumable());
+
+        let unsafe_mix = build_recovery_state(
+            &ledger,
+            RecoveryStatus::ToolExecuting,
+            None,
+            None,
+            PartialAssistantState {
+                tool_calls: vec![
+                    RecoveryToolCall::from_call_parts("r1", "read", &json!({"file_path": "a.rs"})),
+                    RecoveryToolCall::from_call_parts("e1", "edit", &json!({"file_path": "a.rs"})),
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            unsafe_mix.decision,
+            RecoveryDecision::NonResumable {
+                reason: RecoveryNonResumableReason::ToolExecutionInProgress
+            }
+        );
+
+        let plan = plan_interrupted_tool_recovery(&unsafe_mix);
+        assert_eq!(plan.replay_calls.len(), 1);
+        assert_eq!(plan.replay_calls[0].id, "r1");
+        assert_eq!(plan.interrupted_results.len(), 1);
+        match &plan.interrupted_results[0] {
+            Content::ToolResult {
+                tool_use_id,
+                output,
+                is_error,
+            } => {
+                assert_eq!(tool_use_id, "e1");
+                assert_eq!(*is_error, Some(true));
+                assert_eq!(output["error"]["code"], "interrupted_by_restart");
+            }
+            other => panic!("expected synthetic ToolResult, got {other:?}"),
+        }
     }
 }

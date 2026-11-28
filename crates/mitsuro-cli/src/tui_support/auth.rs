@@ -4,7 +4,7 @@
 
 use crate::ai::client::AiClientConfig;
 use crate::ai::models::{ModelAuthScope, ModelLookupError, ModelMetadata, SharedModelRegistry};
-use crate::ai::providers::{get_provider, translate_model_id, ProviderId};
+use crate::ai::providers::{get_provider, ProviderId};
 use crate::storage::CredentialStore;
 use mitsuro_core::ai::catalog::{
     credentials_for_dynamic_models, CatalogAuthKind, CatalogCredential,
@@ -45,6 +45,20 @@ pub fn create_client_config(
     // Grok uses the Grok CLI proxy with model-specific OpenAI-compatible routing.
     if provider == ProviderId::Grok {
         return AiClientConfig::for_grok_with_metadata(metadata);
+    }
+
+    // OpenCode Go & Console route each model to its native protocol-split path.
+    if provider.is_opencode() {
+        return AiClientConfig::for_opencode_with_metadata(metadata);
+    }
+
+    // Local & self-hosted OpenAI-compatible providers resolve their saved/env root URL.
+    if provider.is_local() {
+        let root_url = credential_store
+            .resolve_endpoint(&provider)
+            .or_else(|| provider.default_base_url().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+        return AiClientConfig::for_local_provider(provider, &root_url, model, metadata.max_output);
     }
 
     let provider_config = match get_provider(provider) {
@@ -122,6 +136,7 @@ fn openai_resolution_for_catalog_identity(identity: CatalogCredential) -> OpenAI
         auth_type: match identity.kind {
             CatalogAuthKind::ApiKey => OpenAIAuthType::ApiKey,
             CatalogAuthKind::OAuth => OpenAIAuthType::ChatGptOAuth,
+            CatalogAuthKind::LocalEndpoint => OpenAIAuthType::None,
         },
         credential: Some(identity.credential().to_string()),
         account_id: identity.account_id,
@@ -150,27 +165,6 @@ pub fn infer_provider_for_model(
     });
     let first = candidates.next()?;
     candidates.next().is_none().then_some(first)
-}
-
-/// Translate a selected model to an equivalent for another provider.
-///
-/// Returns `None` when no model is selected or when there is no equivalent model
-/// for the target provider.
-pub fn translate_model_for_provider(
-    current_model: &str,
-    from_provider: ProviderId,
-    to_provider: ProviderId,
-) -> Option<String> {
-    let current_model = current_model.trim();
-    if current_model.is_empty() {
-        return None;
-    }
-
-    if from_provider == to_provider {
-        return Some(current_model.to_string());
-    }
-
-    translate_model_id(current_model, from_provider, to_provider)
 }
 
 #[cfg(test)]
@@ -233,6 +227,32 @@ mod tests {
                 .get("x-grok-context-window")
                 .map(String::as_str),
             Some("196608")
+        );
+    }
+
+    #[test]
+    fn opencode_client_config_uses_exact_catalog_protocol() {
+        let claude = ModelMetadata::new("claude-opus-5-5", "Claude Opus 5.5", ProviderId::OpenCode)
+            .with_transport(ApiFormat::Anthropic)
+            .with_context(1_000_000, 64_000);
+        let config = create_client_config(&claude, &CredentialStore::default());
+        assert_eq!(config.provider_id, ProviderId::OpenCode);
+        assert_eq!(config.api_format, ApiFormat::Anthropic);
+        assert_eq!(config.max_tokens, 64_000);
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://opencode.ai/inference/anthropic/v1/messages")
+        );
+
+        let go_glm = ModelMetadata::new("glm-5.3", "GLM 5.3", ProviderId::OpenCodeGo)
+            .with_transport(ApiFormat::OpenAI)
+            .with_context(1_000_000, 131_072);
+        let go_config = create_client_config(&go_glm, &CredentialStore::default());
+        assert_eq!(go_config.provider_id, ProviderId::OpenCodeGo);
+        assert_eq!(go_config.api_format, ApiFormat::OpenAI);
+        assert_eq!(
+            go_config.base_url.as_deref(),
+            Some("https://opencode.ai/inference/go/openai/v1/chat/completions")
         );
     }
 

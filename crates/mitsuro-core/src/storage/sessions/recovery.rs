@@ -59,12 +59,16 @@ impl SessionManager {
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let recovery_json = serde_json::to_string(recovery_state)?;
-        self.db.conn().execute(
+        let changed = self.db.conn().execute(
             "UPDATE sessions
              SET recovery_json = ?1, updated_at = ?2
              WHERE id = ?3",
             params![recovery_json, now, session_id],
         )?;
+        anyhow::ensure!(
+            changed == 1,
+            "recovery not updated for session {session_id}"
+        );
         Ok(())
     }
 
@@ -292,7 +296,11 @@ impl SessionManager {
             .filter_map(|(session_id, recovery_json)| {
                 let recovery_json = recovery_json?;
                 let state: SessionRecoveryState = serde_json::from_str(&recovery_json).ok()?;
-                if state.is_resumable() || state.has_pending_interactions() {
+                // An interrupted tool may already have had external effects.
+                if state.status == RecoveryStatus::ToolExecuting
+                    || state.is_resumable()
+                    || state.has_pending_interactions()
+                {
                     None
                 } else {
                     Some(session_id)
@@ -317,15 +325,52 @@ impl SessionManager {
         Ok(stale_ids.len())
     }
 
+    /// Increment the consecutive crash-restart counter on a persisted recovery
+    /// snapshot, parking the session with `RestartLimitExceeded` once the cap
+    /// is reached. Returns the updated recovery snapshot if one exists.
+    pub fn record_crash_restart(&self, session_id: &str) -> Result<Option<SessionRecoveryState>> {
+        let tx = Transaction::new_unchecked(self.db.conn(), TransactionBehavior::Immediate)?;
+        let recovery_json = tx
+            .query_row(
+                "SELECT recovery_json FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+
+        let Some(recovery_json) = recovery_json else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        let mut state: SessionRecoveryState = serde_json::from_str(&recovery_json)?;
+        state.record_crash_restart();
+        let updated_json = serde_json::to_string(&state)?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE sessions
+             SET recovery_json = ?1, updated_at = ?2
+             WHERE id = ?3",
+            params![updated_json, now, session_id],
+        )?;
+        tx.commit()?;
+        Ok(Some(state))
+    }
+
     /// Clear persisted recovery state once the interrupted turn has been finalized or superseded.
     pub fn clear_recovery_state(&self, session_id: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        self.db.conn().execute(
+        let changed = self.db.conn().execute(
             "UPDATE sessions
              SET recovery_json = NULL, updated_at = ?1
              WHERE id = ?2",
             params![now, session_id],
         )?;
+        anyhow::ensure!(
+            changed == 1,
+            "recovery not cleared for session {session_id}"
+        );
         Ok(())
     }
 }

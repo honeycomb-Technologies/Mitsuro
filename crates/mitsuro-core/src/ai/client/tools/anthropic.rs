@@ -71,7 +71,15 @@ impl AiClient {
         let body =
             apply_request_body_transform(body, self.provider_id(), self.config().api_format, model);
         let beta_headers = self.build_beta_headers(options);
-        let request = self.build_request_with_beta(&self.config().api_url(), &beta_headers);
+        let session_id = options
+            .session_id
+            .as_deref()
+            .or(options.prompt_cache_key.as_deref());
+        let request = self.build_request_with_beta_and_session(
+            &self.config().api_url(),
+            &beta_headers,
+            session_id,
+        );
 
         info!(model = model, provider = %self.provider_id(), "Sub-agent API call starting");
         let start = Instant::now();

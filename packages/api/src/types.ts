@@ -89,6 +89,7 @@ export interface SessionRecoveryState {
 
 export interface PartialAssistantState {
   text: string;
+  citations?: Citation[];
   thinking?: string;
   tool_calls: RecoveryToolCall[];
 }
@@ -111,6 +112,8 @@ export interface SessionStateResponse {
   delegation_events?: DelegationEventResponse[];
   delegation_event_cursor?: number | null;
   last_event_sequence?: number | null;
+  agent_stream_generation?: number;
+  agent_stream_sequence?: number;
 }
 
 export type DelegationGroupState =
@@ -481,6 +484,14 @@ export interface MessageContent {
   tool_use_id?: string;
   content?: string;
   thinking?: string;
+  citations?: Citation[];
+}
+
+/** Source annotation attached to the text block it supports. */
+export interface Citation {
+  url: string;
+  title: string;
+  cited_text: string;
 }
 
 export interface MessageResponse {
@@ -506,6 +517,7 @@ export type ChatRenderPart =
     type: "text";
     id: string;
     content: string;
+    citations?: Citation[];
   }
   | {
     type: "thinking";
@@ -582,6 +594,8 @@ export interface ChatRequest {
   /** Optional per-turn subset of the tools selected by server policy. */
   allowed_tools?: string[];
   mode?: SessionMode;
+  /** Optional pre-creation or session draft key to clear atomically on send. */
+  draft_key?: string;
 }
 
 export interface SteerRequest {
@@ -598,11 +612,34 @@ export interface SteerResponse {
   successor_run_id?: string | null;
 }
 
+export interface AgentControlLeaseSummary {
+  client_id: string;
+  expires_at: string;
+}
+
+export interface AgentControlState {
+  session_id: string;
+  controller?: AgentControlLeaseSummary | null;
+  ttl_seconds: number;
+}
+
+export interface AgentControlLease {
+  resource_id: string;
+  client_id: string;
+  lease_token: string;
+  expires_at: string;
+}
+
+export interface TakeAgentControlResponse {
+  lease: AgentControlLease;
+}
+
 export type ContentBlock = TextContent | ImageContent;
 
 export interface TextContent {
   type: "text";
   text: string;
+  citations?: Citation[];
 }
 
 export type ImageSource = Base64ImageSource | UrlImageSource;
@@ -794,211 +831,11 @@ export interface DelegatedRunSummaryResponse {
 }
 
 // ============================================================================
-// Hive Types
+// Shared Push, Memory & Schedule Types
 // ============================================================================
-
-export type HiveRuntimeStatus =
-  | "idle"
-  | "running"
-  | "sleeping"
-  | "awaiting_input"
-  | "paused"
-  | "error"
-  | "cancelled";
-export type HiveHomeStatus =
-  | "awake"
-  | "sleeping"
-  | "paused"
-  | "blocked"
-  | "idle";
-export type HiveRunPriority = "low" | "normal" | "high";
-export type HiveChannelKind =
-  | "main_thread"
-  | "mobile_push"
-  | "crew"
-  | "web"
-  | "email"
-  | "webhook"
-  | "unknown";
-export type HiveChannelStatus =
-  | "ready"
-  | "configured"
-  | "attention"
-  | "inactive";
-export type AutonomousTaskStatus =
-  | "pending"
-  | "in_progress"
-  | "completed"
-  | "failed";
-export type HiveDiagnosticSeverity = "info" | "warning" | "critical";
-export type HiveRunDiagnosticKind =
-  | "awaiting_approval"
-  | "awaiting_input"
-  | "failed"
-  | "stalled_stream"
-  | "overdue_wake"
-  | "stale_active"
-  | "stale_waiting"
-  | "stale_queued";
-export type HiveHealthState = "healthy" | "attention" | "degraded";
-export type HiveQueuePressure = "calm" | "busy" | "attention";
-
-export interface HiveDispatchResponse {
-  session_id: string;
-  status: string;
-}
-
-/** Singleton companion chat for the Hive surface (not a job/run session). */
-export interface HiveMainResponse {
-  session_id: string;
-  title: string;
-  session_type: SessionType;
-  permission_mode: string;
-  created: boolean;
-  agent_state: string;
-}
-
-export type HiveScheduleStatus =
-  | "enabled"
-  | "paused"
-  | "completed"
-  | "cancelled";
-
-export type HiveScheduleOverlapPolicy = "skip" | "queue_one" | "allow";
-
-export type HiveScheduleWeekday =
-  | "sunday"
-  | "monday"
-  | "tuesday"
-  | "wednesday"
-  | "thursday"
-  | "friday"
-  | "saturday";
-
-export type HiveMonthlyDayPolicy = "skip" | "last_day";
-
-/** Tagged recurrence payload matching server `RecurrenceV1`. */
-export type HiveRecurrenceV1 =
-  | { kind: "once"; at: string }
-  | { kind: "daily"; start_date: string; time: string }
-  | { kind: "weekdays"; start_date: string; time: string }
-  | {
-    kind: "weekly";
-    start_date: string;
-    time: string;
-    weekdays: HiveScheduleWeekday[];
-  }
-  | {
-    kind: "monthly";
-    start_date: string;
-    time: string;
-    day: number;
-    invalid_day_policy: HiveMonthlyDayPolicy;
-  };
-
-export interface HiveDstPolicy {
-  gap: "shift_forward" | "skip";
-  fold: "first" | "second";
-}
-
-export interface HiveMisfireConfig {
-  policy: "skip" | "fire_once" | "catch_up";
-  grace_secs: number;
-  catch_up_limit: number;
-}
-
-export interface HiveRetryPolicy {
-  max_attempts: number;
-  base_delay_secs: number;
-  max_delay_secs: number;
-  jitter: "none" | "full";
-}
-
-/** Durable schedule commitment for the Hive Schedule secondary surface. */
-export interface HiveSchedule {
-  id: string;
-  controller_id: string;
-  title: string;
-  summary: string;
-  objective: string;
-  recurrence: HiveRecurrenceV1;
-  timezone: string;
-  dst_policy: HiveDstPolicy;
-  next_fire_at?: string | null;
-  last_scheduled_for?: string | null;
-  status: HiveScheduleStatus;
-  priority: number;
-  project_dir?: string | null;
-  model?: string | null;
-  model_key?: ModelKey | null;
-  model_catalog_revision?: string | null;
-  crew_slug?: string | null;
-  worker_id?: string | null;
-  misfire: HiveMisfireConfig;
-  overlap_policy: HiveScheduleOverlapPolicy;
-  retry: HiveRetryPolicy;
-  revision: number;
-  created_by: string;
-  created_at: string;
-  updated_at: string;
-}
-
-/** User-scoped schedule response with the owning session needed by mutations. */
-export interface HiveGlobalSchedule extends HiveSchedule {
-  controller_session_id: string;
-}
-
-/** Response envelope returned by create and status-mutation schedule routes. */
-export interface HiveScheduleMutationResponse {
-  schedule_id: string;
-  revision: number;
-  status: HiveScheduleStatus;
-}
-
-export interface HiveScheduleWriteRequest {
-  title: string;
-  summary?: string;
-  objective: string;
-  recurrence: HiveRecurrenceV1;
-  timezone: string;
-  dst_policy?: HiveDstPolicy;
-  priority?: number;
-  project_dir?: string | null;
-  model?: string | null;
-  model_key?: ModelKey | null;
-  crew_slug?: string | null;
-  worker_id?: string | null;
-  misfire?: HiveMisfireConfig;
-  overlap_policy?: HiveScheduleOverlapPolicy;
-  retry?: HiveRetryPolicy;
-}
-
-export interface HiveDispatchOptions {
-  projectDir?: string;
-  /** Legacy model slug retained for older servers. */
-  model?: string;
-  /** Exact provider/auth/transport identity for the durable Hive run. */
-  modelKey?: ModelKey;
-  startAt?: string;
-  priority?: HiveRunPriority;
-  crewSlug?: string | null;
-}
 
 export interface SimpleOkResponse {
   ok: boolean;
-}
-
-export interface ApnsRegisterResponse {
-  id: string;
-  registered: boolean;
-}
-
-export interface ApnsStatusResponse {
-  apns_configured: boolean;
-  device_count: number;
-  last_success_at?: string | null;
-  last_failure_at?: string | null;
-  last_failure_reason?: string | null;
 }
 
 export type NotificationDeliveryLevel = "all" | "important" | "silent";
@@ -1007,15 +844,6 @@ export type PushPlatform = "ios" | "android";
 export interface ExpoPushRegisterResponse {
   id: string;
   registered: boolean;
-}
-
-export interface LiveActivityRegisterRequest {
-  sessionId: string;
-  pushToken: string;
-  contentState: Record<string, unknown>;
-  startedAtMs: number;
-  bundleId?: string;
-  environment?: "sandbox" | "production";
 }
 
 export type MemoryType = "user" | "feedback" | "project" | "reference";
@@ -1042,968 +870,83 @@ export interface MemorySnapshotResponse {
   snapshot: AgentMemory | null;
 }
 
-export interface AutonomousTask {
-  id: string;
-  session_id: string;
-  subject: string;
-  description: string;
-  status: AutonomousTaskStatus;
-  owner?: string | null;
-  blocked_by: string[];
-  created_at: string;
-  updated_at: string;
-  completed_at?: string | null;
-  result?: string | null;
-}
+export type ScheduleStatus = "enabled" | "paused" | "completed" | "cancelled";
 
-export interface HiveRuntimeState {
-  session_id: string;
-  status: HiveRuntimeStatus;
-  next_wake_at?: string | null;
-  sleep_reason?: string | null;
-  last_error?: string | null;
-  current_run_id?: string | null;
-  last_wake_reason?: string | null;
-  crew_slug?: string | null;
-  priority: HiveRunPriority;
-  updated_at: string;
-}
+export type ScheduleWeekday =
+  | "sunday"
+  | "monday"
+  | "tuesday"
+  | "wednesday"
+  | "thursday"
+  | "friday"
+  | "saturday";
 
-export interface HiveSessionSummary {
-  session_id: string;
-  title: string;
-  updated_at: string;
-  project_dir?: string | null;
-  target_branch?: string | null;
-  agent_state: string;
-  runtime?: HiveRuntimeState | null;
-}
+export type MonthlyDayPolicy = "skip" | "last_day";
 
-export interface HiveSessionStatus {
-  session_id: string;
-  session_type: SessionType;
-  title: string;
-  tasks: AutonomousTask[];
-  agent_state: string;
-  runtime?: HiveRuntimeState | null;
-  cadence: HiveCadenceSummary;
-}
-
-export interface HiveCurrentRunSummary {
-  session_id: string;
-  title: string;
-  updated_at: string;
-  project_dir?: string | null;
-  target_branch?: string | null;
-  agent_state: string;
-  runtime?: HiveRuntimeState | null;
-  pending_tasks: number;
-  in_progress_tasks: number;
-  completed_tasks: number;
-  failed_tasks: number;
-  blocked_tasks: number;
-  cadence: HiveCadenceSummary;
-  diagnostic?: HiveRunDiagnostic | null;
-}
-
-export interface HiveRunDiagnostic {
-  kind: HiveRunDiagnosticKind;
-  severity: HiveDiagnosticSeverity;
-  summary: string;
-  detail: string;
-  last_activity_at?: string | null;
-  last_trace_at?: string | null;
-  stalled_for_secs?: number | null;
-  overdue_by_secs?: number | null;
-  failure_streak: number;
-}
-
-export interface HivePendingApproval {
-  session_id: string;
-  session_title: string;
-  project_dir?: string | null;
-  target_branch?: string | null;
-  tool_call_id: string;
-  tool_name: string;
-  arguments: unknown;
-  requested_at: string;
-  priority: HiveRunPriority;
-}
-
-export type HiveAttentionItemKind =
-  | "approval_required"
-  | "input_required"
-  | "run_completed"
-  | "run_failed"
-  | "run_stalled"
-  | "scheduled_run_started"
-  | "scheduled_run_completed"
-  | "delegated_task_completed";
-
-export type HiveAttentionSection = "needs_action" | "updates";
-
-export interface HiveAttentionItem {
-  id: string;
-  kind: HiveAttentionItemKind;
-  section: HiveAttentionSection;
-  title: string;
-  summary: string;
-  detail: string;
-  created_at: string;
-  read: boolean;
-  cleared: boolean;
-  active: boolean;
-  session_id?: string | null;
-  run_id?: string | null;
-  project_dir?: string | null;
-  target_branch?: string | null;
-  tool_call_id?: string | null;
-  thread_session_id?: string | null;
-  thread_message_id?: string | null;
-}
-
-export interface HiveAttentionResponse {
-  items: HiveAttentionItem[];
-  unread_count: number;
-  badge_count: number;
-}
-
-export interface HiveStatusSummary {
-  home_status: HiveHomeStatus;
-  total_count: number;
-  running_count: number;
-  sleeping_count: number;
-  scheduled_count: number;
-  high_priority_count: number;
-  paused_count: number;
-  waiting_count: number;
-  failed_count: number;
-  idle_count: number;
-  pending_approvals_count: number;
-  next_wake_at?: string | null;
-}
-
-export interface HiveKnowledgeHealthSummary {
-  scope_count: number;
-  healthy_scope_count: number;
-  missing_snapshot_count: number;
-  stale_snapshot_count: number;
-  latest_snapshot_at?: string | null;
-}
-
-export interface HiveDaemonSummary {
-  uptime_secs: number;
-  active_runtime_count: number;
-  scheduled_wake_count: number;
-  event_stream_count: number;
-  recoverable_session_count: number;
-}
-
-export interface HiveDiagnosticsSummary {
-  degraded_count: number;
-  stalled_count: number;
-  overdue_wake_count: number;
-  repeating_failure_count: number;
-  open_run_count: number;
-  attention_run_count: number;
-  due_soon_wake_count: number;
-  health_state: HiveHealthState;
-  queue_pressure: HiveQueuePressure;
-  latest_trace_at?: string | null;
-  daemon: HiveDaemonSummary;
-  knowledge: HiveKnowledgeHealthSummary;
-}
-
-export interface HiveCadenceSummary {
-  tick_interval_secs: number;
-  max_ticks: number;
-}
-
-export interface HiveCurrentResponse {
-  status: HiveStatusSummary;
-  diagnostics: HiveDiagnosticsSummary;
-  runs: HiveCurrentRunSummary[];
-  approvals: HivePendingApproval[];
-}
-
-export interface HiveHomeDocument {
-  file_name: string;
-  content: string;
-  preview: string;
-}
-
-export interface HiveCrewMember {
-  slug: string;
-  identity?: HiveHomeDocument | null;
-  soul?: HiveHomeDocument | null;
-  memory?: HiveHomeDocument | null;
-}
-
-export interface HiveHomeResponse {
-  soul?: HiveHomeDocument | null;
-  identity?: HiveHomeDocument | null;
-  heartbeat?: HiveHomeDocument | null;
-  memory?: HiveHomeDocument | null;
-  channels?: HiveHomeDocument | null;
-  crew: HiveCrewMember[];
-  crew_count: number;
-}
-
-export type HiveHomeDocumentKind =
-  | "soul"
-  | "identity"
-  | "heartbeat"
-  | "memory"
-  | "channels";
-export type HiveCrewDocumentKind = "identity" | "soul" | "memory";
-export type HiveCrewRuntimeStatus = "idle" | "running" | "waiting" | "degraded";
-
-export interface HiveBootstrapResponse {
-  ok: boolean;
-  created_files: string[];
-  home: HiveHomeResponse;
-}
-
-export interface HiveCrewRuntimeMember {
-  slug: string;
-  known_to_home: boolean;
-  status: HiveCrewRuntimeStatus;
-  active_run_count: number;
-  recent_run_count: number;
-  failed_run_count: number;
-  queued_task_count: number;
-  active_task_count: number;
-  completed_task_count: number;
-  failed_task_count: number;
-  latest_activity_at?: string | null;
-  identity?: HiveHomeDocument | null;
-  soul?: HiveHomeDocument | null;
-  memory?: HiveHomeDocument | null;
-}
-
-export interface HiveCrewResponse {
-  members: HiveCrewRuntimeMember[];
-}
-
-export interface HiveChannelItem {
-  id: string;
-  label: string;
-  kind: HiveChannelKind;
-  source: string;
-  enabled: boolean;
-  status: HiveChannelStatus;
-  detail: string;
-}
-
-export interface HiveChannelsResponse {
-  items: HiveChannelItem[];
-  apns_configured: boolean;
-  apns_device_count: number;
-}
-
-export interface HiveRecoverDaemonResponse {
-  ok: boolean;
-  recovered_count: number;
-}
-
-export type HiveWorkerStatus = "active" | "paused" | "archived";
-export type HiveWorkerAutonomy = "manual" | "scheduled" | "always_on";
-
-/** A durable Hive Worker identity with its own persona, model, and DM lane. */
-export interface HiveWorker {
-  id: string;
-  revision: number;
-  slug: string;
-  display_name: string;
-  avatar_color?: string | null;
-  model?: string | null;
-  model_key?: ModelKey | null;
-  permission_mode: string;
-  autonomy: HiveWorkerAutonomy;
-  heartbeat_interval_secs?: number | null;
-  status: HiveWorkerStatus;
-  dm_session_id?: string | null;
-  /** Agent state of the bound DM session ("idle", "running", ...), when bound. */
-  dm_agent_state?: string | null;
-  /** One-time Introduction lifecycle for roster recovery controls. */
-  introduction_status?: HiveWorkerIntroductionStatus | null;
-  introduction_last_error?: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface HiveWorkersResponse {
-  workers: HiveWorker[];
-}
-
-/** Worker plus its persona documents. */
-export interface HiveWorkerDetail extends HiveWorker {
-  identity?: string | null;
-  soul?: string | null;
-  introduction?: HiveWorkerIntroduction | null;
-  attention: HiveWorkerLaneAttention[];
-}
-
-export type HiveWorkerSessionBindingResponse =
+export type RecurrenceV1 =
+  | { kind: "once"; at: string }
+  | { kind: "daily"; start_date: string; time: string }
+  | { kind: "weekdays"; start_date: string; time: string }
+  | { kind: "weekly"; start_date: string; time: string; weekdays: ScheduleWeekday[] }
   | {
-    kind: "worker_dm";
-    session_id: string;
-    worker: HiveWorkerDetail;
-  }
-  | {
-    kind: "primary_hive";
-    session_id: string;
-  };
+      kind: "monthly";
+      start_date: string;
+      time: string;
+      day: number;
+      invalid_day_policy: MonthlyDayPolicy;
+    };
 
-export interface HiveWorkerLaneAttention {
-  session_id: string;
-  controller_id: string;
-  recovery_run_ids: string[];
-  reason: string;
+export interface DstPolicy {
+  gap: "shift_forward" | "skip";
+  fold: "first" | "second";
 }
 
-export type HiveWorkerIntroductionStatus =
-  | "queued"
-  | "running"
-  | "awaiting_context"
-  | "review_ready"
-  | "confirmed"
-  | "skipped"
-  | "failed"
-  | "needs_recovery";
-
-export type HiveWorkerIntroductionFactKind =
-  | "role"
-  | "purpose"
-  | "responsibility"
-  | "working_style"
-  | "boundary"
-  | "tool_expectation"
-  | "memory_expectation"
-  | "cadence"
-  | "user_preference"
-  | "user_correction"
-  | "relationship_context";
-
-export interface HiveWorkerIntroductionProposalBasisV1 {
-  opening_message_id: number;
-  through_message_id: number;
-  user_message_ids: number[];
-  transcript_digest: string;
-}
-
-export interface HiveWorkerIntroductionProposalFactV1 {
-  fact_id: string;
-  kind: HiveWorkerIntroductionFactKind;
-  statement: string;
-  evidence_message_id: number;
-  evidence_excerpt: string;
-}
-
-export interface HiveWorkerIntroductionProposalV1 {
-  schema_version: 1;
-  proposal_id: string;
-  revision: number;
-  worker_id: string;
-  session_id: string;
-  basis: HiveWorkerIntroductionProposalBasisV1;
-  base_identity_digest: string;
-  base_soul_digest: string;
-  facts: HiveWorkerIntroductionProposalFactV1[];
-}
-
-export type HiveWorkerIntroductionReviewStatus =
-  | "queued"
-  | "claimed"
-  | "gather_more"
-  | "review_ready"
-  | "confirmed"
-  | "rejected"
-  | "keep_talking"
-  | "failed"
-  | "stale";
-
-export type HiveWorkerIntroductionReviewState =
-  | "inactive"
-  | "awaiting_context"
-  | "pending"
-  | "claimed"
-  | "retrying"
-  | "gather_more"
-  | "review_ready"
-  | "needs_attention"
-  | "confirmed"
-  | "rejected"
-  | "keep_talking";
-
-export interface HiveWorkerIntroductionReviewProjection {
-  worker_id: string;
-  lifecycle_status: HiveWorkerIntroductionStatus;
-  state: HiveWorkerIntroductionReviewState;
-  current_through_message_id?: number | null;
-  review_through_message_id?: number | null;
-  review_status?: HiveWorkerIntroductionReviewStatus | null;
-  is_current_through: boolean;
-  has_pending_user_input: boolean;
-  attempt_count: number;
-  should_poll: boolean;
-  last_error?: string | null;
-}
-
-export interface HiveWorkerIntroduction {
-  run_id?: string | null;
-  status: HiveWorkerIntroductionStatus;
-  prompt_version: number;
-  opening_message_id?: number | null;
-  proposal?: HiveWorkerIntroductionProposalV1 | null;
-  proposal_revision: number;
-  review_projection: HiveWorkerIntroductionReviewProjection;
-  last_error?: string | null;
-  completed_at?: string | null;
-}
-
-export interface HiveWorkerIntroductionSelectedFact {
-  fact_id: string;
-  final_statement: string;
-}
-
-export interface ConfirmHiveWorkerIntroductionRequest {
-  proposal_id: string;
-  proposal_revision: number;
-  selected_facts: HiveWorkerIntroductionSelectedFact[];
-}
-
-export interface KeepTalkingHiveWorkerIntroductionRequest {
-  proposal_id: string;
-  proposal_revision: number;
-}
-
-export interface CreateHiveWorkerRequest {
-  slug: string;
-  display_name?: string;
-  avatar_color?: string;
-  model?: string;
-  model_key?: ModelKey;
-  permission_mode?: string;
-  autonomy?: HiveWorkerAutonomy;
-  heartbeat_interval_secs?: number;
-  identity?: string;
-  soul?: string;
-}
-
-/** Partial update: absent fields keep their current value. */
-export interface UpdateHiveWorkerRequest {
-  expected_revision: number;
-  display_name?: string;
-  avatar_color?: string;
-  model?: string;
-  model_key?: ModelKey;
-  permission_mode?: string;
-  autonomy?: HiveWorkerAutonomy;
-  heartbeat_interval_secs?: number;
-  identity?: string;
-  soul?: string;
-}
-
-export interface SetHiveWorkerStatusRequest {
-  expected_revision: number;
-}
-
-export type HiveWorkerGovernorDisposition = "allow" | "defer" | "deny";
-export type HiveWorkerGovernorGateReason =
-  | "policy_unavailable"
-  | "unresolved_provider_call"
-  | "daily_call_cap_reached"
-  | "daily_token_cap_reached"
-  | "quiet_hours"
-  | "idle_backoff";
-export type HiveWorkerGovernorOrigin = "user_dm" | "workflow_rollover";
-
-export interface HiveWorkerGovernorPolicy {
-  worker_id: string;
-  revision: number;
-  daily_call_limit: number;
-  daily_token_limit: number;
-  timezone: string;
-  quiet_start_minute?: number | null;
-  quiet_end_minute?: number | null;
-  quiet_gap_policy: "shift_forward" | "skip";
-  quiet_fold_policy: "first" | "second";
-  idle_base_secs: number;
-  idle_max_secs: number;
-  tracking_started_at: string;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface HiveWorkerGovernorDailyUsage {
-  local_day: string;
-  timezone: string;
-  starts_at: string;
-  resets_at: string;
-  calls_used: number;
-  calls_limit: number;
-  tokens_used_or_reserved: number;
-  tokens_limit: number;
-}
-
-export interface HiveWorkerGovernorIdleProjection {
-  lane_key: string;
-  idle_streak: number;
-  not_before?: string | null;
-  last_material_at?: string | null;
-  last_outcome_run_id?: string | null;
-}
-
-export interface HiveWorkerGovernorDecision {
-  disposition: HiveWorkerGovernorDisposition;
-  primary_reason?: HiveWorkerGovernorGateReason | null;
-  reasons: HiveWorkerGovernorGateReason[];
-  evaluated_at: string;
-  next_eligible_at?: string | null;
-  policy_revision: number;
-  tracking_started_at: string;
-  daily: HiveWorkerGovernorDailyUsage;
-  idle: HiveWorkerGovernorIdleProjection;
-  override_grant_id?: string | null;
-}
-
-export interface HiveWorkerGovernorLaneDecision {
-  origin: HiveWorkerGovernorOrigin;
-  lane_key: "dm";
-  /** Minimum reservation probe; the executor rechecks its exact request. */
-  reservation_tokens: number;
-  decision: HiveWorkerGovernorDecision;
-}
-
-export interface HiveWorkerGovernorCurrencyCost {
-  currency: string;
-  /** Exact decimal string; JSON numbers cannot preserve the SQLite u64 range. */
-  estimated_cost_microunits: string;
-  priced_call_count: number;
-}
-
-export interface HiveWorkerGovernorDailyCost {
-  local_day: string;
-  timezone: string;
-  starts_at: string;
-  resets_at: string;
-  by_currency: HiveWorkerGovernorCurrencyCost[];
-  unpriced_call_count: number;
-}
-
-/** Aggregate-only exact Worker-DM projection; no provider request content. */
-export interface HiveWorkerGovernorProjection {
-  schema_version: 1;
-  worker_id: string;
-  worker_revision: number;
-  dm_session_id: string;
-  evaluated_at: string;
-  policy: HiveWorkerGovernorPolicy;
-  daily: HiveWorkerGovernorDailyUsage;
-  autonomous_dm: HiveWorkerGovernorLaneDecision;
-  foreground_dm: HiveWorkerGovernorLaneDecision;
-  unresolved_started_count: number;
-  response_loss_recovery_required: boolean;
-  estimated_daily_cost: HiveWorkerGovernorDailyCost;
-}
-
-export type HiveWorkerGovernorRecoveryResponse = {
-  worker_id: string;
-  grant_id: string;
-  expires_at: string;
-  status:
-    | "granted"
-    | "already_available"
-    | "response_loss_acknowledged_with_grant";
-  bypass_unresolved_provider_call: true;
-} | {
-  worker_id: string;
-  grant_id: null;
-  expires_at: null;
-  status: "response_loss_acknowledged";
-  bypass_unresolved_provider_call: false;
-};
-
-export type HiveWorkerGoalAction =
-  | "create_goal"
-  | "approve_plan"
-  | "activate"
-  | "pause"
-  | "cancel"
-  | "set_workspace"
-  | "resolve_acceptance";
-
-export interface HiveWorkerGoalWorkspace {
-  mode: WorkspaceMode;
-  working_dir?: string | null;
-  project_dir?: string | null;
-}
-
-export interface HiveWorkerGoalRun {
-  run_id: string;
-  run_status: string;
-  attempt_id: string;
-  attempt_status: string;
-}
-
-export interface HiveWorkerGoalPendingCriterion {
-  criterion_id: string;
-  description: string;
-}
-
-export type HiveWorkerGoalAttemptOutcome =
-  | "succeeded"
-  | "progressed"
-  | "blocked"
-  | "failed"
-  | "cancelled"
-  | "budget_exhausted"
-  | "needs_attention";
-
-export type HiveWorkerGoalEvidenceKind =
-  | "workspace_observation"
-  | "workspace_mutation"
-  | "verification"
-  | "tool_failure"
-  | "runtime";
-
-export interface HiveWorkerGoalSourceEvidence {
-  kind: HiveWorkerGoalEvidenceKind;
-  summary: string;
-}
-
-export interface HiveWorkerGoalSourceEffect {
-  summary: string;
-  workspace_mutated: boolean;
-}
-
-export interface HiveWorkerGoalOutcomeCounters {
-  provider_calls: number;
-  turns: number;
-  tool_calls: number;
-  successful_tool_calls: number;
-  failed_tool_calls: number;
-  research_actions: number;
-}
-
-export interface HiveWorkerGoalAcceptanceSourceSummary {
-  outcome: HiveWorkerGoalAttemptOutcome;
-  evidence: HiveWorkerGoalSourceEvidence[];
-  effect: HiveWorkerGoalSourceEffect;
-  counters: HiveWorkerGoalOutcomeCounters;
-}
-
-/** Privacy-safe owner review projection; raw provider output is never exposed. */
-export interface HiveWorkerGoalPendingAcceptance {
-  acceptance_run_id: string;
-  source_run_id: string;
-  goal_id: string;
-  attempt_id: string;
-  step_id: string;
-  expected_worker_revision: number;
-  expected_goal_revision: number;
-  step_revision: number;
-  step_description: string;
-  is_final_step: boolean;
-  required_goal_criteria: HiveWorkerGoalPendingCriterion[];
-  source_summary: HiveWorkerGoalAcceptanceSourceSummary;
-}
-
-/** Worker-aware Goal truth; generic Workflow actions are presentation-only. */
-export interface HiveWorkerGoalProjection {
-  schema_version: number;
-  worker_id: string;
-  worker_revision: number;
-  worker_status: HiveWorkerStatus;
-  session_id: string;
-  workspace: HiveWorkerGoalWorkspace;
-  introduction_status?: HiveWorkerIntroductionStatus | null;
-  introduction_ready: boolean;
-  workflow?: WorkflowSnapshot | null;
-  active_run?: HiveWorkerGoalRun | null;
-  pending_acceptance?: HiveWorkerGoalPendingAcceptance | null;
-  attention: string[];
-  read_only_reason?: string | null;
-  allowed_actions: HiveWorkerGoalAction[];
-}
-
-export interface ApproveHiveWorkerGoalRequest {
-  goal_id: string;
-  plan_revision_id: string;
-  expected_worker_revision: number;
-  expected_goal_revision: number;
-}
-
-export interface CreateHiveWorkerGoalRequest {
-  expected_worker_revision: number;
-  goal: CreateGoalInput;
-  plan: WorkflowPlanProposalInput;
-}
-
-export interface MutateHiveWorkerGoalRequest {
-  goal_id: string;
-  expected_worker_revision: number;
-  expected_goal_revision: number;
-}
-
-export interface TransitionHiveWorkerGoalRequest
-  extends MutateHiveWorkerGoalRequest {
-  reason: string;
-}
-
-export interface SetHiveWorkerWorkspaceRequest {
-  expected_worker_revision: number;
-  workspace_mode: WorkspaceMode;
-  working_dir?: string | null;
-  project_dir?: string | null;
-}
-
-export type HiveWorkerGoalAcceptanceDecision = "accept" | "reject";
-export type HiveWorkerGoalCriterionDecision = "passed" | "failed" | "waived";
-
-export interface HiveWorkerGoalCriterionAcceptance {
-  criterion_id: string;
-  decision: HiveWorkerGoalCriterionDecision;
-  evidence: string[];
-}
-
-export interface ResolveHiveWorkerGoalAcceptanceRequest {
-  expected_worker_revision: number;
-  acceptance_run_id: string;
-  expected_goal_revision: number;
-  decision: HiveWorkerGoalAcceptanceDecision;
-  reason: string;
-  criteria: HiveWorkerGoalCriterionAcceptance[];
-}
-
-export interface HiveWorkerDmResponse {
-  worker_id: string;
-  session_id: string;
-  title: string;
-  session_type: string;
-  permission_mode: string;
-  created: boolean;
-  agent_state: string;
-}
-
-export type HiveDeliveryStatus =
-  | "pending"
-  | "delivering"
-  | "delivered"
-  | "acked"
-  | "dead_letter";
-
-export type HiveDeliveryPriority = "normal" | "high";
-
-export interface HiveWorkerDelivery {
+export interface Schedule {
   id: string;
-  kind: string;
-  from_worker_id?: string | null;
-  to_worker_id: string;
-  group_id?: string | null;
-  body: string;
-  priority: HiveDeliveryPriority;
-  status: HiveDeliveryStatus;
-  attempt_count: number;
-  max_attempts: number;
-  available_at: string;
-  delivered_at?: string | null;
-  acked_at?: string | null;
-  last_error?: string | null;
-  run_id?: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface HiveWorkerDeliveriesResponse {
-  deliveries: HiveWorkerDelivery[];
-}
-
-export type HiveGroupExecutionMode = "workbench" | "roundtable" | "direct";
-export type HiveGroupStatus = "active" | "archived";
-export type HiveGroupTurnStatus =
-  | "running"
-  | "completed"
-  | "partial"
-  | "failed"
-  | "cancelled";
-export type HiveGroupSenderKind = "user" | "worker" | "system";
-
-/** One member of a group, with roster display data. */
-export interface HiveGroupMember {
-  worker_id: string;
-  slug: string;
-  display_name: string;
-  avatar_color?: string | null;
+  owner_user_id?: string | null;
+  title: string;
+  prompt: string;
+  project_dir?: string | null;
+  recurrence: RecurrenceV1;
+  timezone: string;
+  dst_policy: DstPolicy;
+  status: ScheduleStatus;
   model?: string | null;
-  provider?: string | null;
-  status: string;
-}
-
-/** A group room referencing Workers, with its turn execution policy. */
-export interface HiveGroup {
-  id: string;
-  title: string;
-  execution_mode: HiveGroupExecutionMode;
-  max_rounds: number;
-  max_member_messages_per_turn: number;
-  parallelism: number;
-  context_window_messages: number;
-  status: HiveGroupStatus;
-  default_assignee_worker_id?: string | null;
-  members: HiveGroupMember[];
-  active_turn_id?: string | null;
-  latest_seq: number;
+  next_fire_at?: string | null;
+  last_fired_at?: string | null;
+  last_session_id?: string | null;
+  last_error?: string | null;
   created_at: string;
   updated_at: string;
 }
 
-/** The durable aggregate of one group turn with per-member outcomes. */
-export interface HiveGroupTurn {
-  id: string;
-  group_id: string;
-  trigger_message_id: string;
-  execution_mode: HiveGroupExecutionMode;
-  status: HiveGroupTurnStatus;
-  speaker_plan: string[];
-  next_speaker_index: number;
-  /** Worker-id keyed outcome summaries ({status, run_id?, error?}). */
-  member_outcomes?:
-    | Record<
-      string,
-      { status: string; run_id?: string; error?: string }
-    >
-    | null;
-  started_at: string;
-  finished_at?: string | null;
-}
-
-export interface HiveGroupDetail extends HiveGroup {
-  active_turn?: HiveGroupTurn | null;
-}
-
-export interface HiveGroupsResponse {
-  groups: HiveGroup[];
-}
-
-/** One append-only room message with a per-group monotonic sequence. */
-export interface HiveGroupMessage {
-  id: string;
-  group_id: string;
-  seq: number;
-  sender_kind: HiveGroupSenderKind;
-  sender_worker_id?: string | null;
-  sender_run_id?: string | null;
-  content: string;
-  reply_to_message_id?: string | null;
-  turn_id?: string | null;
-  created_at: string;
-}
-
-export interface HiveGroupMessagesResponse {
-  messages: HiveGroupMessage[];
-  /** Highest sequence represented by this page; safe as the next event cursor. */
-  latest_seq: number;
-}
-
-export interface CreateHiveGroupRequest {
+export interface CreateScheduleInput {
   title: string;
-  execution_mode?: HiveGroupExecutionMode;
-  max_rounds?: number;
-  max_member_messages_per_turn?: number;
-  parallelism?: number;
-  context_window_messages?: number;
-  default_assignee_worker_id?: string;
-  member_worker_ids: string[];
+  prompt: string;
+  project_dir?: string | null;
+  recurrence: RecurrenceV1;
+  timezone?: string;
+  dst_policy?: DstPolicy;
+  model?: string | null;
 }
 
-/**
- * Partial update: absent fields keep their value. An empty
- * default_assignee_worker_id clears the assignment; member_worker_ids
- * replaces the ordered membership (add/remove/reorder).
- */
-export interface UpdateHiveGroupRequest {
+export interface UpdateScheduleInput {
   title?: string;
-  execution_mode?: HiveGroupExecutionMode;
-  max_rounds?: number;
-  max_member_messages_per_turn?: number;
-  parallelism?: number;
-  context_window_messages?: number;
-  default_assignee_worker_id?: string;
-  member_worker_ids?: string[];
+  prompt?: string;
+  project_dir?: string | null;
+  recurrence?: RecurrenceV1;
+  timezone?: string;
+  dst_policy?: DstPolicy;
+  model?: string | null;
 }
 
-export interface SendHiveGroupMessageRequest {
-  message: string;
-  /** Explicit target slugs; omitted = server-side mention parsing. */
-  mentions_override?: string[];
+export interface ScheduleListResponse {
+  schedules: Schedule[];
 }
 
-/** Durable acceptance of one group turn. */
-export interface SendHiveGroupMessageResponse {
-  group_id: string;
-  turn_id: string;
-  message_id: string;
-  message_seq: number;
-  status: string;
-  target_worker_ids: string[];
-}
-
-/** Room event stream payloads: message appends and turn transitions. */
-export type HiveGroupEvent =
-  | { type: "message"; message: HiveGroupMessage }
-  | { type: "turn"; turn: HiveGroupTurn };
-
-// Content-free mobile diagnostics. Keep this contract operational and bounded:
-// never add prompts, responses, credentials, terminal/file contents, or raw URLs.
-export interface MobileDiagnosticUploadBatch {
-  run: {
-    id: string;
-    installation_id: string;
-    app_version: string;
-    build_number: string;
-    platform: "ios" | "android" | "web";
-    os_version: string;
-    device_class: string;
-    capture_level: "baseline" | "stress";
-    started_at_ms: number;
-    ended_at_ms: number | null;
-    dropped_event_count: number;
-  };
-  events: Array<{
-    sequence: number;
-    occurred_at_ms: number;
-    monotonic_ms: number;
-    category: string;
-    name: string;
-    duration_ms: number | null;
-    severity: "info" | "warning" | "error";
-    attributes: Record<string, string | number | boolean>;
-  }>;
-  native_payloads: Array<{
-    payload_id: string;
-    kind: "metric" | "diagnostic";
-    received_at_ms: number;
-    payload_json: string;
-  }>;
-  completed: boolean;
-}
-
-export interface MobileDiagnosticUploadResponse {
-  run_id: string;
-  accepted_events: number;
-  accepted_native_payloads: number;
-  dropped_attributes: number;
-}
-
-export interface HiveRunWakeEvent {
-  id: string;
-  timestamp: string;
-  title: string;
-  detail?: string | null;
-  kind: "runtime" | "task";
-  status: string;
+export interface RunScheduleResponse {
+  schedule: Schedule;
+  session_id: string;
 }
 
 // ============================================================================
@@ -2076,8 +1019,8 @@ export interface UsageMetrics {
 
 export type StreamEvent =
   | { type: "text_delta"; delta: string }
-  | { type: "text_delta_with_citations"; delta: string; citations: unknown[] }
-  | { type: "thinking_delta"; thinking: string }
+  | { type: "text_delta_with_citations"; delta: string; citations: Citation[] }
+  | { type: "thinking_delta"; thinking?: string; delta?: string }
   | { type: "thinking_complete"; thinking: string; signature: string }
   | { type: "tool_call_start"; id: string; name: string }
   | {
@@ -2102,6 +1045,7 @@ export type StreamEvent =
   | { type: "web_search_results"; tool_use_id: string; results: unknown[] }
   | { type: "web_fetch_result"; tool_use_id: string; content: unknown }
   | { type: "server_tool_error"; tool_use_id: string; error_code: string }
+  | { type: "awaiting_input"; tool_call_id: string; tool_name: string }
   | { type: "plan_update"; items: PlanItem[] }
   | {
     type: "workflow_updated";
@@ -2147,6 +1091,30 @@ export type StreamEvent =
   | WorkerInputStagedEvent
   | WorkerResponseBoundaryEvent
   | { type: "turn_complete"; turn: number; has_more: boolean }
+  | { type: "run_budget_resolved"; max_turns?: number | null; source: unknown }
+  | { type: "provider_request_prepared"; turn: number; diagnostics: Record<string, unknown> }
+  | {
+    type: "microcompaction_applied";
+    turn: number;
+    generation: number;
+    message_count: number;
+    history_rewritten: boolean;
+    tool_inputs_rewritten: boolean;
+  }
+  | { type: "progress_guard"; telemetry: Record<string, unknown> }
+  | {
+    type: "agent_background_started";
+    delegated_run_id: string;
+    agent_type: string;
+    description: string;
+  }
+  | {
+    type: "agent_background_completed";
+    delegated_run_id: string;
+    agent_type: string;
+    success: boolean;
+    summary: string;
+  }
   | { type: "finish"; session_id: string; stop_reason: string }
   | { type: "error"; error: string }
   // Hive autonomous agent events
@@ -2175,9 +1143,22 @@ export type StreamEvent =
   }
   | { type: "teammate_cancelled"; name: string };
 
+export interface AgentStreamCursor {
+  generation: number;
+  sequence: number;
+}
+
+export interface AgentStreamEnvelope {
+  generation: number;
+  sequence: number;
+  event: StreamEvent;
+}
+
 export interface StreamCallbacks {
-  onTextDelta: (delta: string) => void;
+  onSessionId?: (sessionId: string) => void;
+  onTextDelta: (delta: string, citations?: Citation[]) => void;
   onThinkingDelta: (thinking: string) => void;
+  onThinkingComplete?: (thinking: string, signature: string) => void;
   onToolCallStart: (id: string, name: string) => void;
   onToolCallPreparing?: (
     id: string,
@@ -2189,10 +1170,28 @@ export interface StreamCallbacks {
     name: string,
     args: Record<string, unknown>,
   ) => void;
+  onToolExecuting?: (id: string, name: string) => void;
   onToolResult: (id: string, output: string, isError: boolean) => void;
   onToolOutputDelta: (id: string, delta: string) => void;
+  onServerToolStart?: (id: string, name: string) => void;
+  onServerToolComplete?: (id: string, name: string) => void;
+  onWebSearchResults?: (toolUseId: string, results: unknown[]) => void;
+  onWebFetchResult?: (toolUseId: string, content: unknown) => void;
+  onServerToolError?: (toolUseId: string, errorCode: string) => void;
+  onAwaitingInput?: (toolCallId: string, toolName: string) => void;
   onDelegatedProgress?: (event: DelegatedProgressEvent) => void;
   onDelegationEvent?: (event: DelegationEventResponse) => void;
+  onAgentBackgroundStarted?: (
+    delegatedRunId: string,
+    agentType: string,
+    description: string,
+  ) => void;
+  onAgentBackgroundCompleted?: (
+    delegatedRunId: string,
+    agentType: string,
+    success: boolean,
+    summary: string,
+  ) => void;
   onToolApprovalRequired?: (
     id: string,
     name: string,
@@ -2286,6 +1285,7 @@ export interface GitChangesResponse {
   in_repo: boolean;
   repo_root: string | null;
   files: GitChangedFile[];
+  truncated?: boolean;
 }
 
 export interface GitFileDiffResponse {
@@ -2329,7 +1329,14 @@ export interface ProviderStatus {
   configured: boolean;
   has_oauth: boolean;
   supports_oauth: boolean;
-  auth_methods?: Array<"api_key" | "oauth_browser" | "oauth_device">;
+  auth_methods?: Array<"api_key" | "oauth_browser" | "oauth_device" | "local_endpoint">;
+  is_local?: boolean;
+  base_url?: string | null;
+  default_base_url?: string | null;
+  context_window?: number | null;
+  has_api_key?: boolean;
+  discovered_models?: number | null;
+  connection_error?: string | null;
 }
 
 export interface OAuthDeviceCodeInfo {
@@ -2418,6 +1425,11 @@ export interface ModelInfo {
   id: string;
   display_name: string;
   provider: string;
+  provider_id?: string | null;
+  auth_scope?: string | null;
+  api_format?: string | null;
+  catalog_source?: string | null;
+  catalog_revision?: string | null;
   context_window: number;
   max_output: number;
   /** Legacy flag retained for compatibility; prefer supported_reasoning_levels. */
@@ -2489,12 +1501,35 @@ export interface BrowserCapability {
   live_stream: boolean;
   semantic_actions: boolean;
   agent_chat: boolean;
+  control_leases: boolean;
+  control_lease_version: number;
+  control_lease_ttl_seconds: number;
   reason?: string | null;
+}
+
+/** Public controller identity; mutation authority is intentionally omitted. */
+export interface BrowserControlLeaseSummary {
+  client_id: string;
+  expires_at: string;
+}
+
+/** Ephemeral, in-memory authority for one server-owned Browser session. */
+export interface BrowserControlLease {
+  resource_id: string;
+  client_id: string;
+  lease_token: string;
+  expires_at: string;
+}
+
+export interface TakeBrowserControlResponse {
+  lease: BrowserControlLease;
 }
 
 export interface BrowserSession {
   id: string;
   title: string;
+  /** Canonical project directory frozen when the server-owned session is created. */
+  project_dir: string;
   kind: BrowserSessionKind;
   status: BrowserSessionStatus;
   url?: string | null;
@@ -2504,6 +1539,7 @@ export interface BrowserSession {
   stream_url?: string | null;
   viewers: number;
   controllers: number;
+  controller?: BrowserControlLeaseSummary | null;
   last_error?: string | null;
   created_at: string;
   updated_at: string;
@@ -2517,6 +1553,8 @@ export interface BrowserSessionListResponse {
 
 export interface CreateBrowserSessionRequest {
   title?: string;
+  /** Defaults to the authenticated workspace for older clients. */
+  project_dir?: string;
   kind?: BrowserSessionKind;
   url?: string;
   launch_local?: boolean;
@@ -2685,3 +1723,398 @@ export interface Report extends ReportSummary {
   sources: string[];
   session_id: string;
 }
+
+// ============================================================================
+// Projects, Cross-Thread Search, Queue, Tasks, Tree & Durable Waits
+// ============================================================================
+
+export interface ProjectDto {
+  id: string;
+  name: string;
+  root_path?: string | null;
+  default_branch?: string | null;
+  settings: Record<string, unknown>;
+  is_system: boolean;
+  thread_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateProjectRequest {
+  name: string;
+  root_path?: string | null;
+  default_branch?: string | null;
+  settings?: Record<string, unknown>;
+}
+
+export interface UpdateProjectRequest {
+  name?: string;
+  root_path?: string | null;
+  default_branch?: string | null;
+  settings?: Record<string, unknown>;
+}
+
+export interface ProjectListResponse {
+  projects: ProjectDto[];
+}
+
+export interface ThreadSearchHitDto {
+  message_id: number;
+  session_id: string;
+  session_title: string;
+  project_id?: string | null;
+  project_dir?: string | null;
+  role: string;
+  snippet: string;
+  created_at: string;
+  rank: number;
+}
+
+export interface ThreadSearchResponse {
+  query: string;
+  hits: ThreadSearchHitDto[];
+}
+
+export type QueuedInputStatus =
+  | "queued"
+  | "processing"
+  | "completed"
+  | "cancelled";
+
+export interface QueuedInputDto {
+  id: string;
+  session_id: string;
+  client_turn_id?: string | null;
+  content: unknown;
+  status: QueuedInputStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EnqueueInputRequest {
+  content: unknown;
+  client_turn_id?: string | null;
+}
+
+export interface QueuedInputListResponse {
+  session_id: string;
+  items: QueuedInputDto[];
+}
+
+export type ThreadTaskStatus =
+  | "pending"
+  | "in_progress"
+  | "completed"
+  | "skipped";
+
+export interface ThreadTaskDto {
+  id: string;
+  session_id: string;
+  position: number;
+  title: string;
+  status: ThreadTaskStatus;
+  notes?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateThreadTaskRequest {
+  title: string;
+  status?: ThreadTaskStatus;
+  position?: number;
+  notes?: string | null;
+}
+
+export interface UpdateThreadTaskRequest {
+  title?: string;
+  status?: ThreadTaskStatus;
+  position?: number;
+  notes?: string | null;
+}
+
+export interface ReplaceThreadTasksRequest {
+  tasks: CreateThreadTaskRequest[];
+}
+
+export interface ThreadTaskListResponse {
+  session_id: string;
+  tasks: ThreadTaskDto[];
+}
+
+export interface SessionTreeNode {
+  id: number;
+  parent_message_id: number | null;
+  role: string;
+  entry_kind: string;
+  compaction_checkpoint_id: string | null;
+  preview: string;
+  created_at: string;
+  on_active_branch: boolean;
+  is_active_leaf: boolean;
+  is_branch_leaf: boolean;
+  depth: number;
+}
+
+export interface SessionTree {
+  session_id: string;
+  active_leaf_id: number | null;
+  active_branch_ids: number[];
+  leaf_ids: number[];
+  nodes: SessionTreeNode[];
+}
+
+export interface SwitchBranchRequest {
+  target_message_id: number;
+  summarize_abandoned?: boolean;
+  branch_summary?: string | null;
+}
+
+export interface BranchSwitchResult {
+  session_id: string;
+  previous_leaf_id: number | null;
+  active_leaf_id: number;
+  branch_summary_message_id: number | null;
+  active_message_count: number;
+}
+
+export type SessionWaitKind = "timer" | "child_run" | "process" | "webhook";
+export type SessionWaitStatus = "pending" | "fired" | "cancelled" | "failed";
+
+export interface SessionWait {
+  wait_id: string;
+  session_id: string;
+  kind: SessionWaitKind;
+  target_id: string | null;
+  wake_at: string | null;
+  payload_json: string;
+  status: SessionWaitStatus;
+  fired_at: string | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateSessionWaitRequest {
+  kind: SessionWaitKind;
+  target_id?: string | null;
+  wake_at?: string | null;
+  payload?: unknown;
+}
+
+export interface SessionWaitListResponse {
+  session_id: string;
+  waits: SessionWait[];
+}
+
+// ============================================================================
+// Live Multi-Surface Sync & Composer Drafts
+// ============================================================================
+
+export interface SessionDraftDto {
+  draft_key: string;
+  session_id?: string | null;
+  text: string;
+  revision: number;
+  cursor_offset?: number | null;
+  updated_by_client_id?: string | null;
+  updated_by_surface?: string | null;
+  updated_at?: string | null;
+}
+
+export interface UpdateDraftRequest {
+  text: string;
+  cursor_offset?: number | null;
+  base_revision?: number | null;
+  client_id?: string | null;
+  surface?: string | null;
+}
+
+export interface WorkspaceContinuityResponse {
+  recommended_session_id?: string | null;
+  recommendation_reason?: string | null;
+  global_active_session_id?: string | null;
+  global_active_surface?: string | null;
+  directory_session_id?: string | null;
+  live_session_ids: string[];
+  active_drafts: SessionDraftDto[];
+}
+
+export interface SyncSessionSummaryDto {
+  id: string;
+  title: string;
+  agent_state: string;
+  session_type: string;
+  mode: string;
+  permission_mode: string;
+  model?: string | null;
+  working_dir?: string | null;
+  project_dir?: string | null;
+  token_count: number;
+  pinned: boolean;
+  archived: boolean;
+  has_draft: boolean;
+  updated_at: string;
+}
+
+export interface SyncPresenceClientDto {
+  client_id: string;
+  surface: string;
+  capability: string;
+  typing: boolean;
+  last_seen_at: string;
+}
+
+export type SyncClientMessage =
+  | {
+      type: "hello";
+      client_id: string;
+      surface: string;
+      working_dir?: string | null;
+    }
+  | {
+      type: "subscribe_session";
+      session_id: string;
+      after_generation?: number;
+      after_sequence?: number;
+      focus?: boolean;
+    }
+  | {
+      type: "unsubscribe_session";
+      session_id: string;
+    }
+  | {
+      type: "subscribe_draft";
+      draft_key: string;
+    }
+  | {
+      type: "unsubscribe_draft";
+      draft_key: string;
+    }
+  | {
+      type: "update_draft";
+      draft_key: string;
+      session_id?: string | null;
+      text: string;
+      cursor_offset?: number | null;
+      base_revision?: number;
+      local_seq?: number;
+    }
+  | {
+      type: "set_active_session";
+      session_id: string;
+      working_dir?: string | null;
+    }
+  | {
+      type: "ping";
+    };
+
+export type SyncServerMessage =
+  | {
+      type: "welcome";
+      protocol_version: number;
+      client_id: string;
+      continuity: WorkspaceContinuityResponse;
+    }
+  | {
+      type: "session_synced";
+      session_id: string;
+      agent_state: string;
+      mode: string;
+      permission_mode: string;
+      model?: string | null;
+      live_partial_assistant?: PartialAssistantState | null;
+      pending_interactions: PendingInteractionSnapshot[];
+      recovery?: SessionRecoveryState | null;
+      draft?: SessionDraftDto | null;
+      queued_inputs: QueuedInputDto[];
+      tasks: ThreadTaskDto[];
+      presence: SyncPresenceClientDto[];
+      agent_stream_generation: number;
+      agent_stream_sequence: number;
+    }
+  | {
+      type: "draft_synced";
+      draft: SessionDraftDto;
+    }
+  | {
+      type: "draft_ack";
+      draft_key: string;
+      revision: number;
+      local_seq: number;
+    }
+  | {
+      type: "draft_updated";
+      draft: SessionDraftDto;
+    }
+  | {
+      type: "user_message_added";
+      session_id: string;
+      role: string;
+      content: unknown;
+      origin_client_id?: string | null;
+      origin_surface?: string | null;
+    }
+  | {
+      type: "agent_event";
+      session_id: string;
+      generation: number;
+      sequence: number;
+      event: StreamEvent;
+    }
+  | {
+      type: "approval_resolved";
+      session_id: string;
+      tool_call_id: string;
+      approved: boolean;
+    }
+  | {
+      type: "interaction_resolved";
+      session_id: string;
+      tool_call_id: string;
+      result: string;
+    }
+  | {
+      type: "session_state_changed";
+      session_id: string;
+      agent_state: string;
+    }
+  | {
+      type: "queue_updated";
+      session_id: string;
+      items: QueuedInputDto[];
+    }
+  | {
+      type: "tasks_updated";
+      session_id: string;
+      tasks: ThreadTaskDto[];
+    }
+  | {
+      type: "presence_updated";
+      session_id: string;
+      clients: SyncPresenceClientDto[];
+    }
+  | {
+      type: "session_created";
+      session: SyncSessionSummaryDto;
+    }
+  | {
+      type: "session_updated";
+      session: SyncSessionSummaryDto;
+    }
+  | {
+      type: "session_deleted";
+      session_id: string;
+    }
+  | {
+      type: "active_context_changed";
+      session_id: string;
+      working_dir?: string | null;
+      surface?: string | null;
+    }
+  | {
+      type: "pong";
+    }
+  | {
+      type: "error";
+      message: string;
+    };

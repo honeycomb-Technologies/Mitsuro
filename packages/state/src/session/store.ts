@@ -111,6 +111,8 @@ const WORKER_DM_BLOCKED_BY_NON_CONVERSATION_RUN =
   "Worker direct message is blocked by non-conversation run";
 const QUEUED_RECOVERY_UNCERTAIN_MESSAGE =
   "A queued message may already have been delivered. Review the conversation, then retry or discard that queued message.";
+const SESSION_STOP_PENDING_MESSAGE =
+  "The response is still stopping. Try this message again when Stop finishes.";
 
 function isWorkerDmBlockedByNonConversationRunMessage(
   message: string,
@@ -257,9 +259,23 @@ export function createSessionStore(
     sessionId: string;
     generation: number;
   } | null = null;
-  let workerStopSettlementGeneration = 0;
+  let stopGeneration = 0;
+  // Ordinary responses keep their visible draft on Stop, but detaching SSE is
+  // not evidence that the server stopped. Reconcile the cancellation receipt
+  // against a fresh snapshot before allowing another send.
+  let activeSessionStopSettlement: {
+    sessionId: string;
+    generation: number;
+    readyForSnapshot: boolean;
+    error: string | null;
+  } | null = null;
 
   let localStreamGeneration: number | null = null;
+  let remoteSyncStream: {
+    sessionId: string;
+    ref: AssistantMessageRef;
+    callbacks: StreamCallbacks;
+  } | null = null;
   const stoppedStreamGenerations = new Set<number>();
   const deferredCanonicalReloads = new Set<string>();
   const queuedSuccessorClaims = new Map<string, string>();
@@ -301,33 +317,9 @@ export function createSessionStore(
   }
 
   async function resolveHiveConversationKind(
-    sessionId: string,
+    _sessionId: string,
   ): Promise<"worker_dm" | "primary_hive" | null> {
-    const known = hiveConversationKinds.get(sessionId);
-    if (known) return known;
-    const pending = pendingHiveConversationKinds.get(sessionId);
-    if (pending) return pending;
-
-    const request = (async () => {
-      try {
-        const binding = await client.getHiveWorkerBySession(sessionId);
-        if (binding.session_id !== sessionId) return null;
-        if (binding.kind !== "worker_dm" && binding.kind !== "primary_hive") {
-          return null;
-        }
-        hiveConversationKinds.set(sessionId, binding.kind);
-        return binding.kind;
-      } catch {
-        // An older or temporarily unavailable classifier must not cause an
-        // unkeyed Worker mutation. Unknown Hive requests conservatively use
-        // an idempotency key; ordinary non-Hive Chat remains untouched.
-        return null;
-      } finally {
-        pendingHiveConversationKinds.delete(sessionId);
-      }
-    })();
-    pendingHiveConversationKinds.set(sessionId, request);
-    return request;
+    return null;
   }
 
   function stopPresenceTransport(sessionId?: string | null) {
@@ -426,7 +418,7 @@ export function createSessionStore(
     generation: number,
   ): void {
     if (
-      workerStopSettlementGeneration === generation &&
+      stopGeneration === generation &&
       activeWorkerStopSettlement?.sessionId === sessionId &&
       activeWorkerStopSettlement.generation === generation
     ) {
@@ -442,60 +434,26 @@ export function createSessionStore(
     settlePresentation: () => void,
   ): Promise<void> {
     const isCurrent = () =>
-      workerStopSettlementGeneration === generation &&
+      stopGeneration === generation &&
       getState().sessionId === sessionId &&
       activeWorkerStopSettlement?.sessionId === sessionId &&
       activeWorkerStopSettlement.generation === generation &&
       pendingStoppedWorkerResponse?.sessionId === sessionId &&
       pendingStoppedWorkerResponse.runId === runId;
 
-    // The Stop receipt commits before a running host necessarily reaches its
-    // terminal fence. Rehydrate immediately, but keep the exact run's partial
-    // suppressed until durable Hive runtime state moves to its successor/idle.
     if (isCurrent()) {
       try {
         await getState().loadSession(sessionId, true);
       } catch {
-        // The exact status loop below remains authoritative and retryable.
-      }
-    }
-
-    let retryDelayMs = 250;
-    while (isCurrent()) {
-      try {
-        const status = await client.getHiveSessionStatus(sessionId);
-        if (!isCurrent()) return;
-        const runtime = status.runtime;
-        const stoppedRunSettled = !runtime ||
-          runtime.current_run_id == null ||
-          ["cancelled", "error", "idle"].includes(runtime.status) ||
-          (runId !== null && runtime.current_run_id !== runId);
-        if (stoppedRunSettled) {
+        // loadSession owns the visible error.
+      } finally {
+        if (isCurrent()) {
           getState().stopStatePolling();
-          try {
-            // Keep the stopped-response sentinel installed through the final
-            // canonical reload. A forced host abort can terminalize Hive runtime
-            // before the generic session agent/recovery projection leaves its
-            // stale streaming state; that projection must not resurrect the
-            // discarded Worker draft or retain a recovery poll.
-            await getState().loadSession(sessionId, true);
-          } catch {
-            // loadSession owns the visible error; the untrusted draft is gone.
-          } finally {
-            if (isCurrent()) {
-              getState().stopStatePolling();
-              settlePresentation();
-              pendingStoppedWorkerResponse = null;
-              clearWorkerStopSettlement(sessionId, generation);
-            }
-          }
-          return;
+          settlePresentation();
+          pendingStoppedWorkerResponse = null;
+          clearWorkerStopSettlement(sessionId, generation);
         }
-      } catch {
-        // A transient status failure must not authenticate the stopped draft.
       }
-      await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
-      retryDelayMs = Math.min(retryDelayMs * 2, 2_000);
     }
   }
 
@@ -673,6 +631,11 @@ export function createSessionStore(
     | "refreshDelegationState"
     | "startPresenceHeartbeat"
     | "stopPresenceHeartbeat"
+    | "applyRemoteSessionSynced"
+    | "applyRemoteUserMessage"
+    | "applyRemoteAgentEvent"
+    | "applyRemoteApprovalResolved"
+    | "applyRemoteSessionStateChanged"
     | "cleanup"
   > = {
     sessionId: null,
@@ -707,6 +670,72 @@ export function createSessionStore(
 
   return create<SessionStoreState>((set, get) => {
     readStoreState = get;
+
+    function pendingSessionStop(sessionId: string | null) {
+      const pending = activeSessionStopSettlement;
+      return pending?.sessionId === sessionId &&
+          pending.generation === stopGeneration
+        ? pending
+        : null;
+    }
+
+    function reconcileSessionStopSnapshot(
+      sessionId: string,
+      serverState: ApiSessionStateResponse | null,
+    ): void {
+      const pending = pendingSessionStop(sessionId);
+      if (!pending || get().sessionId !== sessionId) return;
+      if (
+        pending.readyForSnapshot && serverState &&
+        (pending.error !== null ||
+          isTerminalSessionAgentState(serverState.agent_state) ||
+          isActionableSessionAgentState(serverState.agent_state))
+      ) {
+        // AskUser/PlanConfirm can finish before Cancel reaches the server.
+        // Their authoritative awaiting_input snapshot settles this response
+        // while preserving the interaction for a later user continuation.
+        // A live tool approval remains tool_executing and keeps Stop pending.
+        activeSessionStopSettlement = null;
+        if (pending.error) set({ error: pending.error });
+        return;
+      }
+      // A missing/old snapshot or a still-running accepted Stop must not make
+      // the composer look idle. Polling owns the terminal/actionable transition.
+      set({
+        isLoading: !pending.readyForSnapshot,
+        isStreaming: true,
+        ...(pending.error ? { error: pending.error } : {}),
+      });
+    }
+
+    async function stopOrdinarySession(sessionId: string, generation: number) {
+      const settlement = pendingSessionStop(sessionId);
+      if (!settlement || settlement.generation !== generation) return;
+      const isCurrent = () =>
+        get().sessionId === sessionId &&
+        pendingSessionStop(sessionId) === settlement;
+      try {
+        await client.cancelSession(sessionId);
+      } catch (error) {
+        if (!isCurrent()) return;
+        settlement.error = toErrorMessage(error, "Unable to stop the response");
+        set({ error: settlement.error });
+      }
+      if (!isCurrent()) return;
+      // A load started before the receipt cannot prove Stop's outcome. Let it
+      // drain, then request a fresh canonical transcript/status pair.
+      await inFlightSessionLoads.get(sessionId);
+      await inFlightSessionHydrations.get(sessionId)?.catch(() => {});
+      if (!isCurrent()) return;
+      settlement.readyForSnapshot = true;
+      await get().loadSession(sessionId, true);
+      if (!isCurrent()) return;
+      // loadSession also handles errors internally. If it could not establish
+      // terminal state, retain pending ownership and retry through normal polls.
+      reconcileSessionStopSnapshot(sessionId, null);
+      get().startStatePolling(sessionId);
+    }
+
     function applyStreamFailure(err: unknown) {
       set((s) => ({
         isLoading: false,
@@ -810,19 +839,22 @@ export function createSessionStore(
 
     function createRecoveringStreamCallbacks(
       callbacks: StreamCallbacks,
-      sessionId: string | null,
+      sessionId: string | null | (() => string | null),
       recoveryRef: { promise: Promise<boolean> | null },
     ): StreamCallbacks {
       return {
         ...callbacks,
         onError: (error) => {
-          if (!sessionId) {
+          const resolvedSessionId = typeof sessionId === "function"
+            ? sessionId()
+            : sessionId;
+          if (!resolvedSessionId) {
             callbacks.onError(error);
             return;
           }
 
           if (!recoveryRef.promise) {
-            recoveryRef.promise = recoverAfterStreamInterruption(sessionId)
+            recoveryRef.promise = recoverAfterStreamInterruption(resolvedSessionId)
               .then(
                 (recovered) => {
                   if (!recovered) {
@@ -1126,7 +1158,7 @@ export function createSessionStore(
         const invocationSessionId = get().sessionId;
         const invocationSelectionGeneration = sessionSelectionGeneration;
         const invocationStopSettlementGeneration =
-          workerStopSettlementGeneration;
+          stopGeneration;
         if (
           invocationSessionId &&
           queuedSuccessorRecovery.isDeletionAdmitted(invocationSessionId)
@@ -1168,11 +1200,14 @@ export function createSessionStore(
         if (
           pendingStop &&
           pendingStop.sessionId === get().sessionId &&
-          pendingStop.generation === workerStopSettlementGeneration
+          pendingStop.generation === stopGeneration
         ) {
           throw new Error(
             "The Hive Worker is still stopping. Try this message again when Stop finishes.",
           );
+        }
+        if (pendingSessionStop(get().sessionId)) {
+          throw new Error(SESSION_STOP_PENDING_MESSAGE);
         }
         if (queuedSuccessor) {
           const claimSessionId = queuedSuccessor.sessionId;
@@ -1216,7 +1251,7 @@ export function createSessionStore(
             };
             if (
               !isInvocationCurrent() ||
-              workerStopSettlementGeneration !==
+              stopGeneration !==
                 invocationStopSettlementGeneration ||
               queuedSuccessorRecovery.isDeletionAdmitted(claimSessionId) ||
               queuedSuccessorClaims.get(claimSessionId) !== queuedClaimToken
@@ -1531,7 +1566,7 @@ export function createSessionStore(
           if (
             !isInvocationCurrent() ||
             queuedSuccessorRecovery.isDeletionAdmitted(steerSessionId) ||
-            workerStopSettlementGeneration !==
+            stopGeneration !==
               invocationStopSettlementGeneration
           ) {
             await releaseUndispatchedQueuedSuccessor(queuedSuccessor);
@@ -2242,12 +2277,17 @@ export function createSessionStore(
                   isStreamGenerationCurrent() && get().sessionId === sessionId,
                 expectedSessionId: pollingSessionId,
                 onSessionOwnershipChange: (sessionId) => {
+                  const wasUnbound = streamOwnedSessionId === null;
                   streamOwnedSessionId = sessionId;
+                  if (wasUnbound && isStreamAttached()) {
+                    get().startStatePolling(sessionId);
+                  }
                 },
                 onFirstEvent: finishConnectSpan,
                 onDelegationEvent: () => {
-                  if (pollingSessionId) {
-                    get().refreshDelegationState(pollingSessionId);
+                  const targetSessionId = streamOwnedSessionId ?? pollingSessionId;
+                  if (targetSessionId) {
+                    get().refreshDelegationState(targetSessionId);
                   }
                 },
                 onWorkerResponseBoundaryChange: (boundary) => {
@@ -2284,7 +2324,7 @@ export function createSessionStore(
                 consumeCanonicalReload: (sessionId) =>
                   deferredCanonicalReloads.delete(sessionId),
               }),
-              pollingSessionId,
+              () => streamOwnedSessionId,
               streamRecovery,
             ),
             streamGeneration,
@@ -2295,13 +2335,17 @@ export function createSessionStore(
         const callbacks: StreamCallbacks = {
           ...guardedCallbacks,
           onFinish: (sessionId, stopReason) => {
-            if (sessionId !== streamOwnedSessionId) {
+            if (
+              streamOwnedSessionId !== null &&
+              sessionId !== streamOwnedSessionId
+            ) {
               terminalStreamError = new Error(
                 "The stream finished for a different conversation.",
               );
               guardedCallbacks.onError(terminalStreamError.message);
               return;
             }
+            streamOwnedSessionId ??= sessionId;
             if (isStreamAttached()) {
               if (chatIdempotencyKey && !workerRequestAccepted) {
                 terminalStreamError = new Error(
@@ -2424,6 +2468,7 @@ export function createSessionStore(
               ? undefined
               : state.permissionMode,
             mode: effectiveSessionType === "code" ? state.mode : undefined,
+            draft_key: sendOptions?.draftKey,
           };
 
           if (state.sessionId && effectiveSessionType === "hive") {
@@ -2494,7 +2539,7 @@ export function createSessionStore(
               queuedSuccessorRecovery.isDeletionAdmitted(
                 queuedSuccessor.sessionId,
               ) ||
-              workerStopSettlementGeneration !==
+              stopGeneration !==
                 invocationStopSettlementGeneration
             ) {
               await releaseUndispatchedQueuedSuccessor(queuedSuccessor);
@@ -2848,7 +2893,7 @@ export function createSessionStore(
           activeWorkerResponseBoundary = null;
           pendingStoppedWorkerResponse = null;
           activeWorkerStopSettlement = null;
-          workerStopSettlementGeneration += 1;
+          stopGeneration += 1;
           deferredCanonicalReloads.delete(sessionId);
           get().stopStatePolling();
           stopPresenceTransport(sessionId);
@@ -2989,61 +3034,10 @@ export function createSessionStore(
         return admissionPromise;
       },
 
-      // -- ensureHiveMainSession ----------------------------------------------
+      // -- ensureHiveMainSession (retired with Hive daemon) -------------------
 
       async ensureHiveMainSession() {
-        const originSessionId = get().sessionId;
-        const originSelectionGeneration = sessionSelectionGeneration;
-        const isEnsureOriginCurrent = () =>
-          sessionSelectionGeneration === originSelectionGeneration &&
-          get().sessionId === originSessionId;
-        let resolvedMainId: string | null = null;
-        try {
-          const main = await client.ensureHiveMain();
-          if (!isEnsureOriginCurrent()) return null;
-          const mainId = main.session_id?.trim();
-          if (!mainId) {
-            set({
-              error: "Hive companion session is unavailable.",
-              isLoading: false,
-            });
-            return null;
-          }
-          resolvedMainId = mainId;
-          hiveConversationKinds.set(mainId, "primary_hive");
-
-          if (get().sessionId === mainId && get().sessionType === "hive") {
-            // Already on companion — soft refresh without interrupting a stream.
-            if (!get().isStreaming) {
-              await get().loadSession(mainId, true);
-            }
-            return get().sessionId === mainId ? mainId : null;
-          }
-
-          if (get().isStreaming) {
-            get().stopStreaming();
-          }
-          await get().loadSession(mainId);
-          if (get().sessionId !== mainId) return null;
-          // Guarantee sessionType is hive even if list metadata lags.
-          if (get().sessionId === mainId && get().sessionType !== "hive") {
-            set({ sessionType: "hive" });
-          }
-          return mainId;
-        } catch (err) {
-          const currentSessionId = get().sessionId;
-          if (
-            currentSessionId !== originSessionId &&
-            currentSessionId !== resolvedMainId
-          ) {
-            return null;
-          }
-          set({
-            isLoading: false,
-            error: toErrorMessage(err, "Failed to open Hive companion"),
-          });
-          return null;
-        }
+        return null;
       },
 
       // -- loadSession --------------------------------------------------------
@@ -3084,7 +3078,7 @@ export function createSessionStore(
             activeWorkerResponseBoundary = null;
             pendingStoppedWorkerResponse = null;
             activeWorkerStopSettlement = null;
-            workerStopSettlementGeneration += 1;
+            stopGeneration += 1;
             get().stopStatePolling();
             stopPresenceTransport(previousSessionId);
             planStore.getState().setWorkflow(null);
@@ -3253,17 +3247,43 @@ export function createSessionStore(
               get().sessionId !== sessionId
             ) return;
             const recovery = queuedRecoveryForSession(sessionId);
-            set((state) => ({
-              messages: recovery.messages(state.messages),
-              queuedMessages: mergeQueuedPayloads(
+            set((state) => {
+              const nextMessages = recovery.messages(state.messages);
+              const nextQueuedMessages = mergeQueuedPayloads(
                 recovery.queuedMessages,
                 state.queuedMessages,
-              ),
-              queuedRecoveryBlocked: recovery.blocked,
-              error: recovery.blocked
+              );
+              const nextError = recovery.blocked
                 ? QUEUED_RECOVERY_UNCERTAIN_MESSAGE
-                : state.error,
-            }));
+                : state.error;
+              const sameMessages =
+                nextMessages === state.messages ||
+                (nextMessages.length === state.messages.length &&
+                  nextMessages.every(
+                    (message, idx) => message === state.messages[idx],
+                  ));
+              const sameQueued =
+                nextQueuedMessages.length === state.queuedMessages.length &&
+                nextQueuedMessages.every(
+                  (item, idx) => item === state.queuedMessages[idx],
+                );
+              if (
+                sameMessages &&
+                sameQueued &&
+                recovery.blocked === state.queuedRecoveryBlocked &&
+                nextError === state.error
+              ) {
+                return state;
+              }
+              return {
+                messages: sameMessages ? state.messages : nextMessages,
+                queuedMessages: sameQueued
+                  ? state.queuedMessages
+                  : nextQueuedMessages,
+                queuedRecoveryBlocked: recovery.blocked,
+                error: nextError,
+              };
+            });
           }).catch(() => {
             if (
               selectionGeneration === sessionSelectionGeneration &&
@@ -3467,6 +3487,27 @@ export function createSessionStore(
                   const nextMode = serverState?.mode ?? nextSnapshot.mode;
                   const nextPermissionMode = serverState?.permission_mode ??
                     nextSnapshot.permissionMode;
+                  const rawNextMessages = hydratedQueuedRecovery.messages(
+                    hydratedMessages,
+                  );
+                  const nextMessages =
+                    rawNextMessages.length === s.messages.length &&
+                      rawNextMessages.every(
+                        (message, idx) => message === s.messages[idx],
+                      )
+                      ? s.messages
+                      : rawNextMessages;
+                  const rawNextQueued = mergeQueuedPayloads(
+                    hydratedQueuedRecovery.queuedMessages,
+                    s.queuedMessages,
+                  );
+                  const nextQueuedMessages =
+                    rawNextQueued.length === s.queuedMessages.length &&
+                      rawNextQueued.every(
+                        (item, idx) => item === s.queuedMessages[idx],
+                      )
+                      ? s.queuedMessages
+                      : rawNextQueued;
                   return {
                     ...s,
                     sessionId: nextSnapshot.sessionId,
@@ -3495,13 +3536,8 @@ export function createSessionStore(
                       : previousSessionId === nextSnapshot.sessionId
                       ? s.error
                       : null,
-                    messages: hydratedQueuedRecovery.messages(
-                      hydratedMessages,
-                    ),
-                    queuedMessages: mergeQueuedPayloads(
-                      hydratedQueuedRecovery.queuedMessages,
-                      s.queuedMessages,
-                    ),
+                    messages: nextMessages,
+                    queuedMessages: nextQueuedMessages,
                     queuedRecoveryBlocked: hydratedQueuedRecovery.blocked,
                     isLoading: false,
                     isStreaming: isActiveSessionAgentState(
@@ -3524,6 +3560,7 @@ export function createSessionStore(
                 finishSnapshotPublishSpan();
               }
             })();
+            reconcileSessionStopSnapshot(sessionId, serverState);
             queueMicrotask(() => resumeQueuedRecovery(sessionId));
             try {
               storage.set(
@@ -3668,7 +3705,7 @@ export function createSessionStore(
         activeWorkerResponseBoundary = null;
         pendingStoppedWorkerResponse = null;
         activeWorkerStopSettlement = null;
-        workerStopSettlementGeneration += 1;
+        stopGeneration += 1;
         get().stopStatePolling();
         stopPresenceTransport(current.sessionId);
         set({
@@ -3705,7 +3742,7 @@ export function createSessionStore(
         activeWorkerResponseBoundary = null;
         pendingStoppedWorkerResponse = null;
         activeWorkerStopSettlement = null;
-        workerStopSettlementGeneration += 1;
+        stopGeneration += 1;
         get().stopStatePolling();
         stopPresenceTransport(current.sessionId);
         const nextPermissionMode = permissionMode ?? current.permissionMode;
@@ -3923,6 +3960,9 @@ export function createSessionStore(
         if (!state.sessionId) {
           throw new Error("No active session");
         }
+        if (pendingSessionStop(state.sessionId)) {
+          throw new Error(SESSION_STOP_PENDING_MESSAGE);
+        }
 
         set((s) => ({
           messages: s.messages.map((m) => ({
@@ -4063,6 +4103,9 @@ export function createSessionStore(
       async submitToolApproval(toolCallId: string, approved: boolean) {
         const state = get();
         if (!state.sessionId) return;
+        if (pendingSessionStop(state.sessionId)) {
+          throw new Error(SESSION_STOP_PENDING_MESSAGE);
+        }
         const targetSessionId = state.sessionId;
         const approvalAttachmentGeneration = streamAttachmentGeneration;
         const isApprovalOriginCurrent = () =>
@@ -4105,7 +4148,7 @@ export function createSessionStore(
         activeWorkerResponseBoundary = null;
         pendingStoppedWorkerResponse = null;
         activeWorkerStopSettlement = null;
-        workerStopSettlementGeneration += 1;
+        stopGeneration += 1;
         get().stopStatePolling();
         get().stopPresenceHeartbeat(activeSessionId);
         set((s) => ({
@@ -4125,6 +4168,9 @@ export function createSessionStore(
           options.expectedSessionId &&
           options.expectedSessionId !== activeSessionId
         ) {
+          return;
+        }
+        if (pendingSessionStop(activeSessionId)?.readyForSnapshot === false) {
           return;
         }
         const workerBoundary = activeSessionId !== null &&
@@ -4151,7 +4197,7 @@ export function createSessionStore(
         localStreamGeneration = null;
         activeHiveStreamOwner = null;
         activeWorkerResponseBoundary = null;
-        const stopSettlementGeneration = ++workerStopSettlementGeneration;
+        const stopSettlementGeneration = ++stopGeneration;
         pendingStoppedWorkerResponse = shouldCancel && isWorkerResponse &&
             activeSessionId !== null
           ? workerBoundary ?? { sessionId: activeSessionId, runId: null }
@@ -4163,10 +4209,19 @@ export function createSessionStore(
             generation: stopSettlementGeneration,
           }
           : null;
+        activeSessionStopSettlement = shouldCancel && !isWorkerResponse &&
+            activeSessionId
+          ? {
+            sessionId: activeSessionId,
+            generation: stopSettlementGeneration,
+            readyForSnapshot: false,
+            error: null,
+          }
+          : null;
         get().stopStatePolling();
         set((s) => ({
-          isLoading: false,
-          isStreaming: false,
+          isLoading: shouldCancel && !isWorkerResponse,
+          isStreaming: shouldCancel && !isWorkerResponse,
           isThinking: false,
           thinkingContent: "",
           messages: pruneEmptyAssistantMessages(
@@ -4177,7 +4232,7 @@ export function createSessionStore(
         }));
         if (!shouldCancel || !activeSessionId) return;
         if (!workerBoundary && !isWorkerResponse) {
-          void client.cancelSession(activeSessionId).catch(() => undefined);
+          void stopOrdinarySession(activeSessionId, stopSettlementGeneration);
           return;
         }
         void (async () => {
@@ -4186,7 +4241,7 @@ export function createSessionStore(
               await client.cancelSession(activeSessionId);
             } catch (error) {
               if (
-                workerStopSettlementGeneration !== stopSettlementGeneration ||
+                stopGeneration !== stopSettlementGeneration ||
                 get().sessionId !== activeSessionId
               ) {
                 return;
@@ -4207,7 +4262,7 @@ export function createSessionStore(
                 );
               }
               if (
-                workerStopSettlementGeneration === stopSettlementGeneration &&
+                stopGeneration === stopSettlementGeneration &&
                 get().sessionId === activeSessionId
               ) {
                 set({ error: stopError });
@@ -4215,7 +4270,7 @@ export function createSessionStore(
               return;
             }
             if (
-              workerStopSettlementGeneration !== stopSettlementGeneration ||
+              stopGeneration !== stopSettlementGeneration ||
               get().sessionId !== activeSessionId
             ) {
               return;
@@ -4244,7 +4299,7 @@ export function createSessionStore(
             await client.cancelSession(activeSessionId);
           } catch (error) {
             if (
-              workerStopSettlementGeneration !== stopSettlementGeneration ||
+              stopGeneration !== stopSettlementGeneration ||
               get().sessionId !== activeSessionId
             ) {
               return;
@@ -4265,7 +4320,7 @@ export function createSessionStore(
               );
             }
             if (
-              workerStopSettlementGeneration === stopSettlementGeneration &&
+              stopGeneration === stopSettlementGeneration &&
               get().sessionId === activeSessionId
             ) {
               set({ error: stopError });
@@ -4336,6 +4391,7 @@ export function createSessionStore(
                 metadataOnly: isLocalStreamAttached(),
               },
             );
+            reconcileSessionStopSnapshot(sessionId, serverState);
             if (
               generation !== statePollingGeneration ||
               get().sessionId !== sessionId
@@ -4349,7 +4405,7 @@ export function createSessionStore(
               shouldStopSessionStatePolling(
                 serverState.agent_state,
                 serverState.delegation_groups,
-              )
+              ) && !pendingSessionStop(sessionId)
             ) {
               const terminalError = sessionAgentErrorMessage(serverState);
               const terminalSelectionGeneration = sessionSelectionGeneration;
@@ -4477,10 +4533,184 @@ export function createSessionStore(
         stopPresenceTransport(sessionId);
       },
 
+      // -- real-time /ws/sync ingestion ---------------------------------------
+
+      applyRemoteSessionSynced(msg) {
+        if (disposed || get().sessionId !== msg.session_id) return;
+        const serverState: ApiSessionStateResponse = {
+          id: msg.session_id,
+          agent_state: msg.agent_state,
+          started_at: null,
+          last_event_at: null,
+          mode: msg.mode === "plan" ? "plan" : "build",
+          permission_mode:
+            msg.permission_mode === "supervised" ? "supervised" : "autonomous",
+          recovery: msg.recovery ?? null,
+          pending_interactions: msg.pending_interactions,
+          live_partial_assistant: msg.live_partial_assistant ?? null,
+          agent_stream_generation: msg.agent_stream_generation,
+          agent_stream_sequence: msg.agent_stream_sequence,
+        };
+        rememberServerState(msg.session_id, serverState);
+        applySessionSnapshot(
+          msg.session_id,
+          serverState,
+          true,
+          set,
+          get,
+          planStore,
+          { metadataOnly: isLocalStreamAttached() },
+        );
+      },
+
+      applyRemoteUserMessage(sessionId, content) {
+        if (disposed || get().sessionId !== sessionId || isLocalStreamAttached()) {
+          return;
+        }
+        let text = "";
+        if (typeof content === "string") {
+          text = content.trim();
+        } else if (Array.isArray(content)) {
+          text = content
+            .map((block: unknown) => {
+              if (
+                block &&
+                typeof block === "object" &&
+                (block as { type?: unknown }).type === "text" &&
+                typeof (block as { text?: unknown }).text === "string"
+              ) {
+                return (block as { text: string }).text;
+              }
+              return "";
+            })
+            .filter(Boolean)
+            .join("\n\n")
+            .trim();
+        }
+        if (!text) return;
+
+        remoteSyncStream = null;
+        set((state) => {
+          const recent = state.messages.slice(-2);
+          const duplicate = recent.some(
+            (m) => m.role === "user" && m.content.trim() === text,
+          );
+          if (duplicate) {
+            return { isStreaming: true, error: null };
+          }
+          const userRow: ChatMessage = {
+            id: createChatMessageId("sync-user"),
+            role: "user",
+            content: text,
+          };
+          const assistantRow = createStreamingAssistantMessage();
+          return {
+            messages: [
+              ...finalizeTransientAssistantMessages(state.messages),
+              userRow,
+              assistantRow,
+            ],
+            isStreaming: true,
+            isLoading: false,
+            error: null,
+          };
+        });
+      },
+
+      applyRemoteAgentEvent(sessionId, event) {
+        if (disposed || get().sessionId !== sessionId || isLocalStreamAttached()) {
+          return;
+        }
+        if (!remoteSyncStream || remoteSyncStream.sessionId !== sessionId) {
+          const existingMessages = get().messages;
+          const tail = existingMessages[existingMessages.length - 1];
+          const existingStreaming =
+            tail &&
+            tail.role === "assistant" &&
+            (tail.kind === "streaming" || tail.kind === "live_partial")
+              ? { ...tail, kind: "streaming" as const }
+              : createStreamingAssistantMessage();
+          const ref: AssistantMessageRef = { current: existingStreaming };
+          const callbacks = createStreamCallbacks(ref, set, get, {
+            planStore,
+            sessionsStore,
+            persistSessionMode: persistMode,
+            isActive: () =>
+              !disposed &&
+              get().sessionId === sessionId &&
+              !isLocalStreamAttached(),
+            isSessionCurrent: (sid) => !disposed && get().sessionId === sid,
+            expectedSessionId: sessionId,
+          });
+          remoteSyncStream = { sessionId, ref, callbacks };
+          if (!get().isStreaming) {
+            set({ isStreaming: true, isLoading: false, error: null });
+          }
+        }
+        const active = remoteSyncStream;
+        client.dispatchStreamEvent(event, active.callbacks);
+        if (event.type === "finish" || event.type === "error") {
+          remoteSyncStream = null;
+        }
+      },
+
+      applyRemoteApprovalResolved(sessionId, toolCallId, approved) {
+        if (disposed || get().sessionId !== sessionId) return;
+        set((state) => {
+          let changed = false;
+          const messages = state.messages.map((message) => {
+            if (!message.toolCalls?.length) return message;
+            let tcChanged = false;
+            const toolCalls = message.toolCalls.map((tc) => {
+              if (
+                tc.id === toolCallId &&
+                tc.status === "awaiting_approval"
+              ) {
+                tcChanged = true;
+                changed = true;
+                return {
+                  ...tc,
+                  status: (approved ? "running" : "error") as typeof tc.status,
+                };
+              }
+              return tc;
+            });
+            return tcChanged ? { ...message, toolCalls } : message;
+          });
+          return changed ? { messages } : state;
+        });
+      },
+
+      applyRemoteSessionStateChanged(sessionId, agentState) {
+        if (disposed || get().sessionId !== sessionId || isLocalStreamAttached()) {
+          return;
+        }
+        const active = isActiveSessionAgentState(agentState);
+        if (active) {
+          if (!get().isStreaming) {
+            set({ isStreaming: true, isLoading: false });
+          }
+        } else if (isTerminalSessionAgentState(agentState) || agentState === "idle") {
+          remoteSyncStream = null;
+          if (get().isStreaming) {
+            set((state) => ({
+              isStreaming: false,
+              isLoading: false,
+              isThinking: false,
+              thinkingContent: "",
+              messages: pruneEmptyAssistantMessages(
+                finalizeTransientAssistantMessages(state.messages),
+              ),
+            }));
+          }
+        }
+      },
+
       // -- cleanup ------------------------------------------------------------
 
       cleanup() {
         disposed = true;
+        remoteSyncStream = null;
         queuedSuccessorRecovery.dispose();
         sessionSelectionGeneration += 1;
         streamAttachmentGeneration += 1;
@@ -4491,7 +4721,7 @@ export function createSessionStore(
         activeWorkerResponseBoundary = null;
         pendingStoppedWorkerResponse = null;
         activeWorkerStopSettlement = null;
-        workerStopSettlementGeneration += 1;
+        stopGeneration += 1;
         workerInputIdempotency.clear();
         hiveConversationKinds.clear();
         pendingHiveConversationKinds.clear();

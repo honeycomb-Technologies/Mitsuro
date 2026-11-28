@@ -1,71 +1,37 @@
+import { normalizeCitations } from "./citations";
 import type {
 	AgentMemory,
-	ApnsRegisterResponse,
-	ApnsStatusResponse,
-	ApproveHiveWorkerGoalRequest,
+	AgentControlState,
+	AgentStreamCursor,
+	AgentStreamEnvelope,
+	BranchSwitchResult,
 	BrowserAction,
 	BrowserActionResponse,
 	BrowserAgentRequest,
 	BrowserAgentResponse,
+	BrowserControlLease,
 	BrowserSession,
 	BrowserSessionListResponse,
 	ChatRequest,
-	ConfirmHiveWorkerIntroductionRequest,
 	CreateBrowserSessionRequest,
-	CreateHiveGroupRequest,
-	CreateHiveWorkerGoalRequest,
-	CreateHiveWorkerRequest,
+	CreateProjectRequest,
+	CreateScheduleInput,
+	CreateSessionWaitRequest,
+	CreateThreadTaskRequest,
 	DelegatedProgressEvent,
 	DelegationEventResponse,
+	EnqueueInputRequest,
 	GitBranchesResponse,
 	GitChangesResponse,
 	GitFileDiffResponse,
 	GitStatusResponse,
 	GitWorktreesResponse,
-	HiveAttentionResponse,
-	HiveBootstrapResponse,
-	HiveChannelsResponse,
-	HiveCrewDocumentKind,
-	HiveCrewResponse,
-	HiveCurrentResponse,
-	HiveDeliveryStatus,
-	HiveDispatchOptions,
-	HiveDispatchResponse,
-	HiveGlobalSchedule,
-	HiveGroupDetail,
-	HiveGroupEvent,
-	HiveGroupMessagesResponse,
-	HiveGroupsResponse,
-	HiveGroupTurn,
-	HiveHomeDocumentKind,
-	HiveHomeResponse,
-	HiveMainResponse,
-	HiveRecoverDaemonResponse,
-	HiveRunPriority,
-	HiveSchedule,
-	HiveScheduleMutationResponse,
-	HiveScheduleWriteRequest,
-	HiveSessionStatus,
-	HiveSessionSummary,
-	HiveWorker,
-	HiveWorkerDeliveriesResponse,
-	HiveWorkerDetail,
-	HiveWorkerDmResponse,
-	HiveWorkerGoalProjection,
-	HiveWorkerGovernorProjection,
-	HiveWorkerGovernorRecoveryResponse,
-	HiveWorkerSessionBindingResponse,
-	HiveWorkersResponse,
-	KeepTalkingHiveWorkerIntroductionRequest,
 	McpServerResponse,
 	McpToolResponse,
 	MemorySnapshotResponse,
 	MemoryType,
-	MobileDiagnosticUploadBatch,
-	MobileDiagnosticUploadResponse,
 	ModelKey,
 	ModelsResponse,
-	MutateHiveWorkerGoalRequest,
 	OAuthExchangeResponse,
 	OAuthStartResponse,
 	OAuthStatusResponse,
@@ -73,43 +39,53 @@ import type {
 	PortListResponse,
 	PreviewSettings,
 	PreviewSettingsPatch,
+	ProjectDto,
+	ProjectListResponse,
 	PromoteReportToMemoryResponse,
 	ProviderStatus,
+	QueuedInputDto,
+	QueuedInputListResponse,
+	ReplaceThreadTasksRequest,
 	Report,
 	ReportSummary,
-	ResolveHiveWorkerGoalAcceptanceRequest,
-	SendHiveGroupMessageRequest,
-	SendHiveGroupMessageResponse,
+	RunScheduleResponse,
+	Schedule,
+	ScheduleListResponse,
 	ServerAccessResponse,
+	SessionDraftDto,
 	SessionPresenceResponse,
 	SessionResponse,
 	SessionStateResponse,
+	SessionTree,
 	SessionType,
+	SessionWait,
+	SessionWaitListResponse,
 	SessionWithMessagesResponse,
-	SetHiveWorkerWorkspaceRequest,
 	SimpleOkResponse,
 	SkillInfo,
 	SteerRequest,
 	SteerResponse,
 	StreamCallbacks,
 	StreamEvent,
+	SwitchBranchRequest,
+	TakeBrowserControlResponse,
+	TakeAgentControlResponse,
+	ThreadSearchResponse,
+	ThreadTaskDto,
+	ThreadTaskListResponse,
 	ToolResultRequest,
-	TransitionHiveWorkerGoalRequest,
 	TreeEntry,
-	UpdateHiveGroupRequest,
-	UpdateHiveWorkerRequest,
+	UpdateDraftRequest,
+	UpdateProjectRequest,
+	UpdateScheduleInput,
+	UpdateThreadTaskRequest,
 	UsageMetrics,
 	WorkflowCommand,
 	WorkflowMutation,
 	WorkflowSnapshot,
+	WorkspaceContinuityResponse,
 	WorkspaceMode,
 } from "./types";
-import {
-	encodeLegacyRequestIdentity,
-	isLegacyRouteFallbackStatus,
-	legacyHiveApiPath,
-	normalizeLegacyResponseIdentity,
-} from "./legacy-wire";
 
 type UsageStreamEvent = Extract<StreamEvent, { type: "usage" }>;
 
@@ -137,11 +113,21 @@ export function normalizeUsageMetrics(event: UsageStreamEvent): UsageMetrics {
 }
 
 const STREAM_ACTIVITY_TIMEOUT = 240_000;
-const MITSURO_WIRE_VERSION_HEADER = "X-Mitsuro-Wire-Version";
-const MITSURO_WIRE_VERSION = "2";
+const MITSURO_CONTROL_LEASE_HEADER = "X-Mitsuro-Control-Lease";
+const MITSURO_CLIENT_ID_HEADER = "X-Mitsuro-Client-Id";
+const MITSURO_SURFACE_HEADER = "X-Mitsuro-Surface";
+const MAX_COMPATIBILITY_AGENT_LEASES = 512;
 
 function monotonicNow(): number {
 	return globalThis.performance?.now?.() ?? Date.now();
+}
+
+function createAgentControlClientId(): string {
+	const random = globalThis.crypto?.randomUUID?.();
+	if (random) return `mitsuro-api-${random}`;
+	return `mitsuro-api-${Date.now().toString(36)}-${Math.random()
+		.toString(36)
+		.slice(2)}`;
 }
 
 function isAbortError(error: unknown): boolean {
@@ -180,14 +166,11 @@ function requestDiagnosticName(path: string): string {
 	if (route.startsWith("/ports") || route.startsWith("/settings/preview")) {
 		return "api.ports";
 	}
-	if (route.startsWith("/hive")) return "api.hive";
+	if (route.startsWith("/schedules")) return "api.schedules";
 	if (route.startsWith("/git")) return "api.git";
 	if (route.startsWith("/files")) return "api.files";
-	if (route.startsWith("/apns") || route.startsWith("/push")) {
+	if (route.startsWith("/push")) {
 		return "api.notifications";
-	}
-	if (route.startsWith("/mobile-diagnostics")) {
-		return "api.mobile_diagnostics";
 	}
 	if (route.startsWith("/chat")) return "api.stream";
 	return "api.other";
@@ -212,15 +195,15 @@ function apiErrorMessage(body: string, fallback: string): string {
 export interface MitsuroClientConfig {
 	baseUrl: string;
 	token?: string;
+	/** Optional stable surface identifier ("ios", "android", "web", etc.). */
+	surface?: string;
+	/** Optional explicit client ID for live sync & origin attribution. */
+	clientId?: string;
 	/** Custom fetch implementation for environments without streaming support (e.g. React Native). */
 	fetchImpl?: typeof fetch;
 	/** Content-free request lifecycle observer for app-owned diagnostics. */
 	requestObserver?: (event: MitsuroRequestDiagnostic) => void;
-	/** Route generation for mixed-version Hive servers. Defaults to safe auto-detection. */
-	hiveTransport?: HiveTransportMode;
 }
-
-export type HiveTransportMode = "auto" | "canonical" | "legacy";
 
 export type MitsuroRequestDiagnosticOutcome =
 	"start" | "complete" | "cancel" | "error";
@@ -248,23 +231,49 @@ export class MitsuroClient {
 	private token: string | undefined;
 	private fetchFn: typeof fetch;
 	private requestObserver: MitsuroClientConfig["requestObserver"];
-	private resolvedHiveTransport: Exclude<HiveTransportMode, "auto"> | null;
-	private hiveTransportProbe: Promise<
-		Exclude<HiveTransportMode, "auto">
-	> | null = null;
 	private delegationEventListeners = new Set<
 		(event: DelegationEventResponse) => void
+	>();
+	private readonly agentControlClientId: string;
+	private readonly surface: string;
+	private readonly agentControlLeases = new Map<string, string>();
+	private readonly agentControlClaims = new Map<
+		string,
+		Promise<string | null>
 	>();
 
 	constructor(config: MitsuroClientConfig) {
 		this.baseUrl = config.baseUrl.replace(/\/+$/, "");
 		this.token = config.token;
+		this.agentControlClientId =
+			config.clientId?.trim() || createAgentControlClientId();
+		this.surface = config.surface?.trim() || "web";
 		this.fetchFn = config.fetchImpl ?? globalThis.fetch.bind(globalThis);
 		this.requestObserver = config.requestObserver;
-		this.resolvedHiveTransport =
-			config.hiveTransport === "legacy" || config.hiveTransport === "canonical"
-				? config.hiveTransport
-				: null;
+	}
+
+	getClientId(): string {
+		return this.agentControlClientId;
+	}
+
+	getSurface(): string {
+		return this.surface;
+	}
+
+	getSyncWebSocketUrl(): string {
+		const wsBase = this.baseUrl.startsWith("https://")
+			? `wss://${this.baseUrl.slice("https://".length)}`
+			: this.baseUrl.startsWith("http://")
+				? `ws://${this.baseUrl.slice("http://".length)}`
+				: `ws://${this.baseUrl}`;
+		const suffix = this.token
+			? `?token=${encodeURIComponent(this.token)}`
+			: "";
+		return `${wsBase}/ws/sync${suffix}`;
+	}
+
+	dispatchStreamEvent(event: StreamEvent, callbacks: StreamCallbacks): void {
+		this.handleEvent(event, callbacks);
 	}
 
 	/**
@@ -282,12 +291,111 @@ export class MitsuroClient {
 	private headers(): Record<string, string> {
 		const h: Record<string, string> = {
 			"Content-Type": "application/json",
-			[MITSURO_WIRE_VERSION_HEADER]: MITSURO_WIRE_VERSION,
+			[MITSURO_CLIENT_ID_HEADER]: this.agentControlClientId,
+			[MITSURO_SURFACE_HEADER]: this.surface,
 		};
 		if (this.token) {
 			h["Authorization"] = `Bearer ${this.token}`;
 		}
 		return h;
+	}
+
+	private apiFetch(path: string, options: RequestInit): Promise<Response> {
+		return this.fetchFn(`${this.baseUrl}/api${path}`, options);
+	}
+
+	private ensureAgentControl(sessionId: string): Promise<string | null> {
+		const existing = this.agentControlClaims.get(sessionId);
+		if (existing) return existing;
+		const claim = this.resolveAgentControl(sessionId).finally(() => {
+			if (this.agentControlClaims.get(sessionId) === claim) {
+				this.agentControlClaims.delete(sessionId);
+			}
+		});
+		this.agentControlClaims.set(sessionId, claim);
+		return claim;
+	}
+
+	private async resolveAgentControl(sessionId: string): Promise<string | null> {
+		const path = `/sessions/${encodeURIComponent(sessionId)}/control`;
+		const summaryResponse = await this.apiFetch(path, {
+			method: "GET",
+			headers: this.headers(),
+		});
+		if (summaryResponse.redirected) {
+			throw new MitsuroApiError(summaryResponse.status, "Agent control probe was redirected", "");
+		}
+		if (summaryResponse.status === 409 || summaryResponse.status === 404) {
+			return null;
+		}
+		if (!summaryResponse.ok) {
+			const text = await summaryResponse.text().catch(() => "Request failed");
+			throw new MitsuroApiError(
+				summaryResponse.status,
+				apiErrorMessage(text, "Could not inspect Agent control"),
+				text,
+			);
+		}
+		const summaryText = await summaryResponse.text();
+		const contentType = summaryResponse.headers.get("content-type")
+			?.split(";", 1)[0]?.trim().toLowerCase();
+		// Pre-lease servers send their SPA (or no-web placeholder) for unknown
+		// routes. Re-probe on every mutation so a server upgrade takes effect.
+		if (summaryResponse.status === 200 && (
+			(contentType === "text/html" && /^\s*(?:<!doctype html(?:\s|>)|<html(?:\s|>))/i.test(summaryText)) ||
+			(contentType === "text/plain" && summaryText ===
+				"Mitsuro API server running. Web frontend not embedded in this build.")
+		)) {
+			return null;
+		}
+		const summary = JSON.parse(summaryText) as AgentControlState;
+		if (!summary || typeof summary !== "object" || summary.session_id !== sessionId ||
+			!Number.isSafeInteger(summary.ttl_seconds) || summary.ttl_seconds < 0 ||
+			(summary.controller != null && (typeof summary.controller !== "object" ||
+				typeof summary.controller.client_id !== "string" ||
+				typeof summary.controller.expires_at !== "string"))) {
+			throw new MitsuroApiError(summaryResponse.status, "Invalid Agent control response", summaryText);
+		}
+		if (summary.controller?.client_id === this.agentControlClientId) {
+			const cached = this.agentControlLeases.get(sessionId);
+			if (cached) return cached;
+		}
+
+		// Seamless same-owner co-control: adopt control cleanly when switching surfaces.
+		const takeResponse = await this.apiFetch(path, {
+			method: "POST",
+			headers: this.headers(),
+			body: JSON.stringify({
+				client_id: this.agentControlClientId,
+				force: Boolean(
+					summary.controller &&
+						summary.controller.client_id !== this.agentControlClientId,
+				),
+			}),
+		});
+		if (!takeResponse.ok) {
+			const text = await takeResponse.text().catch(() => "Request failed");
+			throw new MitsuroApiError(
+				takeResponse.status,
+				apiErrorMessage(text, "Could not take Agent control"),
+				text,
+			);
+		}
+		const taken = (await takeResponse.json()) as TakeAgentControlResponse;
+		const token = taken.lease.lease_token;
+		if (this.agentControlLeases.size >= MAX_COMPATIBILITY_AGENT_LEASES) {
+			const oldest = this.agentControlLeases.keys().next().value;
+			if (typeof oldest === "string") this.agentControlLeases.delete(oldest);
+		}
+		this.agentControlLeases.set(sessionId, token);
+		return token;
+	}
+
+	private async agentMutationHeaders(
+		sessionId: string,
+	): Promise<Record<string, string>> {
+		const lease = await this.ensureAgentControl(sessionId);
+		return lease ? { [MITSURO_CONTROL_LEASE_HEADER]: lease } : {};
 	}
 
 	private async request<T>(
@@ -306,7 +414,7 @@ export class MitsuroClient {
 					...(options.headers as Record<string, string>),
 				},
 			};
-			response = await this.fetchWithHiveCompatibility(path, requestOptions);
+			response = await this.apiFetch(path, requestOptions);
 		} catch (error) {
 			this.observeRequest(
 				diagnosticName,
@@ -329,11 +437,18 @@ export class MitsuroClient {
 			throw new MitsuroApiError(response.status, message, text);
 		}
 
+		if (response.status === 204 || response.status === 205) {
+			this.observeRequest(
+				diagnosticName,
+				"complete",
+				startedAt,
+				httpStatusClass(response.status),
+			);
+			return undefined as T;
+		}
+
 		try {
-			const result = normalizeLegacyResponseIdentity(
-				path,
-				await response.json(),
-			) as T;
+			const result = (await response.json()) as T;
 			this.observeRequest(
 				diagnosticName,
 				"complete",
@@ -345,114 +460,6 @@ export class MitsuroClient {
 			this.observeRequest(diagnosticName, "error", startedAt, "decode.error");
 			throw error;
 		}
-	}
-
-	private async fetchWithHiveCompatibility(
-		path: string,
-		options: RequestInit,
-	): Promise<Response> {
-		const legacyPath = legacyHiveApiPath(path);
-		if (!legacyPath) {
-			return this.fetchFn(`${this.baseUrl}/api${path}`, options);
-		}
-		if (this.resolvedHiveTransport === "legacy") {
-			return this.fetchFn(`${this.baseUrl}/api${legacyPath}`, options);
-		}
-		if (this.resolvedHiveTransport === "canonical") {
-			return this.fetchFn(`${this.baseUrl}/api${path}`, options);
-		}
-
-		const method = (options.method ?? "GET").toUpperCase();
-		const canRetryWithoutReplayingMutation =
-			method === "GET" || method === "HEAD";
-		if (!canRetryWithoutReplayingMutation) {
-			const transport = await this.detectHiveTransport(options.signal);
-			const selectedPath = transport === "legacy" ? legacyPath : path;
-			return this.fetchFn(`${this.baseUrl}/api${selectedPath}`, options);
-		}
-
-		const canonicalResponse = await this.fetchFn(
-			`${this.baseUrl}/api${path}`,
-			options,
-		);
-		if (!isLegacyRouteFallbackStatus(canonicalResponse.status)) {
-			this.resolvedHiveTransport = "canonical";
-			return canonicalResponse;
-		}
-		const legacyResponse = await this.fetchFn(
-			`${this.baseUrl}/api${legacyPath}`,
-			options,
-		);
-		if (!isLegacyRouteFallbackStatus(legacyResponse.status)) {
-			this.resolvedHiveTransport = "legacy";
-			return legacyResponse;
-		}
-		return canonicalResponse;
-	}
-
-	private detectHiveTransport(
-		signal?: AbortSignal | null,
-	): Promise<Exclude<HiveTransportMode, "auto">> {
-		if (this.resolvedHiveTransport) {
-			return Promise.resolve(this.resolvedHiveTransport);
-		}
-		if (this.hiveTransportProbe) return this.hiveTransportProbe;
-
-		const probe = (async (): Promise<"canonical" | "legacy"> => {
-			const headers = this.headers();
-			const canonicalCapability = await this.fetchFn(
-				`${this.baseUrl}/api/hive/capabilities`,
-				{ method: "GET", headers, signal },
-			);
-			if (!isLegacyRouteFallbackStatus(canonicalCapability.status)) {
-				return "canonical";
-			}
-			const legacyCapability = await this.fetchFn(
-				`${this.baseUrl}/api/mako/capabilities`,
-				{ method: "GET", headers, signal },
-			);
-			if (!isLegacyRouteFallbackStatus(legacyCapability.status)) {
-				return "legacy";
-			}
-
-			// Pre-bridge servers do not expose a capability route. Fall back to
-			// read-only session lists rather than the state-creating `/main` route.
-			const canonicalSessions = await this.fetchFn(
-				`${this.baseUrl}/api/hive/sessions`,
-				{ method: "GET", headers, signal },
-			);
-			if (!isLegacyRouteFallbackStatus(canonicalSessions.status)) {
-				return "canonical";
-			}
-			const legacySessions = await this.fetchFn(
-				`${this.baseUrl}/api/mako/sessions`,
-				{ method: "GET", headers, signal },
-			);
-			return isLegacyRouteFallbackStatus(legacySessions.status)
-				? "canonical"
-				: "legacy";
-		})();
-		this.hiveTransportProbe = probe;
-		return probe
-			.then((transport) => {
-				this.resolvedHiveTransport = transport;
-				return transport;
-			})
-			.finally(() => {
-				if (this.hiveTransportProbe === probe) this.hiveTransportProbe = null;
-			});
-	}
-
-	private async encodeRequestIdentityForServer<
-		T extends Record<string, unknown>,
-	>(
-		body: T,
-		sessionType: SessionType | undefined,
-		signal?: AbortSignal,
-	): Promise<T> {
-		if (sessionType !== "hive") return body;
-		const transport = await this.detectHiveTransport(signal);
-		return transport === "legacy" ? encodeLegacyRequestIdentity(body) : body;
 	}
 
 	private observeRequest(
@@ -510,23 +517,6 @@ export class MitsuroClient {
 	}
 
 	// Notifications
-	async registerApnsDevice(
-		deviceToken: string,
-		bundleId?: string,
-		notificationLevel?: import("./types").NotificationDeliveryLevel,
-		environment?: "sandbox" | "production",
-	): Promise<ApnsRegisterResponse> {
-		return this.request("/apns/register", {
-			method: "POST",
-			body: JSON.stringify({
-				device_token: deviceToken,
-				bundle_id: bundleId ?? undefined,
-				notification_level: notificationLevel ?? undefined,
-				environment: environment ?? undefined,
-			}),
-		});
-	}
-
 	async registerExpoPushDevice(
 		expoPushToken: string,
 		platform: import("./types").PushPlatform,
@@ -553,64 +543,44 @@ export class MitsuroClient {
 		});
 	}
 
-	async uploadMobileDiagnostics(
-		batch: MobileDiagnosticUploadBatch,
-	): Promise<MobileDiagnosticUploadResponse> {
-		return this.request("/mobile-diagnostics/batches", {
-			method: "POST",
-			body: JSON.stringify(batch),
-		});
-	}
-
-	async registerLiveActivity(
-		request: import("./types").LiveActivityRegisterRequest,
-	): Promise<ApnsRegisterResponse> {
-		return this.request("/apns/live-activities/register", {
-			method: "POST",
-			body: JSON.stringify({
-				session_id: request.sessionId,
-				push_token: request.pushToken,
-				content_state: request.contentState,
-				started_at_ms: request.startedAtMs,
-				bundle_id: request.bundleId,
-				environment: request.environment,
-			}),
-		});
-	}
-
-	async updateLiveActivityState(
-		sessionId: string,
-		pushToken: string,
-		contentState: Record<string, unknown>,
-	): Promise<{ updated: boolean }> {
-		return this.request("/apns/live-activities/state", {
-			method: "POST",
-			body: JSON.stringify({
-				session_id: sessionId,
-				push_token: pushToken,
-				content_state: contentState,
-			}),
-		});
-	}
-
-	async unregisterLiveActivity(
-		sessionId: string,
-		pushToken: string,
-	): Promise<{ removed: boolean }> {
-		return this.request("/apns/live-activities/unregister", {
-			method: "POST",
-			body: JSON.stringify({
-				session_id: sessionId,
-				push_token: pushToken,
-			}),
-		});
-	}
-
-	async getApnsStatus(): Promise<ApnsStatusResponse> {
-		return this.request("/apns/status");
-	}
-
 	// Sessions
+	async getWorkspaceContinuity(
+		workingDir?: string | null,
+	): Promise<WorkspaceContinuityResponse> {
+		const params = new URLSearchParams();
+		if (workingDir?.trim()) {
+			params.set("working_dir", workingDir.trim());
+		}
+		const query = params.toString();
+		return this.request(`/sessions/continuity${query ? `?${query}` : ""}`);
+	}
+
+	async getSessionDraft(sessionId: string): Promise<SessionDraftDto> {
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/draft`,
+		);
+	}
+
+	async putSessionDraft(
+		sessionId: string,
+		request: UpdateDraftRequest,
+	): Promise<SessionDraftDto> {
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/draft`,
+			{
+				method: "PUT",
+				body: JSON.stringify(request),
+			},
+		);
+	}
+
+	async deleteSessionDraft(sessionId: string): Promise<SessionDraftDto> {
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/draft`,
+			{ method: "DELETE" },
+		);
+	}
+
 	async getSessions(options?: { includeArchived?: boolean }): Promise<SessionResponse[]> {
 		const params = new URLSearchParams();
 		if (options?.includeArchived) {
@@ -632,20 +602,16 @@ export class MitsuroClient {
 		sessionType?: SessionType,
 		permissionMode?: PermissionMode,
 	): Promise<SessionResponse> {
-		const body = await this.encodeRequestIdentityForServer(
-			{
+		return this.request("/sessions", {
+			method: "POST",
+			body: JSON.stringify({
 				title: title ?? undefined,
 				project_dir: projectDir ?? undefined,
 				target_branch: targetBranch ?? undefined,
 				workspace_mode: workspaceMode ?? undefined,
 				session_type: sessionType ?? undefined,
 				permission_mode: permissionMode ?? undefined,
-			},
-			sessionType,
-		);
-		return this.request("/sessions", {
-			method: "POST",
-			body: JSON.stringify(body),
+			}),
 		});
 	}
 
@@ -740,6 +706,10 @@ export class MitsuroClient {
 		return this.request("/models");
 	}
 
+	async refreshModels(): Promise<ModelsResponse> {
+		return this.request("/models/refresh", { method: "POST" });
+	}
+
 	async setCurrentModel(
 		model: string | null,
 		modelKey?: ModelKey | null,
@@ -751,6 +721,203 @@ export class MitsuroClient {
 				model_key: modelKey ?? undefined,
 			}),
 		});
+	}
+
+	// Projects
+	async listProjects(): Promise<ProjectListResponse> {
+		return this.request("/projects");
+	}
+
+	async createProject(input: CreateProjectRequest): Promise<ProjectDto> {
+		return this.request("/projects", {
+			method: "POST",
+			body: JSON.stringify(input),
+		});
+	}
+
+	async getProject(id: string): Promise<ProjectDto> {
+		return this.request(`/projects/${encodeURIComponent(id)}`);
+	}
+
+	async updateProject(
+		id: string,
+		input: UpdateProjectRequest,
+	): Promise<ProjectDto> {
+		return this.request(`/projects/${encodeURIComponent(id)}`, {
+			method: "PATCH",
+			body: JSON.stringify(input),
+		});
+	}
+
+	async deleteProject(id: string): Promise<void> {
+		await this.request(`/projects/${encodeURIComponent(id)}`, {
+			method: "DELETE",
+		});
+	}
+
+	// Cross-thread FTS5 search
+	async searchThreads(
+		query: string,
+		options?: { projectId?: string; limit?: number; signal?: AbortSignal },
+	): Promise<ThreadSearchResponse> {
+		const params = new URLSearchParams({ q: query });
+		if (options?.projectId) params.set("project_id", options.projectId);
+		if (options?.limit !== undefined) {
+			params.set("limit", String(Math.max(1, Math.trunc(options.limit))));
+		}
+		return this.request(`/threads/search?${params}`, {
+			signal: options?.signal,
+		});
+	}
+
+	// Session Follow-up Queue
+	async listQueuedInputs(
+		sessionId: string,
+		options?: { activeOnly?: boolean },
+	): Promise<QueuedInputListResponse> {
+		const query = options?.activeOnly ? "?active_only=true" : "";
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/queue${query}`,
+		);
+	}
+
+	async enqueueSessionInput(
+		sessionId: string,
+		request: EnqueueInputRequest,
+	): Promise<QueuedInputDto> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
+		return this.request(`/sessions/${encodeURIComponent(sessionId)}/queue`, {
+			method: "POST",
+			headers: controlHeaders,
+			body: JSON.stringify(request),
+		});
+	}
+
+	async cancelQueuedInput(sessionId: string, inputId: string): Promise<void> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
+		await this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(inputId)}`,
+			{
+				method: "DELETE",
+				headers: controlHeaders,
+			},
+		);
+	}
+
+	// Per-thread Task Checklist
+	async listThreadTasks(sessionId: string): Promise<ThreadTaskListResponse> {
+		return this.request(`/sessions/${encodeURIComponent(sessionId)}/tasks`);
+	}
+
+	async createThreadTask(
+		sessionId: string,
+		input: CreateThreadTaskRequest,
+	): Promise<ThreadTaskDto> {
+		return this.request(`/sessions/${encodeURIComponent(sessionId)}/tasks`, {
+			method: "POST",
+			body: JSON.stringify(input),
+		});
+	}
+
+	async replaceThreadTasks(
+		sessionId: string,
+		input: ReplaceThreadTasksRequest,
+	): Promise<ThreadTaskListResponse> {
+		return this.request(`/sessions/${encodeURIComponent(sessionId)}/tasks`, {
+			method: "PUT",
+			body: JSON.stringify(input),
+		});
+	}
+
+	async updateThreadTask(
+		sessionId: string,
+		taskId: string,
+		input: UpdateThreadTaskRequest,
+	): Promise<ThreadTaskDto> {
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}`,
+			{
+				method: "PATCH",
+				body: JSON.stringify(input),
+			},
+		);
+	}
+
+	async deleteThreadTask(sessionId: string, taskId: string): Promise<void> {
+		await this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}`,
+			{ method: "DELETE" },
+		);
+	}
+
+	// Conversation Tree & Branching
+	async getSessionTree(sessionId: string): Promise<SessionTree> {
+		return this.request(`/sessions/${encodeURIComponent(sessionId)}/tree`);
+	}
+
+	async switchSessionBranch(
+		sessionId: string,
+		request: SwitchBranchRequest,
+	): Promise<BranchSwitchResult> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/tree/switch`,
+			{
+				method: "POST",
+				headers: controlHeaders,
+				body: JSON.stringify(request),
+			},
+		);
+	}
+
+	// Durable Session Waits
+	async listSessionWaits(
+		sessionId: string,
+		options?: { pendingOnly?: boolean },
+	): Promise<SessionWaitListResponse> {
+		const query = options?.pendingOnly ? "?pending_only=true" : "";
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/waits${query}`,
+		);
+	}
+
+	async createSessionWait(
+		sessionId: string,
+		request: CreateSessionWaitRequest,
+	): Promise<SessionWait> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
+		return this.request(`/sessions/${encodeURIComponent(sessionId)}/waits`, {
+			method: "POST",
+			headers: controlHeaders,
+			body: JSON.stringify(request),
+		});
+	}
+
+	async cancelSessionWait(sessionId: string, waitId: string): Promise<void> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
+		await this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/waits/${encodeURIComponent(waitId)}`,
+			{
+				method: "DELETE",
+				headers: controlHeaders,
+			},
+		);
+	}
+
+	async fireSessionWait(
+		sessionId: string,
+		waitId: string,
+		payload?: unknown,
+	): Promise<SessionWait> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/waits/${encodeURIComponent(waitId)}/fire`,
+			{
+				method: "POST",
+				headers: controlHeaders,
+				body: payload === undefined ? undefined : JSON.stringify({ payload }),
+			},
+		);
 	}
 
 	// Git
@@ -808,10 +975,23 @@ export class MitsuroClient {
 	async setCredential(
 		providerId: string,
 		apiKey: string,
+		baseUrl?: string,
+		contextWindow?: number | null,
 	): Promise<ProviderStatus> {
+		const body: {
+			api_key: string;
+			base_url?: string;
+			context_window?: number | null;
+		} = { api_key: apiKey };
+		if (baseUrl !== undefined && baseUrl.trim().length > 0) {
+			body.base_url = baseUrl.trim();
+		}
+		if (contextWindow !== undefined) {
+			body.context_window = contextWindow;
+		}
 		return this.request(`/credentials/${providerId}`, {
 			method: "POST",
-			body: JSON.stringify({ api_key: apiKey }),
+			body: JSON.stringify(body),
 		});
 	}
 
@@ -884,9 +1064,28 @@ export class MitsuroClient {
 		return this.request(`/browser/${encodeURIComponent(id)}`);
 	}
 
-	async stopBrowserSession(id: string): Promise<BrowserSession> {
+	async stopBrowserSession(
+		id: string,
+		lease: BrowserControlLease,
+	): Promise<BrowserSession> {
+		const leaseToken = this.browserLeaseToken(id, lease);
 		return this.request(`/browser/${encodeURIComponent(id)}/stop`, {
 			method: "POST",
+			body: JSON.stringify({ lease_token: leaseToken }),
+		});
+	}
+
+	async takeBrowserControl(
+		id: string,
+		clientId: string,
+	): Promise<TakeBrowserControlResponse> {
+		const normalizedClientId = clientId.trim();
+		if (!normalizedClientId) {
+			throw new Error("Browser controller client id cannot be empty");
+		}
+		return this.request(`/browser/${encodeURIComponent(id)}/control`, {
+			method: "POST",
+			body: JSON.stringify({ client_id: normalizedClientId }),
 		});
 	}
 
@@ -894,21 +1093,80 @@ export class MitsuroClient {
 		id: string,
 		capability: "viewer" | "controller" = "viewer",
 		clientId?: string,
+		lease?: BrowserControlLease,
 	): Promise<BrowserSession> {
+		const leaseToken = capability === "controller"
+			? this.browserLeaseToken(id, lease)
+			: undefined;
+		if (capability === "viewer" && lease) {
+			throw new Error("Browser observers must not carry a control lease");
+		}
 		return this.request(`/browser/${encodeURIComponent(id)}/heartbeat`, {
 			method: "POST",
-			body: JSON.stringify({ capability, client_id: clientId }),
+			body: JSON.stringify({
+				capability,
+				client_id: clientId,
+				lease_token: leaseToken,
+			}),
 		});
 	}
 
 	async runBrowserActions(
 		id: string,
+		lease: BrowserControlLease,
 		actions: BrowserAction[],
 	): Promise<BrowserActionResponse> {
+		const leaseToken = this.browserLeaseToken(id, lease);
 		return this.request(`/browser/${encodeURIComponent(id)}/actions`, {
 			method: "POST",
-			body: JSON.stringify({ actions }),
+			body: JSON.stringify({ lease_token: leaseToken, actions }),
 		});
+	}
+
+	/**
+	 * Build the browser frame WebSocket URL. The configured account bearer is
+	 * deliberately never copied into this URL; HTTP authentication remains an
+	 * Authorization header and the only query secret is the resource-scoped
+	 * Browser control lease required by the server stream contract.
+	 */
+	browserStreamUrl(
+		streamPath: string,
+		capability: "viewer" | "controller",
+		clientId: string,
+		lease?: BrowserControlLease,
+	): string {
+		const match = streamPath.match(/^\/api\/browser\/([^/?#]+)\/stream$/);
+		if (!match) throw new Error("Invalid Mitsuro Browser stream path");
+		const normalizedClientId = clientId.trim();
+		if (!normalizedClientId) throw new Error("Browser client id cannot be empty");
+		const resourceId = decodeURIComponent(match[1] as string);
+		const leaseToken = capability === "controller"
+			? this.browserLeaseToken(resourceId, lease)
+			: undefined;
+		if (capability === "viewer" && lease) {
+			throw new Error("Browser observers must not carry a control lease");
+		}
+
+		const base = new URL(this.baseUrl);
+		if (base.protocol !== "http:" && base.protocol !== "https:") {
+			throw new Error("Unsupported Mitsuro Browser server URL scheme");
+		}
+		const url = new URL(streamPath, `${base.origin}/`);
+		url.protocol = base.protocol === "https:" ? "wss:" : "ws:";
+		url.searchParams.set("capability", capability);
+		url.searchParams.set("client_id", normalizedClientId);
+		if (leaseToken) url.searchParams.set("lease_token", leaseToken);
+		return url.toString();
+	}
+
+	private browserLeaseToken(
+		resourceId: string,
+		lease?: BrowserControlLease,
+	): string {
+		if (!lease || lease.resource_id !== resourceId || !lease.lease_token.trim()) {
+			throw new Error("Browser control lease is required for mutations");
+		}
+		return lease.lease_token.trim();
 	}
 
 	async runBrowserAgent(
@@ -1008,11 +1266,15 @@ export class MitsuroClient {
 		request: SteerRequest,
 		options?: { idempotencyKey?: string },
 	): Promise<SteerResponse> {
+		const controlHeaders = await this.agentMutationHeaders(request.session_id);
 		return this.request("/chat/steer", {
 			method: "POST",
-			headers: options?.idempotencyKey
-				? { "Idempotency-Key": options.idempotencyKey }
-				: undefined,
+			headers: {
+				...controlHeaders,
+				...(options?.idempotencyKey
+					? { "Idempotency-Key": options.idempotencyKey }
+					: {}),
+			},
 			body: JSON.stringify(request),
 		});
 	}
@@ -1023,11 +1285,13 @@ export class MitsuroClient {
 		approved: boolean,
 		idempotencyKey?: string,
 	): Promise<{ status: string }> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
 		return this.request("/chat/tool-approval", {
 			method: "POST",
-			headers: idempotencyKey
-				? { "Idempotency-Key": idempotencyKey }
-				: undefined,
+			headers: {
+				...controlHeaders,
+				...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
+			},
 			body: JSON.stringify({
 				session_id: sessionId,
 				tool_call_id: toolCallId,
@@ -1037,8 +1301,10 @@ export class MitsuroClient {
 	}
 
 	async cancelSession(sessionId: string): Promise<SimpleOkResponse> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
 		return this.request(`/sessions/${encodeURIComponent(sessionId)}/cancel`, {
 			method: "POST",
+			headers: controlHeaders,
 		});
 	}
 
@@ -1049,8 +1315,10 @@ export class MitsuroClient {
 		fastMode = false,
 		permissionMode?: ToolResultRequest["permission_mode"],
 	): Promise<void> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
 		await this.request("/chat/tool-result", {
 			method: "POST",
+			headers: controlHeaders,
 			body: JSON.stringify({
 				session_id: sessionId,
 				tool_call_id: toolCallId,
@@ -1188,694 +1456,55 @@ export class MitsuroClient {
 		return this.request(`/memories/snapshot${q}`);
 	}
 
-	// Hive
-	async dispatchHive(
-		task: string,
-		options?: HiveDispatchOptions,
-	): Promise<HiveDispatchResponse> {
-		return this.request("/hive/dispatch", {
-			method: "POST",
-			body: JSON.stringify({
-				task,
-				project_dir: options?.projectDir ?? undefined,
-				model: options?.model ?? undefined,
-				model_key: options?.modelKey ?? undefined,
-				start_at: options?.startAt ?? undefined,
-				priority: options?.priority ?? undefined,
-				crew_slug: options?.crewSlug ?? undefined,
-			}),
-		});
-	}
-
-	/** Ensure/get the durable singleton Hive companion chat for this user. */
-	async getHiveMain(): Promise<HiveMainResponse> {
-		return this.request("/hive/main");
-	}
-
-	/** Same as getHiveMain — POST is accepted for ensure semantics. */
-	async ensureHiveMain(): Promise<HiveMainResponse> {
-		return this.request("/hive/main", { method: "POST" });
-	}
-
-	/**
-	 * User-scoped global schedule list for the Hive Schedule secondary surface.
-	 * Ordered by next fire time across all of the caller's controllers.
-	 */
-	async listHiveSchedules(options?: {
-		limit?: number;
-	}): Promise<HiveGlobalSchedule[]> {
-		const params: string[] = [];
-		if (options?.limit != null) {
-			params.push(`limit=${encodeURIComponent(String(options.limit))}`);
-		}
-		const q = params.length > 0 ? `?${params.join("&")}` : "";
-		return this.request(`/hive/schedules${q}`);
-	}
-
-	/** List schedules attached to a specific Hive controller session. */
-	async listHiveSessionSchedules(
-		sessionId: string,
-		options?: { limit?: number },
-	): Promise<HiveSchedule[]> {
-		const params: string[] = [];
-		if (options?.limit != null) {
-			params.push(`limit=${encodeURIComponent(String(options.limit))}`);
-		}
-		const q = params.length > 0 ? `?${params.join("&")}` : "";
-		return this.request(
-			`/hive/sessions/${encodeURIComponent(sessionId)}/schedules${q}`,
-		);
-	}
-
-	async createHiveSchedule(
-		sessionId: string,
-		request: HiveScheduleWriteRequest,
-		options?: { idempotencyKey?: string },
-	): Promise<HiveScheduleMutationResponse> {
-		const headers: Record<string, string> = {};
-		if (options?.idempotencyKey) {
-			headers["Idempotency-Key"] = options.idempotencyKey;
-		}
-		return this.request(
-			`/hive/sessions/${encodeURIComponent(sessionId)}/schedules`,
-			{
-				method: "POST",
-				headers,
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async pauseHiveSchedule(
-		sessionId: string,
-		scheduleId: string,
-		revision: number,
-		options?: { idempotencyKey?: string },
-	): Promise<HiveScheduleMutationResponse> {
-		const headers: Record<string, string> = {
-			"If-Match": `"${revision}"`,
-		};
-		if (options?.idempotencyKey) {
-			headers["Idempotency-Key"] = options.idempotencyKey;
-		}
-		return this.request(
-			`/hive/sessions/${encodeURIComponent(sessionId)}/schedules/${encodeURIComponent(
-				scheduleId,
-			)}/pause`,
-			{ method: "POST", headers },
-		);
-	}
-
-	async resumeHiveSchedule(
-		sessionId: string,
-		scheduleId: string,
-		revision: number,
-		options?: { idempotencyKey?: string },
-	): Promise<HiveScheduleMutationResponse> {
-		const headers: Record<string, string> = {
-			"If-Match": `"${revision}"`,
-		};
-		if (options?.idempotencyKey) {
-			headers["Idempotency-Key"] = options.idempotencyKey;
-		}
-		return this.request(
-			`/hive/sessions/${encodeURIComponent(sessionId)}/schedules/${encodeURIComponent(
-				scheduleId,
-			)}/resume`,
-			{ method: "POST", headers },
-		);
-	}
-
-	async getHiveCurrent(): Promise<HiveCurrentResponse> {
-		return this.request("/hive/current");
-	}
-
-	async getHiveAttention(options?: {
-		threadSessionId?: string | null;
-	}): Promise<HiveAttentionResponse> {
-		const params: string[] = [];
-		if (options?.threadSessionId) {
-			params.push(
-				`thread_session_id=${encodeURIComponent(options.threadSessionId)}`,
-			);
-		}
-		const q = params.length > 0 ? `?${params.join("&")}` : "";
-		return this.request(`/hive/attention${q}`);
-	}
-
-	async setHiveAttentionRead(
-		itemId: string,
-		read: boolean,
-	): Promise<SimpleOkResponse> {
-		return this.request(`/hive/attention/${encodeURIComponent(itemId)}/read`, {
-			method: "POST",
-			body: JSON.stringify({ read }),
-		});
-	}
-
-	async setHiveAttentionCleared(
-		itemId: string,
-		cleared: boolean,
-	): Promise<SimpleOkResponse> {
-		return this.request(`/hive/attention/${encodeURIComponent(itemId)}/clear`, {
-			method: "POST",
-			body: JSON.stringify({ cleared }),
-		});
-	}
-
-	async getHiveHome(): Promise<HiveHomeResponse> {
-		return this.request("/hive/home");
-	}
-
-	async bootstrapHiveHome(): Promise<HiveBootstrapResponse> {
-		return this.request("/hive/home/bootstrap", { method: "POST" });
-	}
-
-	async updateHiveHomeDocument(
-		kind: HiveHomeDocumentKind,
-		content: string,
-	): Promise<HiveHomeResponse> {
-		return this.request(`/hive/home/${encodeURIComponent(kind)}`, {
-			method: "PUT",
-			body: JSON.stringify({ content }),
-		});
-	}
-
-	async updateHiveCrewDocument(
-		slug: string,
-		kind: HiveCrewDocumentKind,
-		content: string,
-	): Promise<HiveHomeResponse> {
-		return this.request(
-			`/hive/home/crew/${encodeURIComponent(slug)}/${encodeURIComponent(kind)}`,
-			{
-				method: "PUT",
-				body: JSON.stringify({ content }),
-			},
-		);
-	}
-
-	async getHiveCrew(): Promise<HiveCrewResponse> {
-		return this.request("/hive/crew");
-	}
-
-	async getHiveChannels(): Promise<HiveChannelsResponse> {
-		return this.request("/hive/channels");
-	}
-
-	async recoverHiveDaemon(): Promise<HiveRecoverDaemonResponse> {
-		return this.request("/hive/daemon/recover", { method: "POST" });
-	}
-
-	async listHiveSessions(): Promise<HiveSessionSummary[]> {
-		return this.request("/hive/sessions");
-	}
-
-	async getHiveSessionStatus(id: string): Promise<HiveSessionStatus> {
-		return this.request(`/hive/sessions/${id}/status`);
-	}
-
-	async sendHiveMessage(
-		id: string,
-		message: string,
-	): Promise<SimpleOkResponse> {
-		return this.request(`/hive/sessions/${id}/message`, {
-			method: "POST",
-			body: JSON.stringify({ message }),
-		});
-	}
-
-	async scheduleHiveSession(
-		id: string,
-		startAt: string,
-	): Promise<SimpleOkResponse> {
-		return this.request(`/hive/sessions/${id}/schedule`, {
-			method: "POST",
-			body: JSON.stringify({ start_at: startAt }),
-		});
-	}
-
-	async setHiveSessionPriority(
-		id: string,
-		priority: HiveRunPriority,
-	): Promise<SimpleOkResponse> {
-		return this.request(`/hive/sessions/${id}/priority`, {
-			method: "POST",
-			body: JSON.stringify({ priority }),
-		});
-	}
-
-	async setHiveSessionCrew(
-		id: string,
-		crewSlug?: string | null,
-	): Promise<SimpleOkResponse> {
-		return this.request(`/hive/sessions/${id}/crew`, {
-			method: "POST",
-			body: JSON.stringify({ crew_slug: crewSlug ?? null }),
-		});
-	}
-
-	async pauseHiveSession(id: string): Promise<SimpleOkResponse> {
-		return this.request(`/hive/sessions/${id}/pause`, { method: "POST" });
-	}
-
-	async resumeHiveSession(id: string): Promise<SimpleOkResponse> {
-		return this.request(`/hive/sessions/${id}/resume`, { method: "POST" });
-	}
-
-	async cancelHiveSession(id: string): Promise<void> {
-		await this.request(`/hive/sessions/${id}`, { method: "DELETE" });
-	}
-
-	async observeHiveSession(
-		id: string,
-		callbacks: StreamCallbacks,
-		signal?: AbortSignal,
-	): Promise<void> {
-		return this.streamSSERequest(
-			`/hive/sessions/${id}/events`,
-			"GET",
-			undefined,
-			callbacks,
-			signal,
-		);
-	}
-
 	// ============================================================================
-	// Hive Workers
+	// Schedules
 	// ============================================================================
 
-	async listHiveWorkers(): Promise<HiveWorkersResponse> {
-		return this.request("/hive/workers");
+	async listSchedules(limit?: number): Promise<ScheduleListResponse> {
+		const q = limit !== undefined ? `?limit=${limit}` : "";
+		return this.request(`/schedules${q}`);
 	}
 
-	async createHiveWorker(
-		request: CreateHiveWorkerRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request("/hive/workers", {
+	async createSchedule(input: CreateScheduleInput): Promise<Schedule> {
+		return this.request("/schedules", {
 			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify(request),
+			body: JSON.stringify(input),
 		});
 	}
 
-	async getHiveWorker(
-		id: string,
-		options?: { signal?: AbortSignal },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}`, { signal: options?.signal });
+	async getSchedule(id: string): Promise<Schedule> {
+		return this.request(`/schedules/${encodeURIComponent(id)}`);
 	}
 
-	async getHiveWorkerBySession(
-		sessionId: string,
-		options?: { signal?: AbortSignal },
-	): Promise<HiveWorkerSessionBindingResponse> {
-		return this.request(
-			`/hive/workers/by-session/${encodeURIComponent(sessionId)}`,
-			{ signal: options?.signal },
-		);
-	}
-
-	async getHiveWorkerGovernor(
-		id: string,
-		options?: { signal?: AbortSignal },
-	): Promise<HiveWorkerGovernorProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/governor`,
-			{ signal: options?.signal },
-		);
-	}
-
-	async grantHiveWorkerGovernorRecovery(
-		id: string,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGovernorRecoveryResponse> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/governor/recovery`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-			},
-		);
-	}
-
-	async getHiveWorkerGoal(
-		id: string,
-		options?: { signal?: AbortSignal },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow`,
-			{ signal: options?.signal },
-		);
-	}
-
-	async approveHiveWorkerGoal(
-		id: string,
-		request: ApproveHiveWorkerGoalRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow/approve`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async createHiveWorkerGoal(
-		id: string,
-		request: CreateHiveWorkerGoalRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async activateHiveWorkerGoal(
-		id: string,
-		request: MutateHiveWorkerGoalRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow/activate`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async pauseHiveWorkerGoal(
-		id: string,
-		request: TransitionHiveWorkerGoalRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow/pause`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async cancelHiveWorkerGoal(
-		id: string,
-		request: TransitionHiveWorkerGoalRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow/cancel`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async resolveHiveWorkerGoalAcceptance(
-		id: string,
-		request: ResolveHiveWorkerGoalAcceptanceRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workflow/acceptance`,
-			{
-				method: "POST",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async setHiveWorkerWorkspace(
-		id: string,
-		request: SetHiveWorkerWorkspaceRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerGoalProjection> {
-		return this.request(
-			`/hive/workers/${encodeURIComponent(id)}/workspace`,
-			{
-				method: "PUT",
-				headers: { "Idempotency-Key": options.idempotencyKey },
-				body: JSON.stringify(request),
-			},
-		);
-	}
-
-	async retryHiveWorkerIntroduction(
-		id: string,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}/introduction/retry`, {
-			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-		});
-	}
-
-	async skipHiveWorkerIntroduction(
-		id: string,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}/introduction/skip`, {
-			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-		});
-	}
-
-	async confirmHiveWorkerIntroduction(
-		id: string,
-		request: ConfirmHiveWorkerIntroductionRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}/introduction/confirm`, {
-			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify(request),
-		});
-	}
-
-	async keepTalkingHiveWorkerIntroduction(
-		id: string,
-		request: KeepTalkingHiveWorkerIntroductionRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}/introduction/keep-talking`, {
-			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify(request),
-		});
-	}
-
-	async updateHiveWorker(
-		id: string,
-		request: UpdateHiveWorkerRequest,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}`, {
+	async updateSchedule(id: string, input: UpdateScheduleInput): Promise<Schedule> {
+		return this.request(`/schedules/${encodeURIComponent(id)}`, {
 			method: "PATCH",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify(request),
+			body: JSON.stringify(input),
 		});
 	}
 
-	async pauseHiveWorker(
-		id: string,
-		expectedRevision: number,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}/pause`, {
+	async pauseSchedule(id: string): Promise<Schedule> {
+		return this.request(`/schedules/${encodeURIComponent(id)}/pause`, {
 			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify({ expected_revision: expectedRevision }),
 		});
 	}
 
-	async resumeHiveWorker(
-		id: string,
-		expectedRevision: number,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}/resume`, {
+	async resumeSchedule(id: string): Promise<Schedule> {
+		return this.request(`/schedules/${encodeURIComponent(id)}/resume`, {
 			method: "POST",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify({ expected_revision: expectedRevision }),
 		});
 	}
 
-	/** Archive (never hard-delete); the Worker's history and DM survive. */
-	async archiveHiveWorker(
-		id: string,
-		expectedRevision: number,
-		options: { idempotencyKey: string },
-	): Promise<HiveWorkerDetail> {
-		return this.request(`/hive/workers/${id}`, {
+	async runScheduleNow(id: string): Promise<RunScheduleResponse> {
+		return this.request(`/schedules/${encodeURIComponent(id)}/run`, {
+			method: "POST",
+		});
+	}
+
+	async deleteSchedule(id: string): Promise<void> {
+		await this.request(`/schedules/${encodeURIComponent(id)}`, {
 			method: "DELETE",
-			headers: { "Idempotency-Key": options.idempotencyKey },
-			body: JSON.stringify({ expected_revision: expectedRevision }),
 		});
-	}
-
-	/** Ensure the Worker's private DM session exists and return its summary. */
-	async ensureHiveWorkerDm(id: string): Promise<HiveWorkerDmResponse> {
-		return this.request(`/hive/workers/${id}/dm`, { method: "POST" });
-	}
-
-	async listHiveWorkerDeliveries(
-		id: string,
-		query?: { status?: HiveDeliveryStatus; limit?: number },
-	): Promise<HiveWorkerDeliveriesResponse> {
-		const params = new URLSearchParams();
-		if (query?.status) params.set("status", query.status);
-		if (query?.limit != null) params.set("limit", String(query.limit));
-		const encoded = params.toString();
-		const suffix = encoded ? `?${encoded}` : "";
-		return this.request(`/hive/workers/${id}/deliveries${suffix}`);
-	}
-
-	// ============================================================================
-	// Hive Groups
-	// ============================================================================
-
-	async listHiveGroups(): Promise<HiveGroupsResponse> {
-		return this.request("/hive/groups");
-	}
-
-	async createHiveGroup(
-		request: CreateHiveGroupRequest,
-	): Promise<HiveGroupDetail> {
-		return this.request("/hive/groups", {
-			method: "POST",
-			body: JSON.stringify(request),
-		});
-	}
-
-	async getHiveGroup(id: string): Promise<HiveGroupDetail> {
-		return this.request(`/hive/groups/${id}`);
-	}
-
-	async updateHiveGroup(
-		id: string,
-		request: UpdateHiveGroupRequest,
-	): Promise<HiveGroupDetail> {
-		return this.request(`/hive/groups/${id}`, {
-			method: "PATCH",
-			body: JSON.stringify(request),
-		});
-	}
-
-	/** Archive (never hard-delete); the room timeline and Workers survive. */
-	async archiveHiveGroup(id: string): Promise<SimpleOkResponse> {
-		return this.request(`/hive/groups/${id}`, { method: "DELETE" });
-	}
-
-	/** Send one room message; the daemon fans out a durable group turn. */
-	async sendHiveGroupMessage(
-		id: string,
-		request: SendHiveGroupMessageRequest,
-		idempotencyKey?: string,
-	): Promise<SendHiveGroupMessageResponse> {
-		return this.request(`/hive/groups/${id}/messages`, {
-			method: "POST",
-			body: JSON.stringify(request),
-			headers: idempotencyKey
-				? { "Idempotency-Key": idempotencyKey }
-				: undefined,
-		});
-	}
-
-	async listHiveGroupMessages(
-		id: string,
-		options: { afterSeq?: number; limit?: number } = {},
-	): Promise<HiveGroupMessagesResponse> {
-		const query = new URLSearchParams();
-		if (options.afterSeq !== undefined) {
-			query.set("after_seq", String(options.afterSeq));
-		}
-		if (options.limit !== undefined) {
-			query.set("limit", String(options.limit));
-		}
-		const encoded = query.toString();
-		const suffix = encoded ? `?${encoded}` : "";
-		return this.request(`/hive/groups/${id}/messages${suffix}`);
-	}
-
-	async getHiveGroupTurn(id: string, turnId: string): Promise<HiveGroupTurn> {
-		return this.request(`/hive/groups/${id}/turns/${turnId}`);
-	}
-
-	/** Cancel the active turn's in-flight member runs. */
-	async stopHiveGroup(id: string): Promise<SimpleOkResponse> {
-		return this.request(`/hive/groups/${id}/stop`, { method: "POST" });
-	}
-
-	/**
-	 * Tail the room event stream (message appends and turn transitions).
-	 * Passing `afterSeq` replays messages after that cursor; omitting it
-	 * starts live at the current high-water mark.
-	 */
-	async observeHiveGroup(
-		id: string,
-		onEvent: (event: HiveGroupEvent) => void,
-		options: { afterSeq?: number; signal?: AbortSignal } = {},
-	): Promise<void> {
-		const query =
-			options.afterSeq !== undefined ? `?after_seq=${options.afterSeq}` : "";
-		const response = await this.fetchWithHiveCompatibility(
-			`/hive/groups/${id}/events${query}`,
-			{
-				method: "GET",
-				headers: this.headers(),
-				signal: options.signal,
-			},
-		);
-		if (!response.ok || !response.body) {
-			const text = await response.text().catch(() => "Stream failed");
-			throw new MitsuroApiError(
-				response.status,
-				apiErrorMessage(text, "Group event stream failed"),
-				text,
-			);
-		}
-		const reader = response.body.getReader();
-		const decoder = new TextDecoder();
-		let buffer = "";
-		try {
-			for (;;) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				buffer += decoder.decode(value, { stream: true });
-				const frames = buffer.split("\n\n");
-				buffer = frames.pop() ?? "";
-				for (const frame of frames) {
-					for (const line of frame.split("\n")) {
-						if (!line.startsWith("data:")) continue;
-						const payload = line.slice(5).trim();
-						if (!payload) continue;
-						try {
-							onEvent(JSON.parse(payload) as HiveGroupEvent);
-						} catch {
-							// Skip malformed frames; the durable cursor makes
-							// a reconnect lossless.
-						}
-					}
-				}
-			}
-		} finally {
-			reader.releaseLock();
-		}
 	}
 
 	// ============================================================================
@@ -1888,18 +1517,18 @@ export class MitsuroClient {
 		signal?: AbortSignal,
 		options?: { idempotencyKey?: string },
 	): Promise<void> {
-		const body = await this.encodeRequestIdentityForServer(
-			request as ChatRequest & Record<string, unknown>,
-			request.session_type,
-			signal,
-		);
+		const controlHeaders =
+			request.session_id &&
+			(request.session_type === undefined || request.session_type === "code")
+				? await this.agentMutationHeaders(request.session_id)
+				: {};
 		return this.streamSSERequest(
 			"/chat",
 			"POST",
-			body,
+			request,
 			callbacks,
 			signal,
-			options,
+			{ ...options, headers: controlHeaders },
 		);
 	}
 
@@ -1908,12 +1537,52 @@ export class MitsuroClient {
 		callbacks: StreamCallbacks,
 		signal?: AbortSignal,
 	): Promise<void> {
+		const controlHeaders = await this.agentMutationHeaders(request.session_id);
 		return this.streamSSERequest(
 			"/chat/tool-result",
 			"POST",
 			request,
 			callbacks,
 			signal,
+			{ headers: controlHeaders },
+		);
+	}
+
+	async observeSessionStream(
+		sessionId: string,
+		callbacks: StreamCallbacks,
+		options?: {
+			afterGeneration?: number;
+			afterSequence?: number;
+			onCursor?: (cursor: AgentStreamCursor) => void;
+			signal?: AbortSignal;
+		},
+	): Promise<void> {
+		const params = new URLSearchParams();
+		if (options?.afterGeneration !== undefined) {
+			params.set(
+				"after_generation",
+				String(Math.max(0, Math.trunc(options.afterGeneration))),
+			);
+		}
+		if (options?.afterSequence !== undefined) {
+			params.set(
+				"after_sequence",
+				String(Math.max(0, Math.trunc(options.afterSequence))),
+			);
+		}
+		const encoded = params.toString();
+		const path = `/sessions/${encodeURIComponent(sessionId)}/stream${encoded ? `?${encoded}` : ""}`;
+		return this.streamSSERequest(
+			path,
+			"GET",
+			undefined,
+			callbacks,
+			options?.signal,
+			{
+				envelopeMode: { onCursor: options?.onCursor },
+				allowCleanEndWithoutTerminal: true,
+			},
 		);
 	}
 
@@ -1923,7 +1592,12 @@ export class MitsuroClient {
 		body: object | undefined,
 		callbacks: StreamCallbacks,
 		signal?: AbortSignal,
-		options?: { idempotencyKey?: string },
+		options?: {
+			idempotencyKey?: string;
+			headers?: Record<string, string>;
+			envelopeMode?: { onCursor?: (cursor: AgentStreamCursor) => void };
+			allowCleanEndWithoutTerminal?: boolean;
+		},
 	): Promise<void> {
 		const diagnosticName = "api.stream";
 		const startedAt = monotonicNow();
@@ -1938,11 +1612,12 @@ export class MitsuroClient {
 					...(options?.idempotencyKey
 						? { "Idempotency-Key": options.idempotencyKey }
 						: {}),
+					...options?.headers,
 				},
 				body: body ? JSON.stringify(body) : undefined,
 				signal,
 			};
-			response = await this.fetchWithHiveCompatibility(path, requestOptions);
+			response = await this.apiFetch(path, requestOptions);
 		} catch (error) {
 			this.observeRequest(
 				diagnosticName,
@@ -1977,6 +1652,11 @@ export class MitsuroClient {
 			httpStatusClass(response.status),
 		);
 
+		const headerSessionId = response.headers?.get?.("x-session-id")?.trim();
+		if (headerSessionId) {
+			callbacks.onSessionId?.(headerSessionId);
+		}
+
 		let terminalEventSeen = false;
 		let errorReported = false;
 		const trackedCallbacks: StreamCallbacks = {
@@ -1993,7 +1673,11 @@ export class MitsuroClient {
 			},
 		};
 		const reportPrematureEnd = () => {
-			if (!signal?.aborted && !terminalEventSeen) {
+			if (
+				!signal?.aborted &&
+				!terminalEventSeen &&
+				!options?.allowCleanEndWithoutTerminal
+			) {
 				trackedCallbacks.onError(
 					"Stream ended before the server reported completion. Recovering the session state.",
 				);
@@ -2004,10 +1688,17 @@ export class MitsuroClient {
 		if (!reader) {
 			const fallbackText = await response.text().catch(() => "");
 			if (!fallbackText) {
-				trackedCallbacks.onError("No response body");
+				if (!options?.allowCleanEndWithoutTerminal) {
+					trackedCallbacks.onError("No response body");
+				}
 				return;
 			}
-			this.processSSEChunk(fallbackText, trackedCallbacks, true);
+			this.processSSEChunk(
+				fallbackText,
+				trackedCallbacks,
+				true,
+				options?.envelopeMode,
+			);
 			reportPrematureEnd();
 			return;
 		}
@@ -2037,11 +1728,18 @@ export class MitsuroClient {
 				buffer = this.processSSEChunk(
 					buffer + decoder.decode(value, { stream: true }),
 					trackedCallbacks,
+					false,
+					options?.envelopeMode,
 				);
 			}
 
 			buffer += decoder.decode();
-			this.processSSEChunk(buffer, trackedCallbacks, true);
+			this.processSSEChunk(
+				buffer,
+				trackedCallbacks,
+				true,
+				options?.envelopeMode,
+			);
 			reportPrematureEnd();
 		} catch (err) {
 			if (signal?.aborted) return;
@@ -2059,6 +1757,7 @@ export class MitsuroClient {
 		chunk: string,
 		callbacks: StreamCallbacks,
 		flush = false,
+		envelopeMode?: { onCursor?: (cursor: AgentStreamCursor) => void },
 	): string {
 		let remainder = chunk;
 		const eventBoundary = /\r?\n\r?\n/;
@@ -2066,19 +1765,27 @@ export class MitsuroClient {
 		while (true) {
 			const match = eventBoundary.exec(remainder);
 			if (!match) break;
-			this.processSSEEvent(remainder.slice(0, match.index), callbacks);
+			this.processSSEEvent(
+				remainder.slice(0, match.index),
+				callbacks,
+				envelopeMode,
+			);
 			remainder = remainder.slice(match.index + match[0].length);
 		}
 
 		if (flush && remainder) {
-			this.processSSEEvent(remainder, callbacks);
+			this.processSSEEvent(remainder, callbacks, envelopeMode);
 			return "";
 		}
 
 		return remainder;
 	}
 
-	private processSSEEvent(block: string, callbacks: StreamCallbacks): void {
+	private processSSEEvent(
+		block: string,
+		callbacks: StreamCallbacks,
+		envelopeMode?: { onCursor?: (cursor: AgentStreamCursor) => void },
+	): void {
 		const data: string[] = [];
 		for (const rawLine of block.split(/\r?\n/)) {
 			if (!rawLine || rawLine.startsWith(":")) continue;
@@ -2095,8 +1802,25 @@ export class MitsuroClient {
 		if (!payload) return;
 
 		try {
-			const event = JSON.parse(payload) as StreamEvent;
-			this.handleEvent(event, callbacks);
+			const parsed = JSON.parse(payload) as StreamEvent | AgentStreamEnvelope;
+			if (
+				envelopeMode &&
+				parsed &&
+				typeof parsed === "object" &&
+				"generation" in parsed &&
+				"sequence" in parsed &&
+				"event" in parsed &&
+				typeof parsed.generation === "number" &&
+				typeof parsed.sequence === "number"
+			) {
+				envelopeMode.onCursor?.({
+					generation: parsed.generation,
+					sequence: parsed.sequence,
+				});
+				this.handleEvent(parsed.event, callbacks);
+				return;
+			}
+			this.handleEvent(parsed as StreamEvent, callbacks);
 		} catch {
 			// A malformed event is isolated to its own SSE record. The next
 			// record remains parseable and can still complete the stream.
@@ -2106,11 +1830,20 @@ export class MitsuroClient {
 	private handleEvent(event: StreamEvent, callbacks: StreamCallbacks): void {
 		switch (event.type) {
 			case "text_delta":
-			case "text_delta_with_citations":
 				callbacks.onTextDelta(event.delta);
 				break;
-			case "thinking_delta":
-				callbacks.onThinkingDelta(event.thinking);
+			case "text_delta_with_citations":
+				callbacks.onTextDelta(event.delta, normalizeCitations(event.citations));
+				break;
+			case "thinking_delta": {
+				const chunk = event.thinking ?? event.delta ?? "";
+				if (chunk.length > 0) {
+					callbacks.onThinkingDelta(chunk);
+				}
+				break;
+			}
+			case "thinking_complete":
+				callbacks.onThinkingComplete?.(event.thinking, event.signature);
 				break;
 			case "tool_call_start":
 				callbacks.onToolCallStart(event.id, event.name);
@@ -2125,11 +1858,32 @@ export class MitsuroClient {
 			case "tool_call_complete":
 				callbacks.onToolCallComplete(event.id, event.name, event.arguments);
 				break;
+			case "tool_executing":
+				callbacks.onToolExecuting?.(event.id, event.name);
+				break;
 			case "tool_result":
 				callbacks.onToolResult(event.id, event.output, event.is_error);
 				break;
 			case "tool_output_delta":
 				callbacks.onToolOutputDelta(event.id, event.delta);
+				break;
+			case "server_tool_start":
+				callbacks.onServerToolStart?.(event.id, event.name);
+				break;
+			case "server_tool_complete":
+				callbacks.onServerToolComplete?.(event.id, event.name);
+				break;
+			case "web_search_results":
+				callbacks.onWebSearchResults?.(event.tool_use_id, event.results);
+				break;
+			case "web_fetch_result":
+				callbacks.onWebFetchResult?.(event.tool_use_id, event.content);
+				break;
+			case "server_tool_error":
+				callbacks.onServerToolError?.(event.tool_use_id, event.error_code);
+				break;
+			case "awaiting_input":
+				callbacks.onAwaitingInput?.(event.tool_call_id, event.tool_name);
 				break;
 			case "delegated_progress":
 				callbacks.onDelegatedProgress?.(event as DelegatedProgressEvent);
@@ -2143,6 +1897,21 @@ export class MitsuroClient {
 					}
 				}
 				callbacks.onDelegationEvent?.(event.event);
+				break;
+			case "agent_background_started":
+				callbacks.onAgentBackgroundStarted?.(
+					event.delegated_run_id,
+					event.agent_type,
+					event.description,
+				);
+				break;
+			case "agent_background_completed":
+				callbacks.onAgentBackgroundCompleted?.(
+					event.delegated_run_id,
+					event.agent_type,
+					event.success,
+					event.summary,
+				);
 				break;
 			case "tool_approval_required":
 				callbacks.onToolApprovalRequired?.(

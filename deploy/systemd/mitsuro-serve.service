@@ -1,7 +1,6 @@
 [Unit]
 Description=Mitsuro self-hosted server
-Requires=mitsuro-hive.socket
-After=network-online.target mitsuro-hive.socket
+After=network-online.target
 Wants=network-online.target
 
 [Service]

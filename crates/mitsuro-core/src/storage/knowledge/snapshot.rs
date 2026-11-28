@@ -4,9 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use uuid::Uuid;
 
-use crate::storage::{
-    AgentMemory, Database, HiveMemoryReader, MemoryStore, MemoryType, ReportStore,
-};
+use crate::storage::{AgentMemory, Database, MemoryStore, MemoryType, ReportStore};
 
 use super::activity::load_snapshot_activity;
 use super::render::build_current_snapshot_content;
@@ -56,26 +54,15 @@ pub fn refresh_current_snapshot(
 ) -> Result<Option<KnowledgeSnapshot>> {
     let memory_store = MemoryStore::new(Database::new(db_path)?);
     let report_store = ReportStore::new(Database::new(db_path)?);
-    // Generate only the primary Hive view: Shared + Hive owner memory, never
-    // Worker, group, conversation, or secret rows. Worker-specific context is
-    // selected at request time with its exact namespace.
-    let memories = memory_store.list_for_hive_reader(&HiveMemoryReader {
-        user_id,
-        project_dir,
-        worker_namespace_id: None,
-        conversation_id: None,
-        group_id: None,
-    });
+    let memories: Vec<_> = memory_store
+        .list_for_exact_owner(project_dir, user_id)
+        .into_iter()
+        .filter(MemoryStore::visible_to_standard_reader)
+        .collect();
     let reports = report_store.list_reports_for_memory_reader(project_dir, user_id, None)?;
-    let (recent_runs, task_outcomes) = load_snapshot_activity(db_path, project_dir, user_id)?;
+    let recent_runs = load_snapshot_activity(db_path, project_dir, user_id)?;
 
-    let content = build_current_snapshot_content(
-        &memories,
-        &reports,
-        &recent_runs,
-        &task_outcomes,
-        project_dir,
-    );
+    let content = build_current_snapshot_content(&memories, &reports, &recent_runs, project_dir);
 
     let db = Database::new(db_path)?;
     let tx = Transaction::new_unchecked(db.conn(), TransactionBehavior::Immediate)?;

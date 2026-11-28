@@ -15,10 +15,13 @@ export interface ChatBarMetaRowProps {
   gaugeCircumference: number;
   gaugeOffset: number;
   gaugeColor: string;
+  foreground?: string;
+  thinkingColor?: string;
   mutedForeground: string;
   workspaceContext: { hasBranch: boolean; label: string } | null;
   currentModelLabel: string;
   thinkingLabel: string;
+  remoteTypist?: string | null;
 }
 
 function ChatBarMetaRowComponent({
@@ -29,17 +32,22 @@ function ChatBarMetaRowComponent({
   gaugeCircumference,
   gaugeOffset,
   gaugeColor,
+  foreground,
+  thinkingColor,
   mutedForeground,
   workspaceContext,
   currentModelLabel,
   thinkingLabel,
+  remoteTypist,
 }: ChatBarMetaRowProps) {
+  const modelColor = foreground ?? mutedForeground;
+  const accentColor = thinkingColor ?? mutedForeground;
   return (
     <View
       pointerEvents="none"
       style={[styles.metaRow, !isDesktop && styles.metaRowMobile]}
     >
-      {isDesktop || workspaceContext ? (
+      {isDesktop || workspaceContext || remoteTypist ? (
         <View style={styles.metaLeft}>
           {isDesktop ? (
             <View style={styles.gaugeRing}>
@@ -73,12 +81,29 @@ function ChatBarMetaRowComponent({
               </Text>
             </View>
           ) : null}
-          {workspaceContext ? (
+          {remoteTypist ? (
+            <View style={styles.metaWorkspace}>
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: accentColor,
+                }}
+              />
+              <Text
+                style={[styles.metaWorkspaceText, { color: accentColor }]}
+                numberOfLines={1}
+              >
+                {`Live from ${remoteTypist}`}
+              </Text>
+            </View>
+          ) : workspaceContext ? (
             <View style={styles.metaWorkspace}>
               {workspaceContext.hasBranch ? (
-                <GitBranch size={12} color={mutedForeground} strokeWidth={1.8} />
+                <GitBranch size={12} color={accentColor} strokeWidth={1.9} />
               ) : (
-                <Folder size={12} color={mutedForeground} strokeWidth={1.8} />
+                <Folder size={12} color={accentColor} strokeWidth={1.9} />
               )}
               <Text
                 style={[styles.metaWorkspaceText, { color: mutedForeground }]}
@@ -92,19 +117,19 @@ function ChatBarMetaRowComponent({
       ) : null}
       <View style={styles.metaRight}>
         <Text
-          style={[styles.metaModel, { color: mutedForeground }]}
+          style={[styles.metaModel, { color: modelColor }]}
           numberOfLines={1}
         >
           {currentModelLabel}
         </Text>
         <Text
-          style={[styles.metaDivider, { color: mutedForeground }]}
+          style={[styles.metaDivider, { color: `${mutedForeground}70` }]}
           numberOfLines={1}
         >
-          |
+          ·
         </Text>
         <Text
-          style={[styles.metaThinking, { color: mutedForeground }]}
+          style={[styles.metaThinking, { color: accentColor }]}
           numberOfLines={1}
         >
           {thinkingLabel}
@@ -123,10 +148,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
-  metaRowMobile: { paddingHorizontal: 26 },
+  metaRowMobile: { paddingHorizontal: 18 },
   metaLeft: {
     flex: 1,
-    maxWidth: '54%',
+    maxWidth: '52%',
     minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
@@ -138,7 +163,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'flex-end',
-    gap: 10,
+    gap: 6,
   },
   metaWorkspace: {
     flex: 1,

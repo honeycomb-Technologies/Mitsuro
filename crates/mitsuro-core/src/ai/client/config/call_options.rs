@@ -12,6 +12,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::effort::{AnthropicAdaptiveEffort, CodexReasoningEffort};
+use super::parallel_tools::{resolve_parallel_tool_calls, ParallelToolCallTransport};
 
 /// Provider prompt-cache lifetime preference.
 ///
@@ -44,6 +45,9 @@ pub struct EffectiveRequestSettings {
     pub temperature: Option<f32>,
     pub tool_count: usize,
     pub thinking_enabled: bool,
+    /// True only if this recovery request explicitly sends Exo `enable_thinking: false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovery_thinking_disabled: bool,
     pub reasoning_format: Option<String>,
     pub reasoning_control: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -176,6 +180,9 @@ pub struct CallOptions {
     pub temperature: Option<f32>,
     pub tools: Option<Vec<AiTool>>,
     pub system_prompt: Option<String>,
+    /// Transient semantic retry after a reasoning-only completion. Canonicalization
+    /// clears this unless the resolved transport can explicitly disable thinking.
+    pub reasoning_only_recovery: bool,
     /// Extended thinking configuration (Anthropic-style)
     pub thinking: Option<ThinkingConfig>,
     /// Reasoning capability advertised by the selected model. This does not
@@ -211,7 +218,11 @@ pub struct CallOptions {
     pub prompt_cache_key: Option<String>,
     /// Codex-specific reasoning effort
     pub codex_reasoning_effort: Option<CodexReasoningEffort>,
-    /// Codex tool parallelism toggle (disabled by default until parser hardening)
+    /// Explicit Responses/Codex tool parallelism override. `None` preserves
+    /// regular Responses' enabled default and Codex's legacy toggle below.
+    /// This is request policy, not a guarantee about local tool scheduling.
+    pub parallel_tool_calls: Option<bool>,
+    /// Compatibility input for Codex only, used when the shared override is absent.
     pub codex_parallel_tool_calls: bool,
     /// Anthropic Opus 4.6 adaptive thinking effort
     pub anthropic_adaptive_effort: Option<AnthropicAdaptiveEffort>,
@@ -231,6 +242,7 @@ impl Default for CallOptions {
             tools: None,
             system_prompt: None,
             thinking: None,
+            reasoning_only_recovery: false,
             reasoning_format: None,
             reasoning_control: None,
             reasoning_effort: None,
@@ -242,6 +254,7 @@ impl Default for CallOptions {
             session_id: None,
             prompt_cache_key: None,
             codex_reasoning_effort: None,
+            parallel_tool_calls: None,
             codex_parallel_tool_calls: false,
             anthropic_adaptive_effort: None,
             fast_mode: false,
@@ -276,7 +289,10 @@ impl CallOptions {
         if self.fast_mode && !canonical.fast_mode {
             warnings.push("fast mode was requested but is unsupported by this model".to_string());
         }
-        if self.thinking.is_some() && canonical.thinking.is_none() {
+        if self.thinking.is_some()
+            && canonical.thinking.is_none()
+            && !canonical.reasoning_only_recovery
+        {
             warnings.push(
                 "reasoning was requested but the selected transport cannot accept it".to_string(),
             );
@@ -284,7 +300,10 @@ impl CallOptions {
         if self.codex_reasoning_effort.is_some() && canonical.codex_reasoning_effort.is_none() {
             warnings.push("reasoning effort was removed by model capability policy".to_string());
         }
-        if self.codex_parallel_tool_calls && !canonical.codex_parallel_tool_calls {
+        if (self.parallel_tool_calls == Some(true)
+            || (self.parallel_tool_calls.is_none() && self.codex_parallel_tool_calls))
+            && !matches!(api_format, ApiFormat::OpenAIResponses)
+        {
             warnings.push("parallel tool calls are unsupported by the selected API".to_string());
         }
         if self.context_management.is_some() && canonical.context_management.is_none() {
@@ -305,12 +324,28 @@ impl CallOptions {
             temperature: canonical.temperature,
             tool_count: canonical.tools.as_ref().map_or(0, Vec::len),
             thinking_enabled: canonical.thinking.is_some(),
+            recovery_thinking_disabled: canonical.reasoning_only_recovery,
             reasoning_format: canonical.reasoning_format.map(|value| format!("{value:?}")),
             reasoning_control: canonical
                 .reasoning_control
                 .map(|value| format!("{value:?}")),
             reasoning_effort: canonical.reasoning_effort.map(|value| format!("{value:?}")),
-            parallel_tool_calls: canonical.codex_parallel_tool_calls,
+            // Without client transport configuration this API describes regular
+            // Responses. AiClient diagnostics resolves the exact OAuth/API path.
+            parallel_tool_calls: resolve_parallel_tool_calls(
+                Some(canonical),
+                if matches!(api_format, ApiFormat::OpenAIResponses) {
+                    ParallelToolCallTransport::Responses
+                } else {
+                    ParallelToolCallTransport::Uncontrolled
+                },
+                canonical
+                    .tools
+                    .as_ref()
+                    .is_some_and(|tools| !tools.is_empty())
+                    || canonical.web_search.is_some(),
+            )
+            .unwrap_or(false),
             caching_enabled: canonical.enable_caching,
             fast_mode: canonical.fast_mode,
             service_tier: canonical
@@ -442,6 +477,7 @@ impl CallOptions {
         } else if options.reasoning_effort.is_some() {
             options.thinking = Some(ThinkingConfig::default());
         }
+        let explicit_reasoning_off = options.reasoning_effort == Some(ReasoningEffort::None);
 
         if resolved_reasoning_control == Some(ReasoningControl::OutputOnly) {
             // Output-only transports (classic Grok Build / Composer rows) can
@@ -497,6 +533,27 @@ impl CallOptions {
             }
         }
 
+        // A local name or a reasoning delta is not proof that a server accepts
+        // an input switch. Trust only the selected Exo model's catalog capability.
+        let exo_boolean_toggle = provider == ProviderId::Exo
+            && api_format == ApiFormat::OpenAI
+            && model_capabilities.reasoning_control == Some(ReasoningControl::Boolean)
+            && !model_capabilities.reasoning_is_mandatory;
+        if provider == ProviderId::Exo
+            && api_format == ApiFormat::OpenAI
+            && !exo_boolean_toggle
+            && options.reasoning_control == Some(ReasoningControl::Boolean)
+        {
+            options.reasoning_control = model_capabilities.reasoning_control;
+            options.thinking = None;
+            options.reasoning_effort = None;
+        }
+        options.reasoning_only_recovery &= exo_boolean_toggle;
+        if exo_boolean_toggle && (options.reasoning_only_recovery || explicit_reasoning_off) {
+            options.thinking = None;
+            options.reasoning_effort = Some(ReasoningEffort::None);
+        }
+
         if !caps.context_management {
             options.context_management = None;
         }
@@ -534,8 +591,10 @@ impl CallOptions {
             remove_ai_tool_named(&mut options.tools, "web_fetch");
         }
 
-        if !(matches!(provider, ProviderId::OpenAI | ProviderId::Grok)
-            && matches!(api_format, ApiFormat::OpenAIResponses))
+        if !(matches!(
+            provider,
+            ProviderId::OpenAI | ProviderId::Grok | ProviderId::OpenCodeGo | ProviderId::OpenCode
+        ) && matches!(api_format, ApiFormat::OpenAIResponses))
         {
             options.codex_parallel_tool_calls = false;
         }
@@ -563,6 +622,29 @@ impl CallOptions {
         provider == ProviderId::Anthropic
             && self.fast_mode
             && self.fast_mode_format == Some(FastMode::AnthropicFast)
+    }
+
+    /// Resolve Exo's explicit `enable_thinking` wire switch from canonicalized options.
+    ///
+    /// Returns `None` for non-Exo transports, non-toggle Exo models, or callers that
+    /// left thinking unspecified (preserving the Exo model card's default).
+    pub fn exo_enable_thinking(&self, provider: ProviderId, api_format: ApiFormat) -> Option<bool> {
+        if provider != ProviderId::Exo || api_format != ApiFormat::OpenAI {
+            return None;
+        }
+        if self.reasoning_only_recovery {
+            return Some(false);
+        }
+        if self.reasoning_control != Some(ReasoningControl::Boolean) {
+            return None;
+        }
+        if self.reasoning_effort == Some(ReasoningEffort::None) {
+            return Some(false);
+        }
+        if self.thinking.is_some() {
+            return Some(true);
+        }
+        None
     }
 }
 
@@ -1024,7 +1106,7 @@ mod tests {
 
         let canonical = options.canonicalized_for(
             ProviderId::OpenRouter,
-            "openai/gpt-5.6-sol",
+            "openai/gpt-6.2-sol",
             ApiFormat::Anthropic,
         );
 
@@ -1350,5 +1432,94 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("does not advertise tool calling")));
+    }
+
+    #[test]
+    fn exo_boolean_toggle_maps_explicit_on_off_recovery_and_unspecified() {
+        use crate::ai::models::ModelMetadata;
+
+        let toggle_runtime = ModelMetadata::new("qwen-toggle", "Qwen Toggle", ProviderId::Exo)
+            .with_transport(ApiFormat::OpenAI)
+            .with_thinking(ReasoningFormat::OpenAI)
+            .with_reasoning_levels(
+                vec![ReasoningEffort::None, ReasoningEffort::High],
+                Some(ReasoningEffort::High),
+                false,
+            )
+            .with_reasoning_control(ReasoningControl::Boolean)
+            .resolve_runtime();
+
+        let unspecified = CallOptions::default().canonicalized_for_runtime(&toggle_runtime);
+        assert_eq!(
+            unspecified.exo_enable_thinking(ProviderId::Exo, ApiFormat::OpenAI),
+            None
+        );
+
+        let explicit_on = CallOptions {
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..Default::default()
+        }
+        .canonicalized_for_runtime(&toggle_runtime);
+        assert!(explicit_on.thinking.is_some());
+        assert_eq!(explicit_on.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(
+            explicit_on.exo_enable_thinking(ProviderId::Exo, ApiFormat::OpenAI),
+            Some(true)
+        );
+
+        let explicit_off = CallOptions {
+            reasoning_effort: Some(ReasoningEffort::None),
+            ..Default::default()
+        }
+        .canonicalized_for_runtime(&toggle_runtime);
+        assert!(explicit_off.thinking.is_none());
+        assert_eq!(explicit_off.reasoning_effort, Some(ReasoningEffort::None));
+        assert!(!explicit_off.reasoning_only_recovery);
+        assert_eq!(
+            explicit_off.exo_enable_thinking(ProviderId::Exo, ApiFormat::OpenAI),
+            Some(false)
+        );
+
+        let recovery_from_on_input = CallOptions {
+            thinking: Some(ThinkingConfig::default()),
+            reasoning_effort: Some(ReasoningEffort::High),
+            reasoning_only_recovery: true,
+            ..Default::default()
+        };
+        let recovery_from_on = recovery_from_on_input.canonicalized_for_runtime(&toggle_runtime);
+        assert!(recovery_from_on.thinking.is_none());
+        assert!(recovery_from_on.reasoning_only_recovery);
+        assert_eq!(
+            recovery_from_on.exo_enable_thinking(ProviderId::Exo, ApiFormat::OpenAI),
+            Some(false)
+        );
+        let recovery_settings =
+            recovery_from_on_input.effective_request_settings_for_runtime(&toggle_runtime);
+        assert!(recovery_settings.recovery_thinking_disabled);
+        assert!(!recovery_settings.thinking_enabled);
+        assert!(recovery_settings.warnings.is_empty());
+
+        let output_only_runtime = ModelMetadata::new("qwen-plain", "Qwen Plain", ProviderId::Exo)
+            .with_transport(ApiFormat::OpenAI)
+            .with_thinking(ReasoningFormat::OpenAI)
+            .with_reasoning_control(ReasoningControl::OutputOnly)
+            .resolve_runtime();
+        let forged_on = CallOptions {
+            reasoning_format: Some(ReasoningFormat::OpenAI),
+            reasoning_control: Some(ReasoningControl::Boolean),
+            reasoning_effort: Some(ReasoningEffort::High),
+            reasoning_only_recovery: true,
+            ..Default::default()
+        }
+        .canonicalized_for_runtime(&output_only_runtime);
+        assert_eq!(
+            forged_on.reasoning_control,
+            Some(ReasoningControl::OutputOnly)
+        );
+        assert!(!forged_on.reasoning_only_recovery);
+        assert_eq!(
+            forged_on.exo_enable_thinking(ProviderId::Exo, ApiFormat::OpenAI),
+            None
+        );
     }
 }

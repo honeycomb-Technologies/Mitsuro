@@ -31,4 +31,9 @@ impl SessionManager {
     pub fn db(&self) -> &Database {
         &self.db
     }
+
+    /// Consume the session manager and return the underlying database handle for reuse.
+    pub fn into_db(self) -> Database {
+        self.db
+    }
 }

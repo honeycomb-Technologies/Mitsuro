@@ -10,15 +10,18 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import type { BrowserAction, BrowserSession, PortEntry } from '@mitsuro/api';
+import type {
+  BrowserAction,
+  BrowserControlLease,
+  BrowserSession,
+  PortEntry,
+} from '@mitsuro/api';
 import type { WebViewProps } from 'react-native-webview';
 import {
   ArrowLeft,
-  ArrowRight,
   ChevronDown,
-  Globe2,
+  Keyboard,
   Monitor,
-  Play,
   Plus,
   RefreshCw,
   Smartphone,
@@ -28,8 +31,19 @@ import {
 import { colors } from '@mitsuro/ui';
 import { useConnection } from '../../hooks/useConnection';
 import { useThemeContext } from '../../hooks/useTheme';
+import { withBrowserStreamAuthQuery } from '../../platform/browser-stream-auth';
+import { parseWorkspaceFileLink } from '../artifacts/artifactModel';
 
 const FALLBACK_BROWSER_URL = 'https://example.com';
+const PREFERRED_DEV_PORTS = [5173, 3001, 4173, 8080, 8081, 4000, 8000];
+
+interface WebViewHandle {
+  injectJavaScript?: (script: string) => void;
+}
+
+function createBrowserClientId(): string {
+  return `mitsuro-mobile-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function currentWebPort(): number | null {
   if (Platform.OS !== 'web' || typeof window === 'undefined') return null;
@@ -45,20 +59,16 @@ if (Platform.OS !== 'web') {
   }
 }
 
-function defaultBrowserAddress(serverUrl: string | null): string {
+function defaultBrowserAddress(
+  serverUrl: string | null,
+  discoveredPorts: PortEntry[] = [],
+): string {
   if (Platform.OS === 'web' && typeof window !== 'undefined' && window.location.origin) {
     return window.location.origin;
   }
-  if (serverUrl) {
-    try {
-      const url = new URL(serverUrl);
-      url.port = '5173';
-      url.pathname = '/';
-      url.search = '';
-      url.hash = '';
-      return url.toString().replace(/\/$/, '');
-    } catch {
-      // Fall through to a public page when the saved server address is malformed.
+  for (const preferred of PREFERRED_DEV_PORTS) {
+    if (discoveredPorts.some((entry) => entry.port === preferred && entry.active && entry.is_previewable_http)) {
+      return addressForPort(preferred, serverUrl);
     }
   }
   return FALLBACK_BROWSER_URL;
@@ -82,10 +92,28 @@ function addressForPort(port: number, serverUrl: string | null): string {
   return `http://127.0.0.1:${port}`;
 }
 
+function workspacePreviewUrl(filePath: string, serverUrl: string | null): string | null {
+  if (!serverUrl) return null;
+  try {
+    const server = new URL(serverUrl);
+    const port = server.port || (server.protocol === 'https:' ? '443' : '80');
+    return `http://127.0.0.1:${port}/api/files/preview?path=${encodeURIComponent(filePath)}`;
+  } catch {
+    return null;
+  }
+}
+
 function normalizeBrowserAddress(raw: string, fallback: string, serverUrl: string | null): string {
   const input = raw.trim();
   if (!input) return fallback;
-  if (/^https?:\/\//i.test(input)) return input;
+  if (input === 'about:blank' || /^https?:\/\//i.test(input)) return input;
+  const linkedPath = parseWorkspaceFileLink(input);
+  if (linkedPath) {
+    return workspacePreviewUrl(linkedPath, serverUrl) ?? fallback;
+  }
+  if (input.startsWith('/') || /^[^/\s]+\.(?:html?|svg)$/i.test(input)) {
+    return workspacePreviewUrl(input, serverUrl) ?? fallback;
+  }
   const localPort = input.match(/^:(\d+)(\/.*)?$/);
   if (localPort) return `${addressForPort(Number(localPort[1]), serverUrl)}${localPort[2] ?? ''}`;
   if (/^(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/|$)/i.test(input)) return `http://${input}`;
@@ -98,6 +126,13 @@ function browserTabLabel(session: BrowserSession): string {
   if (!session.url || session.url === 'about:blank') return 'Browser';
   try {
     const url = new URL(session.url);
+    if (url.pathname === '/api/files/preview') {
+      const previewPath = url.searchParams.get('path');
+      if (previewPath) {
+        const name = previewPath.split('/').pop();
+        if (name) return name;
+      }
+    }
     if (url.hostname === '127.0.0.1' || url.hostname === 'localhost') {
       return url.port ? `Local :${url.port}` : 'Local';
     }
@@ -111,46 +146,58 @@ function browserErrorMessage(cause: unknown, fallback: string): string {
   const message = cause instanceof Error ? cause.message : fallback;
   if (
     message.includes("Unexpected token '<'") ||
-    message.includes('404') ||
-    message.toLowerCase().includes('not found')
+    message.includes('API 404:')
   ) {
     return 'Browser service is waiting for the updated Mitsuro runtime.';
   }
   return message;
 }
 
-function streamDocument(url: string): string {
+function streamDocument(url: string, interactive: boolean): string {
   const encodedUrl = JSON.stringify(url).replace(/</g, '\\u003c');
+  const encodedInteractive = interactive ? 'true' : 'false';
   return `<!doctype html>
 <html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <style>
 html,body,#surface{margin:0;width:100%;height:100%;overflow:hidden;background:#0e0e11;touch-action:none}
 #frame{width:100%;height:100%;object-fit:contain;object-position:center top;display:block;user-select:none;-webkit-user-select:none}
-#status{position:fixed;inset:0;display:grid;place-items:center;color:#9aa7b5;font:13px system-ui;pointer-events:none}
+#status{position:fixed;inset:0;display:grid;place-items:center;color:#9e98a3;font:13px system-ui;pointer-events:none;padding:16px;text-align:center}
 #keyboard{position:fixed;left:-1000px;top:-1000px;width:1px;height:1px;opacity:0}
-</style></head><body><div id="surface"><img id="frame"><div id="status">Connecting to Browser…</div><textarea id="keyboard"></textarea></div>
+</style></head><body><div id="surface"><img id="frame"><div id="status">Connecting to Browser…</div><textarea id="keyboard" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea></div>
 <script>
-const socket=new WebSocket(${encodedUrl});const frame=document.getElementById('frame');const status=document.getElementById('status');const surface=document.getElementById('surface');const keyboard=document.getElementById('keyboard');let latest=null,meta=null;
+const interactive=${encodedInteractive};const socket=new WebSocket(${encodedUrl});const frame=document.getElementById('frame');const status=document.getElementById('status');const surface=document.getElementById('surface');const keyboard=document.getElementById('keyboard');let latest=null,meta=null,gotFrame=false;
 const send=(value)=>socket.readyState===1&&socket.send(JSON.stringify(value));
-socket.onopen=()=>{status.style.display='none';send({type:'config',pacing:'ack',maxFps:24})};
+const mutate=(value)=>interactive&&send(value);
+window.__mitsuroFocusKeyboard=()=>{if(interactive)keyboard.focus()};
+socket.onopen=()=>{status.textContent='Loading page…';send({type:'config',pacing:'ack',maxFps:24})};
 socket.onerror=()=>{status.textContent='Browser stream unavailable';status.style.display='grid'};
-socket.onmessage=(event)=>{try{const value=JSON.parse(event.data);if(value.type==='frame'){latest=value;meta=value.metadata||null;frame.src='data:image/jpeg;base64,'+value.data}}catch{}};
+socket.onclose=()=>{if(!gotFrame){status.textContent='Browser stream disconnected';status.style.display='grid'}};
+socket.onmessage=(event)=>{try{const value=JSON.parse(event.data);if(value.type==='frame'){latest=value;meta=value.metadata||null;if(!gotFrame){gotFrame=true;status.style.display='none'}frame.src='data:image/jpeg;base64,'+value.data}}catch{}};
 frame.onload=()=>latest&&send({type:'ack',seq:latest.seq});
-const point=(touch)=>{const box=surface.getBoundingClientRect();return{x:(touch.clientX-box.left)/box.width*(meta?.deviceWidth||box.width),y:(touch.clientY-box.top)/box.height*(meta?.deviceHeight||box.height)}};
-surface.addEventListener('touchstart',(event)=>{event.preventDefault();keyboard.focus();send({type:'input_touch',eventType:'touchStart',touchPoints:[...event.touches].map(point)})},{passive:false});
-surface.addEventListener('touchmove',(event)=>{event.preventDefault();send({type:'input_touch',eventType:'touchMove',touchPoints:[...event.touches].map(point)})},{passive:false});
-surface.addEventListener('touchend',(event)=>{event.preventDefault();send({type:'input_touch',eventType:'touchEnd',touchPoints:[...event.touches].map(point)})},{passive:false});
-keyboard.addEventListener('beforeinput',(event)=>{if(event.data){for(const key of event.data){send({type:'input_keyboard',eventType:'keyDown',key,text:key});send({type:'input_keyboard',eventType:'keyUp',key})}keyboard.value=''}});
-keyboard.addEventListener('keydown',(event)=>{if(event.key.length>1){event.preventDefault();send({type:'input_keyboard',eventType:'keyDown',key:event.key,code:event.code});send({type:'input_keyboard',eventType:'keyUp',key:event.key,code:event.code})}});
-const mousePoint=(event)=>{const box=surface.getBoundingClientRect();return{x:(event.clientX-box.left)/box.width*(meta?.deviceWidth||box.width),y:(event.clientY-box.top)/box.height*(meta?.deviceHeight||box.height)}};
-surface.addEventListener('pointerdown',(event)=>{if(event.pointerType==='touch')return;event.preventDefault();keyboard.focus();const point=mousePoint(event);send({type:'input_mouse',eventType:'mousePressed',...point,button:event.button===2?'right':event.button===1?'middle':'left',clickCount:1})});
-surface.addEventListener('pointermove',(event)=>{if(event.pointerType==='touch')return;const point=mousePoint(event);send({type:'input_mouse',eventType:'mouseMoved',...point,button:'none'})});
-surface.addEventListener('pointerup',(event)=>{if(event.pointerType==='touch')return;const point=mousePoint(event);send({type:'input_mouse',eventType:'mouseReleased',...point,button:event.button===2?'right':event.button===1?'middle':'left',clickCount:1})});
-surface.addEventListener('wheel',(event)=>{event.preventDefault();const point=mousePoint(event);send({type:'input_mouse',eventType:'mouseWheel',...point,deltaX:event.deltaX,deltaY:event.deltaY})},{passive:false});
+const renderedRect=()=>{const box=surface.getBoundingClientRect();const nw=frame.naturalWidth||meta?.deviceWidth||box.width;const nh=frame.naturalHeight||meta?.deviceHeight||box.height;if(!nw||!nh||!box.width||!box.height)return box;const scale=Math.min(box.width/nw,box.height/nh);const rw=nw*scale;const rh=nh*scale;return{left:box.left+(box.width-rw)/2,top:box.top,width:rw,height:rh}};
+const point=(touch)=>{const rect=renderedRect();const rx=Math.max(0,Math.min(1,(touch.clientX-rect.left)/rect.width));const ry=Math.max(0,Math.min(1,(touch.clientY-rect.top)/rect.height));return{x:rx*(meta?.deviceWidth||rect.width),y:ry*(meta?.deviceHeight||rect.height)}};
+surface.addEventListener('touchstart',(event)=>{if(!interactive)return;event.preventDefault();mutate({type:'input_touch',eventType:'touchStart',touchPoints:[...event.touches].map(point)})},{passive:false});
+surface.addEventListener('touchmove',(event)=>{if(!interactive)return;event.preventDefault();mutate({type:'input_touch',eventType:'touchMove',touchPoints:[...event.touches].map(point)})},{passive:false});
+surface.addEventListener('touchend',(event)=>{if(!interactive)return;event.preventDefault();mutate({type:'input_touch',eventType:'touchEnd',touchPoints:[...event.touches].map(point)})},{passive:false});
+keyboard.addEventListener('beforeinput',(event)=>{if(interactive&&event.data){for(const key of event.data){mutate({type:'input_keyboard',eventType:'keyDown',key,text:key});mutate({type:'input_keyboard',eventType:'keyUp',key})}keyboard.value=''}});
+keyboard.addEventListener('keydown',(event)=>{if(interactive&&event.key.length>1){event.preventDefault();mutate({type:'input_keyboard',eventType:'keyDown',key:event.key,code:event.code});mutate({type:'input_keyboard',eventType:'keyUp',key:event.key,code:event.code})}});
+const mousePoint=(event)=>{const rect=renderedRect();const rx=Math.max(0,Math.min(1,(event.clientX-rect.left)/rect.width));const ry=Math.max(0,Math.min(1,(event.clientY-rect.top)/rect.height));return{x:rx*(meta?.deviceWidth||rect.width),y:ry*(meta?.deviceHeight||rect.height)}};
+surface.addEventListener('pointerdown',(event)=>{if(!interactive||event.pointerType==='touch')return;event.preventDefault();keyboard.focus();const point=mousePoint(event);mutate({type:'input_mouse',eventType:'mousePressed',...point,button:event.button===2?'right':event.button===1?'middle':'left',clickCount:1})});
+surface.addEventListener('pointermove',(event)=>{if(!interactive||event.pointerType==='touch')return;const point=mousePoint(event);mutate({type:'input_mouse',eventType:'mouseMoved',...point,button:'none'})});
+surface.addEventListener('pointerup',(event)=>{if(!interactive||event.pointerType==='touch')return;const point=mousePoint(event);mutate({type:'input_mouse',eventType:'mouseReleased',...point,button:event.button===2?'right':event.button===1?'middle':'left',clickCount:1})});
+surface.addEventListener('wheel',(event)=>{if(!interactive)return;event.preventDefault();const point=mousePoint(event);mutate({type:'input_mouse',eventType:'mouseWheel',...point,deltaX:event.deltaX,deltaY:event.deltaY})},{passive:false});
 </script></body></html>`;
 }
 
-function AtlasStream({ html, serverUrl }: { html: string; serverUrl: string | null }) {
+function AtlasStream({
+  html,
+  serverUrl,
+  webViewRef,
+}: {
+  html: string;
+  serverUrl: string | null;
+  webViewRef: React.MutableRefObject<WebViewHandle | null>;
+}) {
   if (Platform.OS === 'web') {
     return (
       <div style={{ width: '100%', height: '100%' }}>
@@ -165,13 +212,18 @@ function AtlasStream({ html, serverUrl }: { html: string; serverUrl: string | nu
   }
 
   if (!NativeWebView) return null;
+  const WebViewComp = NativeWebView as React.ComponentType<
+    WebViewProps & { ref?: React.Ref<WebViewHandle> }
+  >;
   return (
-    <NativeWebView
+    <WebViewComp
+      ref={webViewRef}
       source={{ html, baseUrl: serverUrl ?? undefined }}
       style={styles.webview}
       javaScriptEnabled
       domStorageEnabled={false}
       originWhitelist={['*']}
+      mixedContentMode="compatibility"
       allowsInlineMediaPlayback
     />
   );
@@ -268,6 +320,10 @@ export function AtlasMobileSurface({ visible }: { visible: boolean }) {
   const { theme } = useThemeContext();
   const { client, serverUrl, serverToken } = useConnection();
   const t = theme.colors;
+  const browserClientId = useRef(createBrowserClientId()).current;
+  const controlLeases = useRef(new Map<string, BrowserControlLease>());
+  const webViewRef = useRef<WebViewHandle | null>(null);
+  const [controlRevision, setControlRevision] = useState(0);
   const [sessions, setSessions] = useState<BrowserSession[]>([]);
   const [ports, setPorts] = useState<PortEntry[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -278,14 +334,46 @@ export function AtlasMobileSurface({ visible }: { visible: boolean }) {
   const [available, setAvailable] = useState(false);
   const [portsOpen, setPortsOpen] = useState(false);
   const autoOpenedRef = useRef(false);
+  const addressEditedRef = useRef(false);
+
+  const setControlLease = useCallback((sessionId: string, lease: BrowserControlLease | null) => {
+    const current = controlLeases.current.get(sessionId);
+    if (lease) {
+      controlLeases.current.set(sessionId, lease);
+    } else {
+      controlLeases.current.delete(sessionId);
+    }
+    if (current !== lease) setControlRevision((revision) => revision + 1);
+  }, []);
 
   const selected = sessions.find((session) => session.id === selectedId) ?? sessions[0] ?? null;
+  const selectedLease = selected ? controlLeases.current.get(selected.id) ?? null : null;
+  const hasSelectedControl = Boolean(
+    selectedLease &&
+      selectedLease.client_id === browserClientId &&
+      selectedLease.resource_id === selected?.id &&
+      (!selected?.controller || selected.controller.client_id === browserClientId),
+  );
 
   const refresh = useCallback(async () => {
     if (!client) return;
     const portsRequest = client.getPorts().catch(() => null);
     try {
       const response = await client.listBrowserSessions();
+      const liveSessions = new Map(response.sessions.map((session) => [session.id, session]));
+      let leasesChanged = false;
+      for (const [sessionId, lease] of controlLeases.current) {
+        const session = liveSessions.get(sessionId);
+        if (
+          !session ||
+          lease.client_id !== browserClientId ||
+          (session.controller && session.controller.client_id !== browserClientId)
+        ) {
+          controlLeases.current.delete(sessionId);
+          leasesChanged = true;
+        }
+      }
+      if (leasesChanged) setControlRevision((revision) => revision + 1);
       setSessions(response.sessions);
       setSelectedId((current) => current ?? response.sessions[0]?.id ?? null);
       setAvailable(response.capability.available);
@@ -295,31 +383,82 @@ export function AtlasMobileSurface({ visible }: { visible: boolean }) {
       setAvailable(false);
     } finally {
       const portResponse = await portsRequest;
-      setPorts(
+      const previewablePorts =
         portResponse?.ports.filter(
           (port) => port.active && (port.is_previewable_http || currentWebPort() === port.port),
-        ) ?? [],
-      );
+        ) ?? [];
+      setPorts(previewablePorts);
+      if (!addressEditedRef.current) {
+        setAddress((current) =>
+          current === FALLBACK_BROWSER_URL
+            ? defaultBrowserAddress(serverUrl, previewablePorts)
+            : current,
+        );
+      }
       setLoaded(true);
     }
-  }, [client]);
+  }, [browserClientId, client, serverUrl]);
 
   useEffect(() => {
     if (!visible) return;
     void refresh();
   }, [refresh, visible]);
 
+  const takeControl = useCallback(async (session: BrowserSession) => {
+    if (!client) return null;
+    const response = await client.takeBrowserControl(session.id, browserClientId);
+    // Lease tokens live only in this mounted surface's in-memory map. They are
+    // never written to storage, diagnostics, URLs other than the scoped stream,
+    // or error messages.
+    setControlLease(session.id, response.lease);
+    const updated = await client.getBrowserSession(session.id);
+    setSessions((current) =>
+      current.map((item) => (item.id === updated.id ? updated : item)),
+    );
+    return response.lease;
+  }, [browserClientId, client, setControlLease]);
+
+  const takeSelectedControl = useCallback(async () => {
+    if (!selected || !client) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await takeControl(selected);
+    } catch (cause) {
+      setControlLease(selected.id, null);
+      setError(browserErrorMessage(cause, 'Could not take Browser control.'));
+    } finally {
+      setBusy(false);
+    }
+  }, [client, selected, setControlLease, takeControl]);
+
   const navigateTo = useCallback(async (nextAddress: string, newTab = false) => {
     if (!client) return;
     setBusy(true);
     setError(null);
     try {
-      const url = normalizeBrowserAddress(nextAddress, defaultBrowserAddress(serverUrl), serverUrl);
+      const url = normalizeBrowserAddress(
+        nextAddress,
+        defaultBrowserAddress(serverUrl, ports),
+        serverUrl,
+      );
       setAddress(url);
       let session: BrowserSession;
       if (!newTab && selected && selected.status !== 'stopped' && selected.status !== 'error') {
-        await client.heartbeatBrowserSession(selected.id, 'controller');
-        const response = await client.runBrowserActions(selected.id, [{ type: 'navigate', url }]);
+        if (!selectedLease || !hasSelectedControl) {
+          throw new Error('Observer mode · choose Take control before navigating.');
+        }
+        await client.heartbeatBrowserSession(
+          selected.id,
+          'controller',
+          browserClientId,
+          selectedLease,
+        );
+        const response = await client.runBrowserActions(
+          selected.id,
+          selectedLease,
+          [{ type: 'navigate', url }],
+        );
         if (!response.ok) throw new Error('Browser could not open that address.');
         session = await client.getBrowserSession(selected.id);
       } else {
@@ -329,6 +468,17 @@ export function AtlasMobileSurface({ visible }: { visible: boolean }) {
           url,
           launch_local: true,
         });
+        if (session.status !== 'error' && session.status !== 'stopped') {
+          try {
+            const response = await client.takeBrowserControl(session.id, browserClientId);
+            setControlLease(session.id, response.lease);
+            session = await client.getBrowserSession(session.id);
+          } catch (cause) {
+            setError(browserErrorMessage(cause, 'Browser opened in observer mode.'));
+          }
+        } else if (session.last_error) {
+          setError(session.last_error);
+        }
       }
       setSessions((current) => [session, ...current.filter((item) => item.id !== session.id)]);
       setSelectedId(session.id);
@@ -337,7 +487,16 @@ export function AtlasMobileSurface({ visible }: { visible: boolean }) {
     } finally {
       setBusy(false);
     }
-  }, [client, selected, serverUrl]);
+  }, [
+    browserClientId,
+    client,
+    hasSelectedControl,
+    ports,
+    selected,
+    selectedLease,
+    serverUrl,
+    setControlLease,
+  ]);
 
   const selectTab = useCallback((session: BrowserSession) => {
     setSelectedId(session.id);
@@ -348,20 +507,27 @@ export function AtlasMobileSurface({ visible }: { visible: boolean }) {
   const closeTab = useCallback(async (session: BrowserSession) => {
     if (!client) return;
     setError(null);
-    const remaining = sessions.filter((item) => item.id !== session.id);
-    const closingSelectedTab = selectedId === session.id;
-    setSessions(remaining);
-    if (closingSelectedTab) {
-      setSelectedId(remaining[0]?.id ?? null);
-      setAddress(remaining[0]?.url ?? defaultBrowserAddress(serverUrl));
-    }
     try {
-      if (session.status !== 'stopped') await client.stopBrowserSession(session.id);
+      if (session.status !== 'stopped') {
+        const lease = controlLeases.current.get(session.id);
+        if (!lease || lease.client_id !== browserClientId) {
+          throw new Error('Observer mode · take control before ending this Browser session.');
+        }
+        await client.stopBrowserSession(session.id, lease);
+      }
+      setControlLease(session.id, null);
+      const remaining = sessions.filter((item) => item.id !== session.id);
+      const closingSelectedTab = selectedId === session.id;
+      setSessions(remaining);
+      if (closingSelectedTab) {
+        setSelectedId(remaining[0]?.id ?? null);
+        setAddress(remaining[0]?.url ?? defaultBrowserAddress(serverUrl, ports));
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not close Browser tab.');
       await refresh();
     }
-  }, [client, refresh, selectedId, serverUrl, sessions]);
+  }, [browserClientId, client, ports, refresh, selectedId, serverUrl, sessions, setControlLease]);
 
   const openPort = useCallback((port: PortEntry) => {
     setPortsOpen(false);
@@ -376,13 +542,57 @@ export function AtlasMobileSurface({ visible }: { visible: boolean }) {
     void openAddress();
   }, [available, loaded, openAddress, sessions.length, visible]);
 
+  useEffect(() => {
+    if (!visible || !client || !selected?.id) return;
+    let disposed = false;
+    const sessionId = selected.id;
+    const heartbeat = async () => {
+      const lease = controlLeases.current.get(sessionId);
+      try {
+        const session = await client.heartbeatBrowserSession(
+          sessionId,
+          lease ? 'controller' : 'viewer',
+          browserClientId,
+          lease,
+        );
+        if (!disposed) {
+          setSessions((current) =>
+            current.map((item) => (item.id === session.id ? session : item)),
+          );
+        }
+      } catch (cause) {
+        if (!disposed && lease) {
+          setControlLease(sessionId, null);
+          setError(browserErrorMessage(cause, 'Browser control lease ended.'));
+        }
+      }
+    };
+    void heartbeat();
+    // Server control leases expire after 15 seconds. Renew well inside that
+    // window so ordinary timer jitter or one slow request cannot demote an
+    // active controller before its first periodic heartbeat.
+    const timer = setInterval(() => void heartbeat(), 5_000);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [browserClientId, client, controlRevision, selected?.id, setControlLease, visible]);
+
   const runNavigationAction = useCallback(async (action: BrowserAction) => {
     if (!client || !selected) return;
     setBusy(true);
     setError(null);
     try {
-      await client.heartbeatBrowserSession(selected.id, 'controller');
-      const response = await client.runBrowserActions(selected.id, [action]);
+      if (!selectedLease || !hasSelectedControl) {
+        throw new Error('Observer mode · choose Take control before changing this Browser.');
+      }
+      await client.heartbeatBrowserSession(
+        selected.id,
+        'controller',
+        browserClientId,
+        selectedLease,
+      );
+      const response = await client.runBrowserActions(selected.id, selectedLease, [action]);
       if (!response.ok) throw new Error('Browser navigation failed.');
       const session = await client.getBrowserSession(selected.id);
       setSessions((current) => current.map((item) => item.id === session.id ? session : item));
@@ -392,7 +602,7 @@ export function AtlasMobileSurface({ visible }: { visible: boolean }) {
     } finally {
       setBusy(false);
     }
-  }, [client, selected]);
+  }, [browserClientId, client, hasSelectedControl, selected, selectedLease]);
 
   const toggleViewport = useCallback(() => {
     const mode = selected?.viewport_mode === 'desktop' ? 'mobile' : 'desktop';
@@ -400,12 +610,30 @@ export function AtlasMobileSurface({ visible }: { visible: boolean }) {
   }, [runNavigationAction, selected?.viewport_mode]);
 
   const streamHtml = useMemo(() => {
-    if (!serverUrl || !selected?.stream_url) return null;
-    const base = serverUrl.replace(/^http/i, 'ws').replace(/\/+$/, '');
-    const separator = selected.stream_url.includes('?') ? '&' : '?';
-    const token = serverToken?.trim() ? `&token=${encodeURIComponent(serverToken.trim())}` : '';
-    return streamDocument(`${base}${selected.stream_url}${separator}capability=controller${token}`);
-  }, [selected?.stream_url, serverToken, serverUrl]);
+    if (!client || !selected?.stream_url) return null;
+    try {
+      const url = client.browserStreamUrl(
+        selected.stream_url,
+        hasSelectedControl ? 'controller' : 'viewer',
+        browserClientId,
+        hasSelectedControl ? selectedLease ?? undefined : undefined,
+      );
+      return streamDocument(
+        withBrowserStreamAuthQuery(url, serverToken),
+        hasSelectedControl,
+      );
+    } catch {
+      return null;
+    }
+  }, [
+    browserClientId,
+    client,
+    controlRevision,
+    hasSelectedControl,
+    selected?.stream_url,
+    selectedLease,
+    serverToken,
+  ]);
 
   return (
     <View style={[styles.root, { backgroundColor: t.background }]}>
@@ -421,122 +649,153 @@ export function AtlasMobileSurface({ visible }: { visible: boolean }) {
                   { borderColor: active ? t.userMessage : t.border, backgroundColor: active ? t.card : 'transparent' },
                 ]}
               >
-                <Pressable
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: active }}
-                  accessibilityLabel={browserTabLabel(session)}
-                  onPress={() => selectTab(session)}
-                  style={styles.tabSelect}
-                >
-                  <Globe2 size={13} color={active ? t.foreground : t.mutedForeground} strokeWidth={1.8} />
-                  <Text style={[styles.tabTitle, { color: active ? t.foreground : t.mutedForeground }]} numberOfLines={1}>
-                    {browserTabLabel(session)}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Close ${browserTabLabel(session)} tab`}
-                  hitSlop={6}
-                  onPressIn={(event) => event.stopPropagation()}
-                  onPress={(event) => {
-                    event.stopPropagation();
-                    void closeTab(session);
-                  }}
-                  style={styles.tabClose}
-                >
-                  <X size={13} color={t.mutedForeground} strokeWidth={1.8} />
-                </Pressable>
-              </View>
-            );
-          })}
-        </DraggableTabStrip>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="New browser tab"
-          onPress={() => void navigateTo(defaultBrowserAddress(serverUrl), true)}
-          disabled={busy || !client}
-          style={styles.tabAction}
-        >
-          <Plus size={16} color={t.mutedForeground} strokeWidth={1.8} />
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Live ports"
-          accessibilityState={{ expanded: portsOpen }}
-          onPress={() => setPortsOpen((open) => !open)}
-          disabled={ports.length === 0}
-          style={styles.tabAction}
-        >
-          <Globe2 size={15} color={ports.length ? t.mutedForeground : t.border} strokeWidth={1.8} />
-          <ChevronDown size={11} color={ports.length ? t.mutedForeground : t.border} strokeWidth={2} />
-        </Pressable>
-      </View>
+                  <Pressable
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: active }}
+                    accessibilityLabel={browserTabLabel(session)}
+                    onPress={() => selectTab(session)}
+                    style={styles.tabSelect}
+                  >
+                    <Text style={[styles.tabTitle, { color: active ? t.foreground : t.mutedForeground }]} numberOfLines={1}>
+                      {browserTabLabel(session)}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Close ${browserTabLabel(session)} tab`}
+                    hitSlop={6}
+                    onPressIn={(event) => event.stopPropagation()}
+                    onPress={(event) => {
+                      event.stopPropagation();
+                      void closeTab(session);
+                    }}
+                    style={styles.tabClose}
+                  >
+                    <X size={12} color={t.mutedForeground} strokeWidth={1.8} />
+                  </Pressable>
+                </View>
+              );
+            })}
+          </DraggableTabStrip>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="New browser tab"
+            onPress={() => void navigateTo(defaultBrowserAddress(serverUrl, ports), true)}
+            disabled={busy || !client}
+            style={styles.tabAction}
+          >
+            <Plus size={16} color={t.mutedForeground} strokeWidth={1.8} />
+          </Pressable>
+          {ports.length > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Live ports"
+              accessibilityState={{ expanded: portsOpen }}
+              onPress={() => setPortsOpen((open) => !open)}
+              style={styles.portsToggle}
+            >
+              <View style={[styles.liveDot, { backgroundColor: t.pulse }]} />
+              <ChevronDown size={12} color={t.mutedForeground} strokeWidth={2} />
+            </Pressable>
+          ) : null}
+        </View>
 
-      <View style={styles.toolbar}>
+      <View style={[styles.toolbar, { borderBottomColor: t.border }]}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Back"
           onPress={() => void runNavigationAction({ type: 'back' })}
-          disabled={busy || !selected}
+          disabled={busy || !selected || !hasSelectedControl}
           style={styles.iconButton}
         >
           <ArrowLeft size={15} color={selected ? t.mutedForeground : t.border} strokeWidth={1.8} />
         </Pressable>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Forward"
-          onPress={() => void runNavigationAction({ type: 'forward' })}
-          disabled={busy || !selected}
-          style={styles.iconButton}
-        >
-          <ArrowRight size={15} color={selected ? t.mutedForeground : t.border} strokeWidth={1.8} />
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
           accessibilityLabel="Reload"
           onPress={() => void runNavigationAction({ type: 'reload' })}
-          disabled={busy || !selected}
+          disabled={busy || !selected || !hasSelectedControl}
           style={styles.iconButton}
         >
-          <RefreshCw size={15} color={selected ? t.mutedForeground : t.border} strokeWidth={1.8} />
+          {busy ? (
+            <ActivityIndicator size="small" color={t.pulse} />
+          ) : (
+            <RefreshCw size={14} color={selected ? t.mutedForeground : t.border} strokeWidth={1.8} />
+          )}
         </Pressable>
         <TextInput
           value={address}
-          onChangeText={setAddress}
+          onChangeText={(next) => {
+            addressEditedRef.current = true;
+            setAddress(next);
+          }}
           onSubmitEditing={() => void openAddress()}
           returnKeyType="go"
           autoCapitalize="none"
           autoCorrect={false}
-          placeholder="https://…"
+          placeholder="URL or file.html"
           placeholderTextColor={t.mutedForeground}
           style={[styles.addressInput, { color: t.foreground, backgroundColor: t.card }]}
         />
+        {Platform.OS !== 'web' ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Type into Browser page"
+            onPress={() =>
+              webViewRef.current?.injectJavaScript?.(
+                'window.__mitsuroFocusKeyboard && window.__mitsuroFocusKeyboard(); true;',
+              )
+            }
+            disabled={busy || !selected || !hasSelectedControl}
+            style={styles.iconButton}
+          >
+            <Keyboard
+              size={15}
+              color={selected && hasSelectedControl ? t.mutedForeground : t.border}
+              strokeWidth={1.8}
+            />
+          </Pressable>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`Switch to ${selected?.viewport_mode === 'desktop' ? 'mobile' : 'desktop'} viewport`}
           onPress={toggleViewport}
-          disabled={busy || !selected}
+          disabled={busy || !selected || !hasSelectedControl}
           style={styles.iconButton}
         >
           {selected?.viewport_mode === 'desktop' ? (
             <Smartphone size={15} color={t.mutedForeground} strokeWidth={1.8} />
           ) : (
-            <Monitor size={16} color={t.mutedForeground} strokeWidth={1.8} />
+            <Monitor size={15} color={t.mutedForeground} strokeWidth={1.8} />
           )}
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Open address"
-          onPress={() => void openAddress()}
-          disabled={busy || !client}
-          style={styles.iconButton}
-        >
-          {busy ? <ActivityIndicator size="small" color={t.userMessage} /> : <Play size={15} color={t.foreground} />}
         </Pressable>
       </View>
 
+      {selected && selected.status !== 'error' && selected.status !== 'stopped' && !hasSelectedControl ? (
+        <View style={[styles.controlNotice, { borderColor: t.border }]}>
+          <Text style={[styles.controlNoticeText, { color: t.mutedForeground }]} numberOfLines={1}>
+            {selected.controller && selected.controller.client_id !== browserClientId
+              ? 'Controlled elsewhere'
+              : 'Observer mode'}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Take control of Browser"
+            onPress={() => void takeSelectedControl()}
+            disabled={busy}
+            style={[styles.controlButton, { borderColor: t.pulse }]}
+          >
+            {busy ? (
+              <ActivityIndicator size="small" color={t.pulse} />
+            ) : (
+              <Text style={[styles.controlButtonText, { color: t.foreground }]}>Take control</Text>
+            )}
+          </Pressable>
+        </View>
+      ) : null}
+
       {portsOpen ? (
-        <View style={[styles.portDrawer, { borderColor: t.border }]}>
+        <View style={[styles.portDrawer, { borderColor: t.border, backgroundColor: t.surfaceElevated }]}>
           <Text style={[styles.drawerLabel, { color: t.mutedForeground }]}>Live ports</Text>
           {ports.map((port) => (
             <Pressable
@@ -547,7 +806,7 @@ export function AtlasMobileSurface({ visible }: { visible: boolean }) {
               disabled={busy}
               style={styles.portRow}
             >
-              <View style={[styles.liveDot, { backgroundColor: t.userMessage }]} />
+              <View style={[styles.liveDot, { backgroundColor: t.pulse }]} />
               <Text style={[styles.portName, { color: t.foreground }]} numberOfLines={1}>
                 {port.name || `Port ${port.port}`}
               </Text>
@@ -557,16 +816,32 @@ export function AtlasMobileSurface({ visible }: { visible: boolean }) {
         </View>
       ) : null}
 
-      <View style={styles.viewport}>
+      <View style={[styles.viewport, { backgroundColor: t.background }]}>
         {streamHtml && visible ? (
-          <AtlasStream key={selected?.id} html={streamHtml} serverUrl={serverUrl} />
+          <AtlasStream
+            key={`${selected?.id}:${controlRevision}:${hasSelectedControl ? 'controller' : 'viewer'}`}
+            html={streamHtml}
+            serverUrl={serverUrl}
+            webViewRef={webViewRef}
+          />
         ) : (
           <View style={styles.empty}>
-            <Text style={{ color: t.mutedForeground }}>
+            <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
               {selected?.last_error ??
                 error ??
                 (available ? 'Starting Browser…' : 'Browser is unavailable.')}
             </Text>
+            {available && (error || selected?.status === 'error') ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Retry Browser"
+                onPress={() => void navigateTo(address, true)}
+                disabled={busy}
+                style={[styles.retryButton, { borderColor: t.pulse, backgroundColor: `${t.pulse}18` }]}
+              >
+                <Text style={[styles.retryButtonText, { color: t.foreground }]}>Retry</Text>
+              </Pressable>
+            ) : null}
           </View>
         )}
       </View>
@@ -588,9 +863,9 @@ const styles = StyleSheet.create({
   tabScroller: { flex: 1, minWidth: 0 },
   tabs: { alignItems: 'center', gap: 5, paddingRight: 5 },
   tab: {
-    height: 29,
-    minWidth: 92,
-    maxWidth: 142,
+    height: 28,
+    minWidth: 88,
+    maxWidth: 164,
     flexDirection: 'row',
     alignItems: 'stretch',
     borderWidth: StyleSheet.hairlineWidth,
@@ -602,28 +877,53 @@ const styles = StyleSheet.create({
     minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingLeft: 8,
+    paddingLeft: 10,
   },
-  tabClose: { width: 30, alignItems: 'center', justifyContent: 'center' },
+  tabClose: { width: 26, alignItems: 'center', justifyContent: 'center' },
   tabTitle: { flex: 1, fontSize: 12, fontWeight: '500' },
   tabAction: {
-    width: 34,
-    height: 34,
+    width: 32,
+    height: 32,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 1,
+  },
+  portsToggle: {
+    height: 32,
+    paddingHorizontal: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
   },
   toolbar: {
-    height: 48,
+    height: 44,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 2,
-    paddingHorizontal: 8,
+    paddingHorizontal: 6,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: colors.glass.border,
   },
+  controlNotice: {
+    minHeight: 36,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 10,
+  },
+  controlNoticeText: { flex: 1, minWidth: 0, fontSize: 11 },
+  controlButton: {
+    minWidth: 92,
+    height: 26,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+  },
+  controlButtonText: { fontSize: 11, fontWeight: '600' },
   addressInput: {
     flex: 1,
     minWidth: 60,
@@ -674,6 +974,16 @@ const styles = StyleSheet.create({
   portName: { flex: 1, fontSize: 13 },
   viewport: { flex: 1, backgroundColor: colors.background },
   webview: { flex: 1, backgroundColor: colors.background },
-  empty: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
+  empty: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 12 },
+  emptyText: { fontSize: 13, lineHeight: 19, textAlign: 'center' },
+  retryButton: {
+    minHeight: 34,
+    paddingHorizontal: 16,
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  retryButtonText: { fontSize: 13, fontWeight: '600' },
   note: { fontSize: 12, lineHeight: 17, paddingHorizontal: 10, paddingBottom: 8 },
 });

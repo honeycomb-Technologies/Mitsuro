@@ -23,4 +23,17 @@ pub enum OAuthFlowKind {
     DeviceFlow {
         flow_id: String,
     },
+    Completed,
+    Failed {
+        message: String,
+    },
+}
+
+impl OAuthFlowState {
+    pub fn is_active(&self, ttl: std::time::Duration) -> bool {
+        !matches!(
+            self.kind,
+            OAuthFlowKind::Completed | OAuthFlowKind::Failed { .. }
+        ) && self.started_at.elapsed() < ttl
+    }
 }

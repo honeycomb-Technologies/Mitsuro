@@ -11,16 +11,24 @@ use ratatui::{
 use crate::tui_v2::{
     app::state::UiState,
     components::{
-        primitive::{assist_chrome::AssistChrome, list_window::visible_range},
+        primitive::{
+            assist_chrome::AssistChrome, list_window::visible_range, text_style::truncate_to_width,
+        },
         scrollbars,
     },
-    input::slash,
+    input::slash::{self, SkillSlashItem},
     model::capability::GlyphMode,
     presentation::theme::SemanticTheme,
 };
 
-pub fn render(frame: &mut Frame, area: Rect, state: &UiState, theme: SemanticTheme) {
-    let suggestions = slash::suggestions(state.composer.text());
+pub fn render(
+    frame: &mut Frame,
+    area: Rect,
+    state: &UiState,
+    skills: &[SkillSlashItem],
+    theme: SemanticTheme,
+) {
+    let suggestions = slash::suggestions_with_skills(state.composer.text(), skills);
     if suggestions.is_empty() || area.is_empty() {
         return;
     }
@@ -53,6 +61,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &UiState, theme: SemanticThe
     } else {
         "› "
     };
+    let max_desc = usize::from(list_area.width).saturating_sub(24).max(12);
     let lines = suggestions
         .iter()
         .enumerate()
@@ -60,16 +69,18 @@ pub fn render(frame: &mut Frame, area: Rect, state: &UiState, theme: SemanticThe
         .take(window.len())
         .map(|(index, suggestion)| {
             let active = index == selected;
-            Line::from(vec![
+            let mut spans = vec![
                 Span::styled(
                     if active { pointer } else { "  " },
                     Style::default().fg(theme.identity),
                 ),
                 Span::styled(
-                    suggestion.primary,
+                    suggestion.command.clone(),
                     Style::default()
                         .fg(if active {
                             theme.foreground
+                        } else if suggestion.is_skill {
+                            theme.identity
                         } else {
                             theme.foreground_muted
                         })
@@ -79,11 +90,23 @@ pub fn render(frame: &mut Frame, area: Rect, state: &UiState, theme: SemanticThe
                             Modifier::empty()
                         }),
                 ),
-                Span::styled(
-                    format!("  {}", suggestion.description),
+            ];
+            if let Some(ref badge) = suggestion.badge {
+                spans.push(Span::styled(
+                    format!(" [{badge}]"),
                     Style::default().fg(theme.foreground_muted),
-                ),
-            ])
+                ));
+            }
+            if !suggestion.description.is_empty() {
+                spans.push(Span::styled(
+                    format!(
+                        "  {}",
+                        truncate_to_width(&suggestion.description, max_desc, "…")
+                    ),
+                    Style::default().fg(theme.foreground_muted),
+                ));
+            }
+            Line::from(spans)
         })
         .collect::<Vec<_>>();
     frame.render_widget(

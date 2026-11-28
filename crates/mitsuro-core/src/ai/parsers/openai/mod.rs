@@ -9,11 +9,15 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use serde_json::Value;
 
-use crate::ai::retry::safe_provider_event_error;
+use crate::ai::providers::ProviderId;
+use crate::ai::retry::{safe_local_provider_event_error, safe_provider_event_error};
 use crate::ai::sse::{SseEvent, SseParser, ToolCallAccumulator};
 
 /// OpenAI-compatible SSE parser for chat/completions format
 pub struct OpenAIParser {
+    /// Originating provider for provenance-tagging opaque Responses API
+    /// encrypted reasoning items.
+    provider_id: Option<ProviderId>,
     /// Track tool calls being accumulated
     tool_accumulators: std::sync::Mutex<HashMap<String, ToolCallAccumulator>>,
     /// Preserve tool call ordering for deterministic completion
@@ -23,6 +27,9 @@ pub struct OpenAIParser {
     /// Responses-compatible providers often emit both text-done and part-done
     /// events for one reasoning block. Only surface one completion.
     reasoning_completions_emitted: std::sync::Mutex<HashSet<String>>,
+    /// Deduplicate encrypted reasoning items emitted via `response.output_item.done`
+    /// and repeated in the final `response.completed` snapshot.
+    encrypted_reasoning_emitted: std::sync::Mutex<HashSet<String>>,
     /// Exact response text already emitted from streaming deltas. Responses
     /// final snapshots can repeat the whole message, so retain the prefix to
     /// recover only genuinely missing text without duplicating streamed output.
@@ -31,11 +38,21 @@ pub struct OpenAIParser {
 
 impl OpenAIParser {
     pub fn new() -> Self {
+        Self::with_provider(None)
+    }
+
+    pub fn for_provider(provider_id: ProviderId) -> Self {
+        Self::with_provider(Some(provider_id))
+    }
+
+    fn with_provider(provider_id: Option<ProviderId>) -> Self {
         Self {
+            provider_id,
             tool_accumulators: std::sync::Mutex::new(HashMap::new()),
             tool_order: std::sync::Mutex::new(Vec::new()),
             response_item_to_call: std::sync::Mutex::new(HashMap::new()),
             reasoning_completions_emitted: std::sync::Mutex::new(HashSet::new()),
+            encrypted_reasoning_emitted: std::sync::Mutex::new(HashSet::new()),
             emitted_response_text: std::sync::Mutex::new(String::new()),
         }
     }
@@ -57,12 +74,18 @@ impl SseParser for OpenAIParser {
                 .or_else(|| error.as_str());
             let error_type = error.get("type").and_then(|t| t.as_str());
             let error_code = error.get("code").and_then(Value::as_str);
-            return Err(anyhow::Error::msg(safe_provider_event_error(
-                "OpenAI API error",
-                error_code,
-                error_type,
-                message,
-            )));
+            let formatted = if let Some(provider) = self.provider_id.filter(|p| p.is_local()) {
+                safe_local_provider_event_error(
+                    provider,
+                    "OpenAI API error",
+                    error_code,
+                    error_type,
+                    message,
+                )
+            } else {
+                safe_provider_event_error("OpenAI API error", error_code, error_type, message)
+            };
+            return Err(anyhow::Error::msg(formatted));
         }
 
         if let Some(event_type) = json.get("type").and_then(|t| t.as_str()) {
@@ -77,12 +100,23 @@ impl SseParser for OpenAIParser {
                     .pointer("/error/type")
                     .and_then(Value::as_str)
                     .or(Some(event_type));
-                return Err(anyhow::Error::msg(safe_provider_event_error(
-                    "OpenAI Responses API error",
-                    error_code,
-                    error_type,
-                    message,
-                )));
+                let formatted = if let Some(provider) = self.provider_id.filter(|p| p.is_local()) {
+                    safe_local_provider_event_error(
+                        provider,
+                        "OpenAI Responses API error",
+                        error_code,
+                        error_type,
+                        message,
+                    )
+                } else {
+                    safe_provider_event_error(
+                        "OpenAI Responses API error",
+                        error_code,
+                        error_type,
+                        message,
+                    )
+                };
+                return Err(anyhow::Error::msg(formatted));
             }
             return self.parse_responses_api_event(json, event_type);
         }
@@ -91,21 +125,34 @@ impl SseParser for OpenAIParser {
     }
 
     async fn parse_events(&self, json: &Value) -> Result<Vec<SseEvent>> {
+        if json.get("type").and_then(Value::as_str).is_none() && json.get("error").is_none() {
+            return self.parse_chat_completions_events(json);
+        }
         let is_responses_finish = matches!(
             json.get("type").and_then(Value::as_str),
             Some("response.done" | "response.completed")
         );
-        let finish = self.parse_event(json).await?;
+        let event = self.parse_event(json).await?;
+        let citations = Self::responses_snapshot_citations(json);
+        let annotation = (!citations.is_empty()).then_some(SseEvent::TextDeltaWithCitations {
+            text: String::new(),
+            citations,
+        });
 
         if !is_responses_finish {
-            return Ok(vec![finish]);
+            let mut events = vec![event];
+            events.extend(annotation);
+            return Ok(events);
         }
 
+        let mut events = Vec::new();
+        events.extend(self.responses_snapshot_encrypted_reasoning(json)?);
         if let Some(delta) = self.final_response_snapshot_delta(json)? {
-            return Ok(vec![SseEvent::TextDelta(delta), finish]);
+            events.push(SseEvent::TextDelta(delta));
         }
-
-        Ok(vec![finish])
+        events.extend(annotation);
+        events.push(event);
+        Ok(events)
     }
 }
 
@@ -418,6 +465,52 @@ mod tests {
         assert!(matches!(first, SseEvent::ThinkingComplete { .. }));
         assert!(matches!(duplicate, SseEvent::Skip));
         assert!(matches!(second, SseEvent::ThinkingComplete { .. }));
+    }
+
+    #[tokio::test]
+    async fn responses_encrypted_reasoning_captured_once_across_item_done_and_completed() {
+        let parser = OpenAIParser::for_provider(crate::ai::providers::ProviderId::Grok);
+        let item = json!({
+            "id": "rs_grok_1",
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "thought"}],
+            "encrypted_content": "gAAA_encrypted_payload_1"
+        });
+        let item_done = json!({
+            "type": "response.output_item.done",
+            "item": item.clone()
+        });
+        let completed = json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [item]
+            }
+        });
+
+        let item_events = parser.parse_events(&item_done).await.unwrap();
+        assert_eq!(item_events.len(), 1);
+        assert!(matches!(
+            &item_events[0],
+            SseEvent::ThinkingComplete { thinking, signature, .. }
+                if thinking.is_empty()
+                    && signature == "mitsuro_responses_encrypted:grok:gAAA_encrypted_payload_1"
+        ));
+
+        let completed_events = parser.parse_events(&completed).await.unwrap();
+        assert_eq!(completed_events.len(), 1);
+        assert!(matches!(&completed_events[0], SseEvent::Finish { .. }));
+
+        // Snapshot-only path when output_item.done was absent still captures encrypted_content.
+        let snapshot_parser = OpenAIParser::for_provider(crate::ai::providers::ProviderId::Grok);
+        let snapshot_events = snapshot_parser.parse_events(&completed).await.unwrap();
+        assert_eq!(snapshot_events.len(), 2);
+        assert!(matches!(
+            &snapshot_events[0],
+            SseEvent::ThinkingComplete { signature, .. }
+                if signature == "mitsuro_responses_encrypted:grok:gAAA_encrypted_payload_1"
+        ));
+        assert!(matches!(&snapshot_events[1], SseEvent::Finish { .. }));
     }
 
     #[test]
@@ -737,5 +830,183 @@ mod tests {
         assert_eq!(tool_calls.len(), 1);
         assert_eq!(tool_calls[0].arguments["pattern"], "**/*prompt*");
         assert_eq!(tool_calls[0].arguments["path"], ".");
+    }
+}
+
+#[cfg(test)]
+mod mixed_chat_tests {
+    use super::*;
+    use crate::ai::sse::SseStreamProcessor;
+    use crate::ai::streaming::StreamPart;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn chat_mixed_text_reasoning_and_multiple_tools_preserve_all_updates() {
+        let parser = OpenAIParser::new();
+        let events = parser
+            .parse_events(&json!({"choices":[{"delta":{
+                "content":"Inspecting.", "reasoning_content":"Two independent reads.",
+                "tool_calls":[
+                    {"index":0,"id":"first","function":{"name":"read","arguments":"{\"path\":"}},
+                    {"index":1,"id":"second","function":{"name":"grep","arguments":"{\"pattern\":"}}
+                ]
+            }}]}))
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 6);
+        assert!(matches!(&events[0], SseEvent::TextDelta(text) if text == "Inspecting."));
+        assert!(
+            matches!(&events[1], SseEvent::ThinkingDelta { thinking, .. } if thinking == "Two independent reads.")
+        );
+        assert!(matches!(&events[2], SseEvent::ToolCallStart { id, .. } if id == "first"));
+        assert!(matches!(&events[3], SseEvent::ToolCallDelta { id, .. } if id == "first"));
+        assert!(matches!(&events[4], SseEvent::ToolCallStart { id, .. } if id == "second"));
+        assert!(matches!(&events[5], SseEvent::ToolCallDelta { id, .. } if id == "second"));
+        let finished = parser
+            .parse_events(&json!({"choices":[{"delta":{
+            "content":" Ready.", "tool_calls":[
+                {"index":0,"function":{"arguments":"\"a.rs\"}"}},
+                {"index":1,"function":{"arguments":"\"needle\"}"}}
+            ]
+        },"finish_reason":"tool_calls"}]}))
+            .await
+            .unwrap();
+        assert!(matches!(&finished[0], SseEvent::TextDelta(text) if text == " Ready."));
+        let Some(SseEvent::FinishWithToolCalls { tool_calls, .. }) = finished.last() else {
+            panic!("missing tools");
+        };
+        assert_eq!(tool_calls.len(), 2);
+        assert_eq!(tool_calls[0].id, "first");
+        assert_eq!(tool_calls[0].arguments["path"], "a.rs");
+        assert_eq!(tool_calls[1].id, "second");
+        assert_eq!(tool_calls[1].arguments["pattern"], "needle");
+        let repeated_finish = parser
+            .parse_events(&json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}))
+            .await
+            .unwrap();
+        assert!(repeated_finish.iter().all(|event| !matches!(
+            event,
+            SseEvent::FinishWithToolCalls { .. } | SseEvent::ToolCallComplete(_)
+        )));
+    }
+
+    #[tokio::test]
+    async fn mixed_chat_wire_frames_dispatch_text_before_tools_and_finish_each_call_once() {
+        let parser = OpenAIParser::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut processor = SseStreamProcessor::new(tx);
+        let first = json!({"choices":[{"delta":{
+            "content":"First.", "tool_calls":[
+                {"index":0,"id":"one","function":{"name":"read","arguments":"{\"path\":"}},
+                {"index":1,"id":"two","function":{"name":"read","arguments":"{\"path\":"}}
+            ]
+        }}]});
+        let second = json!({"choices":[{"delta":{
+            "content":"Tail.", "reasoning_content":"Both selected.", "tool_calls":[
+                {"index":0,"function":{"arguments":"\"a\"}"}},
+                {"index":1,"function":{"arguments":"\"b\"}"}}
+            ]
+        },"finish_reason":"tool_calls"}]});
+        let wire = format!("data: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n");
+        processor
+            .process_chunk(bytes::Bytes::from(wire), &parser)
+            .await
+            .unwrap();
+        processor.finish().await;
+        drop(processor);
+        let mut parts = Vec::new();
+        while let Some(part) = rx.recv().await {
+            parts.push(part);
+        }
+        let mut observed = Vec::new();
+        let mut completed = Vec::new();
+        for part in parts {
+            match part {
+                StreamPart::TextDelta { delta } => observed.push(format!("text:{delta}")),
+                StreamPart::ThinkingDelta { thinking, .. } => {
+                    observed.push(format!("thinking:{thinking}"))
+                }
+                StreamPart::ToolCallStart { id, .. } => observed.push(format!("start:{id}")),
+                StreamPart::ToolCallDelta { id, .. } => observed.push(format!("delta:{id}")),
+                StreamPart::ToolCallComplete { tool_call } => completed.push(tool_call),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            observed,
+            [
+                "text:First.",
+                "start:one",
+                "delta:one",
+                "start:two",
+                "delta:two",
+                "text:Tail.",
+                "thinking:Both selected.",
+                "delta:one",
+                "delta:two"
+            ]
+        );
+        assert_eq!(completed.len(), 2);
+        assert_eq!(completed[0].arguments["path"], "a");
+        assert_eq!(completed[1].arguments["path"], "b");
+    }
+
+    #[tokio::test]
+    async fn chat_completions_parses_both_reasoning_and_reasoning_content_deltas() {
+        let parser = OpenAIParser::for_provider(crate::ai::providers::ProviderId::Exo);
+
+        let reasoning_event = json!({
+            "choices": [{
+                "delta": { "reasoning": "step one " },
+                "finish_reason": null
+            }]
+        });
+        let reasoning_content_event = json!({
+            "choices": [{
+                "delta": { "reasoning_content": "step two", "content": "answer" },
+                "finish_reason": "stop"
+            }]
+        });
+
+        let first = parser.parse_events(&reasoning_event).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(matches!(
+            &first[0],
+            SseEvent::ThinkingDelta { thinking, .. } if thinking == "step one "
+        ));
+
+        let second = parser.parse_events(&reasoning_content_event).await.unwrap();
+        assert!(second.iter().any(
+            |ev| matches!(ev, SseEvent::ThinkingDelta { thinking, .. } if thinking == "step two")
+        ));
+        assert!(second
+            .iter()
+            .any(|ev| matches!(ev, SseEvent::TextDelta(text) if text == "answer")));
+        assert!(second
+            .iter()
+            .any(|ev| matches!(ev, SseEvent::Finish { .. })));
+    }
+
+    #[tokio::test]
+    async fn local_provider_error_event_surfaces_readable_sanitized_diagnostic_with_hint() {
+        let parser = OpenAIParser::for_provider(crate::ai::providers::ProviderId::Exo);
+        let result = parser
+            .parse_event(&json!({
+                "error": {
+                    "message": "cudaMallocAsync failed: out of memory (Bearer secret123)",
+                    "type": "server_error"
+                }
+            }))
+            .await;
+        let text = match result {
+            Ok(_) => panic!("local error event should fail"),
+            Err(err) => err.to_string(),
+        };
+        assert!(text.contains("Exo error:"));
+        assert!(text.contains("out of memory"));
+        assert!(text.contains("GPU out of memory"));
+        assert!(!text.contains("secret123"));
+        assert!(text.contains("Bearer [redacted]"));
     }
 }

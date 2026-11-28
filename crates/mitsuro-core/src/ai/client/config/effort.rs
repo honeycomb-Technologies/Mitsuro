@@ -62,6 +62,7 @@ pub fn supports_openai_max_reasoning(model_id: &str) -> bool {
     let lower = model_id.trim().to_ascii_lowercase();
     let normalized = lower.strip_prefix("openai/").unwrap_or(&lower);
     normalized.starts_with("gpt-5.6")
+        || gpt_major_version(normalized).is_some_and(|major| major >= 6)
 }
 
 pub fn supports_openai_xhigh_reasoning(model_id: &str) -> bool {
@@ -70,17 +71,29 @@ pub fn supports_openai_xhigh_reasoning(model_id: &str) -> bool {
     let normalized = lower
         .strip_prefix("openai/")
         .or_else(|| lower.strip_prefix("grok/"))
+        .or_else(|| lower.strip_prefix("xai/"))
+        .or_else(|| lower.strip_prefix("x-ai/"))
         .unwrap_or(&lower);
 
     normalized.contains("codex")
         || normalized == "grok-build"
         || normalized.starts_with("grok-composer-")
-        || normalized.contains("grok-4.6")
-        || normalized.contains("grok-4-6")
-        || supports_gpt5_xhigh_reasoning(normalized)
+        || supports_grok_xhigh_reasoning(normalized)
+        || supports_gpt_xhigh_reasoning(normalized)
 }
 
-fn supports_gpt5_xhigh_reasoning(model_id: &str) -> bool {
+fn gpt_major_version(model_id: &str) -> Option<u32> {
+    let suffix = model_id.strip_prefix("gpt-")?;
+    suffix
+        .split(|ch: char| !ch.is_ascii_digit())
+        .find(|segment| !segment.is_empty())
+        .and_then(|segment| segment.parse::<u32>().ok())
+}
+
+fn supports_gpt_xhigh_reasoning(model_id: &str) -> bool {
+    if gpt_major_version(model_id).is_some_and(|major| major >= 6) {
+        return true;
+    }
     let Some(version) = model_id.strip_prefix("gpt-5.") else {
         return false;
     };
@@ -93,6 +106,23 @@ fn supports_gpt5_xhigh_reasoning(model_id: &str) -> bool {
     };
 
     minor >= 4
+}
+
+fn supports_grok_xhigh_reasoning(model_id: &str) -> bool {
+    let Some(rest) = model_id.strip_prefix("grok-") else {
+        return false;
+    };
+    let mut nums = rest
+        .split(|ch: char| !ch.is_ascii_digit())
+        .filter(|seg| !seg.is_empty())
+        .filter_map(|seg| seg.parse::<u32>().ok());
+    let Some(major) = nums.next() else {
+        return false;
+    };
+    if major >= 5 {
+        return true;
+    }
+    major == 4 && nums.next().is_some_and(|minor| (6..20).contains(&minor))
 }
 
 #[cfg(test)]

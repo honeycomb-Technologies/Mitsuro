@@ -32,6 +32,10 @@ function legacyThinkingLevels(modelId: string | null | undefined): ThinkingLevel
     || modelLower.startsWith('openai/gpt-5.5')
     || modelLower.startsWith('gpt-5.6')
     || modelLower.startsWith('openai/gpt-5.6')
+    || modelLower.startsWith('gpt-6')
+    || modelLower.startsWith('openai/gpt-6')
+    || modelLower.startsWith('grok-4.6')
+    || modelLower.startsWith('grok-4.7')
     || modelLower.includes('opus-4-6')
     || modelLower.includes('opus-4.6')
     || modelLower.includes('opus 4.6');

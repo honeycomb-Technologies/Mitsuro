@@ -1,10 +1,11 @@
 import { memo, useCallback, useMemo, useState } from 'react';
-import { Image, StyleSheet, Text, View, Pressable, Linking, ScrollView } from 'react-native';
+import { Alert, Image, StyleSheet, Text, View, Pressable, Linking, ScrollView } from 'react-native';
 import Markdown from '@ronradtke/react-native-markdown-display';
 import * as Clipboard from '../../platform/clipboard';
 import * as Haptics from '../../platform/haptics';
-import { Copy } from 'lucide-react-native';
+import { Check, Copy, Maximize2 } from 'lucide-react-native';
 import { useThemeContext } from '../../hooks/useTheme';
+import { useConnection } from '../../hooks/useConnection';
 import { ImagePreviewModal } from './ImagePreviewModal';
 import { HtmlPreview } from './HtmlPreview';
 import {
@@ -12,40 +13,169 @@ import {
   isHtmlPreviewLanguage,
 } from './htmlPreviewModel';
 import { canRenderAsPlainChatText } from './markdownFastPath';
+import {
+  type ArtifactItem,
+  artifactKindLabel,
+  buildWorkspaceFileArtifact,
+  classifyArtifactContent,
+  parseWorkspaceFileLink,
+} from '../artifacts/artifactModel';
+import { InlineArtifactCard } from '../artifacts/InlineArtifactCard';
+import { ArtifactFullscreenModal } from '../artifacts/ArtifactViewer';
+
+const SUBSTANTIAL_CODE_ARTIFACT_LINES = 14;
 
 interface MarkdownContentProps {
   content: string;
   isUser?: boolean;
 }
 
+function buildInlineCodeArtifact(
+  code: string,
+  language: string,
+  nodeKey: unknown,
+): ArtifactItem {
+  const classified = classifyArtifactContent(code, language);
+  const lineCount = code ? code.split('\n').length : 0;
+  const kindLabel = artifactKindLabel(classified.kind, classified.language);
+  let title = `${kindLabel} Artifact`;
+
+  if (classified.kind === 'html' || classified.kind === 'svg') {
+    const titleMatch = classified.body.match(/<title[^>]*>([^<]+)<\/title>/i)
+      ?? classified.body.match(/<h1[^>]*>([^<]+)<\/h1>/i);
+    if (titleMatch?.[1]?.trim()) {
+      title = titleMatch[1].trim().slice(0, 72);
+    } else {
+      title = classified.kind === 'html' ? 'Interactive HTML' : 'SVG Graphic';
+    }
+  } else if (classified.kind === 'diagram') {
+    title = 'Diagram';
+  } else {
+    const firstLine = classified.body.split('\n')[0]?.trim() ?? '';
+    const fileMatch = firstLine.match(
+      /^(?:\/\/|#|\/\*|<!--)\s*([A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,8})/,
+    );
+    if (fileMatch?.[1]) {
+      title = fileMatch[1];
+    } else {
+      const symbolMatch = classified.body.match(
+        /(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|struct|enum|fn|def|const)\s+([A-Za-z_][A-Za-z0-9_]*)/,
+      );
+      if (symbolMatch?.[1]) {
+        title = symbolMatch[1];
+      }
+    }
+  }
+
+  return {
+    id: `inline:${String(nodeKey ?? '0')}`,
+    title,
+    summary: `${kindLabel} · ${lineCount} lines`,
+    kind: classified.kind,
+    language: classified.language,
+    content: classified.body,
+    tags: classified.language ? [classified.language] : [classified.kind],
+    sources: [],
+    source: 'session',
+    createdAt: new Date().toISOString(),
+    lineCount,
+  };
+}
+
 export const MarkdownContent = memo(function MarkdownContent({ content, isUser }: MarkdownContentProps) {
   const { theme } = useThemeContext();
+  const { client } = useConnection();
   const t = theme.colors;
   const [previewImage, setPreviewImage] = useState<{ uri: string; title?: string } | null>(null);
+  const [activeArtifact, setActiveArtifact] = useState<ArtifactItem | null>(null);
   const [hoveredImageKey, setHoveredImageKey] = useState<unknown>(null);
   const [copiedCodeKey, setCopiedCodeKey] = useState<unknown>(null);
   const renderContent = stabilizeStreamingMarkdown(content);
   const renderAsPlainText = canRenderAsPlainChatText(renderContent);
+  const fenceClosed = useMemo(() => hasClosedHtmlFence(content), [content]);
 
   const handleLink = useCallback((url: string) => {
-    Linking.openURL(url);
+    const workspacePath = parseWorkspaceFileLink(url);
+    if (workspacePath) {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      if (!client) {
+        Alert.alert(
+          'Not connected',
+          'Connect to your Mitsuro server to open workspace files.',
+        );
+        return false;
+      }
+      void client
+        .getFile(workspacePath)
+        .then((file) => {
+          setActiveArtifact(
+            buildWorkspaceFileArtifact(file.path || workspacePath, file.content),
+          );
+        })
+        .catch((cause) => {
+          Alert.alert(
+            'Could not open file',
+            cause instanceof Error
+              ? cause.message
+              : 'Unable to load workspace file.',
+          );
+        });
+      return false;
+    }
+
+    void Linking.openURL(url).catch(() => {});
     return false;
-  }, []);
+  }, [client]);
 
-  const styles = useMemo(() => getStyles(t, isUser), [isUser, t]);
+  const styles = getStyles(t, isUser);
   const isDark = theme.scheme === 'dark';
+  const inlineCodeStyle = useMemo(
+    () => ({
+      fontFamily: 'Courier',
+      fontSize: 13,
+      backgroundColor: isUser ? `${t.pulse}22` : t.surfaceElevated,
+      color: isUser ? t.foreground : t.thinking,
+      paddingHorizontal: 5,
+      paddingVertical: 1,
+      borderRadius: 5,
+    }),
+    [isUser, t.foreground, t.pulse, t.surfaceElevated, t.thinking],
+  );
 
-  const renderCodeBlock = (node: any, language = '') => {
+  const renderCodeBlock = useCallback((node: any, language = '') => {
     const code = stripTrailingCodeNewline(node?.content);
     const copied = copiedCodeKey === node.key;
+    const normalizedLang = language.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? '';
 
-    if (
-      !isUser &&
-      isHtmlPreviewLanguage(language) &&
-      hasClosedHtmlFence(content)
-    ) {
-      return <HtmlPreview key={node.key} html={code} />;
+    if (!isUser && fenceClosed) {
+      if (isHtmlPreviewLanguage(language)) {
+        return (
+          <HtmlPreview
+            key={node.key}
+            html={code}
+            onOpenArtifact={() =>
+              setActiveArtifact(buildInlineCodeArtifact(code, language, node.key))
+            }
+          />
+        );
+      }
+      if (
+        normalizedLang === 'svg' ||
+        normalizedLang === 'image/svg+xml' ||
+        normalizedLang === 'mermaid' ||
+        normalizedLang === 'diagram'
+      ) {
+        return (
+          <InlineArtifactCard
+            key={node.key}
+            artifact={buildInlineCodeArtifact(code, language, node.key)}
+          />
+        );
+      }
     }
+
+    const lineCount = code ? code.split('\n').length : 0;
+    const canOpenAsArtifact = !isUser && fenceClosed && lineCount >= SUBSTANTIAL_CODE_ARTIFACT_LINES;
 
     return (
       <View
@@ -67,29 +197,49 @@ export const MarkdownContent = memo(function MarkdownContent({ content, isUser }
             },
           ]}
         >
-          <Text style={[codeBlockStyles.lang, { color: t.mutedForeground }]}>
-            {language || 'code'}
+          <Text style={[codeBlockStyles.lang, { color: t.thinking }]}>
+            {normalizedLang || 'code'}
           </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={copied ? 'Code copied' : 'Copy code'}
-            onPress={() => {
-              Clipboard.setStringAsync(code);
-              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-              setCopiedCodeKey(node.key);
-              setTimeout(() => setCopiedCodeKey(null), 1200);
-            }}
-            hitSlop={8}
-            style={({ pressed }) => [
-              codeBlockStyles.copyButton,
-              pressed && codeBlockStyles.copyButtonPressed,
-            ]}
-          >
-            <Copy size={13} color={t.mutedForeground} strokeWidth={1.5} />
-            <Text style={[codeBlockStyles.copyLabel, { color: t.mutedForeground }]}>
-              {copied ? 'Copied' : 'Copy'}
-            </Text>
-          </Pressable>
+          <View style={codeBlockStyles.headerActions}>
+            {canOpenAsArtifact ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Open code as artifact"
+                onPress={() => {
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  setActiveArtifact(buildInlineCodeArtifact(code, language, node.key));
+                }}
+                hitSlop={8}
+                style={({ pressed }) => [
+                  codeBlockStyles.copyButton,
+                  pressed && codeBlockStyles.copyButtonPressed,
+                ]}
+              >
+                <Maximize2 size={13} color={t.pulse} strokeWidth={1.9} />
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={copied ? 'Code copied' : 'Copy code'}
+              onPress={() => {
+                void Clipboard.setStringAsync(code);
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                setCopiedCodeKey(node.key);
+                setTimeout(() => setCopiedCodeKey(null), 1200);
+              }}
+              hitSlop={8}
+              style={({ pressed }) => [
+                codeBlockStyles.copyButton,
+                pressed && codeBlockStyles.copyButtonPressed,
+              ]}
+            >
+              {copied ? (
+                <Check size={13} color={t.success} strokeWidth={2.2} />
+              ) : (
+                <Copy size={13} color={t.mutedForeground} strokeWidth={1.6} />
+              )}
+            </Pressable>
+          </View>
         </View>
         <ScrollView
           horizontal
@@ -105,7 +255,52 @@ export const MarkdownContent = memo(function MarkdownContent({ content, isUser }
         </ScrollView>
       </View>
     );
-  };
+  }, [copiedCodeKey, fenceClosed, isDark, isUser, t]);
+
+  const markdownRules = useMemo(() => ({
+    image: (node: any, _children: any, _parent: any, markdownStyles: any) => {
+      const uri = getMarkdownImageUri(node);
+      if (!uri) return null;
+      const title = getMarkdownImageTitle(node);
+      return (
+        <Pressable
+          key={node.key}
+          onPress={(event) => {
+            event.stopPropagation();
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            setPreviewImage({ uri, title });
+          }}
+          onHoverIn={() => setHoveredImageKey(node.key)}
+          onHoverOut={() => setHoveredImageKey(null)}
+          style={({ pressed }) => [
+            markdownImageStyles.frame,
+            {
+              backgroundColor: t.glass.background,
+              borderColor:
+                hoveredImageKey === node.key || pressed
+                  ? t.pulse
+                  : t.border,
+              opacity: pressed ? 0.88 : 1,
+            },
+          ]}
+        >
+          <Image
+            source={{ uri }}
+            style={[markdownStyles.image, markdownImageStyles.image]}
+            resizeMode="contain"
+            accessibilityLabel={title || 'Markdown image'}
+          />
+        </Pressable>
+      );
+    },
+    fence: (node: any) => renderCodeBlock(node, node.sourceInfo || ''),
+    code_block: (node: any) => renderCodeBlock(node),
+    code_inline: (node: any) => (
+      <Text key={node.key} style={inlineCodeStyle}>
+        {node.content}
+      </Text>
+    ),
+  }), [hoveredImageKey, inlineCodeStyle, renderCodeBlock, t]);
 
   if (renderAsPlainText) {
     return (
@@ -113,7 +308,7 @@ export const MarkdownContent = memo(function MarkdownContent({ content, isUser }
         selectable
         style={[
           markdownFastPathStyles.text,
-          { color: isUser ? t.userMessage : t.foreground },
+          { color: t.foreground },
         ]}
       >
         {renderContent}
@@ -126,61 +321,7 @@ export const MarkdownContent = memo(function MarkdownContent({ content, isUser }
       <Markdown
         style={styles}
         onLinkPress={handleLink}
-        rules={{
-        image: (node, _children, _parent, markdownStyles) => {
-          const uri = getMarkdownImageUri(node);
-          if (!uri) return null;
-          const title = getMarkdownImageTitle(node);
-          return (
-            <Pressable
-              key={node.key}
-              onPress={(event) => {
-                event.stopPropagation();
-                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                setPreviewImage({ uri, title });
-              }}
-              onHoverIn={() => setHoveredImageKey(node.key)}
-              onHoverOut={() => setHoveredImageKey(null)}
-              style={({ pressed }) => [
-                markdownImageStyles.frame,
-                {
-                  backgroundColor: t.glass.background,
-                  borderColor:
-                    hoveredImageKey === node.key || pressed
-                      ? t.userMessage
-                      : t.border,
-                  opacity: pressed ? 0.88 : 1,
-                },
-              ]}
-            >
-              <Image
-                source={{ uri }}
-                style={[markdownStyles.image, markdownImageStyles.image]}
-                resizeMode="contain"
-                accessibilityLabel={title || 'Markdown image'}
-              />
-            </Pressable>
-          );
-        },
-        fence: (node) => renderCodeBlock(node, node.sourceInfo || ''),
-        code_block: (node) => renderCodeBlock(node),
-        code_inline: (node, _children, _parent, _styles) => (
-          <Text
-            key={node.key}
-            style={{
-              fontFamily: 'Courier',
-              fontSize: 13,
-              backgroundColor: isUser ? `${t.userMessage}14` : t.glass.backgroundElevated,
-              color: isUser ? t.userMessage : t.foreground,
-              paddingHorizontal: 4,
-              paddingVertical: 1,
-              borderRadius: 4,
-            }}
-          >
-            {node.content}
-          </Text>
-        ),
-        }}
+        rules={markdownRules}
       >
         {renderContent}
       </Markdown>
@@ -192,6 +333,13 @@ export const MarkdownContent = memo(function MarkdownContent({ content, isUser }
           onClose={() => setPreviewImage(null)}
         />
       ) : null}
+      {activeArtifact ? (
+        <ArtifactFullscreenModal
+          artifact={activeArtifact}
+          visible
+          onClose={() => setActiveArtifact(null)}
+        />
+      ) : null}
     </>
   );
 });
@@ -199,8 +347,8 @@ export const MarkdownContent = memo(function MarkdownContent({ content, isUser }
 const markdownFastPathStyles = StyleSheet.create({
   text: {
     fontSize: 15,
-    lineHeight: 22,
-    marginVertical: 2,
+    lineHeight: 23,
+    marginVertical: 1,
   },
 });
 
@@ -238,32 +386,56 @@ function stripTrailingCodeNewline(content: unknown): string {
   return content.endsWith('\n') ? content.slice(0, -1) : content;
 }
 
+const markdownStyleCache = new WeakMap<
+  object,
+  {
+    user?: ReturnType<typeof createMarkdownStyles>;
+    assistant?: ReturnType<typeof createMarkdownStyles>;
+  }
+>();
+
 function getStyles(t: any, isUser?: boolean) {
-  const textColor = isUser ? t.userMessage : t.foreground;
-  const mutedColor = isUser ? `${t.userMessage}b8` : t.mutedForeground;
-  const accentColor = t.userMessage;
+  let bucket = markdownStyleCache.get(t);
+  if (!bucket) {
+    bucket = {};
+    markdownStyleCache.set(t, bucket);
+  }
+  const key = isUser ? 'user' : 'assistant';
+  let cached = bucket[key];
+  if (!cached) {
+    cached = createMarkdownStyles(t, isUser);
+    bucket[key] = cached;
+  }
+  return cached;
+}
+
+function createMarkdownStyles(t: any, isUser?: boolean) {
+  const textColor = t.foreground;
+  const mutedColor = isUser ? t.primaryMuted : t.mutedForeground;
+  const linkAccent = t.pulse;
 
   return StyleSheet.create({
-    body: { color: textColor, fontSize: 15, lineHeight: 22 },
-    heading1: { color: textColor, fontSize: 22, fontWeight: '700', marginTop: 16, marginBottom: 8 },
-    heading2: { color: textColor, fontSize: 19, fontWeight: '700', marginTop: 14, marginBottom: 6 },
-    heading3: { color: textColor, fontSize: 17, fontWeight: '600', marginTop: 12, marginBottom: 4 },
+    body: { color: textColor, fontSize: 15, lineHeight: 23 },
+    heading1: { color: textColor, fontSize: 21, fontWeight: '700', marginTop: 16, marginBottom: 8, letterSpacing: -0.2 },
+    heading2: { color: textColor, fontSize: 18, fontWeight: '700', marginTop: 14, marginBottom: 6, letterSpacing: -0.1 },
+    heading3: { color: textColor, fontSize: 16, fontWeight: '600', marginTop: 12, marginBottom: 5 },
     heading4: { color: textColor, fontSize: 15, fontWeight: '600', marginTop: 10, marginBottom: 4 },
-    paragraph: { color: textColor, fontSize: 15, lineHeight: 22, marginVertical: 2 },
-    strong: { fontWeight: '600' },
+    paragraph: { color: textColor, fontSize: 15, lineHeight: 23, marginVertical: 3 },
+    strong: { fontWeight: '600', color: textColor },
     em: { fontStyle: 'italic' },
     s: { textDecorationLine: 'line-through' },
-    link: { color: accentColor, textDecorationLine: 'underline' },
+    link: { color: linkAccent, textDecorationLine: 'underline' },
     blockquote: {
-      backgroundColor: 'transparent',
+      backgroundColor: isUser ? 'transparent' : `${t.warning}0f`,
       borderColor: 'transparent',
       borderLeftWidth: 3,
-      borderLeftColor: `${accentColor}60`,
+      borderLeftColor: t.warning,
       paddingLeft: 12,
-      paddingHorizontal: 0,
+      paddingRight: 10,
+      paddingVertical: 6,
+      borderRadius: 6,
       marginLeft: 0,
-      marginVertical: 6,
-      opacity: 0.85,
+      marginVertical: 8,
     },
     code_block: {
       color: textColor,
@@ -279,24 +451,24 @@ function getStyles(t: any, isUser?: boolean) {
       borderWidth: 0,
       padding: 0,
     },
-    bullet_list: { marginVertical: 2 },
-    ordered_list: { marginVertical: 2 },
-    list_item: { marginVertical: 1, flexDirection: 'row' },
+    bullet_list: { marginVertical: 4 },
+    ordered_list: { marginVertical: 4 },
+    list_item: { marginVertical: 2, flexDirection: 'row' },
     bullet_list_icon: { color: mutedColor, fontSize: 15, marginRight: 8 },
     ordered_list_icon: { color: mutedColor, fontSize: 15, marginRight: 8 },
-    table: { borderWidth: StyleSheet.hairlineWidth, borderColor: t.border, borderRadius: 8, marginVertical: 6 },
-    thead: { backgroundColor: t.glass.background },
-    th: { color: textColor, fontWeight: '600', padding: 8, fontSize: 13 },
-    td: { color: textColor, padding: 8, fontSize: 13, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: t.border },
-    hr: { backgroundColor: t.border, height: StyleSheet.hairlineWidth, marginVertical: 8 },
-    image: { borderRadius: 8 },
+    table: { borderWidth: StyleSheet.hairlineWidth, borderColor: t.border, borderRadius: 10, marginVertical: 8, overflow: 'hidden' },
+    thead: { backgroundColor: t.surfaceElevated },
+    th: { color: textColor, fontWeight: '600', padding: 9, fontSize: 13 },
+    td: { color: textColor, padding: 9, fontSize: 13, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: t.border },
+    hr: { backgroundColor: t.border, height: StyleSheet.hairlineWidth, marginVertical: 12 },
+    image: { borderRadius: 10 },
   });
 }
 
 const codeBlockStyles = StyleSheet.create({
   container: {
-    borderRadius: 10,
-    marginVertical: 6,
+    borderRadius: 12,
+    marginVertical: 8,
     overflow: 'hidden',
     borderWidth: StyleSheet.hairlineWidth,
   },
@@ -305,14 +477,33 @@ const codeBlockStyles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     paddingHorizontal: 12,
-    paddingVertical: 6,
+    paddingVertical: 7,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
   lang: {
     fontSize: 11,
     fontFamily: 'Courier',
-    fontWeight: '500',
+    fontWeight: '600',
     textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  artifactButton: {
+    minHeight: 26,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  artifactLabel: {
+    fontSize: 11,
+    fontWeight: '600',
   },
   copyButton: {
     minHeight: 28,
@@ -332,12 +523,12 @@ const codeBlockStyles = StyleSheet.create({
   },
   scrollContent: {
     minWidth: '100%',
-    padding: 12,
+    padding: 13,
   },
   code: {
     fontFamily: 'Courier',
     fontSize: 13,
-    lineHeight: 19,
+    lineHeight: 20,
   },
 });
 

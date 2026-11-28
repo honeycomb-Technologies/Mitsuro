@@ -1,37 +1,16 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import type { ComponentType } from "react";
-import {
-  Code2,
-  MessageCircle,
-  MessagesSquare,
-  Toolbox,
-} from "lucide-react-native";
+import { MessagesSquare, Toolbox } from "lucide-react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { SessionType } from "@mitsuro/api";
 
 import { useThemeContext } from "../../hooks/useTheme";
 import * as Haptics from "../../platform/haptics";
-import { HiveIcon } from "../brand";
 import { AdaptiveMaterial } from "../ui/AdaptiveMaterial";
 
-const MODES: Array<{
-  id: SessionType;
-  label: string;
-  icon: ComponentType<{
-    size?: number;
-    color?: string;
-    strokeWidth?: number;
-  }>;
-}> = [
-  { id: "chat", label: "Chat", icon: MessageCircle },
-  { id: "code", label: "Code", icon: Code2 },
-  { id: "hive", label: "Hive", icon: HiveIcon },
-];
-
 interface MobileAppHeaderProps {
-  mode: SessionType;
+  mode?: SessionType;
   title?: string | null;
-  onModeChange: (mode: SessionType) => void;
+  onModeChange?: (mode: SessionType) => void;
   onOpenThreads: () => void;
   onOpenToolbox: () => void;
   onTitlePress?: () => void;
@@ -39,9 +18,7 @@ interface MobileAppHeaderProps {
 }
 
 export function MobileAppHeader({
-  mode,
   title,
-  onModeChange,
   onOpenThreads,
   onOpenToolbox,
   onTitlePress,
@@ -76,7 +53,7 @@ export function MobileAppHeader({
           />
         )
         : null}
-      <View style={[styles.header, visibleTitle ? styles.headerWithTitle : null]}>
+      <View style={styles.header}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Open threads"
@@ -100,55 +77,6 @@ export function MobileAppHeader({
         </Pressable>
 
         <View style={styles.centerStack}>
-          <View
-            accessibilityRole="tablist"
-            style={[
-              styles.modeIsland,
-              {
-                borderColor: t.glass.border,
-              },
-            ]}
-          >
-            <AdaptiveMaterial borderRadius={12} tone="regular" />
-            {MODES.map((item) => {
-              const active = item.id === mode;
-              const Icon = item.icon;
-              return (
-                <Pressable
-                  key={item.id}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Switch to ${item.label}`}
-                  accessibilityState={{ selected: active }}
-                  onPress={() => {
-                    impact();
-                    onModeChange(item.id);
-                  }}
-                  style={[
-                    styles.modeButton,
-                    active && {
-                      backgroundColor: t.glass.backgroundElevated,
-                      borderColor: `${t.userMessage}42`,
-                    },
-                  ]}
-                >
-                  <Icon
-                    size={17}
-                    strokeWidth={active ? 2.2 : 1.8}
-                    color={t.thinking}
-                  />
-                  {active ? (
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.modeLabel, { color: t.foreground }]}
-                    >
-                      {item.label}
-                    </Text>
-                  ) : null}
-                </Pressable>
-              );
-            })}
-          </View>
-
           {visibleTitle ? (
             <Pressable
               disabled={!onTitlePress}
@@ -162,7 +90,7 @@ export function MobileAppHeader({
                 },
               ]}
             >
-              <AdaptiveMaterial borderRadius={10} tone="regular" />
+              <AdaptiveMaterial borderRadius={12} tone="regular" />
               <Text
                 numberOfLines={1}
                 style={[styles.titleText, { color: t.foreground }]}
@@ -214,16 +142,12 @@ const styles = StyleSheet.create({
   header: {
     minHeight: 48,
     flexDirection: "row",
-    alignItems: "flex-start",
+    alignItems: "center",
     justifyContent: "space-between",
     gap: 10,
     paddingTop: 4,
-    paddingBottom: 2,
+    paddingBottom: 6,
     overflow: "visible",
-  },
-  headerWithTitle: {
-    minHeight: 88,
-    paddingBottom: 10,
   },
   headerButton: {
     position: "relative",
@@ -235,50 +159,22 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  modeIsland: {
-    position: "relative",
-    maxWidth: "100%",
-    flexDirection: "row",
-    alignItems: "center",
-    borderRadius: 12,
-    borderWidth: StyleSheet.hairlineWidth,
-    overflow: "hidden",
-    padding: 3,
-    gap: 2,
-  },
   centerStack: {
     flex: 1,
     minWidth: 0,
     alignItems: "center",
-    overflow: "visible",
-  },
-  modeButton: {
-    flexShrink: 1,
-    height: 34,
-    minWidth: 38,
-    paddingHorizontal: 10,
-    borderRadius: 9,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: "transparent",
-    flexDirection: "row",
-    alignItems: "center",
     justifyContent: "center",
-    gap: 6,
-  },
-  modeLabel: {
-    fontSize: 12,
-    fontWeight: "700",
+    overflow: "visible",
   },
   titleTag: {
     position: "relative",
-    marginTop: 8,
+    flexShrink: 1,
     maxWidth: "100%",
-    minHeight: 32,
-    borderRadius: 10,
+    height: 40,
+    borderRadius: 12,
     borderWidth: StyleSheet.hairlineWidth,
     overflow: "hidden",
     paddingHorizontal: 14,
-    paddingVertical: 7,
     justifyContent: "center",
     alignItems: "center",
     zIndex: 41,

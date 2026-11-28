@@ -3,6 +3,67 @@
 use serde_json::Value;
 
 use crate::ai::models::ApiFormat;
+use crate::ai::providers::ProviderId;
+
+const RESPONSES_ENCRYPTED_REASONING_PREFIX: &str = "mitsuro_responses_encrypted:";
+
+fn responses_provider_tag(provider: ProviderId) -> &'static str {
+    match provider {
+        ProviderId::OpenAI => "openai",
+        ProviderId::Grok => "grok",
+        ProviderId::Anthropic => "anthropic",
+        ProviderId::OpenRouter => "openrouter",
+        ProviderId::MiniMax => "minimax",
+        ProviderId::ZAi => "zai",
+        ProviderId::OpenCodeGo
+        | ProviderId::OpenCode
+        | ProviderId::Exo
+        | ProviderId::Ollama
+        | ProviderId::LmStudio
+        | ProviderId::LlamaCpp
+        | ProviderId::Vllm
+        | ProviderId::OpenAiCompatible => provider.storage_key(),
+    }
+}
+
+/// Tag an opaque Responses API `reasoning.encrypted_content` payload with its
+/// originating provider so cross-provider session switches never replay
+/// incompatible ciphertext.
+pub fn encode_responses_encrypted_reasoning(
+    provider: ProviderId,
+    encrypted_content: &str,
+) -> String {
+    format!(
+        "{RESPONSES_ENCRYPTED_REASONING_PREFIX}{}:{encrypted_content}",
+        responses_provider_tag(provider)
+    )
+}
+
+/// Returns true when a `Content::Thinking` signature carries Responses API
+/// encrypted reasoning (and therefore must never be sent as an Anthropic
+/// thinking signature).
+pub fn is_responses_encrypted_reasoning_signature(signature: &str) -> bool {
+    signature.starts_with(RESPONSES_ENCRYPTED_REASONING_PREFIX)
+}
+
+/// Extract raw `encrypted_content` only when its provider provenance matches
+/// the target Responses API provider.
+pub fn decode_responses_encrypted_reasoning(
+    signature: &str,
+    expected_provider: Option<ProviderId>,
+) -> Option<&str> {
+    let rest = signature.strip_prefix(RESPONSES_ENCRYPTED_REASONING_PREFIX)?;
+    let (tag, ciphertext) = rest.split_once(':')?;
+    if ciphertext.is_empty() {
+        return None;
+    }
+    if let Some(expected) = expected_provider {
+        if tag != responses_provider_tag(expected) {
+            return None;
+        }
+    }
+    Some(ciphertext)
+}
 
 /// Convert chat-shaped messages into Responses API `input` items.
 pub fn convert_messages_for_responses_api(messages: Vec<Value>) -> Vec<Value> {

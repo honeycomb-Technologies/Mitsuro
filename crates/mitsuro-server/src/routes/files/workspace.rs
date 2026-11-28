@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Query, State},
+    http::{header, HeaderValue, Response, StatusCode},
     Json,
 };
 use tokio::fs;
@@ -18,6 +19,74 @@ use crate::types::{
 };
 use crate::utils::workspace::resolve_scoped_workspace_path;
 use crate::AppState;
+
+const FILE_PREVIEW_SANDBOX_CSP: &str =
+    "sandbox allow-forms allow-modals allow-pointer-lock allow-scripts";
+
+pub(super) async fn preview_file(
+    State(state): State<AppState>,
+    user: Option<CurrentUser>,
+    Query(query): Query<FileQuery>,
+) -> Result<Response<axum::body::Body>, AppError> {
+    let policy = FilesPolicy::default();
+    let path = resolve_file_path(&state, user.as_ref(), Some(query.path.as_str()))?;
+
+    let metadata = fs::metadata(&path).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            AppError::NotFound(format!("File not found: {}", query.path))
+        } else {
+            AppError::Internal(format!("Failed to read file metadata: {}", e))
+        }
+    })?;
+
+    if metadata.is_dir() {
+        return Err(AppError::BadRequest(format!(
+            "Path is a directory: {}",
+            query.path
+        )));
+    }
+
+    if policy.exceeds_text_file_limit(metadata.len()) {
+        return Err(AppError::BadRequest(policy.read_limit_error()));
+    }
+
+    let bytes = fs::read(&path)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to read file: {}", e)))?;
+
+    let content_type = preview_content_type(&path);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(FILE_PREVIEW_SANDBOX_CSP),
+        )
+        .header(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        )
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| AppError::Internal(format!("Failed to build preview response: {}", e)))
+}
+
+fn preview_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("svg") => "image/svg+xml; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("md" | "markdown") => "text/markdown; charset=utf-8",
+        _ => "text/plain; charset=utf-8",
+    }
+}
 
 pub(super) async fn read_file(
     State(state): State<AppState>,

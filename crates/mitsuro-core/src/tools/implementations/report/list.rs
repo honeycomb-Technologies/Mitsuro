@@ -26,18 +26,9 @@ pub(super) fn execute(params: Params, ctx: &ToolContext) -> ToolResult {
     let project_dir_str = project_dir.as_deref();
 
     let reports = if let Some(query) = params.query.as_deref() {
-        store.search_reports_for_memory_reader(
-            query,
-            project_dir_str,
-            reader.user_id.as_deref(),
-            reader.worker_id.as_deref(),
-        )
+        store.search_reports_for_user(query, project_dir_str, reader.user_id.as_deref())
     } else {
-        store.list_reports_for_memory_reader(
-            project_dir_str,
-            reader.user_id.as_deref(),
-            reader.worker_id.as_deref(),
-        )
+        store.list_reports_for_user(project_dir_str, reader.user_id.as_deref())
     };
 
     match reports {

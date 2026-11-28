@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Code2, Copy, Eye } from "lucide-react-native";
+import { Check, Copy, Maximize2 } from "lucide-react-native";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { WebView } from "react-native-webview";
 import { useThemeContext } from "../../hooks/useTheme";
@@ -8,9 +8,10 @@ import * as Haptics from "../../platform/haptics";
 
 interface HtmlPreviewProps {
   html: string;
+  onOpenArtifact?: () => void;
 }
 
-export function HtmlPreview({ html }: HtmlPreviewProps) {
+export function HtmlPreview({ html, onOpenArtifact }: HtmlPreviewProps) {
   const { theme } = useThemeContext();
   const t = theme.colors;
   const [showSource, setShowSource] = useState(false);
@@ -27,23 +28,21 @@ export function HtmlPreview({ html }: HtmlPreviewProps) {
     <View
       style={[
         styles.container,
-        { backgroundColor: t.card, borderColor: t.border },
+        { backgroundColor: t.surface, borderColor: t.border },
       ]}
     >
       <View style={[styles.header, { borderBottomColor: t.border }]}>
-        <Text style={[styles.label, { color: t.mutedForeground }]}>HTML</Text>
+        <Text style={[styles.label, { color: t.warning }]}>HTML</Text>
         <View style={styles.actions}>
           <PreviewButton
             active={!showSource}
             label="Preview"
-            icon={<Eye size={13} color={showSource ? t.mutedForeground : t.foreground} />}
             onPress={() => setShowSource(false)}
             colors={t}
           />
           <PreviewButton
             active={showSource}
             label="Code"
-            icon={<Code2 size={13} color={showSource ? t.foreground : t.mutedForeground} />}
             onPress={() => setShowSource(true)}
             colors={t}
           />
@@ -51,16 +50,35 @@ export function HtmlPreview({ html }: HtmlPreviewProps) {
             accessibilityRole="button"
             accessibilityLabel={copied ? "HTML copied" : "Copy HTML"}
             onPress={copySource}
+            hitSlop={6}
             style={({ pressed }) => [
-              styles.action,
+              styles.iconAction,
               pressed && styles.pressed,
             ]}
           >
-            <Copy size={13} color={t.mutedForeground} />
-            <Text style={[styles.actionLabel, { color: t.mutedForeground }]}>
-              {copied ? "Copied" : "Copy"}
-            </Text>
+            {copied ? (
+              <Check size={13} color={t.success} strokeWidth={2.2} />
+            ) : (
+              <Copy size={13} color={t.mutedForeground} strokeWidth={1.8} />
+            )}
           </Pressable>
+          {onOpenArtifact ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Open HTML artifact fullscreen"
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                onOpenArtifact();
+              }}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.iconAction,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Maximize2 size={13} color={t.pulse} strokeWidth={1.8} />
+            </Pressable>
+          ) : null}
         </View>
       </View>
 
@@ -101,13 +119,11 @@ export function HtmlPreview({ html }: HtmlPreviewProps) {
 function PreviewButton({
   active,
   label,
-  icon,
   onPress,
   colors,
 }: {
   active: boolean;
   label: string;
-  icon: React.ReactNode;
   onPress: () => void;
   colors: ReturnType<typeof useThemeContext>["theme"]["colors"];
 }) {
@@ -122,7 +138,6 @@ function PreviewButton({
         pressed && styles.pressed,
       ]}
     >
-      {icon}
       <Text
         style={[
           styles.actionLabel,
@@ -162,12 +177,18 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   action: {
-    minHeight: 28,
-    paddingHorizontal: 7,
+    minHeight: 26,
+    paddingHorizontal: 8,
     borderRadius: 6,
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
+  },
+  iconAction: {
+    width: 28,
+    height: 28,
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
   },
   actionLabel: {
     fontSize: 11,

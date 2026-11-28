@@ -1,8 +1,9 @@
 name: Mobile → TestFlight
 
 on:
-  release:
-    types: [published]
+  # iOS config is not currently enabled in apps/mobile/app.json; keep manual
+  # dispatch only until iOS returns so GitHub Release publication does not
+  # trigger a failing EAS iOS build.
   workflow_dispatch:
 
 concurrency:

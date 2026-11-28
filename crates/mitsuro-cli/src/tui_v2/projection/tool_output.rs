@@ -217,6 +217,52 @@ fn extract_family_payload(
             }
             // Fall through to field listing of matches when structured.
         }
+        "spawn_agent" | "agent" | "subagent" => {
+            let source = data.unwrap_or(value);
+            let child_id = source
+                .get("child_session_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let mode = source.get("mode").and_then(Value::as_str).unwrap_or("read");
+            let model = source
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("inherit");
+            let background = source
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let status = source.get("status").and_then(Value::as_str).unwrap_or("");
+            if background && status == "running" {
+                let mut text = format!("[spawn_agent:{mode}/{model}] running in background");
+                if let Some(ref id) = child_id {
+                    text.push_str(&format!(" ({id})"));
+                }
+                text.push_str("\n  Click in the Session sidebar to inspect live progress.");
+                let mut artifact = text_artifact(&text, limit, historical, warning);
+                artifact.provenance.path = child_id;
+                return artifact;
+            }
+            let tool_calls = source
+                .get("tool_calls")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tokens_used = source
+                .get("tokens_used")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let body = first_string(value, data, &["response", "summary", "error", "message"])
+                .unwrap_or("");
+            let mut text =
+                format!("[spawn_agent:{mode}/{model}] {tool_calls} tools, {tokens_used} tokens");
+            if !body.trim().is_empty() {
+                text.push_str("\n──\n");
+                text.push_str(body.trim());
+            }
+            let mut artifact = text_artifact(&text, limit, historical, warning);
+            artifact.provenance.path = child_id;
+            return artifact;
+        }
         _ => {}
     }
 
@@ -408,11 +454,14 @@ pub fn append_tool_delta(artifact: &mut ArtifactModel, delta: &str) {
 pub fn finalize_tool_output(artifact: &mut ArtifactModel, name: &str, output: &str) {
     let final_artifact = parse_tool_output(name, output, false);
 
-    if is_shell_tool(name) {
+    if is_shell_tool(name) || is_agent_tool(name) {
         match (&artifact.content, &final_artifact.content) {
             (ArtifactContent::Text(current), ArtifactContent::Text(final_text))
                 if !current.text.is_empty() =>
             {
+                if final_artifact.provenance.path.is_some() {
+                    artifact.provenance = final_artifact.provenance.clone();
+                }
                 // Prefer the longer transcript; never drop streamed evidence for a short final.
                 if current.text.contains(&final_text.text) || final_text.text.is_empty() {
                     if final_artifact.warning.is_some() {
@@ -451,6 +500,31 @@ fn is_shell_tool(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "bash" | "shell" | "terminal"
     )
+}
+
+pub fn is_agent_tool(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "spawn_agent" | "agent" | "subagent"
+    )
+}
+
+/// Detect a `spawn_agent(background=true)` launch envelope and return its
+/// `child_session_id` so the inline tool row stays live until completion.
+pub fn background_agent_child_id(output: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(output.trim()).ok()?;
+    let inner = peel_history_wrapper(&parsed).unwrap_or(&parsed);
+    let source = inner.get("data").unwrap_or(inner);
+    let background = source.get("background").and_then(Value::as_bool)?;
+    let status = source.get("status").and_then(Value::as_str)?;
+    if background && status == "running" {
+        source
+            .get("child_session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    }
 }
 
 pub fn bound_text(text: &str, max_bytes: usize) -> BoundedText {

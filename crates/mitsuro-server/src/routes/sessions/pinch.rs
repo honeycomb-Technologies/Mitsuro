@@ -1,6 +1,5 @@
 use axum::{
     extract::{Path, State},
-    http::HeaderMap,
     Json,
 };
 
@@ -24,17 +23,11 @@ use crate::AppState;
 pub(super) async fn pinch_session(
     State(state): State<AppState>,
     user: Option<CurrentUser>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<PinchRequest>,
 ) -> Result<Json<PinchResponse>, AppError> {
     let session_manager = open_session_manager(&state)?;
     let source_session = load_owned_session(&session_manager, &id, user.as_ref())?;
-    if source_session.session_type == mitsuro_core::storage::SessionType::Hive {
-        return Err(AppError::Conflict(
-            "Hive compaction is coordinated by its background service; /sessions/:id/pinch is unavailable for Hive sessions".into(),
-        ));
-    }
     let _session_guard = state
         .try_lock_session(&id)
         .await
@@ -119,7 +112,6 @@ pub(super) async fn pinch_session(
             state.skills_manager.as_ref(),
             Some(model),
             Some(session_type),
-            None,
             source_session.user_id.as_deref(),
         );
         let tools = state.tool_registry.get_ai_tools_all().await;
@@ -197,10 +189,7 @@ pub(super) async fn pinch_session(
         .ok_or_else(|| AppError::Internal("Failed to fetch compacted session".to_string()))?;
 
     Ok(Json(PinchResponse {
-        session: crate::types::SessionResponse::from_session(
-            session,
-            crate::legacy_identity::SessionWireFormat::from_headers(&headers),
-        ),
+        session: crate::types::SessionResponse::from(session),
         summary: compaction_result.summary.work_summary,
         key_decisions: compaction_result.summary.key_decisions,
         pending_tasks: compaction_result.summary.pending_tasks,

@@ -322,6 +322,48 @@ fn background_endpoint_hints_extract_common_loopback_forms() {
         background_endpoint_hints("vite --host=127.0.0.1 --port=5173"),
         vec!["127.0.0.1:5173"]
     );
+    assert_eq!(
+        background_endpoint_hints("PORT=37263 python3 server.py"),
+        vec!["127.0.0.1:37263"]
+    );
+    assert_eq!(
+        background_endpoint_hints("HOST=localhost PORT=4100 node app.js"),
+        vec!["localhost:4100"]
+    );
+    assert_eq!(
+        background_endpoint_hints("PORT=0 python3 server.py"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn extract_loopback_endpoints_from_text_parses_server_output() {
+    assert_eq!(
+        super::extract_loopback_endpoints_from_text(
+            "Serving HTTP on http://127.0.0.1:40107/ (ready)\nAlso http://0.0.0.0:8765"
+        ),
+        vec!["127.0.0.1:40107", "127.0.0.1:8765"]
+    );
+}
+
+#[tokio::test]
+async fn bash_rejects_zero_timeout_immediately() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ctx = ToolContext {
+        working_dir: temp.path().to_path_buf(),
+        ..Default::default()
+    };
+    let result = BashTool
+        .execute(json!({"command": "echo hi", "timeout": 0}), &ctx)
+        .await;
+    assert!(result.is_error);
+    let envelope: serde_json::Value =
+        serde_json::from_str(&result.output).expect("json error envelope");
+    assert_eq!(envelope["error"]["code"], "invalid_parameters");
+    assert!(envelope["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("run_in_background"));
 }
 
 #[test]
@@ -600,6 +642,7 @@ async fn delegated_shell_sandbox_blocks_absolute_writes_outside_its_root() {
     let working_dir = parent.path().join("assigned");
     let outside = parent.path().join("outside.txt");
     std::fs::create_dir(&working_dir).expect("assigned workspace");
+    std::fs::write(&outside, "host sentinel").expect("outside sentinel");
     let working_dir = working_dir.canonicalize().expect("canonical workspace");
     let ctx = ToolContext {
         working_dir: working_dir.clone(),
@@ -613,18 +656,27 @@ async fn delegated_shell_sandbox_blocks_absolute_writes_outside_its_root() {
 
     let escaped = BashTool
         .execute(
-            json!({"command": format!("printf escaped > {}", outside.display())}),
+            json!({"command": format!(
+                "printf escaped > {}",
+                shell_words::quote(&outside.to_string_lossy())
+            )}),
             &ctx,
         )
         .await;
-    assert!(escaped.is_error, "{}", escaped.output);
-    assert!(!outside.exists());
+    // A TMPDIR under /tmp is hidden by private scratch, where this write may
+    // succeed. The protected invariant is that the host file cannot change.
+    assert_eq!(
+        std::fs::read_to_string(&outside).expect("outside sentinel remains readable"),
+        "host sentinel",
+        "sandbox changed a host file outside its root: {}",
+        escaped.output
+    );
 
     let inside = BashTool
         .execute(
             json!({"command": format!(
                 "test -d {0} && printf safe > {0}/inside.txt",
-                working_dir.display()
+                shell_words::quote(&working_dir.to_string_lossy())
             )}),
             &ctx,
         )

@@ -51,37 +51,6 @@ pub fn fuzzy_find(content: &str, needle: &str) -> Option<MatchResult> {
     find_block_anchor(content, needle)
 }
 
-/// Find all occurrences using exact match only (for replace_all safety).
-pub fn fuzzy_find_all(content: &str, needle: &str) -> Vec<MatchResult> {
-    content
-        .match_indices(needle)
-        .map(|(start, matched)| MatchResult {
-            start,
-            end: start + matched.len(),
-            matched_text: matched.to_string(),
-            pass: 1,
-        })
-        .collect()
-}
-
-/// Count how many times needle matches in content across all passes.
-/// For determining uniqueness before applying a fuzzy edit.
-pub fn fuzzy_count(content: &str, needle: &str) -> usize {
-    // Exact matches first
-    let exact = content.matches(needle).count();
-    if exact > 0 {
-        return exact;
-    }
-
-    // For fuzzy passes, we only support single-match semantics.
-    // If fuzzy_find succeeds, that's 1 match.
-    if fuzzy_find(content, needle).is_some() {
-        1
-    } else {
-        0
-    }
-}
-
 /// Normalize whitespace: collapse runs of whitespace to single space, trim lines.
 pub fn normalize_whitespace(text: &str) -> String {
     text.lines()
@@ -256,7 +225,7 @@ fn find_line_trimmed(content: &str, needle: &str) -> Option<MatchResult> {
             }
         }
         // Found match - compute byte range in original content
-        let (start, end) = line_range(content, i, i + needle_lines.len());
+        let (start, end) = line_range(content, i, i + needle_lines.len(), needle.ends_with('\n'));
         return Some(MatchResult {
             start,
             end,
@@ -291,7 +260,7 @@ fn find_whitespace_normalized(content: &str, needle: &str) -> Option<MatchResult
                 continue 'outer;
             }
         }
-        let (start, end) = line_range(content, i, i + needle_lines.len());
+        let (start, end) = line_range(content, i, i + needle_lines.len(), needle.ends_with('\n'));
         return Some(MatchResult {
             start,
             end,
@@ -307,11 +276,12 @@ fn find_unicode_normalized(content: &str, needle: &str) -> Option<MatchResult> {
     let norm_content = normalize_unicode(content);
     let norm_needle = normalize_unicode(needle);
 
+    if norm_needle.is_empty() {
+        return None;
+    }
+
     // If normalization made them equal somewhere, find it
     if let Some(norm_start) = norm_content.find(&norm_needle) {
-        // Map byte offset back to original content.
-        // Since normalize_unicode only replaces chars, offsets may differ.
-        // Use line-based approach for safety.
         let content_lines: Vec<&str> = content.lines().collect();
         let needle_lines: Vec<&str> = needle.lines().collect();
 
@@ -344,7 +314,8 @@ fn find_unicode_normalized(content: &str, needle: &str) -> Option<MatchResult> {
                     continue 'outer;
                 }
             }
-            let (start, end) = line_range(content, i, i + needle_lines.len());
+            let (start, end) =
+                line_range(content, i, i + needle_lines.len(), needle.ends_with('\n'));
             return Some(MatchResult {
                 start,
                 end,
@@ -353,19 +324,53 @@ fn find_unicode_normalized(content: &str, needle: &str) -> Option<MatchResult> {
             });
         }
 
-        // Fallback: direct byte offset (works when char replacements are same width)
-        if norm_start + norm_needle.len() <= content.len() {
-            let matched =
-                &content[norm_start..norm_start + needle.len().min(content.len() - norm_start)];
+        // Exact char-mapped fallback for inline/partial-line unicode matches.
+        // Never index `content` with byte offsets from `norm_content` directly,
+        // because smart quotes and dashes have different UTF-8 byte lengths.
+        if let Some((start, end)) =
+            map_normalized_span_to_original(content, norm_start, norm_start + norm_needle.len())
+        {
             return Some(MatchResult {
-                start: norm_start,
-                end: norm_start + matched.len(),
-                matched_text: matched.to_string(),
+                start,
+                end,
+                matched_text: content[start..end].to_string(),
                 pass: 4,
             });
         }
     }
     None
+}
+
+/// Map a byte span `[norm_start, norm_end)` in `normalize_unicode(content)` back
+/// to exact UTF-8 char-boundary byte offsets in `content`.
+fn map_normalized_span_to_original(
+    content: &str,
+    norm_start: usize,
+    norm_end: usize,
+) -> Option<(usize, usize)> {
+    let mut norm_pos = 0usize;
+    let mut orig_start = None;
+    let mut orig_end = None;
+
+    for (orig_idx, ch) in content.char_indices() {
+        let orig_next = orig_idx + ch.len_utf8();
+        let norm_piece = normalize_unicode(&content[orig_idx..orig_next]);
+        let piece_len = norm_piece.len();
+
+        if orig_start.is_none() && norm_pos == norm_start && piece_len > 0 {
+            orig_start = Some(orig_idx);
+        }
+        norm_pos += piece_len;
+        if orig_start.is_some() && norm_pos >= norm_end {
+            orig_end = Some(orig_next);
+            break;
+        }
+    }
+
+    match (orig_start, orig_end) {
+        (Some(start), Some(end)) if start <= end && end <= content.len() => Some((start, end)),
+        _ => None,
+    }
 }
 
 /// Pass 5: Anchor on first+last lines, Levenshtein similarity >= 0.5 for middle.
@@ -408,7 +413,7 @@ fn find_block_anchor(content: &str, needle: &str) -> Option<MatchResult> {
             }
         }
 
-        let (start, end) = line_range(content, i, i + needle_lines.len());
+        let (start, end) = line_range(content, i, i + needle_lines.len(), needle.ends_with('\n'));
         return Some(MatchResult {
             start,
             end,
@@ -419,40 +424,43 @@ fn find_block_anchor(content: &str, needle: &str) -> Option<MatchResult> {
     None
 }
 
-/// Compute byte range for lines[start_line..end_line] in the original content.
-fn line_range(content: &str, start_line: usize, end_line: usize) -> (usize, usize) {
-    let mut byte_start = 0;
+/// Compute byte range for `lines[start_line..end_line]` in the original content.
+fn line_range(
+    content: &str,
+    start_line: usize,
+    end_line: usize,
+    include_trailing_newline: bool,
+) -> (usize, usize) {
+    let mut byte_start = (start_line == 0).then_some(0usize);
     let mut byte_end = content.len();
-    let mut current_line = 0;
+    let mut current_line = 0usize;
 
     for (idx, ch) in content.char_indices() {
-        if current_line == start_line && idx <= byte_start {
-            byte_start = idx;
-        }
         if ch == '\n' {
             current_line += 1;
+            if current_line == start_line && byte_start.is_none() {
+                byte_start = Some(idx + 1);
+            }
             if current_line == end_line {
-                byte_end = idx + 1; // Include the newline
+                byte_end = idx + 1;
                 break;
             }
         }
     }
 
-    // If start_line is 0, byte_start should be 0
-    if start_line == 0 {
-        byte_start = 0;
-    }
-
-    // If we're at the last lines (no trailing newline), end is content length
+    let byte_start = byte_start.unwrap_or(content.len());
     if current_line < end_line {
         byte_end = content.len();
     }
 
-    // Don't include trailing newline if needle doesn't end with one
-    if byte_end > byte_start && byte_end == content.len() {
-        // Keep as is - include everything to end
-    } else if byte_end > byte_start && content.as_bytes().get(byte_end - 1) == Some(&b'\n') {
-        // Keep the newline - it's part of the matched block
+    if !include_trailing_newline && byte_end > byte_start {
+        let bytes = content.as_bytes();
+        if bytes.get(byte_end - 1) == Some(&b'\n') {
+            byte_end -= 1;
+            if byte_end > byte_start && bytes.get(byte_end - 1) == Some(&b'\r') {
+                byte_end -= 1;
+            }
+        }
     }
 
     (byte_start, byte_end)
@@ -529,5 +537,45 @@ mod tests {
         let lines = vec!["fn main() {", "    println!(\"hello\");  ", "}"];
         let pattern = vec!["    println!(\"hello\");"];
         assert_eq!(seek_sequence(&lines, &pattern, 0, false), Some(1));
+    }
+
+    #[test]
+    fn test_fuzzy_match_after_line_zero_preserves_prefix_and_suffix() {
+        let content = "line0\nline1\n  target_line  \nline3\nline4\n";
+        let needle = "  target_line\nline3";
+        let result = fuzzy_find(content, needle).expect("fuzzy pass 2 should match");
+        assert_eq!(result.pass, 2);
+        let replaced = format!(
+            "{}{}{}",
+            &content[..result.start],
+            "  updated_line\nline3",
+            &content[result.end..]
+        );
+        assert_eq!(replaced, "line0\nline1\n  updated_line\nline3\nline4\n");
+    }
+
+    #[test]
+    fn test_fuzzy_whitespace_and_unicode_match_after_line_zero() {
+        let content =
+            "header\nfn  helper(  x: i32  ) {\n    let s = \u{201C}hi\u{201D};\n}\ntrailer\n";
+        let ws_match = fuzzy_find(content, "fn helper( x: i32 ) {").expect("pass 3 match");
+        assert_eq!(ws_match.pass, 3);
+        let replaced_ws = format!(
+            "{}{}{}",
+            &content[..ws_match.start],
+            "fn helper(x: i32) {",
+            &content[ws_match.end..]
+        );
+        assert_eq!(
+            replaced_ws,
+            "header\nfn helper(x: i32) {\n    let s = \u{201C}hi\u{201D};\n}\ntrailer\n"
+        );
+
+        let uni_match = fuzzy_find(content, "\"hi\"").expect("inline unicode match");
+        assert_eq!(uni_match.pass, 4);
+        assert_eq!(
+            &content[uni_match.start..uni_match.end],
+            "\u{201C}hi\u{201D}"
+        );
     }
 }

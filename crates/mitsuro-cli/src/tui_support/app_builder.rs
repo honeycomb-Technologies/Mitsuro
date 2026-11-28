@@ -2,25 +2,20 @@
 //!
 //! Breaks up the 300+ line App::new() constructor into focused helper functions.
 
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use crate::agent::{PackageHookConfig, UserHookManager, UserPostToolHook, UserPreToolHook};
+use crate::agent::{UserHookManager, UserPostToolHook, UserPreToolHook};
 use crate::ai::models::{create_model_registry, ModelKey, ModelMetadata, SharedModelRegistry};
 use crate::ai::providers::{builtin_providers, ProviderId};
-use crate::extensions::WasmHost;
 use crate::paths;
 use crate::plan::PlanManager;
-use crate::plugins::PluginManager;
 use crate::process::ProcessRegistry;
 use crate::storage::{CredentialStore, Database, Preferences, SessionManager};
 use crate::tools::{register_all_tools, ToolRegistry};
-use crate::tui_support::themes::{Theme, THEME_REGISTRY};
-use crate::tui_support::utils::{AsyncChannels, McpStatusUpdate};
+use crate::tui_support::utils::OAuthStatusUpdate;
 use crate::tui_support::AppServices;
-use mitsuro_core::mcp::{McpConnectionAuthority, McpPackageConfig};
 use mitsuro_core::skills::SkillsManager;
 
 /// Initialize core services (tools, extensions, etc.)
@@ -28,184 +23,28 @@ pub async fn init_services(
     working_dir: &Path,
 ) -> (
     AppServices,
-    AsyncChannels,
+    tokio::sync::mpsc::UnboundedReceiver<OAuthStatusUpdate>,
     Arc<ProcessRegistry>,
     String,
     Option<ModelKey>,
-    Arc<Theme>,
-    String,
     ProviderId,
 ) {
     let process_registry = Arc::new(ProcessRegistry::new());
-
-    // WASM extension host
-    let extensions_dir = paths::extensions_dir();
-    let http_client = reqwest::Client::new();
-    let wasm_host = Some(WasmHost::new(http_client, extensions_dir.clone()));
-    let (wasm_extensions, wasm_diagnostics) = if let Some(host) = &wasm_host {
-        host.load_extensions_from_root(&extensions_dir).await
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    tracing::info!(
-        loaded = wasm_extensions.len(),
-        path = %extensions_dir.display(),
-        "Zed-compatible WASM extension host initialized"
-    );
-    for (path, error) in wasm_diagnostics {
-        tracing::warn!(path = %path.display(), error = %error, "Failed to load WASM extension");
-    }
-
-    // Installable plugin manager
-    let plugins_dir = paths::plugins_dir();
-    let plugin_manager = Some(Arc::new(PluginManager::new(
-        reqwest::Client::new(),
-        plugins_dir.clone(),
-    )));
-    if let Some(manager) = &plugin_manager {
-        if let Err(err) = manager.ensure_layout().await {
-            tracing::warn!(
-                "Failed to initialize installable plugin layout at {:?}: {}",
-                plugins_dir,
-                err
-            );
-        } else {
-            tracing::info!(
-                "Installable plugin manager initialized at {:?}",
-                plugins_dir
-            );
-        }
-    }
-    let installed_plugins = if let Some(manager) = &plugin_manager {
-        match manager.list_installed_plugins().await {
-            Ok(plugins) => plugins
-                .into_iter()
-                .filter(|plugin| plugin.enabled)
-                .collect::<Vec<_>>(),
-            Err(error) => {
-                tracing::warn!(error = %error, "Failed to resolve installed plugin contributions");
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-    let mut executable_plugin_ids = HashSet::new();
-    let mut mcp_plugin_authorities = HashMap::new();
-    if let Some(manager) = &plugin_manager {
-        for plugin in &installed_plugins {
-            if !plugin.agent_extension_paths.is_empty() || !plugin.hook_paths.is_empty() {
-                match manager
-                    .ensure_installed_plugin_permission(
-                        plugin,
-                        mitsuro_core::plugins::PluginPermission::Process,
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        executable_plugin_ids.insert(plugin.id.clone());
-                    }
-                    Err(error) => tracing::warn!(
-                        plugin_id = %plugin.id,
-                        error = %error,
-                        "Executable plugin contribution remains disabled until process permission is granted"
-                    ),
-                }
-            }
-            if plugin.mcp_servers_path.is_some() {
-                match manager.permission_status_for_installed(plugin).await {
-                    Ok(status) if status.grant_is_current => {
-                        let authority = McpConnectionAuthority::new(
-                            status.granted.process,
-                            status.granted.network,
-                        );
-                        if !authority.is_empty() {
-                            mcp_plugin_authorities.insert(plugin.id.clone(), authority);
-                        }
-                    }
-                    Ok(_) => tracing::warn!(
-                        plugin_id = %plugin.id,
-                        "Plugin MCP contribution remains disabled until process or network authority is granted"
-                    ),
-                    Err(error) => {
-                        tracing::warn!(plugin_id = %plugin.id, error = %error, "Failed to resolve plugin MCP permissions")
-                    }
-                }
-            }
-        }
-    }
 
     // Database path
     let db_path = paths::config_dir().join("mitsuro.db");
 
     // User hook manager
     let user_hook_manager = init_user_hooks(&db_path).await;
-    let package_hook_configs = installed_plugins
-        .iter()
-        .filter(|plugin| executable_plugin_ids.contains(&plugin.id))
-        .flat_map(|plugin| {
-            plugin
-                .hook_paths
-                .iter()
-                .map(|path| PackageHookConfig::new(&plugin.id, path, &plugin.install_path))
-        })
-        .collect();
-    match user_hook_manager
-        .write()
-        .await
-        .replace_package_hooks(package_hook_configs)
-    {
-        Ok(report) if report.hook_count > 0 => tracing::info!(
-            configs = report.config_count,
-            hooks = report.hook_count,
-            "Loaded package command hooks"
-        ),
-        Ok(_) => {}
-        Err(error) => {
-            tracing::warn!(%error, "Package hooks were disabled after a load failure")
-        }
-    }
 
     // Tool registry with hooks
     let tool_registry = init_tool_registry(&user_hook_manager).await;
-    let agent_extensions = mitsuro_core::extensions::AgentExtensionManager::new(working_dir);
-    for plugin in &installed_plugins {
-        if !executable_plugin_ids.contains(&plugin.id) {
-            continue;
-        }
-        for path in &plugin.agent_extension_paths {
-            agent_extensions
-                .register_root(mitsuro_core::extensions::AgentExtensionRoot::new(
-                    path,
-                    mitsuro_core::extensions::AgentExtensionScope::Package,
-                ))
-                .await;
-        }
-    }
-    tool_registry.set_agent_extension_manager(agent_extensions.clone());
-    if let Err(error) = agent_extensions.refresh_and_register(&tool_registry).await {
-        tracing::warn!(error = %error, "Failed to initialize agent extensions");
-    } else {
-        let loaded = agent_extensions.loaded_ids().await;
-        if !loaded.is_empty() {
-            tracing::info!(extensions = ?loaded, "Loaded executable agent extensions");
-        }
-        for diagnostic in agent_extensions.diagnostics().await {
-            tracing::warn!(
-                path = %diagnostic.path.display(),
-                extension_id = ?diagnostic.extension_id,
-                message = %diagnostic.message,
-                "Agent extension diagnostic"
-            );
-        }
-    }
     // Cache the complete catalog locally; request-time policy selects the
     // compact wire surface for each turn.
     let cached_ai_tools = tool_registry.get_ai_tools_all().await;
 
-    // Preferences and theme
-    let (preferences, theme_name) = init_preferences(&db_path);
-    let theme = THEME_REGISTRY.get_or_default(&theme_name);
+    // Preferences
+    let preferences = init_preferences(&db_path);
 
     // Session manager
     let session_manager = init_session_manager(&db_path);
@@ -260,44 +99,20 @@ pub async fn init_services(
         &model_registry,
     );
 
-    // Skills manager
+    // Skills manager (defer disk scan to background startup warmup so frame 1 paints instantly)
     let global_skills_dir = paths::config_dir().join("skills");
     let project_skills_dir = Some(working_dir.join(".mitsuro").join("skills"));
-    let mut skills = SkillsManager::new(global_skills_dir, project_skills_dir);
-    for plugin in &installed_plugins {
-        for path in &plugin.skill_paths {
-            skills.register_package_root(&plugin.id, path.clone());
-        }
-    }
-    skills.refresh();
+    let skills = SkillsManager::new(global_skills_dir, project_skills_dir);
     let skills_manager = Arc::new(RwLock::new(skills));
 
     // MCP manager and channels
     let mcp_manager = Arc::new(mitsuro_core::mcp::McpManager::new(
         working_dir.to_path_buf(),
     ));
-    mcp_manager
-        .set_package_configs(
-            installed_plugins
-                .iter()
-                .filter_map(|plugin| {
-                    let path = plugin.mcp_servers_path.clone()?;
-                    let authority = mcp_plugin_authorities.get(&plugin.id).copied()?;
-                    Some(McpPackageConfig::new(path, authority))
-                })
-                .collect(),
-        )
-        .await;
-    let (mcp_status_tx, mcp_status_rx) = tokio::sync::mpsc::unbounded_channel();
     let (oauth_status_tx, oauth_status_rx) = tokio::sync::mpsc::unbounded_channel();
 
     // Connect MCP servers in background
-    spawn_mcp_connections(&mcp_manager, &tool_registry, &mcp_status_tx).await;
-
-    // Set up channels
-    let mut channels = AsyncChannels::new();
-    channels.mcp_status = Some(mcp_status_rx);
-    channels.oauth_status = Some(oauth_status_rx);
+    spawn_mcp_connections(&mcp_manager, &tool_registry).await;
 
     let services = AppServices {
         plan_manager,
@@ -308,23 +123,17 @@ pub async fn init_services(
         tool_registry,
         cached_ai_tools,
         user_hook_manager,
-        _wasm_host: wasm_host,
-        _wasm_extensions: wasm_extensions,
-        plugin_manager,
         skills_manager,
         mcp_manager,
-        mcp_status_tx,
         oauth_status_tx,
     };
 
     (
         services,
-        channels,
+        oauth_status_rx,
         process_registry,
         current_model,
         current_model_key,
-        Arc::new(theme.clone()),
-        theme_name,
         active_provider,
     )
 }
@@ -360,17 +169,13 @@ async fn init_tool_registry(user_hook_manager: &Arc<RwLock<UserHookManager>>) ->
     tool_registry
 }
 
-/// Initialize preferences and get theme name
-fn init_preferences(db_path: &Path) -> (Option<Preferences>, String) {
+/// Initialize persisted terminal preferences.
+fn init_preferences(db_path: &Path) -> Option<Preferences> {
     match Database::new(db_path) {
-        Ok(db) => {
-            let prefs = Preferences::new(db);
-            let theme = prefs.get_theme();
-            (Some(prefs), theme)
-        }
+        Ok(db) => Some(Preferences::new(db)),
         Err(e) => {
             tracing::warn!("Failed to initialize preferences: {}", e);
-            (None, "mitsuro".to_string())
+            None
         }
     }
 }
@@ -416,18 +221,20 @@ fn init_plan_manager(db_path: &Path) -> Option<PlanManager> {
         }
     };
 
-    // Migrate legacy file-based plans
-    match plan_manager.migrate_legacy_plans() {
-        Ok((migrated, skipped)) if migrated > 0 => {
-            tracing::info!(
-                "Migrated {} legacy plans to database ({} skipped)",
-                migrated,
-                skipped
-            );
-        }
-        Ok(_) => {}
-        Err(e) => {
-            tracing::warn!("Failed to migrate legacy plans: {}", e);
+    // Migrate legacy file-based plans only if the legacy plans directory exists.
+    if paths::config_dir().join("plans").is_dir() {
+        match plan_manager.migrate_legacy_plans() {
+            Ok((migrated, skipped)) if migrated > 0 => {
+                tracing::info!(
+                    "Migrated {} legacy plans to database ({} skipped)",
+                    migrated,
+                    skipped
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("Failed to migrate legacy plans: {}", e);
+            }
         }
     }
 
@@ -529,7 +336,6 @@ fn init_model_registry(preferences: &Option<Preferences>) -> SharedModelRegistry
 async fn spawn_mcp_connections(
     mcp_manager: &Arc<mitsuro_core::mcp::McpManager>,
     tool_registry: &Arc<ToolRegistry>,
-    status_tx: &tokio::sync::mpsc::UnboundedSender<McpStatusUpdate>,
 ) {
     if let Err(e) = mcp_manager.load_config().await {
         tracing::warn!("Failed to load MCP config: {}", e);
@@ -542,7 +348,6 @@ async fn spawn_mcp_connections(
 
     let mcp = mcp_manager.clone();
     let registry = tool_registry.clone();
-    let status_tx = status_tx.clone();
 
     tokio::spawn(async move {
         if let Err(e) = mcp.connect_all().await {
@@ -552,10 +357,7 @@ async fn spawn_mcp_connections(
 
         let tool_count = mcp.get_all_tools().await.len();
         if tool_count > 0 {
-            let _ = status_tx.send(McpStatusUpdate {
-                success: true,
-                message: format!("MCP initialized ({} tools)", tool_count),
-            });
+            tracing::info!(tool_count, "MCP initialized");
         }
     });
 }

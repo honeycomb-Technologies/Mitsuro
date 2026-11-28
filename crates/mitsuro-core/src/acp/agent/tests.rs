@@ -95,6 +95,7 @@ async fn load_session_restores_recovery_only_storage_session() -> anyhow::Result
                 Some(LoopStopReason::ProviderError),
                 Some("provider failed".to_string()),
                 PartialAssistantState {
+                    citations: Vec::new(),
                     text: "Partial answer".to_string(),
                     thinking: String::new(),
                     tool_calls: Vec::new(),
@@ -196,15 +197,6 @@ fn acp_model_id_round_trips_complete_key() {
     let encoded = acp_model_id_for_key(&key);
 
     assert_eq!(decode_acp_model_id(&encoded), Some(key));
-}
-
-#[test]
-fn legacy_acp_model_id_reads_without_changing_canonical_emission() {
-    let key = ModelKey::new(ProviderId::OpenAI, "model-a", ApiFormat::OpenAIResponses);
-    let canonical = acp_model_id_for_key(&key);
-    assert!(canonical.starts_with("mitsuro:model-key:"));
-    let legacy = canonical.replacen("mitsuro:model-key:", "krusty:model-key:", 1);
-    assert_eq!(decode_acp_model_id(&legacy), Some(key));
 }
 
 #[test]

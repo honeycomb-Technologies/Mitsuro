@@ -7,79 +7,30 @@ function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
-Deno.test("native Ghostty keeps its required iOS deployment target", async () => {
+Deno.test("Android companion app config stays free of iOS targets", async () => {
   const appConfig = JSON.parse(
     await Deno.readTextFile(
       new URL("../app.json", import.meta.url).pathname,
     ),
   );
-  const deploymentTarget = appConfig.expo?.plugins
-    ?.find((plugin: unknown) =>
-      Array.isArray(plugin) && plugin[0] === "expo-build-properties"
-    )?.[1]?.ios?.deploymentTarget;
-
   assert(
-    deploymentTarget === "16.4",
-    "expo-libghostty requires the generated iOS project to target iOS 16.4 or newer",
-  );
-});
-
-Deno.test("Live Activity replacement keeps an owned handle until exact end", async () => {
-  const source = await Deno.readTextFile(
-    new URL("../hooks/useLiveActivity.ts", import.meta.url).pathname,
-  );
-
-  assert(
-    source.includes("releaseCurrentActivityImmediately"),
-    "session replacement must go through one ownership release path",
+    appConfig.expo?.ios === undefined,
+    "the Android companion must not carry retired iOS app config",
   );
   assert(
-    source.includes("endInFlightRef.current"),
-    "a replacement start must wait for the owned handle's end",
+    typeof appConfig.expo?.android?.package === "string" &&
+      appConfig.expo.android.package.length > 0,
+    "the Android companion must keep its Android package identifier",
+  );
+  const plugins = Array.isArray(appConfig.expo?.plugins)
+    ? appConfig.expo.plugins
+    : [];
+  const hasIosGhosttyPlugin = plugins.some((plugin: unknown) =>
+    plugin === "./plugins/withGhosttyHostAccessory"
   );
   assert(
-    source.includes("pendingStartRef.current = { sessionId, chatTitle"),
-    "rapid A to B to C requests must coalesce to the latest desired session",
-  );
-  assert(
-    !source.includes("const previousActivity = activityRef.current"),
-    "the old timer-only handle ownership path must not return",
-  );
-  assert(
-    source.includes("activityRef.current === activity") &&
-      source.includes("sessionIdRef.current === activitySessionId"),
-    "an old activity update must not publish state into its replacement session",
-  );
-  assert(
-    source.indexOf("endInFlightRef.current = ending") !==
-      source.lastIndexOf("endInFlightRef.current = ending"),
-    "both replacement and normal completion must serialize the next start",
-  );
-});
-
-Deno.test("native WebView recovery is visible-only and bounded", async () => {
-  const source = await Deno.readTextFile(
-    new URL("../components/toolbox/ToolboxBrowser.tsx", import.meta.url).pathname,
-  );
-  assert(
-    source.includes("MAX_AUTOMATIC_RECOVERIES = 1"),
-    "the browser must cap automatic WebView recovery",
-  );
-  assert(
-    source.includes("!visibleRef.current"),
-    "the browser must not recover while hidden",
-  );
-  assert(
-    source.includes("WEBVIEW_RECOVERY_COOLDOWN_MS"),
-    "the browser must cool down before native recreation",
-  );
-  assert(
-    source.includes("retryWebView"),
-    "the browser must provide explicit manual WebView recovery",
-  );
-  assert(
-    source.includes("WEBVIEW_MOUNT_SETTLE_MS"),
-    "the browser must coalesce frantic tab changes",
+    !hasIosGhosttyPlugin,
+    "retired iOS Ghostty host accessory plugin must stay removed",
   );
 });
 
@@ -103,27 +54,6 @@ Deno.test("native Ghostty reconnect and mounting stay bounded", async () => {
   assert(
     source.includes("TAB_MOUNT_SETTLE_MS"),
     "the native terminal must coalesce frantic tab changes",
-  );
-});
-
-Deno.test("browser close does not release an unsettled single-flight request", async () => {
-  const source = await Deno.readTextFile(
-    new URL("../components/toolbox/ToolboxBrowser.tsx", import.meta.url)
-      .pathname,
-  );
-  const pollingEffect = source.slice(
-    source.indexOf("const poll = async"),
-    source.indexOf("// Coalesce frantic tab/open transitions"),
-  );
-  assert(
-    !pollingEffect.includes("loadPromiseRef.current = null"),
-    "visibility cleanup must leave the active request joinable until settlement",
-  );
-  assert(
-    source.includes(
-      "if (loadPromiseRef.current) return loadPromiseRef.current",
-    ),
-    "reopen must join the active request",
   );
 });
 
@@ -222,19 +152,10 @@ Deno.test("settings and transcript secondary surfaces stay bounded", async () =>
   const transcript = await Deno.readTextFile(
     new URL("../components/chat/ChatTranscript.tsx", import.meta.url).pathname,
   );
-  const settingsPanel = settings.indexOf("export function SettingsPanel");
-  const diagnosticsMount = settings.indexOf(
-    "<DevelopmentDiagnosticsDisclosure",
-    settingsPanel,
-  );
-
   assert(
     settings.includes("<ScrollView")
       && !settings.includes("<FlatList")
       && settings.includes("<ConnectionSection")
-      && settings.includes("<DiagnosticsSection")
-      && diagnosticsMount >= 0
-      && settings.indexOf("<ConnectionSection", settingsPanel) < diagnosticsMount
       && settings.includes("const [skillPageStart, setSkillPageStart] = useState(0)")
       && settings.includes("pageStart={skillPageStart}")
       && settings.includes("onPageStartChange={setSkillPageStart}"),
@@ -258,28 +179,6 @@ Deno.test("settings and transcript secondary surfaces stay bounded", async () =>
   );
 });
 
-Deno.test("pending diagnostic completion cannot expose an actionable start button", async () => {
-  const provider = await Deno.readTextFile(
-    new URL("../diagnostics/MobileDiagnosticsProvider.tsx", import.meta.url).pathname,
-  );
-  const settings = await Deno.readTextFile(
-    new URL("../components/settings/sections.tsx", import.meta.url).pathname,
-  );
-
-  assert(
-    provider.includes("completionPending: pendingCompletionRef.current"),
-    "the diagnostics context must expose durable completion ownership",
-  );
-  assert(
-    settings.includes('disabled={!runId || completionPending || uploadState === "uploading"}'),
-    "Start capture must be disabled until completion and any prior upload are settled",
-  );
-  assert(
-    provider.includes("pendingCompletionRef.current || uploadingRef.current"),
-    "capture rotation must reject an in-flight old-recorder upload",
-  );
-});
-
 Deno.test("configured users can explicitly reopen server setup", async () => {
   const layout = await Deno.readTextFile(
     new URL("../app/_layout.tsx", import.meta.url).pathname,
@@ -300,13 +199,12 @@ Deno.test("stress controls remain native automation targets", async () => {
   const bottomSheet = await Deno.readTextFile(
     new URL("../components/sheets/AppBottomSheet.tsx", import.meta.url).pathname,
   );
-  const sections = await Deno.readTextFile(
-    new URL("../components/settings/sections.tsx", import.meta.url).pathname,
-  );
 
   assert(
-    header.includes('accessibilityLabel={`Switch to ${item.label}`}'),
-    "all mobile modes must remain independently addressable during native stress automation",
+    header.includes('accessibilityLabel="Open threads"')
+      && header.includes('accessibilityLabel="Open toolbox"')
+      && !header.includes("Switch to Chat"),
+    "the mobile header must expose threads and toolbox controls without the retired Chat/Code mode switcher",
   );
   assert(
     !header.includes("modeLayoutTransition")
@@ -314,26 +212,14 @@ Deno.test("stress controls remain native automation targets", async () => {
       && !header.includes("FadeOut")
       && !header.includes("entering=")
       && !header.includes("exiting="),
-    "mode text must swap in one native layout transaction instead of cross-fading competing labels",
+    "header chrome must avoid cross-fading competing labels during layout transactions",
   );
   assert(
     header.includes('maxWidth: "100%"')
       && header.includes("flexShrink: 1")
       && header.includes("numberOfLines={1}"),
-    "the mobile mode island must shrink cleanly instead of pushing edge controls off-screen",
+    "the mobile header title pill must shrink cleanly instead of pushing edge controls off-screen",
   );
-  for (
-    const label of [
-      "Start diagnostic capture",
-      "Stop and upload diagnostic capture",
-      "Upload diagnostic checkpoint",
-    ]
-  ) {
-    assert(
-      sections.includes(label),
-      `diagnostic action ${label} must remain addressable in native automation`,
-    );
-  }
   assert(
     bottomSheet.includes("accessibilityHint=\"Tap or drag down\"")
       && bottomSheet.includes("onPress={close}")
@@ -379,5 +265,69 @@ Deno.test("connect deep links have a real route", async () => {
   assert(
     layout.includes('name="connect"'),
     "the root stack must register the connect landing screen",
+  );
+});
+
+Deno.test("Android glass, Skia overlays, drawer, and toolbox keep O(1) lifecycle invariants", async () => {
+  const adaptiveMaterial = await Deno.readTextFile(
+    new URL("../components/ui/AdaptiveMaterial.tsx", import.meta.url).pathname,
+  );
+  const transcript = await Deno.readTextFile(
+    new URL("../components/chat/ChatTranscript.tsx", import.meta.url).pathname,
+  );
+  const accordion = await Deno.readTextFile(
+    new URL("../components/chat/AccordionControls.tsx", import.meta.url).pathname,
+  );
+  const bottomSheet = await Deno.readTextFile(
+    new URL("../components/sheets/AppBottomSheet.tsx", import.meta.url).pathname,
+  );
+  const drawer = await Deno.readTextFile(
+    new URL("../components/chat/SessionDrawer.tsx", import.meta.url).pathname,
+  );
+  const connections = await Deno.readTextFile(
+    new URL("../components/toolbox/ToolboxConnections.tsx", import.meta.url).pathname,
+  );
+  const settingsScreen = await Deno.readTextFile(
+    new URL("../app/(tabs)/settings.tsx", import.meta.url).pathname,
+  );
+
+  assert(
+    adaptiveMaterial.includes("MitsuroGlassLensView") &&
+      adaptiveMaterial.includes("paused={blurTarget.suspended}"),
+    "Android glass lenses must sample the shared backdrop target and pause when covered",
+  );
+  assert(
+    transcript.includes("MitsuroBackdropTargetView") &&
+      (transcript.match(/<BlurTargetView/g)?.length ?? 0) <= 1,
+    "ChatTranscript must keep one permanent backdrop target across empty and populated threads",
+  );
+  assert(
+    accordion.includes("usePouringWindow") &&
+      accordion.includes("verticalGooeyActive") &&
+      accordion.includes("providerGooeyActive") &&
+      accordion.includes("attachGooeyActive"),
+    "FAB Skia gooey canvases must unmount once settled at rest",
+  );
+  assert(
+    bottomSheet.includes("opacity: progress.value > 0.001 ? 1 : 0"),
+    "AppBottomSheet must not animate fractional full-screen opacity saveLayers",
+  );
+  assert(
+    !drawer.includes("createRef(") &&
+      drawer.includes("SessionDrawerContent") &&
+      drawer.includes("PROJECT_ACTIVITY_SETTLE_DELAY_MS"),
+    "SessionDrawer must unmount closed work, avoid per-render createRef, and defer git fetches past the open spring",
+  );
+  assert(
+    !connections.includes("  function ToggleRow(") &&
+      !connections.includes("  function ConnectionSection(") &&
+      connections.includes("const ToggleRow = memo(") &&
+      connections.includes("SKILLS_PAGE_SIZE"),
+    "ToolboxConnections must keep row components at module scope and page skills",
+  );
+  assert(
+    settingsScreen.includes("useIsFocused") &&
+      settingsScreen.includes("active={isFocused}"),
+    "Settings tab must gate background refreshes on focus",
   );
 });

@@ -143,14 +143,6 @@ impl ProviderHttpError {
         )
     }
 
-    pub(crate) fn status(&self) -> u16 {
-        self.status
-    }
-
-    pub(crate) fn retry_after_value(&self) -> Option<Duration> {
-        self.retry_after
-    }
-
     fn from_observation(
         label: impl Into<String>,
         status: u16,
@@ -502,6 +494,185 @@ pub(crate) fn safe_provider_event_error(
     format!("{} [{}]", sanitize_label(label), fields.join(", "))
 }
 
+/// Sanitize a diagnostic message returned by a user-owned local/self-hosted
+/// provider (Exo, Ollama, LM Studio, llama.cpp, vLLM, OpenAI-Compatible) so
+/// GPU OOM, unloaded-model 404s, and runtime failures remain actionable while
+/// stripping control characters and any accidental Bearer tokens.
+fn sanitize_local_error_message(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(260));
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if mapped.is_whitespace() {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(mapped);
+            prev_space = false;
+        }
+        if cleaned.len() >= 240 {
+            break;
+        }
+    }
+    let trimmed = cleaned.trim().to_string();
+    // Redact any accidental `Bearer <token>` echo from a local proxy.
+    let mut redacted = String::with_capacity(trimmed.len());
+    let mut tokens = trimmed.split_whitespace().peekable();
+    while let Some(word) = tokens.next() {
+        if !redacted.is_empty() {
+            redacted.push(' ');
+        }
+        redacted.push_str(word);
+        if word
+            .trim_matches(|ch: char| !ch.is_ascii_alphanumeric())
+            .eq_ignore_ascii_case("bearer")
+            && tokens.peek().is_some()
+        {
+            let _ = tokens.next();
+            redacted.push_str(" [redacted]");
+        }
+    }
+    redacted
+}
+
+fn is_local_gpu_oom_detail(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("out of memory") || lower.contains("cudamalloc") || lower.contains("oom")
+}
+
+fn local_error_hint(
+    provider: crate::ai::providers::ProviderId,
+    message: &str,
+) -> Option<&'static str> {
+    if is_local_gpu_oom_detail(message) {
+        return Some(
+            "GPU out of memory — try a smaller quantization/model or lower context/prefill step size",
+        );
+    }
+    let lower = message.to_ascii_lowercase();
+    if provider == crate::ai::providers::ProviderId::Exo
+        && lower.contains("no instance found for model")
+    {
+        return Some("load this model instance in the Exo dashboard first, then retry");
+    }
+    None
+}
+
+/// Typed HTTP failure returned by a user-owned local/self-hosted provider.
+///
+/// Preserves the HTTP status code and `Retry-After` header so the shared retry
+/// layer can wait out transient `503` reloads/warmups while still surfacing
+/// sanitized, actionable runtime diagnostics to the user.
+#[derive(Debug)]
+pub(crate) struct LocalProviderHttpError {
+    status: u16,
+    retry_after: Option<Duration>,
+    gpu_oom: bool,
+    message: String,
+}
+
+impl fmt::Display for LocalProviderHttpError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LocalProviderHttpError {}
+
+impl IsRetryable for LocalProviderHttpError {
+    fn is_retryable(&self) -> bool {
+        // Do not retry the exact same oversized request after an explicit GPU
+        // OOM; return immediately so the orchestrator can compact and retry.
+        !self.gpu_oom && is_retryable_status(self.status)
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
+    }
+}
+
+/// Format a streaming error event from a local provider with sanitized,
+/// actionable runtime text instead of opaque SHA-256 hashes.
+pub(crate) fn safe_local_provider_event_error(
+    provider: crate::ai::providers::ProviderId,
+    label: &str,
+    code: Option<&str>,
+    category: Option<&str>,
+    message: Option<&str>,
+) -> String {
+    let detail = message
+        .map(sanitize_local_error_message)
+        .filter(|m| !m.is_empty());
+    let Some(detail) = detail else {
+        return safe_provider_event_error(label, code, category, message);
+    };
+    let hint = local_error_hint(provider, &detail);
+    match hint {
+        Some(hint) => format!("{provider} error: {detail} ({hint})"),
+        None => format!("{provider} error: {detail}"),
+    }
+}
+
+/// Format a non-2xx HTTP error response from a local provider as a typed
+/// retryable error with sanitized runtime detail (preserving status code,
+/// `Retry-After`, and actionable hints).
+pub(crate) async fn local_provider_http_error(
+    response: reqwest::Response,
+    provider: crate::ai::providers::ProviderId,
+    label: &str,
+) -> anyhow::Error {
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_retry_after);
+    let body = response
+        .bytes()
+        .await
+        .map(|b| b.slice(..b.len().min(MAX_PROVIDER_ERROR_BODY_BYTES)))
+        .unwrap_or_default();
+    let parsed_message = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|json| {
+            json.pointer("/error/message")
+                .or_else(|| json.get("detail"))
+                .or_else(|| json.get("message"))
+                .or_else(|| json.get("error"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            let text = String::from_utf8_lossy(&body);
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+    let detail = parsed_message
+        .as_deref()
+        .map(sanitize_local_error_message)
+        .filter(|m| !m.is_empty());
+    let gpu_oom = detail.as_deref().is_some_and(is_local_gpu_oom_detail);
+    let status_text = canonical_status_text(status.as_u16());
+    let message = match detail {
+        Some(detail) => {
+            if let Some(hint) = local_error_hint(provider, &detail) {
+                format!("{provider} {label} ({status_text}): {detail} ({hint})")
+            } else {
+                format!("{provider} {label} ({status_text}): {detail}")
+            }
+        }
+        None => format!("{provider} {label} ({status_text})"),
+    };
+    anyhow::Error::new(LocalProviderHttpError {
+        status: status.as_u16(),
+        retry_after,
+        gpu_oom,
+        message,
+    })
+}
+
 /// Configuration for retry behavior
 #[derive(Debug, Clone)]
 pub struct RetryConfig {
@@ -557,6 +728,21 @@ impl RetryConfig {
             jitter: true,
         }
     }
+
+    /// Bounded retries for a local/self-hosted provider request before any
+    /// output has been exposed to the caller.
+    ///
+    /// Local inference servers (Exo, Ollama, LM Studio, llama.cpp, vLLM) can
+    /// return transient `503 Service Unavailable` with `Retry-After: 5..10`
+    /// while loading, warming up, or restarting a runner after a GPU OOM.
+    pub fn local_interactive_stream() -> Self {
+        Self {
+            max_retries: 6,
+            initial_delay: Duration::from_secs(2),
+            max_delay: Duration::from_secs(10),
+            jitter: true,
+        }
+    }
 }
 
 /// Trait for errors that may be retryable
@@ -593,6 +779,9 @@ impl IsRetryable for anyhow::Error {
         if let Some(error) = self.downcast_ref::<ProviderHttpError>() {
             return error.is_retryable();
         }
+        if let Some(error) = self.downcast_ref::<LocalProviderHttpError>() {
+            return error.is_retryable();
+        }
         if let Some(error) = self.downcast_ref::<ProviderWebSocketError>() {
             return error.is_retryable();
         }
@@ -607,6 +796,10 @@ impl IsRetryable for anyhow::Error {
     fn retry_after(&self) -> Option<Duration> {
         self.downcast_ref::<ProviderHttpError>()
             .and_then(IsRetryable::retry_after)
+            .or_else(|| {
+                self.downcast_ref::<LocalProviderHttpError>()
+                    .and_then(IsRetryable::retry_after)
+            })
     }
 }
 
@@ -971,8 +1164,8 @@ mod tests {
         let error = provider_http_error(response, "API error").await;
         server.await.expect("test server should finish");
 
-        assert_eq!(error.status(), 503);
-        assert_eq!(error.retry_after_value(), Some(Duration::from_secs(7)));
+        assert_eq!(error.status, 503);
+        assert_eq!(error.retry_after, Some(Duration::from_secs(7)));
         assert!(error.request_id_fingerprint.is_some());
         assert_eq!(error.captured_body_bytes, MAX_PROVIDER_ERROR_BODY_BYTES);
         assert!(error.body_truncated);
@@ -1139,5 +1332,41 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn local_provider_503_preserves_retryability_retry_after_and_detail() {
+        let body =
+            br#"{"error":{"message":"Model not ready: loading. Try again in 5 s."}}"#.to_vec();
+        let (response, server) = serve_error_response(body, "").await;
+
+        let err =
+            local_provider_http_error(response, crate::ai::providers::ProviderId::Exo, "API error")
+                .await;
+        server.await.expect("test server should finish");
+
+        assert!(err.is_retryable());
+        assert!(is_retryable_interactive_stream_error(&err));
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(7)));
+        let rendered = err.to_string();
+        assert!(rendered.contains("503 Service Unavailable"));
+        assert!(rendered.contains("Model not ready: loading"));
+    }
+
+    #[tokio::test]
+    async fn local_provider_gpu_oom_is_not_retried_before_compaction() {
+        let body =
+            br#"{"error":{"message":"cudaMallocAsync(&data, size, stream) failed: out of memory"}}"#
+                .to_vec();
+        let (response, server) = serve_error_response(body, "").await;
+
+        let err =
+            local_provider_http_error(response, crate::ai::providers::ProviderId::Exo, "API error")
+                .await;
+        server.await.expect("test server should finish");
+
+        assert!(!err.is_retryable());
+        assert!(!is_retryable_interactive_stream_error(&err));
+        assert!(err.to_string().contains("GPU out of memory"));
     }
 }

@@ -53,16 +53,47 @@ function createCallbacks(
 function clientFor(response: Response): MitsuroClient {
 	return new MitsuroClient({
 		baseUrl: "https://mitsuro.test",
-		fetchImpl: (async () => response) as typeof fetch,
+		fetchImpl: (async (input, init) => {
+			if (new URL(String(input)).pathname.endsWith("/control") && init?.method === "GET") {
+				return Response.json({ error: "Chat does not use control" }, { status: 409 });
+			}
+			return response;
+		}) as typeof fetch,
 	});
 }
 
 describe("MitsuroClient streaming lifecycle", () => {
+	test("preserves typed citation and annotation-only events without breaking legacy text callbacks", async () => {
+		const citation = { url: "https://example.test/source", title: "Source", cited_text: "Evidence" };
+		const response = () => streamResponse(
+			`data: ${JSON.stringify({ type: "text_delta_with_citations", delta: "Evidence", citations: [citation, null, { ignored: true }] })}\n\n`,
+			`data: ${JSON.stringify({ type: "text_delta_with_citations", delta: "", citations: [citation] })}\n\n`,
+			'data: {"type":"finish","session_id":"s1","stop_reason":"completed"}\n\n',
+		);
+		const records: unknown[] = [];
+		await clientFor(response()).streamChat({ session_id: "s1", message: "inspect" }, createCallbacks({
+			onTextDelta: (delta, citations) => records.push({ delta, citations }),
+		}));
+		expect(records).toEqual([{ delta: "Evidence", citations: [citation] }, { delta: "", citations: [citation] }]);
+		let legacy = "";
+		await clientFor(response()).streamChat({ session_id: "s1", message: "inspect" }, createCallbacks({
+			onTextDelta: (delta) => { legacy += delta; },
+		}));
+		expect(legacy).toBe("Evidence");
+	});
+
 	test("sends an optional chat idempotency key without changing ordinary callers", async () => {
 		const keys: Array<string | null> = [];
 		const client = new MitsuroClient({
 			baseUrl: "https://mitsuro.test",
-			fetchImpl: (async (_input, init) => {
+			fetchImpl: (async (input, init) => {
+				const path = new URL(String(input)).pathname;
+				if (path.endsWith("/control") && init?.method === "GET") {
+					return new Response(JSON.stringify({ error: "Chat does not use control" }), {
+						status: 409,
+						headers: { "content-type": "application/json" },
+					});
+				}
 				keys.push(new Headers(init?.headers).get("Idempotency-Key"));
 				return streamResponse(
 					'data: {"type":"finish","session_id":"worker-dm","stop_reason":"completed"}\n\n',
@@ -88,7 +119,14 @@ describe("MitsuroClient streaming lifecycle", () => {
 		const keys: Array<string | null> = [];
 		const client = new MitsuroClient({
 			baseUrl: "https://mitsuro.test",
-			fetchImpl: (async (_input, init) => {
+			fetchImpl: (async (input, init) => {
+				const path = new URL(String(input)).pathname;
+				if (path.endsWith("/control") && init?.method === "GET") {
+					return new Response(JSON.stringify({ error: "Chat does not use control" }), {
+						status: 409,
+						headers: { "content-type": "application/json" },
+					});
+				}
 				keys.push(new Headers(init?.headers).get("Idempotency-Key"));
 				return Response.json({
 					status: "accepted",
@@ -474,5 +512,106 @@ describe("MitsuroClient streaming lifecycle", () => {
 		);
 
 		expect(errors).toEqual([]);
+	});
+
+	test("delivers X-Session-Id header and handles tool_executing, thinking_complete, awaiting_input, server tools, and background agents", async () => {
+		const seen: string[] = [];
+		const encoder = new TextEncoder();
+		const body = encoder.encode(
+			'data: {"type":"thinking_delta","delta":"step 1"}\n\n' +
+				'data: {"type":"thinking_complete","thinking":"step 1 done","signature":"sig-1"}\n\n' +
+				'data: {"type":"tool_executing","id":"t1","name":"bash"}\n\n' +
+				'data: {"type":"server_tool_start","id":"st1","name":"web_search"}\n\n' +
+				'data: {"type":"web_search_results","tool_use_id":"st1","results":[{"title":"Docs"}]}\n\n' +
+				'data: {"type":"server_tool_complete","id":"st1","name":"web_search"}\n\n' +
+				'data: {"type":"awaiting_input","tool_call_id":"q1","tool_name":"AskUserQuestion"}\n\n' +
+				'data: {"type":"agent_background_started","delegated_run_id":"child-1","agent_type":"read","description":"Inspect auth"}\n\n' +
+				'data: {"type":"agent_background_completed","delegated_run_id":"child-1","agent_type":"read","success":true,"summary":"Verified"}\n\n' +
+				'data: {"type":"finish","session_id":"hdr-sess-1","stop_reason":"end_turn"}\n\n',
+		);
+		const response = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(body);
+					controller.close();
+				},
+			}),
+			{
+				status: 200,
+				headers: {
+					"Content-Type": "text/event-stream",
+					"X-Session-Id": "hdr-sess-1",
+				},
+			},
+		);
+
+		await clientFor(response).streamChat(
+			{ message: "hello" },
+			createCallbacks({
+				onSessionId: (id) => seen.push(`sid:${id}`),
+				onThinkingDelta: (text) => seen.push(`td:${text}`),
+				onThinkingComplete: (text, sig) => seen.push(`tc:${text}:${sig}`),
+				onToolExecuting: (id, name) => seen.push(`exec:${id}:${name}`),
+				onServerToolStart: (id, name) => seen.push(`sts:${id}:${name}`),
+				onWebSearchResults: (id, results) =>
+					seen.push(`wsr:${id}:${results.length}`),
+				onServerToolComplete: (id, name) => seen.push(`stc:${id}:${name}`),
+				onAwaitingInput: (id, name) => seen.push(`await:${id}:${name}`),
+				onAgentBackgroundStarted: (id, type, desc) =>
+					seen.push(`bgs:${id}:${type}:${desc}`),
+				onAgentBackgroundCompleted: (id, type, ok, sum) =>
+					seen.push(`bgc:${id}:${type}:${ok}:${sum}`),
+				onFinish: (id) => seen.push(`fin:${id}`),
+			}),
+		);
+
+		expect(seen).toEqual([
+			"sid:hdr-sess-1",
+			"td:step 1",
+			"tc:step 1 done:sig-1",
+			"exec:t1:bash",
+			"sts:st1:web_search",
+			"wsr:st1:1",
+			"stc:st1:web_search",
+			"await:q1:AskUserQuestion",
+			"bgs:child-1:read:Inspect auth",
+			"bgc:child-1:read:true:Verified",
+			"fin:hdr-sess-1",
+		]);
+	});
+
+	test("observeSessionStream unwraps AgentStreamEnvelope cursors and events", async () => {
+		const cursors: Array<{ generation: number; sequence: number }> = [];
+		const deltas: string[] = [];
+		const urls: string[] = [];
+		const client = new MitsuroClient({
+			baseUrl: "https://mitsuro.test",
+			fetchImpl: (async (input) => {
+				urls.push(String(input));
+				return streamResponse(
+					'data: {"generation":7,"sequence":12,"event":{"type":"text_delta","delta":"hello"}}\n\n' +
+						'data: {"generation":7,"sequence":13,"event":{"type":"finish","session_id":"code-1","stop_reason":"end_turn"}}\n\n',
+				);
+			}) as typeof fetch,
+		});
+
+		await client.observeSessionStream(
+			"code-1",
+			createCallbacks({ onTextDelta: (delta) => deltas.push(delta) }),
+			{
+				afterGeneration: 7,
+				afterSequence: 11,
+				onCursor: (cursor) => cursors.push(cursor),
+			},
+		);
+
+		expect(urls).toEqual([
+			"https://mitsuro.test/api/sessions/code-1/stream?after_generation=7&after_sequence=11",
+		]);
+		expect(cursors).toEqual([
+			{ generation: 7, sequence: 12 },
+			{ generation: 7, sequence: 13 },
+		]);
+		expect(deltas).toEqual(["hello"]);
 	});
 });

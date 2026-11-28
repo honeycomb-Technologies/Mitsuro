@@ -29,6 +29,10 @@ pub enum OverlayKind {
     FileArtifactInspector {
         part_id: PartId,
     },
+    /// Live / persisted child-agent conversation viewer opened from the Session sidebar.
+    SubagentInspector {
+        child_session_id: String,
+    },
     /// Composer bracket attachment preview (file path, clipboard image, etc.).
     AttachmentPreview,
 }
@@ -46,6 +50,7 @@ impl OverlayKind {
             Self::Processes => "Processes",
             Self::ExtensionsCenter => "Extensions",
             Self::FileArtifactInspector { .. } => "Artifact Inspector",
+            Self::SubagentInspector { .. } => "Subagent",
             Self::AttachmentPreview => "Attachment",
         }
     }
@@ -54,22 +59,8 @@ impl OverlayKind {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OverlayPhase {
     Opening,
-    Loading,
     #[default]
     Ready,
-    Filtering,
-    Empty,
-    Detail,
-    ActionInProgress,
-    RecoverableError,
-    DestructiveConfirmation,
-    Closing,
-}
-
-impl OverlayPhase {
-    pub const fn is_nested(self) -> bool {
-        matches!(self, Self::Detail | Self::DestructiveConfirmation)
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

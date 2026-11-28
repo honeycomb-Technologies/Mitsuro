@@ -5,7 +5,7 @@
 //! and composer click-to-caret.
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Position;
 
 use crate::tui_v2::{
     app::reducer::UiAction,
@@ -58,6 +58,16 @@ pub enum MouseResolution {
     EditSessionTitle,
     /// Click inside slash / `@` assist panel (screen coordinates).
     ComposerAssistClick {
+        column: u16,
+        row: u16,
+    },
+    /// Click inside the top workspace session / subagent dock (screen coordinates).
+    SessionDockClick {
+        column: u16,
+        row: u16,
+    },
+    /// Click inside the bottom plugin / game dock (screen coordinates).
+    PluginDockClick {
         column: u16,
         row: u16,
     },
@@ -167,6 +177,18 @@ fn resolve_left_down(snapshot: &LayoutSnapshot, position: Position) -> Option<Mo
                         target.clone(),
                     )));
                 }
+            }
+            InteractionIntent::Focus(FocusTarget::PlanDock) => {
+                return Some(MouseResolution::SessionDockClick {
+                    column: position.x,
+                    row: position.y,
+                });
+            }
+            InteractionIntent::Focus(FocusTarget::PluginDock) => {
+                return Some(MouseResolution::PluginDockClick {
+                    column: position.x,
+                    row: position.y,
+                });
             }
             InteractionIntent::Focus(target) => {
                 return Some(MouseResolution::Action(UiAction::FocusChanged(
@@ -289,10 +311,6 @@ fn hover_link(snapshot: &LayoutSnapshot, position: Position) -> Option<String> {
             InteractionIntent::OpenLink(url) => Some(url.clone()),
             _ => None,
         })
-}
-
-pub fn contains_point(area: Rect, column: u16, row: u16) -> bool {
-    area.contains(Position::new(column, row))
 }
 
 #[cfg(test)]

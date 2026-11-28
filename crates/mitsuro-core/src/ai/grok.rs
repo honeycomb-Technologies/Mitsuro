@@ -132,7 +132,8 @@ fn parse_model(model: GrokModel) -> Option<ModelMetadata> {
     });
     let max_output = model
         .max_completion_tokens
-        .unwrap_or_else(|| default_max_output(context_window));
+        .filter(|&tokens| tokens > 0)
+        .unwrap_or_else(|| default_max_output_for_model(&id, context_window));
     // Proxy field names are overloaded: historically they meant "emits
     // reasoning", not "accepts effort". Graded effort is decided separately.
     let advertises_reasoning = model
@@ -175,14 +176,15 @@ fn parse_model(model: GrokModel) -> Option<ModelMetadata> {
 
 /// Graded `reasoning_effort` support for Grok model IDs.
 ///
-/// Public xAI Grok 4.6 is low/medium/high plus extra-high (`xhigh`).
+/// Public xAI Grok 4.6+ / 4.7+ (and future 5.x) support low/medium/high plus
+/// extra-high (`xhigh`).
 /// Grok 4.5 is no longer listed; leftover 4.5 IDs keep the old ladder if resolved.
 /// Older subscription-only rows (grok-build, composer) stay output-only.
 fn graded_effort_for_grok_model(
     model_id: &str,
 ) -> Option<(Vec<ReasoningEffort>, ReasoningEffort, bool)> {
     let normalized = model_id.trim().to_ascii_lowercase().replace('_', "-");
-    if is_grok_46_family(&normalized) {
+    if is_grok_46_or_newer(&normalized) {
         return Some((
             vec![
                 ReasoningEffort::Low,
@@ -190,7 +192,7 @@ fn graded_effort_for_grok_model(
                 ReasoningEffort::High,
                 ReasoningEffort::XHigh,
             ],
-            ReasoningEffort::High,
+            ReasoningEffort::Medium,
             true,
         ));
     }
@@ -226,18 +228,63 @@ fn graded_effort_for_grok_model(
     None
 }
 
-fn default_max_output(context_window: usize) -> usize {
-    if context_window >= 400_000 {
+fn default_max_output_for_model(model_id: &str, context_window: usize) -> usize {
+    let normalized = model_id.trim().to_ascii_lowercase().replace('_', "-");
+    let family_default = if is_grok_47_or_newer(&normalized) {
+        // xAI's Grok 4.7+ has no low 16k output cap; match curated 128k output
+        // ceiling without exceeding half of the active context window.
+        128_000
+    } else if is_grok_46_or_newer(&normalized)
+        || is_grok_build_reasoning_model(&normalized)
+        || context_window >= 400_000
+    {
         32_768
     } else {
         16_384
-    }
+    };
+    family_default.min((context_window / 2).max(4_096))
 }
 
-fn is_grok_46_family(normalized: &str) -> bool {
-    ["grok-4.6", "grok-4-6"]
-        .into_iter()
-        .any(|family| normalized.starts_with(family) || normalized.contains(family))
+fn is_grok_47_or_newer(normalized: &str) -> bool {
+    let tail = normalized.rsplit('/').next().unwrap_or(normalized);
+    let Some(rest) = tail.strip_prefix("grok-") else {
+        return false;
+    };
+    let mut nums = rest
+        .split(|ch: char| !ch.is_ascii_digit())
+        .filter(|seg| !seg.is_empty())
+        .filter_map(|seg| seg.parse::<u32>().ok());
+    let Some(major) = nums.next() else {
+        return false;
+    };
+    if major >= 5 {
+        return true;
+    }
+    if major == 4 {
+        return nums.next().is_some_and(|minor| (7..20).contains(&minor));
+    }
+    false
+}
+
+fn is_grok_46_or_newer(normalized: &str) -> bool {
+    let tail = normalized.rsplit('/').next().unwrap_or(normalized);
+    let Some(rest) = tail.strip_prefix("grok-") else {
+        return false;
+    };
+    let mut nums = rest
+        .split(|ch: char| !ch.is_ascii_digit())
+        .filter(|seg| !seg.is_empty())
+        .filter_map(|seg| seg.parse::<u32>().ok());
+    let Some(major) = nums.next() else {
+        return false;
+    };
+    if major >= 5 {
+        return true;
+    }
+    if major == 4 {
+        return nums.next().is_some_and(|minor| (6..20).contains(&minor));
+    }
+    false
 }
 
 fn is_grok_45_family(normalized: &str) -> bool {
@@ -407,8 +454,32 @@ mod tests {
                 ReasoningEffort::XHigh,
             ]
         );
-        assert_eq!(model.default_reasoning_level, Some(ReasoningEffort::High));
+        assert_eq!(model.default_reasoning_level, Some(ReasoningEffort::Medium));
         assert!(model.reasoning_is_mandatory);
+    }
+
+    #[test]
+    fn grok_47_proxy_rows_keep_256k_default_context_and_128k_max_output() {
+        for (id, expected_out) in [
+            ("grok-4.7", 128_000),
+            ("grok-4.7-build-fast", 128_000),
+            ("grok-4.6", 32_768),
+        ] {
+            let raw = GrokModel {
+                id: Some(id.to_string()),
+                model: None,
+                name: Some(id.to_string()),
+                description: None,
+                context_window: Some(256_000),
+                max_completion_tokens: None,
+                api_backend: Some("responses".to_string()),
+                supports_reasoning_effort: Some(true),
+                supports_reasoning_efforts: None,
+            };
+            let parsed = parse_model(raw).expect("grok model should parse");
+            assert_eq!(parsed.context_window, 256_000, "id={id}");
+            assert_eq!(parsed.max_output, expected_out, "id={id}");
+        }
     }
 
     #[test]

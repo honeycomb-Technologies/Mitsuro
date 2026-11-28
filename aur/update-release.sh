@@ -185,15 +185,15 @@ if [[ "$source_version" != "$version" ]]; then
     exit 1
 fi
 
-for required_entry in \
-    "${expected_prefix}Cargo.toml" \
-    "${expected_prefix}crates/mitsuro-cli/Cargo.toml" \
-    "${expected_prefix}crates/mitsuro-cli/src/bin/krusty.rs" \
-    "${expected_prefix}crates/mitsuro-hive/Cargo.toml" \
-    "${expected_prefix}crates/mitsuro-hive/src/bin/krusty-mako.rs" \
-    "${expected_prefix}deploy/systemd/mitsuro-hive.service" \
-    "${expected_prefix}deploy/systemd/mitsuro-hive.socket" \
-    "${expected_prefix}deploy/systemd/mitsuro-serve.service"; do
+required_paths=(Cargo.toml crates/mitsuro-cli/Cargo.toml crates/mitsuro-cli/src/bin/krusty.rs deploy/systemd/mitsuro-serve.service)
+if grep -Fqx "${expected_prefix}crates/mitsuro-hive/Cargo.toml" "$archive_regular_listing"; then
+    required_paths+=(crates/mitsuro-hive/src/bin/krusty-mako.rs deploy/systemd/mitsuro-hive.service deploy/systemd/mitsuro-hive.socket)
+else
+    # Distinguish a complete in-process runtime from a damaged legacy tag.
+    required_paths+=(apps/desktop/rune/Cargo.toml crates/mitsuro-server/src/scheduler.rs)
+fi
+for path in "${required_paths[@]}"; do
+    required_entry="${expected_prefix}${path}"
     if ! grep -Fqx "$required_entry" "$archive_regular_listing"; then
         echo "release archive is missing required canonical bridge file: $required_entry" >&2
         exit 1

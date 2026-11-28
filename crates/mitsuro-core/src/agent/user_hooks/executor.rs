@@ -179,19 +179,10 @@ impl UserHookExecutor {
         {
             command
                 .env("MITSURO_PLUGIN_ID", plugin_id)
-                .env("MITSURO_HOOK_CONFIG", config_path)
-                .env(crate::identity::legacy::PACKAGE_PLUGIN_ID_ENV, plugin_id)
-                .env(
-                    crate::identity::legacy::PACKAGE_HOOK_CONFIG_ENV,
-                    config_path,
-                );
+                .env("MITSURO_HOOK_CONFIG", config_path);
             if let Some(package_root) = hook.working_dir() {
                 command
                     .env("MITSURO_PLUGIN_ROOT", package_root)
-                    .env(
-                        crate::identity::legacy::PACKAGE_PLUGIN_ROOT_ENV,
-                        package_root,
-                    )
                     // Claude plugin command hooks conventionally resolve
                     // bundled scripts through this variable.
                     .env("CLAUDE_PLUGIN_ROOT", package_root);
@@ -557,11 +548,11 @@ mod tests {
             UserHookType::PreToolUse,
             ".*".to_string(),
             r#"test -f marker &&
-test "$MITSURO_PLUGIN_ID" = "$KRUSTY_PLUGIN_ID" &&
-test "$MITSURO_HOOK_CONFIG" = "$KRUSTY_HOOK_CONFIG" &&
-test "$MITSURO_PLUGIN_ROOT" = "$KRUSTY_PLUGIN_ROOT" &&
+test "$MITSURO_PLUGIN_ID" = "test" &&
+test -n "$MITSURO_HOOK_CONFIG" &&
 test "$MITSURO_PLUGIN_ROOT" = "$(pwd)" &&
-test "$CLAUDE_PLUGIN_ROOT" = "$(pwd)""#
+test "$CLAUDE_PLUGIN_ROOT" = "$(pwd)" &&
+test -z "$KRUSTY_PLUGIN_ID""#
                 .to_string(),
             true,
             30,

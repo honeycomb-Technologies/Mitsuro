@@ -17,7 +17,7 @@ import type {
   ToolCall,
 } from './types';
 
-type DelegatedToolName = DelegatedToolKind | 'agent';
+type DelegatedToolName = DelegatedToolKind | 'agent' | 'spawn_agent';
 type ParsedToolEnvelope = {
   ok?: boolean;
   data?: Record<string, unknown>;
@@ -247,6 +247,15 @@ function delegatedAgentStatus(record: Record<string, unknown>): DelegatedAgentSt
   return 'complete';
 }
 
+const DIFF_ENVELOPE_TOOL_NAMES = new Set([
+  'edit',
+  'write',
+  'multiedit',
+  'multi_edit',
+  'apply_patch',
+  'patch',
+]);
+
 export function formatToolOutputForDisplay(
   toolName: string,
   output?: string,
@@ -257,11 +266,15 @@ export function formatToolOutputForDisplay(
     return conciseDelegatedOutput(delegatedKind, output, args);
   }
 
-  return conciseStructuredToolOutput(output);
+  return conciseStructuredToolOutput(output, toolName);
 }
 
-function conciseStructuredToolOutput(output?: string): string | undefined {
+function conciseStructuredToolOutput(
+  output?: string,
+  toolName?: string,
+): string | undefined {
   if (!output) return output;
+  const normalizedTool = (toolName ?? '').trim().toLowerCase();
 
   let parsed: unknown;
   try {
@@ -296,13 +309,63 @@ function conciseStructuredToolOutput(output?: string): string | undefined {
     const message = (error as Record<string, unknown>).message;
     if (typeof message === 'string' && message.trim()) return message.trim();
   }
+
+  // Keep diff-bearing envelopes intact so mobile's ToolDiffViewer can extract
+  // structured diff patches, file paths, and summaries.
+  if (DIFF_ENVELOPE_TOOL_NAMES.has(normalizedTool)) {
+    return output;
+  }
+
+  const data = envelope.data && typeof envelope.data === 'object' && !Array.isArray(envelope.data)
+    ? (envelope.data as Record<string, unknown>)
+    : undefined;
+  if (data) {
+    const textCandidate = [
+      data.output,
+      data.output_preview,
+      data.stdout,
+      data.content,
+      data.text,
+      data.stderr,
+      data.message,
+    ].find((value): value is string => typeof value === 'string' && value.trim().length > 0);
+    if (textCandidate !== undefined) {
+      if (normalizedTool === 'bash' && typeof data.exit_code === 'number') {
+        const stderr = typeof data.stderr === 'string' && data.stderr.trim() && data.stderr !== textCandidate
+          ? `\n${data.stderr.trimEnd()}`
+          : '';
+        return data.exit_code !== 0 && !/exit(?:\s*code)?\s*[:=]?\s*-?\d+/i.test(textCandidate)
+          ? `${textCandidate}${stderr}\nexit code: ${data.exit_code}`
+          : `${textCandidate}${stderr}`;
+      }
+      return textCandidate;
+    }
+
+    const matches = Array.isArray(data.matches)
+      ? data.matches
+      : Array.isArray(data.files)
+        ? data.files
+        : undefined;
+    if (matches) {
+      if (matches.length === 0) return 'No matches';
+      return matches
+        .slice(0, 80)
+        .map((item) => (typeof item === 'string' ? item : JSON.stringify(item)))
+        .join('\n');
+    }
+
+    if (normalizedTool === 'bash' && typeof data.exit_code === 'number') {
+      return `exit ${data.exit_code}`;
+    }
+  }
+
   if (summary) return summary;
 
   return output;
 }
 
 export function isDelegatedToolName(name: string): name is DelegatedToolName {
-  return name === 'agent' || isDelegatedKind(name);
+  return name === 'agent' || name === 'spawn_agent' || isDelegatedKind(name);
 }
 
 export function resolveDelegatedKind(
@@ -313,6 +376,10 @@ export function resolveDelegatedKind(
 ): DelegatedToolKind | undefined {
   if (isDelegatedKind(toolName)) {
     return toolName;
+  }
+
+  if (toolName === 'spawn_agent') {
+    return args?.mode === 'write' ? 'build' : 'explore';
   }
 
   if (toolName === 'agent') {
@@ -359,6 +426,14 @@ function defaultAgentName(
 ): string {
   if (typeof args?.name === 'string' && args.name.trim()) {
     return args.name.trim();
+  }
+  if (typeof args?.task === 'string' && args.task.trim()) {
+    const mode = args.mode === 'write' ? 'write' : 'read';
+    const modelSuffix =
+      typeof args.model === 'string' && args.model.trim() && args.model !== 'inherit'
+        ? ` (${args.model.trim()})`
+        : '';
+    return `${mode} agent${modelSuffix}`;
   }
   switch (kind) {
     case 'build':
@@ -439,6 +514,12 @@ function buildSeedDelegatedAgents(
   const fallbackName = defaultAgentName(kind, args);
 
   if (sources.length === 0) {
+    const taskAction =
+      typeof args?.task === 'string' && args.task.trim()
+        ? args.task.trim().slice(0, 100)
+        : typeof args?.instructions === 'string' && args.instructions.trim()
+          ? args.instructions.trim().slice(0, 100)
+          : undefined;
     return [
       {
         taskId: 'main',
@@ -446,6 +527,7 @@ function buildSeedDelegatedAgents(
         status: 'pending',
         toolCount: 0,
         tokens: 0,
+        currentAction: taskAction,
         linesAdded: 0,
         linesRemoved: 0,
       },
@@ -516,20 +598,38 @@ function conciseDelegatedOutput(
   const delegatedRunId =
     typeof payload.delegated_run_id === 'string'
       ? payload.delegated_run_id
-      : undefined;
+      : typeof payload.child_session_id === 'string'
+        ? payload.child_session_id
+        : undefined;
   const headline =
-    typeof payload.message === 'string'
-      ? payload.message
-      : typeof payload.investigation_summary === 'string'
-        ? payload.investigation_summary
-        : typeof payload.findings === 'string'
-          ? payload.findings
-          : undefined;
+    typeof payload.response === 'string' && payload.response.trim()
+      ? payload.response
+      : typeof payload.message === 'string'
+        ? payload.message
+        : typeof payload.investigation_summary === 'string'
+          ? payload.investigation_summary
+          : typeof payload.findings === 'string'
+            ? payload.findings
+            : typeof payload.error === 'string'
+              ? payload.error
+              : undefined;
 
-  lines.push(`${kind} ${outcome ?? (envelope?.ok === false ? 'failed' : 'completed')}`);
+  const isBackgroundRunning =
+    payload.background === true && payload.status === 'running';
+  lines.push(
+    `${kind} ${
+      isBackgroundRunning
+        ? 'running in background'
+        : outcome ?? (envelope?.ok === false ? 'failed' : 'completed')
+    }`,
+  );
   if (delegatedRunId) lines.push(`run: ${delegatedRunId}`);
   if (headline) lines.push(headline.slice(0, 1200));
 
+  const toolCalls =
+    typeof payload.tool_calls === 'number' ? payload.tool_calls : undefined;
+  const tokensUsed =
+    typeof payload.tokens_used === 'number' ? payload.tokens_used : undefined;
   const agentCount =
     typeof payload.agent_count === 'number'
       ? payload.agent_count
@@ -556,6 +656,8 @@ function conciseDelegatedOutput(
         : undefined;
   const stats = [
     agentCount !== undefined ? `${agentCount} agent${agentCount === 1 ? '' : 's'}` : undefined,
+    toolCalls !== undefined ? `${toolCalls} tool${toolCalls === 1 ? '' : 's'}` : undefined,
+    tokensUsed !== undefined ? `${tokensUsed.toLocaleString()} tokens` : undefined,
     degradedAgents !== undefined ? `${degradedAgents} degraded` : undefined,
     cancelledAgents !== undefined ? `${cancelledAgents} cancelled` : undefined,
     failedAgents !== undefined ? `${failedAgents} failed` : undefined,
@@ -725,57 +827,92 @@ export function parseDelegatedArtifactState(
     const kind = resolveDelegatedKind(toolName, args, fallbackKind);
     if (!kind) return undefined;
 
+    const childSessionId =
+      typeof payload.child_session_id === 'string' && payload.child_session_id.trim()
+        ? payload.child_session_id.trim()
+        : undefined;
+    const isSpawnAgentBackground =
+      payload.status === 'background_started'
+      || (payload.background === true && payload.status === 'running');
+    const spawnResponse =
+      typeof payload.response === 'string' && payload.response.trim()
+        ? payload.response.trim()
+        : undefined;
+    const spawnError =
+      typeof payload.error === 'string' && payload.error.trim()
+        ? payload.error.trim()
+        : undefined;
+
     const artifact: DelegatedArtifactState = {
       kind,
       name:
         typeof args?.name === 'string' && args.name.trim()
           ? args.name.trim()
-          : undefined,
+          : childSessionId
+            ? defaultAgentName(kind, {
+                ...args,
+                mode: typeof payload.mode === 'string' ? payload.mode : args?.mode,
+                model: typeof payload.model === 'string' ? payload.model : args?.model,
+                task: typeof args?.task === 'string' ? args.task : 'child agent',
+              })
+            : undefined,
       capabilities: Array.isArray(args?.capabilities)
         ? args.capabilities.filter(
             (value): value is 'read' | 'write' | 'execute' =>
               value === 'read' || value === 'write' || value === 'execute',
           )
-        : undefined,
+        : toolName === 'spawn_agent'
+          ? (payload.mode === 'write' || args?.mode === 'write'
+              ? ['read', 'write', 'execute']
+              : ['read'])
+          : undefined,
       delegatedRunId:
         typeof payload.delegated_run_id === 'string'
           ? payload.delegated_run_id
-          : undefined,
+          : childSessionId,
       stage:
-        payload.status === 'background_started'
+        isSpawnAgentBackground
           ? 'running'
           : payload.outcome === 'success'
-          ? 'complete'
-          : payload.outcome === 'partial'
-            ? 'degraded'
-            : payload.outcome === 'failed'
-              ? 'failed'
-              : payload.outcome === 'cancelled'
-                ? 'cancelled'
-              : undefined,
+            ? 'complete'
+            : payload.outcome === 'partial'
+              ? 'degraded'
+              : payload.outcome === 'failed'
+                ? 'failed'
+                : payload.outcome === 'cancelled'
+                  ? 'cancelled'
+                  : typeof payload.success === 'boolean'
+                    ? payload.success
+                      ? 'complete'
+                      : 'failed'
+                    : undefined,
       message:
-        typeof payload.message === 'string' ? payload.message : undefined,
+        typeof payload.message === 'string'
+          ? payload.message
+          : spawnResponse ?? spawnError,
       investigationSummary:
         typeof payload.investigation_summary === 'string'
           ? payload.investigation_summary
           : typeof payload.findings === 'string'
             ? payload.findings
-            : undefined,
+            : spawnResponse,
       humanReview:
         typeof payload.human_review === 'string'
           ? payload.human_review
           : undefined,
       outcome:
-        payload.outcome === 'success'
-        || payload.outcome === 'partial'
-        || payload.outcome === 'failed'
-        || payload.outcome === 'cancelled'
-          ? payload.outcome
-          : typeof payload.success === 'boolean'
-            ? payload.success
-              ? 'success'
-              : 'failed'
-            : undefined,
+        isSpawnAgentBackground
+          ? undefined
+          : payload.outcome === 'success'
+            || payload.outcome === 'partial'
+            || payload.outcome === 'failed'
+            || payload.outcome === 'cancelled'
+            ? payload.outcome
+            : typeof payload.success === 'boolean'
+              ? payload.success
+                ? 'success'
+                : 'failed'
+              : undefined,
       confidence:
         payload.confidence === 'high'
         || payload.confidence === 'medium'
@@ -795,9 +932,40 @@ export function parseDelegatedArtifactState(
           ? payload.semantic_coverage
           : undefined,
       agents:
-        payload.status === 'background_started'
-          ? buildSeedDelegatedAgents(kind, args)
-          : [],
+        childSessionId
+          ? [
+              {
+                taskId: `session:${childSessionId}`,
+                name: defaultAgentName(kind, {
+                  ...args,
+                  mode: typeof payload.mode === 'string' ? payload.mode : args?.mode,
+                  model: typeof payload.model === 'string' ? payload.model : args?.model,
+                  task: typeof args?.task === 'string' ? args.task : 'child agent',
+                }),
+                status: isSpawnAgentBackground
+                  ? 'running'
+                  : payload.success === false || Boolean(spawnError)
+                    ? 'failed'
+                    : 'complete',
+                success: typeof payload.success === 'boolean' ? payload.success : undefined,
+                toolCount: typeof payload.tool_calls === 'number' ? payload.tool_calls : 0,
+                tokens: typeof payload.tokens_used === 'number' ? payload.tokens_used : 0,
+                currentAction:
+                  isSpawnAgentBackground
+                    ? (typeof args?.task === 'string' && args.task.trim()
+                        ? args.task.trim().slice(0, 120)
+                        : typeof payload.message === 'string'
+                          ? payload.message.slice(0, 120)
+                          : 'Running in background')
+                    : (spawnResponse ?? spawnError ?? (typeof args?.task === 'string' ? args.task : undefined))?.slice(0, 120),
+                completionSummary: spawnResponse ?? spawnError,
+                linesAdded: 0,
+                linesRemoved: 0,
+              },
+            ]
+          : payload.status === 'background_started'
+            ? buildSeedDelegatedAgents(kind, args)
+            : [],
       filesExamined: Array.isArray(payload.paths_examined)
         ? payload.paths_examined.filter(
             (value): value is string => typeof value === 'string',
@@ -809,15 +977,19 @@ export function parseDelegatedArtifactState(
           : [],
       errors: Array.isArray(payload.errors)
         ? payload.errors.filter((value): value is string => typeof value === 'string')
-        : envelope.error?.message
-          ? [envelope.error.message]
-          : [],
+        : spawnError
+          ? [spawnError]
+          : envelope.error?.message
+            ? [envelope.error.message]
+            : [],
       agentCount:
         typeof payload.agent_count === 'number'
           ? payload.agent_count
           : typeof payload.builder_count === 'number'
             ? payload.builder_count
-            : undefined,
+            : childSessionId
+              ? 1
+              : undefined,
       usableAgents:
         typeof payload.usable_agents === 'number'
           ? payload.usable_agents

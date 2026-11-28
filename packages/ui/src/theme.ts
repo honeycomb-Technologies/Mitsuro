@@ -22,6 +22,7 @@ export interface Theme {
     accentPressed: string;
     accentSurface: string;
     onAccent: string;
+    pulse: string;
     userMessage: string;
     userMessageBg: string;
     aiMessage: string;
@@ -84,6 +85,7 @@ export function createTheme(scheme: ResolvedScheme): Theme {
       accentPressed: colors.accentPressed,
       accentSurface: colors.accentSurface,
       onAccent: colors.onAccent,
+      pulse: colors.pulse,
       userMessage: colors.userMessage,
       userMessageBg: isDark ? colors.userMessageBg : colors.light.userMessageBg,
       aiMessage: isDark ? colors.aiMessage : colors.light.aiMessage,

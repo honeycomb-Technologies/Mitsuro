@@ -53,7 +53,28 @@ impl ProviderCapabilities {
                 web_plugins: false,
                 supports_vision: true,
             },
+            ProviderId::OpenCodeGo | ProviderId::OpenCode => Self {
+                web_search: false,
+                web_fetch: false,
+                context_management: false,
+                prompt_caching: true,
+                web_plugins: false,
+                supports_vision: true,
+            },
             ProviderId::ZAi | ProviderId::MiniMax => Self::default(),
+            ProviderId::Exo
+            | ProviderId::Ollama
+            | ProviderId::LmStudio
+            | ProviderId::LlamaCpp
+            | ProviderId::Vllm
+            | ProviderId::OpenAiCompatible => Self {
+                web_search: false,
+                web_fetch: false,
+                context_management: false,
+                prompt_caching: false,
+                web_plugins: false,
+                supports_vision: true,
+            },
         }
     }
 }
@@ -99,5 +120,13 @@ mod tests {
         assert!(!minimax.web_search);
         assert!(!minimax.web_plugins);
         assert!(!minimax.supports_vision);
+
+        for opencode in [ProviderId::OpenCodeGo, ProviderId::OpenCode] {
+            let caps = ProviderCapabilities::for_provider(opencode);
+            assert!(!caps.web_search);
+            assert!(!caps.web_fetch);
+            assert!(caps.prompt_caching);
+            assert!(caps.supports_vision);
+        }
     }
 }

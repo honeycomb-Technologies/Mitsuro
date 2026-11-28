@@ -49,7 +49,17 @@ async fn update_server_access(
     if rotate_token {
         remote_access.rotate(&state.db_path)?;
     } else {
+        if remote_access.enabled {
+            remote_access.ensure_token();
+        }
         remote_access.persist(&state.db_path)?;
+    }
+
+    if req.enabled == Some(true) {
+        let port = state.server_port;
+        tokio::task::spawn_blocking(move || {
+            let _ = mitsuro_core::tailscale::setup_tailscale_serve(port);
+        });
     }
 
     let reveal_token = rotate_token || req.reveal_token.unwrap_or(false);
@@ -170,6 +180,7 @@ fn tailscale_status(port: u16) -> TailscaleAccessResponse {
 
 #[cfg(test)]
 mod tests {
+    use crate::routes::test_support::current_user;
     use std::collections::HashMap;
     use std::sync::{atomic::AtomicUsize, Arc};
 
@@ -189,7 +200,6 @@ mod tests {
     use mitsuro_core::SessionManager;
 
     use super::{get_server_access, get_server_status, update_server_access};
-    use crate::auth::{AuthenticatedUser, CurrentUser};
     use crate::presence::{PresenceCapability, SessionPresenceRecord};
     use crate::types::UpdateServerAccessRequest;
     use crate::AppState;
@@ -204,6 +214,7 @@ mod tests {
         (
             AppState {
                 server_port: 3000,
+                db_pool: mitsuro_core::storage::DatabasePool::new(&db_path).expect("db pool"),
                 db_path: Arc::new(db_path),
                 working_dir: Arc::new(temp_dir.clone()),
                 ai_client: None,
@@ -218,7 +229,13 @@ mod tests {
                 session_locks: Arc::new(RwLock::new(HashMap::new())),
                 session_inputs: Arc::new(RwLock::new(HashMap::new())),
                 session_presence: Arc::new(RwLock::new(HashMap::new())),
-                delegated_state: Arc::new(RwLock::new(HashMap::new())),
+                session_control_leases: Arc::new(RwLock::new(
+                    crate::control_leases::SessionControlLeaseRegistry::default(),
+                )),
+                agent_streams: Arc::new(RwLock::new(
+                    crate::agent_streams::AgentStreamHub::default(),
+                )),
+                sync_hub: Arc::new(crate::sync_hub::SyncHub::default()),
                 remote_access: Arc::new(RwLock::new(crate::remote_access::RemoteAccessConfig {
                     enabled: true,
                     token: "test-token".to_string(),
@@ -227,19 +244,13 @@ mod tests {
                 peak_rss_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 peak_virtual_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 push_service: None,
-                apns_service: None,
                 oauth_flows: Arc::new(Mutex::new(HashMap::new())),
-                hive_runtime: crate::hive_runtime::HiveRuntimeManager::new(),
+                scheduler: crate::scheduler::SchedulerService::new(),
+                terminal_manager: Arc::new(crate::routes::terminals::TerminalManager::production()),
+                browser_runtime: Arc::new(crate::routes::browser::AtlasRuntime::default()),
             },
             temp_dir,
         )
-    }
-
-    fn current_user(user_id: &str, home_dir: &std::path::Path) -> CurrentUser {
-        CurrentUser(AuthenticatedUser {
-            user_id: Some(user_id.to_string()),
-            home_dir: Some(home_dir.to_path_buf()),
-        })
     }
 
     fn create_test_user(state: &AppState, user_id: &str) {

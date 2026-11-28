@@ -5,7 +5,6 @@ import type { ModelInfo, SessionResponse, SessionType } from "@mitsuro/api";
 import {
   type Attachment as SessionAttachment,
   beginMitsuroPerformanceSpan,
-  resolveHiveSendTarget,
   type SendMessageOptions,
   type StopStreamingOptions,
 } from "@mitsuro/state";
@@ -33,7 +32,6 @@ import {
   createLatestIntentScheduler,
   type LatestIntentScheduler,
 } from "../navigation/latestIntentScheduler";
-import { runGenericSessionDeleteIfAllowed } from "./hiveSessionDeleteFence";
 import {
   isCurrentSessionNavigationIntent,
   isCurrentSessionSendIntent,
@@ -58,6 +56,11 @@ type SessionSelectionIntent = {
   sessionType: SessionType;
   force?: boolean;
 };
+
+/** Interactive mobile sessions consolidated into unified Code mode. */
+function interactiveModeForSession(sessionType?: SessionType): SessionType {
+  return sessionType === "hive" ? "hive" : "code";
+}
 
 function showActionMessage(title: string, message: string) {
   if (Platform.OS === "web") {
@@ -210,7 +213,8 @@ export function useSessionActions({
 
   const bootstrapSession = useCallback(
     async (session: SessionResponse) => {
-      const target = modeStores[session.session_type];
+      const targetMode = interactiveModeForSession(session.session_type);
+      const target = modeStores[targetMode];
       const currentState = target.session.getState();
       const currentModel = currentState.model;
       const currentModelInfo = currentState.modelInfo;
@@ -280,7 +284,9 @@ export function useSessionActions({
         return null;
       }
 
-      const targetType = requestedType ?? sessionTypeForTab(activeTab);
+      const targetType = interactiveModeForSession(
+        requestedType ?? sessionTypeForTab(activeTab),
+      );
       const targetStore = modeStores[targetType].session;
       const creationCoordinator = sessionCreationCoordinatorRef.current;
       sessionSelectionSchedulerRef.current?.cancel();
@@ -377,39 +383,8 @@ export function useSessionActions({
    * Used when opening the Hive tab, for New in hive mode, and as the send
    * fallback when no hive session is loaded yet.
    */
-  const ensureHiveCompanionSession = useCallback(
-    async (): Promise<string | null> => {
-      if (!client) {
-        return null;
-      }
-      return sessionStore.getState().ensureHiveMainSession();
-    },
-    [client, sessionStore],
-  );
-
   const ensureSessionForSend = useCallback(
     async (): Promise<ResolvedSendIntent | null> => {
-      // Hive never precreates ad-hoc sessions from the composer. Send to the
-      // hive session that is already loaded (the durable companion or a Worker
-      // DM); only ensure the companion when nothing is loaded yet.
-      if (activeTab === 2 || sessionTypeForTab(activeTab) === "hive") {
-        const hiveState = sessionStore.getState();
-        const target = resolveHiveSendTarget({
-          sessionId: hiveState.sessionId,
-          sessionType: hiveState.sessionType,
-        });
-        if (target.kind === "ensure-companion") {
-          const mainId = await ensureHiveCompanionSession();
-          if (!mainId) {
-            return null;
-          }
-        }
-        return {
-          shouldPrecreate: false,
-          sendOptions: { sessionType: "hive" },
-        };
-      }
-
       const currentSessionId = sessionStore.getState().sessionId;
       const wsState = workspace.getState();
       const intent = resolveSendIntent({
@@ -478,16 +453,17 @@ export function useSessionActions({
 
   const loadSession = useCallback(
     async (session: SessionResponse) => {
-      sessionCreationCoordinatorRef.current.invalidate(session.session_type);
+      const targetType = interactiveModeForSession(session.session_type);
+      sessionCreationCoordinatorRef.current.invalidate(targetType);
       // Close drawer and switch mode immediately so the gesture feels instant.
-      lastSessionIdByTypeRef.current[session.session_type] = session.id;
+      lastSessionIdByTypeRef.current[targetType] = session.id;
       setDrawerOpen(false);
-      setActiveTab(tabForSessionType(session.session_type));
+      setActiveTab(tabForSessionType(targetType));
       // loadSession already detaches stream callbacks for the leaving session.
       // Avoid an extra detachSession() which can thrash presence/poll state.
       scheduleSessionSelection({
         id: session.id,
-        sessionType: session.session_type,
+        sessionType: targetType,
       });
     },
     [
@@ -503,7 +479,7 @@ export function useSessionActions({
     async (id: string) => {
       setDrawerOpen(false);
       const target = sessions.find((session) => session.id === id);
-      const targetType = target?.session_type ?? "hive";
+      const targetType = interactiveModeForSession(target?.session_type);
       sessionCreationCoordinatorRef.current.invalidate(targetType);
       lastSessionIdByTypeRef.current[targetType] = id;
       setActiveTab(tabForSessionType(targetType));
@@ -594,33 +570,8 @@ export function useSessionActions({
   );
 
   const handleNewSession = useCallback(async (sessionType?: SessionType) => {
-    // Hive has one durable companion — never create a fresh peer chat from "new".
-    if (sessionType === "hive" || (sessionType == null && activeTab === 2)) {
-      const navigationIntentGeneration = navigationIntentGenerationRef.current;
-      const ensuredSessionId = await ensureHiveCompanionSession();
-      if (!ensuredSessionId) return;
-      if (
-        !isCurrentSessionNavigationIntent(
-          navigationIntentGeneration,
-          navigationIntentGenerationRef.current,
-          ensuredSessionId,
-          modeStores.hive.session.getState().sessionId,
-        )
-      ) return;
-      setActiveTab(2);
-      setDrawerOpen(false);
-      return;
-    }
     await createSessionForCurrentTab(undefined, undefined, sessionType);
-  }, [
-    activeTab,
-    createSessionForCurrentTab,
-    ensureHiveCompanionSession,
-    modeStores,
-    navigationIntentGenerationRef,
-    setActiveTab,
-    setDrawerOpen,
-  ]);
+  }, [createSessionForCurrentTab]);
 
   const handleDirectorySelected = useCallback(
     async (path: string) => {
@@ -632,124 +583,113 @@ export function useSessionActions({
   const handleDeleteSession = useCallback(
     (
       id: string,
-      sessionType: SessionType,
+      _sessionType: SessionType,
       onDeleted?: () => void,
       onFailed?: () => void,
     ) => {
-      void runGenericSessionDeleteIfAllowed(
-        {
-          sessionId: id,
-          sessionType,
-          resolveHiveBinding: client
-            ? (sessionId) => client.getHiveWorkerBySession(sessionId)
-            : undefined,
-        },
-        () => {
-          confirmDestructiveAction(
-            "Delete Session",
-            "Delete this session?",
-            async () => {
-              const isCurrentDeletionBoundary = () =>
-                deletionBoundaryActiveRef.current &&
-                deletionModeStoresRef.current === modeStores &&
-                deletionSessionsStoreRef.current === sessionsStore;
-              if (!isCurrentDeletionBoundary()) return;
-              let admission: SessionDeletionAdmission;
-              try {
-                admission = await beginAllModeSessionDeletionAdmission(
-                  modeStores,
-                  id,
-                );
-              } catch (scrubError) {
-                if (!isCurrentDeletionBoundary()) return;
-                showActionMessage(
-                  "Delete unavailable",
-                  scrubError instanceof Error
-                    ? scrubError.message
-                    : "Queued recovery could not be cleared safely.",
-                );
-                return;
-              }
-              if (!isCurrentDeletionBoundary()) {
-                try {
-                  await admission.rollback();
-                } catch (rollbackError) {
-                  console.error(
-                    "Failed to restore session recovery after the deletion boundary changed.",
-                    rollbackError,
-                  );
-                }
-                return;
-              }
-              try {
-                onDeleted?.();
-              } catch (optimisticError) {
-                let deleteError: unknown = optimisticError;
-                try {
-                  await admission.rollback();
-                } catch (rollbackError) {
-                  deleteError = rollbackError;
-                }
-                onFailed?.();
-                if (isCurrentDeletionBoundary()) {
-                  showActionMessage(
-                    "Delete unavailable",
-                    deleteError instanceof Error
-                      ? deleteError.message
-                      : "The conversation list could not be updated safely.",
-                  );
-                }
-                return;
-              }
+      confirmDestructiveAction(
+        "Delete Session",
+        "Delete this session?",
+        async () => {
+          const isCurrentDeletionBoundary = () =>
+            deletionBoundaryActiveRef.current &&
+            deletionModeStoresRef.current === modeStores &&
+            deletionSessionsStoreRef.current === sessionsStore;
+          if (!isCurrentDeletionBoundary()) return;
+          let admission: SessionDeletionAdmission;
+          try {
+            admission = await beginAllModeSessionDeletionAdmission(
+              modeStores,
+              id,
+            );
+          } catch (scrubError) {
+            if (!isCurrentDeletionBoundary()) return;
+            showActionMessage(
+              "Delete unavailable",
+              scrubError instanceof Error
+                ? scrubError.message
+                : "Queued recovery could not be cleared safely.",
+            );
+            return;
+          }
+          if (!isCurrentDeletionBoundary()) {
+            try {
+              await admission.rollback();
+            } catch (rollbackError) {
+              console.error(
+                "Failed to restore session recovery after the deletion boundary changed.",
+                rollbackError,
+              );
+            }
+            return;
+          }
+          try {
+            onDeleted?.();
+          } catch (optimisticError) {
+            let deleteError: unknown = optimisticError;
+            try {
+              await admission.rollback();
+            } catch (rollbackError) {
+              deleteError = rollbackError;
+            }
+            onFailed?.();
+            if (isCurrentDeletionBoundary()) {
+              showActionMessage(
+                "Delete unavailable",
+                deleteError instanceof Error
+                  ? deleteError.message
+                  : "The conversation list could not be updated safely.",
+              );
+            }
+            return;
+          }
 
-              let deleted = false;
-              let deleteError: unknown = null;
-              try {
-                deleted = await sessionsStore.getState().deleteSession(
-                  id,
-                );
-              } catch (error) {
-                deleteError = error;
-              }
-              if (deleted) {
-                const cleared = clearDeletedSessionFromModeStoreGraphs(
-                  modeStores,
-                  deletionModeStoresRef.current,
-                  id,
-                );
-                admission.commit();
-                if (cleared) setActiveToolCallId(null);
-                if (!isCurrentDeletionBoundary()) {
-                  // Remove only the optimistic override installed above. The
-                  // replacement graph now owns its own session projection.
-                  onFailed?.();
-                  return;
-                }
-                void sessionsStore.getState().loadSessions();
-                return;
-              }
-
-              try {
-                await admission.rollback();
-              } catch (rollbackError) {
-                deleteError = rollbackError;
-              }
+          let deleted = false;
+          let deleteError: unknown = null;
+          try {
+            deleted = await sessionsStore.getState().deleteSession(
+              id,
+            );
+          } catch (error) {
+            deleteError = error;
+          }
+          if (deleted) {
+            const cleared = clearDeletedSessionFromModeStoreGraphs(
+              modeStores,
+              deletionModeStoresRef.current,
+              id,
+            );
+            admission.commit();
+            if (cleared) setActiveToolCallId(null);
+            if (!isCurrentDeletionBoundary()) {
+              // Remove only the optimistic override installed above. The
+              // replacement graph now owns its own session projection.
               onFailed?.();
-              if (deleteError && isCurrentDeletionBoundary()) {
-                showActionMessage(
-                  "Delete incomplete",
-                  deleteError instanceof Error
-                    ? deleteError.message
-                    : "Session recovery could not be restored safely.",
-                );
-              }
               return;
-            },
-          );
+            }
+            void sessionsStore.getState().loadSessions();
+            return;
+          }
+
+          try {
+            await admission.rollback();
+          } catch (rollbackError) {
+            deleteError = rollbackError;
+          }
+          onFailed?.();
+          if (deleteError && isCurrentDeletionBoundary()) {
+            showActionMessage(
+              "Delete incomplete",
+              deleteError instanceof Error
+                ? deleteError.message
+                : "Session recovery could not be restored safely.",
+            );
+          }
+          return;
         },
       );
     },
-    [client, modeStores, sessionsStore, setActiveToolCallId],
+    [modeStores, sessionsStore, setActiveToolCallId],
   );
 
   const handleSetSessionPinned = useCallback(
@@ -1194,7 +1134,6 @@ export function useSessionActions({
     loadSession,
     loadSessionById,
     openProjectInCode,
-    ensureHiveCompanionSession,
     handleNewSession,
     handleDirectorySelected,
     handleDeleteSession,

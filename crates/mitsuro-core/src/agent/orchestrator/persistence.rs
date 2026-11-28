@@ -1,26 +1,130 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::agent::context_ledger::ContextLedger;
 use crate::ai::types::{ModelMessage, Role};
-use crate::storage::{Database, SessionManager, SessionRecoveryState};
+use crate::storage::{DatabasePool, SessionManager, SessionRecoveryState};
 
-pub(super) fn save_message(db_path: &Path, session_id: &str, message: &ModelMessage) {
+const MAX_POOLED_DB_PATHS: usize = 16;
+const ORCHESTRATOR_POOL_MAX_IDLE: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    len: u64,
+}
+
+impl FileIdentity {
+    fn from_path(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: metadata.len(),
+            })
+        }
+    }
+}
+
+struct CachedPoolEntry {
+    identity: FileIdentity,
+    pool: DatabasePool,
+    last_used: Instant,
+}
+
+fn db_pool_cache() -> &'static Mutex<HashMap<PathBuf, CachedPoolEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedPoolEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pooled_database_for_path(db_path: &Path) -> anyhow::Result<DatabasePool> {
+    let key = db_path.to_path_buf();
+    let current_identity = FileIdentity::from_path(db_path);
+
+    if let Some(ref identity) = current_identity {
+        let mut cache = db_pool_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache.get_mut(&key) {
+            if entry.identity == *identity {
+                entry.last_used = Instant::now();
+                return Ok(entry.pool.clone());
+            }
+            cache.remove(&key);
+        }
+    }
+
+    let pool = DatabasePool::with_max_idle(db_path, ORCHESTRATOR_POOL_MAX_IDLE)?;
+    if let Some(identity) = FileIdentity::from_path(db_path) {
+        let mut cache = db_pool_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= MAX_POOLED_DB_PATHS && !cache.contains_key(&key) {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, _)| path.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(
+            key,
+            CachedPoolEntry {
+                identity,
+                pool: pool.clone(),
+                last_used: Instant::now(),
+            },
+        );
+    }
+    Ok(pool)
+}
+
+fn with_pooled_session_manager<T>(
+    db_path: &Path,
+    f: impl FnOnce(&SessionManager) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    pooled_database_for_path(db_path)?.with_session_manager(f)
+}
+
+/// Commit a canonical user or assistant message before emitting terminal client
+/// events ("commit before display"). Propagates serialization or SQLite errors.
+pub(super) fn save_message_required(
+    db_path: &Path,
+    session_id: &str,
+    message: &ModelMessage,
+) -> anyhow::Result<()> {
     let role = match message.role {
         Role::User => "user",
         Role::Assistant => "assistant",
-        _ => return,
+        _ => return Ok(()),
     };
+    let json = serde_json::to_string(&message.content)?;
+    with_pooled_session_manager(db_path, |session_manager| {
+        session_manager.save_message(session_id, role, &json)
+    })
+}
 
-    match serde_json::to_string(&message.content) {
-        Ok(json) => {
-            let Some(session_manager) = open_session_manager(db_path, "saving message") else {
-                return;
-            };
-            if let Err(e) = session_manager.save_message(session_id, role, &json) {
-                tracing::error!("Failed to save message: {}", e);
-            }
-        }
-        Err(e) => tracing::error!("Failed to serialize message: {}", e),
+pub(super) fn save_message(db_path: &Path, session_id: &str, message: &ModelMessage) {
+    if let Err(error) = save_message_required(db_path, session_id, message) {
+        tracing::error!(session_id = %session_id, "Failed to save message: {}", error);
     }
 }
 
@@ -30,7 +134,7 @@ pub(super) fn persist_context_state(db_path: &Path, session_id: &str, ledger: &C
         Err(e) => {
             tracing::warn!(
                 session_id = %session_id,
-                "Failed to serialize context ledger snapshot: {}", e
+                "Failed to serialize context ledger snapshot: {}", e,
             );
             return;
         }
@@ -41,25 +145,22 @@ pub(super) fn persist_context_state(db_path: &Path, session_id: &str, ledger: &C
         Err(e) => {
             tracing::warn!(
                 session_id = %session_id,
-                "Failed to serialize continuation contract: {}", e
+                "Failed to serialize continuation contract: {}", e,
             );
             return;
         }
     };
 
-    let Some(session_manager) =
-        open_session_manager(db_path, "persisting context continuation state")
-    else {
-        return;
-    };
-    if let Err(e) = session_manager.update_context_continuation_state(
-        session_id,
-        &ledger_json,
-        &continuation_json,
-    ) {
+    if let Err(e) = with_pooled_session_manager(db_path, |session_manager| {
+        session_manager.update_context_continuation_state(
+            session_id,
+            &ledger_json,
+            &continuation_json,
+        )
+    }) {
         tracing::warn!(
             session_id = %session_id,
-            "Failed to persist context continuation state: {}", e
+            "Failed to persist context continuation state: {}", e,
         );
     }
 }
@@ -72,16 +173,29 @@ pub(super) fn persist_recovery_state(
     update_recovery_state(db_path, session_id, Some(recovery));
 }
 
-/// Persist an awaiting-input recovery contract before exposing the prompt to
-/// clients. Unlike streaming checkpoints, losing this snapshot can weaken the
-/// resumed permission/tool scope, so callers must handle failure explicitly.
-pub(super) fn persist_required_recovery_state(
+/// The call (or its results) and the corresponding restart decision are one
+/// durability boundary. Never resume the loop on a partial write.
+pub(super) fn persist_tool_checkpoint(
     db_path: &Path,
     session_id: &str,
-    recovery: &SessionRecoveryState,
+    message: &ModelMessage,
+    recovery: Option<&SessionRecoveryState>,
 ) -> anyhow::Result<()> {
-    let session_manager = SessionManager::new(Database::new(db_path)?);
-    session_manager.update_recovery_state(session_id, recovery)
+    let role = match message.role {
+        Role::Assistant => "assistant",
+        Role::User => "user",
+        _ => anyhow::bail!("invalid tool checkpoint role"),
+    };
+    let content_json = serde_json::to_string(&message.content)?;
+    let recovery_json = recovery.map(serde_json::to_string).transpose()?;
+    let pool = pooled_database_for_path(db_path)?;
+    let db = pool.get()?;
+    crate::storage::MessageStore::new(&db).save_message_with_recovery(
+        session_id,
+        role,
+        &content_json,
+        recovery_json.as_deref(),
+    )
 }
 
 pub(super) fn clear_recovery_state(db_path: &Path, session_id: &str) {
@@ -89,19 +203,17 @@ pub(super) fn clear_recovery_state(db_path: &Path, session_id: &str) {
 }
 
 pub(super) fn save_title(db_path: &Path, session_id: &str, title: &str) {
-    let Some(session_manager) = open_session_manager(db_path, "saving title") else {
-        return;
-    };
-    if let Err(e) = session_manager.update_session_title(session_id, title) {
+    if let Err(e) = with_pooled_session_manager(db_path, |session_manager| {
+        session_manager.update_session_title(session_id, title)
+    }) {
         tracing::warn!(session_id = %session_id, "Failed to save title: {}", e);
     }
 }
 
 pub(super) fn set_agent_state(db_path: &Path, session_id: &str, state: &str) {
-    let Some(session_manager) = open_session_manager(db_path, "setting agent state") else {
-        return;
-    };
-    if let Err(e) = session_manager.set_agent_state(session_id, state) {
+    if let Err(e) = with_pooled_session_manager(db_path, |session_manager| {
+        session_manager.set_agent_state(session_id, state)
+    }) {
         tracing::warn!(
             session_id = %session_id,
             "Failed to set agent state '{state}': {}", e
@@ -110,10 +222,9 @@ pub(super) fn set_agent_state(db_path: &Path, session_id: &str, state: &str) {
 }
 
 pub(super) fn update_token_count(db_path: &Path, session_id: &str, token_count: usize) {
-    let Some(session_manager) = open_session_manager(db_path, "updating token count") else {
-        return;
-    };
-    if let Err(e) = session_manager.update_token_count(session_id, token_count) {
+    if let Err(e) = with_pooled_session_manager(db_path, |session_manager| {
+        session_manager.update_token_count(session_id, token_count)
+    }) {
         tracing::warn!(
             session_id = %session_id,
             "Failed to update token count: {}", e
@@ -126,19 +237,10 @@ fn update_recovery_state(
     session_id: &str,
     recovery: Option<&SessionRecoveryState>,
 ) {
-    let action = if recovery.is_some() {
-        "persisting recovery state"
-    } else {
-        "clearing recovery state"
-    };
-    let Some(session_manager) = open_session_manager(db_path, action) else {
-        return;
-    };
-
-    let result = match recovery {
+    let result = with_pooled_session_manager(db_path, |session_manager| match recovery {
         Some(recovery) => session_manager.update_recovery_state(session_id, recovery),
         None => session_manager.clear_recovery_state(session_id),
-    };
+    });
     if let Err(e) = result {
         let verb = if recovery.is_some() {
             "persist"
@@ -149,22 +251,13 @@ fn update_recovery_state(
     }
 }
 
-fn open_session_manager(db_path: &Path, action: &str) -> Option<SessionManager> {
-    match Database::new(db_path) {
-        Ok(db) => Some(SessionManager::new(db)),
-        Err(e) => {
-            tracing::error!("Failed to open database while {}: {}", action, e);
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent::loop_events::LoopStopReason;
     use crate::storage::{
-        PartialAssistantState, RecoveryDecision, RecoveryNonResumableReason, RecoveryStatus,
+        Database, PartialAssistantState, RecoveryDecision, RecoveryNonResumableReason,
+        RecoveryStatus,
     };
 
     #[test]
@@ -180,8 +273,64 @@ mod tests {
             },
         );
 
-        // A directory cannot be opened as a SQLite database. The required
-        // path must return the error instead of logging and continuing.
-        assert!(persist_required_recovery_state(temp_dir.path(), "session", &recovery).is_err());
+        let sessions =
+            SessionManager::new(Database::new(&temp_dir.path().join("sessions.db")).unwrap());
+        assert!(sessions
+            .update_recovery_state("missing", &recovery)
+            .is_err());
+        assert!(sessions.clear_recovery_state("missing").is_err());
+
+        // A directory cannot be opened as a SQLite database. Required paths
+        // must return the error instead of logging and continuing.
+        assert!(persist_tool_checkpoint(
+            temp_dir.path(),
+            "session",
+            &ModelMessage {
+                role: Role::User,
+                content: vec![]
+            },
+            Some(&recovery)
+        )
+        .is_err());
+
+        assert!(save_message_required(
+            temp_dir.path(),
+            "session",
+            &ModelMessage {
+                role: Role::Assistant,
+                content: vec![crate::ai::types::Content::text("done".to_string())]
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pooled_persistence_reuses_connection_for_same_database_file() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let db_path = temp_dir.path().join("pooled-orchestrator.db");
+        let sessions = SessionManager::new(Database::new(&db_path).expect("init db"));
+        let session_id = sessions
+            .create_session("Pooled test", None, None)
+            .expect("create session");
+        drop(sessions);
+
+        save_message_required(
+            &db_path,
+            &session_id,
+            &ModelMessage {
+                role: Role::Assistant,
+                content: vec![crate::ai::types::Content::text("hello".to_string())],
+            },
+        )
+        .expect("commit message");
+        update_token_count(&db_path, &session_id, 42);
+        set_agent_state(&db_path, &session_id, "idle");
+
+        let pool = pooled_database_for_path(&db_path).expect("pooled lookup");
+        assert!(pool.idle_count() >= 1);
+        let loaded = SessionManager::new(Database::new(&db_path).expect("reopen"))
+            .load_session_messages(&session_id)
+            .expect("load messages");
+        assert_eq!(loaded.len(), 1);
     }
 }

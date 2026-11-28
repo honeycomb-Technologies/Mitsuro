@@ -15,29 +15,29 @@
 
 ## What is Mitsuro?
 
-Mitsuro brings conversations, code sessions, and autonomous work into one
-connected workspace.
+Mitsuro brings conversations, code sessions, and scheduled autonomous work into
+one connected workspace.
 
 - **Agent** is the interactive experience for coding, questions, and project
   work.
-- **Hive** runs durable tasks that can continue in the background and recover
-  across restarts.
-- **Your server** owns sessions, tools, and project access. Mobile, web,
+- **Schedules** run durable background tasks inside the Mitsuro server with
+  workspace-scoped recovery across restarts.
+- **Your server** owns sessions, tools, drafts, and project access. Mobile, web,
   desktop, terminal, and editor clients connect to the same source of truth.
 
-Mitsuro works with multiple AI providers and keeps provider credentials under
-your control. Tool permissions remain explicit, and project data is stored by
-the Mitsuro server rather than split across client-only copies.
+Mitsuro works with multiple AI providers and local runtimes while keeping
+provider credentials under your control. Tool permissions remain explicit, and
+project data is stored by the Mitsuro server rather than split across
+client-only copies.
 
 ## Ways to use it
 
 | Surface | Best for |
 | --- | --- |
-| **iPhone** | Conversations, code sessions, Hive runs, reports, and remote tools |
-| **Web** | The full Mitsuro workspace in a browser |
-| **Desktop** | A native GPUI workspace for Mitsuro and Codex app-server |
-| **Terminal** | Interactive coding via the modern Mitsuro TUI (`mitsuro` / `krusty` alias) |
-| **Editor** | Connecting compatible editors through ACP |
+| **Desktop (Rune)** | Native GPU desktop workspace (`apps/desktop/rune/`) |
+| **Mobile & Web** | Expo companion app and browser workspace (`apps/mobile/`) |
+| **Terminal** | Interactive coding via the Mitsuro TUI (`mitsuro` / `krusty` alias) |
+| **Editor** | Connecting compatible editors through ACP (`mitsuro acp`) |
 
 ## Highlights
 
@@ -68,9 +68,9 @@ mitsuro
 ```
 
 When a newer GitHub release exists, the TUI shows a notice. Press `Ctrl+U`
-(or run `/update`) to quit, install the full release (TUI, Hive, and server
-units), then relaunch. `mitsuro update` checks without applying;
-`mitsuro update --apply` runs the same installer path from the shell.
+(or run `/update`) to quit, install the release, and relaunch. `mitsuro update`
+checks without applying; `mitsuro update --apply` runs the same installer path
+from the shell.
 
 You can also rerun `install.sh` or `brew upgrade BurgessTG/tap/mitsuro`.
 
@@ -98,9 +98,9 @@ requirements and client build instructions.
 
 | Path | Contents |
 | --- | --- |
-| [`crates/`](crates/) | Shared Rust engine, command-line app, and server |
-| [`apps/mobile/`](apps/mobile/) | Expo app used by the iPhone and web clients |
-| [`apps/desktop/gpui/`](apps/desktop/gpui/) | Native dual-backend desktop client |
+| [`crates/`](crates/) | Shared Rust engine, command-line app, server, protocol, and UI |
+| [`apps/mobile/`](apps/mobile/) | Expo mobile and web companion client |
+| [`apps/desktop/rune/`](apps/desktop/rune/) | Native Rune desktop workspace |
 | [`packages/`](packages/) | Shared TypeScript API, state, and UI packages |
 | [`docs/`](docs/README.md) | Stable architecture and contributor documentation |
 

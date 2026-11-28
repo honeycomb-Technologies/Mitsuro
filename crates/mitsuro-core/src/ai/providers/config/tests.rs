@@ -6,6 +6,8 @@ use crate::auth::{AuthMethod, OpenAIAuthType};
 fn test_provider_id_display() {
     assert_eq!(ProviderId::MiniMax.to_string(), "MiniMax");
     assert_eq!(ProviderId::OpenRouter.to_string(), "OpenRouter");
+    assert_eq!(ProviderId::OpenCodeGo.to_string(), "OpenCode Go");
+    assert_eq!(ProviderId::OpenCode.to_string(), "OpenCode Console");
     assert_eq!(ProviderId::ZAi.to_string(), "Z.ai");
     assert_eq!(ProviderId::Anthropic.to_string(), "Anthropic");
     assert_eq!(ProviderId::OpenAI.to_string(), "OpenAI");
@@ -15,6 +17,8 @@ fn test_provider_id_display() {
 #[test]
 fn test_storage_keys() {
     assert_eq!(ProviderId::MiniMax.storage_key(), "minimax");
+    assert_eq!(ProviderId::OpenCodeGo.storage_key(), "opencode_go");
+    assert_eq!(ProviderId::OpenCode.storage_key(), "opencode");
     assert_eq!(ProviderId::ZAi.storage_key(), "z_ai");
     assert_eq!(ProviderId::Anthropic.storage_key(), "anthropic");
     assert_eq!(ProviderId::OpenAI.storage_key(), "openai");
@@ -60,4 +64,53 @@ fn test_oauth_support() {
     assert!(!ProviderId::MiniMax.supports_oauth());
     let minimax_methods = ProviderId::MiniMax.auth_methods();
     assert_eq!(minimax_methods, vec![AuthMethod::ApiKey]);
+
+    for local in [
+        ProviderId::Exo,
+        ProviderId::Ollama,
+        ProviderId::LmStudio,
+        ProviderId::LlamaCpp,
+        ProviderId::Vllm,
+        ProviderId::OpenAiCompatible,
+    ] {
+        assert!(local.is_local());
+        assert!(!local.supports_oauth());
+        assert_eq!(local.auth_methods(), vec![AuthMethod::LocalEndpoint]);
+        assert_eq!(ProviderId::parse_key(local.storage_key()), Some(local));
+    }
+    assert_eq!(
+        ProviderId::parse_key("lmstudio"),
+        Some(ProviderId::LmStudio)
+    );
+    assert_eq!(
+        ProviderId::parse_key("llama.cpp"),
+        Some(ProviderId::LlamaCpp)
+    );
+    assert_eq!(
+        ProviderId::parse_key("openai-compatible"),
+        Some(ProviderId::OpenAiCompatible)
+    );
+    assert_eq!(
+        ProviderId::parse_key("opencode-go"),
+        Some(ProviderId::OpenCodeGo)
+    );
+    assert_eq!(
+        ProviderId::parse_key("opencode_go"),
+        Some(ProviderId::OpenCodeGo)
+    );
+    assert_eq!(
+        ProviderId::parse_key("opencode"),
+        Some(ProviderId::OpenCode)
+    );
+    assert_eq!(
+        ProviderId::parse_key("opencode-console"),
+        Some(ProviderId::OpenCode)
+    );
+    assert_eq!(
+        ProviderId::parse_key("opencode-zen"),
+        Some(ProviderId::OpenCode)
+    );
+    assert!(ProviderId::OpenCodeGo.is_opencode());
+    assert!(ProviderId::OpenCode.is_opencode());
+    assert!(!ProviderId::OpenRouter.is_opencode());
 }

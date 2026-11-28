@@ -329,7 +329,7 @@ async fn run_compaction_pipeline_inner(
     }
     if let Some(boundary) = compacted_conversation.first_mut() {
         if let Some(text) = boundary.content.first_mut().and_then(|content| {
-            if let crate::ai::types::Content::Text { text } = content {
+            if let crate::ai::types::Content::Text { text, .. } = content {
                 Some(text)
             } else {
                 None
@@ -446,9 +446,14 @@ fn persist_compaction_atomically(
     )
     .context("save compaction segment")?;
 
-    tx.execute("DELETE FROM messages WHERE session_id = ?1", [session_id])
-        .context("delete pre-compaction messages")?;
+    let compaction_parent_id = pre_compact_message_ids
+        .last()
+        .copied()
+        .or_else(|| expected_snapshot.last().map(|message| message.id));
 
+    let mut inserted_for_fts = Vec::with_capacity(compacted_conversation.len());
+    let mut parent_id = compaction_parent_id;
+    let mut first_inserted = true;
     for message in compacted_conversation {
         let role = match message.role {
             Role::User => "user",
@@ -456,20 +461,57 @@ fn persist_compaction_atomically(
             _ => continue,
         };
         let content_json = serde_json::to_string(&message.content)?;
+        let (entry_kind, node_checkpoint_id) = if first_inserted {
+            first_inserted = false;
+            ("compaction", Some(checkpoint_id))
+        } else {
+            ("message", None)
+        };
         tx.execute(
-            "INSERT INTO messages (session_id, role, content, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![session_id, role, content_json, now],
+            "INSERT INTO messages (
+                session_id, role, content, created_at,
+                parent_message_id, entry_kind, compaction_checkpoint_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                session_id,
+                role,
+                content_json,
+                now,
+                parent_id,
+                entry_kind,
+                node_checkpoint_id,
+            ],
         )
-        .context("insert compacted message")?;
+        .context("insert compacted message node")?;
+        let inserted_id = tx.last_insert_rowid();
+        parent_id = Some(inserted_id);
+        inserted_for_fts.push((inserted_id, role.to_string(), content_json));
     }
 
     tx.execute(
-        "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-        params![now, session_id],
+        "UPDATE sessions SET active_leaf_id = ?1, updated_at = ?2 WHERE id = ?3",
+        params![parent_id, now, session_id],
     )
-    .context("touch compacted session")?;
+    .context("advance compacted session leaf")?;
     tx.commit().context("commit compaction transaction")?;
+
+    for (message_id, role, content_json) in inserted_for_fts {
+        if let Err(error) = crate::storage::MessageStore::index_message_fts_on_conn(
+            db.conn(),
+            message_id,
+            session_id,
+            &role,
+            &content_json,
+            &now,
+        ) {
+            tracing::warn!(
+                session_id,
+                message_id,
+                error = %error,
+                "Compacted message saved but messages_fts indexing failed"
+            );
+        }
+    }
 
     Ok(())
 }
@@ -635,7 +677,7 @@ fn compaction_flush_content(messages: &[ModelMessage]) -> String {
 
 fn first_text(content: &[Content]) -> Option<&str> {
     content.iter().find_map(|content| match content {
-        Content::Text { text } => Some(text.as_str()),
+        Content::Text { text, .. } => Some(text.as_str()),
         _ => None,
     })
 }
@@ -706,7 +748,7 @@ fn load_indexed_messages(
             id: persisted.id,
             // Use the microcompacted copy. Reloading the raw DB value here
             // would silently restore oversized thinking/tool-result tails.
-            message: working_message.clone(),
+            message: working_message,
         });
     }
 
@@ -756,17 +798,8 @@ fn load_persisted_snapshot(
     conn: &rusqlite::Connection,
     session_id: &str,
 ) -> Result<Vec<PersistedMessageSnapshot>> {
-    let mut stmt =
-        conn.prepare("SELECT id, role, content FROM messages WHERE session_id = ?1 ORDER BY id")?;
-    let rows = stmt.query_map([session_id], |row| {
-        Ok(StoredMessageRecord {
-            id: row.get(0)?,
-            role: row.get(1)?,
-            content_json: row.get(2)?,
-            created_at: String::new(),
-        })
-    })?;
-    let records = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    let records =
+        crate::storage::MessageStore::load_active_branch_records_on_conn(conn, session_id)?;
     snapshot_from_records(&records)
 }
 
@@ -863,7 +896,7 @@ fn kept_tail_contains_objective(messages: &[IndexedMessage], objective: &str) ->
     messages.iter().any(|indexed| {
         indexed.message.role == Role::User
             && indexed.message.content.iter().any(|content| {
-                matches!(content, Content::Text { text } if normalize_text(text) == normalized_objective)
+                matches!(content, Content::Text { text, .. } if normalize_text(text) == normalized_objective)
             })
     })
 }
@@ -950,12 +983,10 @@ mod snapshot_tests {
                 is_error: None,
             }],
         }];
-        for index in 0..7 {
+        for index in 0..13 {
             conversation.push(ModelMessage {
                 role: Role::Assistant,
-                content: vec![Content::Text {
-                    text: format!("assistant {index}"),
-                }],
+                content: vec![Content::text(format!("assistant {index}"))],
             });
         }
         save_conversation(&db_path, &session_id, &conversation);
@@ -990,15 +1021,11 @@ mod snapshot_tests {
         let conversation = vec![
             ModelMessage {
                 role: Role::User,
-                content: vec![Content::Text {
-                    text: "before".to_string(),
-                }],
+                content: vec![Content::text("before".to_string())],
             },
             ModelMessage {
                 role: Role::Assistant,
-                content: vec![Content::Text {
-                    text: "reply".to_string(),
-                }],
+                content: vec![Content::text("reply".to_string())],
             },
         ];
         save_conversation(&db_path, &session_id, &conversation);

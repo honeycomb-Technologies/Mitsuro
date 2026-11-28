@@ -1,6 +1,7 @@
 import { colors } from "@mitsuro/ui";
 import {
-  createRef,
+  memo,
+  type MutableRefObject,
   type ReactNode,
   useCallback,
   useEffect,
@@ -10,11 +11,13 @@ import {
 } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
+  ActivityIndicator,
   FlatList,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   useWindowDimensions,
   View,
 } from "react-native";
@@ -33,7 +36,6 @@ import { Pressable as GesturePressable } from "react-native-gesture-handler";
 import {
   Archive,
   ArchiveRestore,
-  Bot,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -48,34 +50,25 @@ import {
   PinOff,
   Plus,
   Rows3,
+  Search,
   Settings,
   SquarePlus,
   Trash2,
-  Users,
   Wifi,
   WifiOff,
+  X,
 } from "lucide-react-native";
 import type {
   GitChangedFile,
-  HiveGroup,
-  HiveSessionSummary,
-  HiveWorker,
   SessionResponse,
   SessionType,
+  ThreadSearchHitDto,
 } from "@mitsuro/api";
 
 import { useThemeContext } from "../../hooks/useTheme";
 import { SessionListSkeleton } from "../ui/Skeleton";
 import { useConnection } from "../../hooks/useConnection";
 import * as Haptics from "../../platform/haptics";
-import { HiveGroupRoomView } from "../hive/HiveGroupRoomView";
-import {
-  workerAvatarColor,
-  workerFallbackColor,
-  workerInitials,
-  workerMetaLine,
-} from "../hive/workerAppearance";
-import { createWorkerDmNavigationFence } from "../hive/workerDmNavigationFence";
 import { AppBottomSheet } from "../sheets/AppBottomSheet";
 import {
   applySessionListOverrides,
@@ -91,30 +84,15 @@ import {
   type SessionListOverride,
   sessionModelLabel,
   sessionProjectDirectory,
-  sessionProviderKey,
-  sessionProviderLabel,
   sessionStateLabel,
   type ThreadDensity,
 } from "../navigation/threadSections";
-import { HIVE_PRIMARY_NAV_ITEMS, type HiveDrawerItem } from "./hiveDrawerItems";
-import type { HiveTopLevelView } from "../hive/types";
-import {
-  genericSessionDeleteDisposition,
-  type HiveSessionBindingKind,
-} from "../chat-screen/hiveSessionDeleteFence";
 
 const THREAD_DENSITY_STORAGE_KEY = "mitsuro.thread-list-density.v1";
-const EMPTY_HIVE_SESSION_BINDING_KINDS: Readonly<
-  Record<string, HiveSessionBindingKind>
-> = {};
-
-type ConnectionClient = ReturnType<typeof useConnection>["client"];
-
-interface HiveSessionBindingSnapshot {
-  client: ConnectionClient;
-  scopeKey: string;
-  kinds: Record<string, HiveSessionBindingKind>;
-}
+const DRAWER_CLOSE_UNMOUNT_MS = 280;
+const PROJECT_ACTIVITY_TTL_MS = 45_000;
+const PROJECT_ACTIVITY_SETTLE_DELAY_MS = 260;
+const MAX_DIR_CACHE = 40;
 
 interface ProjectActivity {
   branch: string | null;
@@ -122,6 +100,588 @@ interface ProjectActivity {
   additions: number;
   deletions: number;
 }
+
+interface CachedProjectActivity {
+  activity: ProjectActivity | null;
+  fetchedAt: number;
+}
+
+type ThemePalette = ReturnType<typeof useThemeContext>["theme"]["colors"];
+
+// Module-level session drawer caches survive unmount-on-close so reopening
+// never flashes empty or re-hammers git endpoints during the open spring.
+const projectActivityStore = new Map<string, CachedProjectActivity>();
+const sharedDirCache = new Map<string, DirCache>();
+let persistedCodeView: CodeThreadView = "projects";
+let persistedThreadDensity: ThreadDensity = "comfortable";
+let persistedThreadDensityLoaded = false;
+let persistedExpandedDirs = new Set<string>();
+let persistedExpandedRecentDays = new Set<string>();
+
+function readSnapshotProjectActivity(): Record<string, ProjectActivity | null> {
+  const snapshot: Record<string, ProjectActivity | null> = {};
+  for (const [dir, entry] of projectActivityStore.entries()) {
+    snapshot[dir] = entry.activity;
+  }
+  return snapshot;
+}
+
+function setSharedDirCache(key: string, value: DirCache) {
+  sharedDirCache.delete(key);
+  sharedDirCache.set(key, value);
+  while (sharedDirCache.size > MAX_DIR_CACHE) {
+    const oldest = sharedDirCache.keys().next().value;
+    if (!oldest) break;
+    sharedDirCache.delete(oldest);
+  }
+}
+
+function renderSwipeActionButton(
+  label: string,
+  color: string,
+  icon: ReactNode,
+  onPress: () => void,
+) {
+  return (
+    <GesturePressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={onPress}
+      style={[styles.swipeAction, { backgroundColor: color }]}
+    >
+      {icon}
+      <Text style={styles.swipeActionLabel}>{label}</Text>
+    </GesturePressable>
+  );
+}
+
+interface SessionDrawerRowProps {
+  session: SessionResponse;
+  active: boolean;
+  directory: string;
+  showProject: boolean;
+  activity: ProjectActivity | null | undefined;
+  compact: boolean;
+  colors: ThemePalette;
+  openSwipeableRef: MutableRefObject<SwipeableMethods | null>;
+  lastSwipeOpenedAtRef: MutableRefObject<number>;
+  onSelectSession: (session: SessionResponse) => void;
+  onRunArchiveChange: (
+    session: SessionResponse,
+    archived: boolean,
+    swipeable?: SwipeableMethods,
+  ) => void;
+  onRunPinChange: (
+    session: SessionResponse,
+    pinned: boolean,
+    swipeable?: SwipeableMethods,
+  ) => void;
+  onRequestDelete: (session: SessionResponse) => void;
+}
+
+const SessionDrawerRow = memo(function SessionDrawerRow({
+  session,
+  active,
+  directory,
+  showProject,
+  activity,
+  compact,
+  colors: t,
+  openSwipeableRef,
+  lastSwipeOpenedAtRef,
+  onSelectSession,
+  onRunArchiveChange,
+  onRunPinChange,
+  onRequestDelete,
+}: SessionDrawerRowProps) {
+  const swipeableRef = useRef<SwipeableMethods | null>(null);
+  const branch = session.target_branch ?? activity?.branch ?? null;
+  const modelLabel = sessionModelLabel(
+    session.model_key?.model_id ?? session.model,
+  );
+  const stateLabel = sessionStateLabel(session.agent_state);
+  const projectLabel = showProject ? dirDisplayName(directory) : null;
+  const primaryMeta = [projectLabel, branch, modelLabel].filter(Boolean).join(" · ");
+  const hasActivity = activity !== undefined && activity !== null;
+  const activityLabel = hasActivity
+    ? activity.files === 0
+      ? "Clean workspace"
+      : `${activity.files} ${activity.files === 1 ? "file" : "files"}`
+    : null;
+  const statusColor = stateLabel === "Working"
+    ? t.success
+    : stateLabel === "Needs input"
+    ? t.warning
+    : stateLabel === "Error"
+    ? t.error
+    : t.mutedForeground;
+  const archived = Boolean(session.archived_at);
+  const pinned = Boolean(session.pinned_at);
+
+  return (
+    <ReanimatedSwipeable
+      ref={swipeableRef}
+      friction={2}
+      leftThreshold={34}
+      rightThreshold={52}
+      dragOffsetFromLeftEdge={12}
+      dragOffsetFromRightEdge={12}
+      overshootLeft={false}
+      overshootRight={false}
+      enableTrackpadTwoFingerGesture
+      containerStyle={styles.swipeContainer}
+      childrenContainerStyle={{ backgroundColor: t.background }}
+      onSwipeableWillOpen={() => {
+        lastSwipeOpenedAtRef.current = Date.now();
+        const next = swipeableRef.current;
+        if (openSwipeableRef.current && openSwipeableRef.current !== next) {
+          openSwipeableRef.current.close();
+        }
+        openSwipeableRef.current = next;
+      }}
+      onSwipeableOpen={() => {
+        lastSwipeOpenedAtRef.current = Date.now();
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }}
+      onSwipeableClose={() => {
+        if (openSwipeableRef.current === swipeableRef.current) {
+          openSwipeableRef.current = null;
+        }
+      }}
+      renderLeftActions={(_progress, _translation, methods) => (
+        <View style={styles.swipeActionGroup}>
+          {archived
+            ? renderSwipeActionButton(
+              "Restore",
+              t.success,
+              <ArchiveRestore size={19} color={t.onAccent} strokeWidth={2} />,
+              () => onRunArchiveChange(session, false, methods),
+            )
+            : renderSwipeActionButton(
+              pinned ? "Unpin" : "Pin",
+              t.userMessage,
+              pinned
+                ? <PinOff size={19} color={t.onAccent} strokeWidth={2} />
+                : <Pin size={19} color={t.onAccent} strokeWidth={2} />,
+              () => onRunPinChange(session, !pinned, methods),
+            )}
+        </View>
+      )}
+      renderRightActions={(_progress, _translation, methods) => (
+        <View style={styles.swipeActionGroup}>
+          {!archived
+            ? renderSwipeActionButton(
+              "Archive",
+              t.warning,
+              <Archive size={19} color={t.onAccent} strokeWidth={2} />,
+              () => onRunArchiveChange(session, true, methods),
+            )
+            : null}
+          {renderSwipeActionButton(
+            "Delete",
+            t.error,
+            <Trash2 size={19} color={t.onAccent} strokeWidth={2} />,
+            () => {
+              methods.close();
+              onRequestDelete(session);
+            },
+          )}
+        </View>
+      )}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ selected: active }}
+        accessibilityActions={[
+          {
+            name: archived ? "restore" : "togglePin",
+            label: archived ? "Restore" : pinned ? "Unpin" : "Pin",
+          },
+          ...(!archived ? [{ name: "archive", label: "Archive" }] : []),
+          { name: "delete", label: "Delete" },
+        ]}
+        onAccessibilityAction={(event) => {
+          switch (event.nativeEvent.actionName) {
+            case "restore":
+              onRunArchiveChange(session, false);
+              break;
+            case "togglePin":
+              onRunPinChange(session, !pinned);
+              break;
+            case "archive":
+              onRunArchiveChange(session, true);
+              break;
+            case "delete":
+              onRequestDelete(session);
+              break;
+          }
+        }}
+        onPress={() => {
+          if (openSwipeableRef.current === swipeableRef.current) {
+            if (Date.now() - lastSwipeOpenedAtRef.current < 350) {
+              return;
+            }
+            swipeableRef.current?.close();
+            return;
+          }
+          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+          onSelectSession(session);
+        }}
+        style={[
+          styles.sessionItem,
+          compact && styles.sessionItemCompact,
+          styles.swipeSessionItem,
+          { backgroundColor: t.background },
+          active && { backgroundColor: `${t.pulse}18` },
+        ]}
+      >
+        <View style={styles.sessionRow}>
+          <View style={styles.sessionCopy}>
+            <View style={styles.sessionTitleRow}>
+              <Text
+                numberOfLines={compact ? 1 : 2}
+                style={[
+                  styles.sessionTitle,
+                  compact && styles.sessionTitleCompact,
+                  { color: active ? t.pulse : t.foreground },
+                ]}
+              >
+                {session.title || "Untitled"}
+              </Text>
+              {pinned
+                ? <Pin size={13} color={t.warning} strokeWidth={2.2} />
+                : null}
+              {compact
+                ? (
+                  <Text
+                    style={[styles.sessionTime, { color: t.mutedForeground }]}
+                  >
+                    {formatTime(session.updated_at)}
+                  </Text>
+                )
+                : null}
+            </View>
+            {compact
+              ? (
+                <View style={[styles.sessionMeta, styles.sessionMetaCompact]}>
+                  {stateLabel
+                    ? (
+                      <View
+                        style={[styles.statusDot, {
+                          backgroundColor: statusColor,
+                        }]}
+                      />
+                    )
+                    : null}
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.sessionModel, {
+                      color: t.mutedForeground,
+                    }]}
+                  >
+                    {[primaryMeta, activityLabel].filter(Boolean).join(
+                      " · ",
+                    ) ||
+                      (session.session_type === "chat"
+                        ? "Agent"
+                        : "Code task")}
+                  </Text>
+                  {hasActivity && activity.additions > 0
+                    ? (
+                      <Text style={[styles.changeStat, { color: t.success }]}>
+                        +{formatThreadMetric(activity.additions)}
+                      </Text>
+                    )
+                    : null}
+                  {hasActivity && activity.deletions > 0
+                    ? (
+                      <Text style={[styles.changeStat, { color: t.error }]}>
+                        −{formatThreadMetric(activity.deletions)}
+                      </Text>
+                    )
+                    : null}
+                </View>
+              )
+              : (
+                <>
+                  <View style={styles.sessionMeta}>
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.sessionModel, {
+                        color: t.mutedForeground,
+                      }]}
+                    >
+                      {primaryMeta ||
+                        (session.session_type === "chat"
+                          ? "Agent"
+                          : "Code task")}
+                    </Text>
+                    <Text
+                      style={[styles.sessionTime, {
+                        color: t.mutedForeground,
+                      }]}
+                    >
+                      {formatTime(session.updated_at)}
+                    </Text>
+                  </View>
+                  {(activityLabel ||
+                    (hasActivity &&
+                      (activity.additions > 0 || activity.deletions > 0)) ||
+                    stateLabel ||
+                    directory === "Neutral")
+                    ? (
+                      <View style={styles.activityMeta}>
+                        {activityLabel
+                          ? (
+                            <Text
+                              style={[styles.activityLabel, {
+                                color: t.mutedForeground,
+                              }]}
+                            >
+                              {activityLabel}
+                            </Text>
+                          )
+                          : directory === "Neutral"
+                            ? (
+                              <Text
+                                style={[styles.activityLabel, {
+                                  color: t.mutedForeground,
+                                }]}
+                              >
+                                No workspace
+                              </Text>
+                            )
+                            : null}
+                        {hasActivity && activity.additions > 0
+                          ? (
+                            <Text
+                              style={[styles.changeStat, { color: t.success }]}
+                            >
+                              +{activity.additions}
+                            </Text>
+                          )
+                          : null}
+                        {hasActivity && activity.deletions > 0
+                          ? (
+                            <Text style={[styles.changeStat, { color: t.error }]}>
+                              −{activity.deletions}
+                            </Text>
+                          )
+                          : null}
+                        <View style={styles.spacer} />
+                        {stateLabel
+                          ? (
+                            <View style={styles.stateLabel}>
+                              <View
+                                style={[styles.statusDot, {
+                                  backgroundColor: statusColor,
+                                }]}
+                              />
+                              <Text
+                                style={[styles.stateText, { color: statusColor }]}
+                              >
+                                {stateLabel}
+                              </Text>
+                            </View>
+                          )
+                          : null}
+                      </View>
+                    )
+                    : null}
+                </>
+              )}
+          </View>
+        </View>
+      </Pressable>
+    </ReanimatedSwipeable>
+  );
+});
+
+interface ProjectGroupRowProps {
+  group: CodeProjectThreadGroup;
+  expanded: boolean;
+  compact: boolean;
+  colors: ThemePalette;
+  openSwipeableRef: MutableRefObject<SwipeableMethods | null>;
+  lastSwipeOpenedAtRef: MutableRefObject<number>;
+  onToggleDir: (directory: string) => void;
+  onNewSessionWithDir: (directory: string) => void;
+  onRunProjectPinChange: (
+    group: CodeProjectThreadGroup,
+    pinned: boolean,
+    swipeable?: SwipeableMethods,
+  ) => void;
+  onRunProjectArchiveChange: (
+    group: CodeProjectThreadGroup,
+    archived: boolean,
+    swipeable?: SwipeableMethods,
+  ) => void;
+  onDeleteProject: (group: CodeProjectThreadGroup) => void;
+}
+
+const ProjectGroupRow = memo(function ProjectGroupRow({
+  group,
+  expanded,
+  compact,
+  colors: t,
+  openSwipeableRef,
+  lastSwipeOpenedAtRef,
+  onToggleDir,
+  onNewSessionWithDir,
+  onRunProjectPinChange,
+  onRunProjectArchiveChange,
+  onDeleteProject,
+}: ProjectGroupRowProps) {
+  const swipeableRef = useRef<SwipeableMethods | null>(null);
+  const pinned = group.pinnedAt > 0;
+  const label = dirDisplayName(group.directory);
+
+  return (
+    <ReanimatedSwipeable
+      ref={swipeableRef}
+      friction={2}
+      leftThreshold={34}
+      rightThreshold={52}
+      dragOffsetFromLeftEdge={12}
+      dragOffsetFromRightEdge={12}
+      overshootLeft={false}
+      overshootRight={false}
+      enableTrackpadTwoFingerGesture
+      containerStyle={styles.projectSwipeContainer}
+      childrenContainerStyle={{ backgroundColor: t.background }}
+      onSwipeableWillOpen={() => {
+        lastSwipeOpenedAtRef.current = Date.now();
+        const next = swipeableRef.current;
+        if (openSwipeableRef.current && openSwipeableRef.current !== next) {
+          openSwipeableRef.current.close();
+        }
+        openSwipeableRef.current = next;
+      }}
+      onSwipeableOpen={() => {
+        lastSwipeOpenedAtRef.current = Date.now();
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }}
+      onSwipeableClose={() => {
+        if (openSwipeableRef.current === swipeableRef.current) {
+          openSwipeableRef.current = null;
+        }
+      }}
+      renderLeftActions={(_progress, _translation, methods) => (
+        <View style={styles.swipeActionGroup}>
+          {renderSwipeActionButton(
+            pinned ? "Unpin" : "Pin",
+            t.userMessage,
+            pinned
+              ? <PinOff size={19} color={t.onAccent} strokeWidth={2} />
+              : <Pin size={19} color={t.onAccent} strokeWidth={2} />,
+            () => onRunProjectPinChange(group, !pinned, methods),
+          )}
+        </View>
+      )}
+      renderRightActions={(_progress, _translation, methods) => (
+        <View style={styles.swipeActionGroup}>
+          {renderSwipeActionButton(
+            "Archive",
+            t.warning,
+            <Archive size={19} color={t.onAccent} strokeWidth={2} />,
+            () => onRunProjectArchiveChange(group, true, methods),
+          )}
+          {renderSwipeActionButton(
+            "Delete",
+            t.error,
+            <Trash2 size={19} color={t.onAccent} strokeWidth={2} />,
+            () => {
+              methods.close();
+              onDeleteProject(group);
+            },
+          )}
+        </View>
+      )}
+    >
+      <View
+        style={[
+          styles.dirHeader,
+          compact && styles.dirHeaderCompact,
+          { backgroundColor: t.background },
+        ]}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded }}
+          accessibilityLabel={`${expanded ? "Collapse" : "Expand"} ${label}`}
+          accessibilityActions={[
+            {
+              name: "togglePin",
+              label: pinned ? "Unpin project" : "Pin project",
+            },
+            { name: "archive", label: "Archive project conversations" },
+            { name: "delete", label: "Delete project conversations" },
+          ]}
+          onAccessibilityAction={(event) => {
+            switch (event.nativeEvent.actionName) {
+              case "togglePin":
+                onRunProjectPinChange(group, !pinned);
+                break;
+              case "archive":
+                onRunProjectArchiveChange(group, true);
+                break;
+              case "delete":
+                onDeleteProject(group);
+                break;
+            }
+          }}
+          onPress={() => {
+            if (openSwipeableRef.current === swipeableRef.current) {
+              if (Date.now() - lastSwipeOpenedAtRef.current < 350) return;
+              swipeableRef.current?.close();
+              return;
+            }
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            onToggleDir(group.directory);
+          }}
+          style={styles.dirToggle}
+        >
+          {expanded
+            ? <ChevronDown size={16} color={t.mutedForeground} />
+            : <ChevronRight size={16} color={t.mutedForeground} />}
+          {expanded
+            ? <FolderOpen size={18} color={t.thinking} strokeWidth={1.7} />
+            : (
+              <Folder
+                size={18}
+                color={t.mutedForeground}
+                strokeWidth={1.6}
+              />
+            )}
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.dirName,
+              { color: expanded ? t.foreground : t.mutedForeground },
+            ]}
+          >
+            {label}
+          </Text>
+          {pinned
+            ? <Pin size={13} color={t.userMessage} strokeWidth={2.2} />
+            : null}
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`New Code task in ${label}`}
+          hitSlop={8}
+          onPress={() => {
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+            onNewSessionWithDir(group.directory);
+          }}
+          style={styles.projectAddButton}
+        >
+          <Plus size={17} color={t.mutedForeground} strokeWidth={1.8} />
+        </Pressable>
+      </View>
+    </ReanimatedSwipeable>
+  );
+});
 
 type CodeListItem =
   | { kind: "project"; group: CodeProjectThreadGroup }
@@ -141,32 +701,13 @@ type ChatListItem =
   | { kind: "active-empty"; label: string }
   | ArchiveListItem;
 
-type HiveListItem =
-  | { kind: "management"; destination: HiveDrawerItem }
-  | { kind: "workers-header"; count: number }
-  | { kind: "worker"; worker: HiveWorker }
-  | { kind: "groups-header"; count: number }
-  | { kind: "group"; group: HiveGroup }
-  | { kind: "threads-header" }
-  | {
-    kind: "hive-session";
-    session: SessionResponse;
-    summary?: HiveSessionSummary;
-  }
-  | { kind: "active-empty"; label: string }
-  | ArchiveListItem;
-
 interface SessionDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   sessions: SessionResponse[];
   activeSessionId: string | null;
   onSelectSession: (session: SessionResponse) => void;
-  onSelectHiveSession: (sessionId: string) => void;
-  activeHiveView?: HiveTopLevelView;
-  onSelectHiveView?: (view: HiveTopLevelView) => void;
   onNewSession: (type: "chat" | "code") => void;
-  onNewHiveSession: () => void;
   onNewSessionWithDir: (path: string) => void;
   onDeleteSession: (
     id: string,
@@ -217,49 +758,41 @@ function formatTime(dateStr: string): string {
   return `${Math.floor(hours / 24)}d`;
 }
 
-function modeTitle(mode: SessionType): string {
-  if (mode === "chat") return "Chat threads";
-  if (mode === "code") return "Code threads";
-  return "Hive threads";
+function modeTitle(_mode: SessionType): string {
+  return "Threads";
 }
 
-function hiveRuntimeLabel(
-  summary: HiveSessionSummary | undefined,
-  fallbackState: string | null | undefined,
-): string | null {
-  switch (summary?.runtime?.status ?? fallbackState) {
-    case "running":
-    case "streaming":
-    case "thinking":
-    case "tool_executing":
-      return "Working";
-    case "sleeping":
-      return "Sleeping";
-    case "paused":
-      return "Paused";
-    case "awaiting_input":
-      return "Needs input";
-    case "error":
-    case "failed":
-      return "Error";
-    case "idle":
-      return "Ready";
-    default:
-      return null;
+export const SessionDrawer = memo(function SessionDrawer(
+  props: SessionDrawerProps,
+) {
+  const [mounted, setMounted] = useState(props.isOpen);
+
+  useEffect(() => {
+    if (props.isOpen) {
+      setMounted(true);
+      return;
+    }
+    if (!mounted) return;
+    const timer = setTimeout(() => {
+      setMounted(false);
+    }, DRAWER_CLOSE_UNMOUNT_MS);
+    return () => clearTimeout(timer);
+  }, [mounted, props.isOpen]);
+
+  if (!props.isOpen && !mounted) {
+    return null;
   }
-}
 
-export function SessionDrawer({
+  return <SessionDrawerContent {...props} />;
+});
+
+function SessionDrawerContent({
   isOpen,
   onClose,
   sessions,
   activeSessionId,
   onSelectSession,
-  onSelectHiveSession,
-  activeHiveView,
-  onSelectHiveView,
   onNewSession,
-  onNewHiveSession,
   onNewSessionWithDir,
   onDeleteSession,
   onSetSessionPinned,
@@ -274,13 +807,15 @@ export function SessionDrawer({
   const { client, status } = useConnection();
   const { height: windowHeight } = useWindowDimensions();
   const t = theme.colors;
-  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
-  const [expandedRecentDays, setExpandedRecentDays] = useState<Set<string>>(
-    new Set(),
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(
+    () => new Set(persistedExpandedDirs),
   );
-  const [codeView, setCodeView] = useState<CodeThreadView>("projects");
+  const [expandedRecentDays, setExpandedRecentDays] = useState<Set<string>>(
+    () => new Set(persistedExpandedRecentDays),
+  );
+  const [codeView, setCodeView] = useState<CodeThreadView>(persistedCodeView);
   const [threadDensity, setThreadDensity] = useState<ThreadDensity>(
-    "comfortable",
+    persistedThreadDensity,
   );
   const [archiveExpandedMode, setArchiveExpandedMode] = useState<
     SessionType | null
@@ -297,29 +832,13 @@ export function SessionDrawer({
   const [archiveLoading, setArchiveLoading] = useState(false);
   const [projectActivity, setProjectActivity] = useState<
     Record<string, ProjectActivity | null>
-  >({});
-  const projectActivityCacheRef = useRef<
-    Map<string, ProjectActivity | null>
-  >(new Map());
+  >(readSnapshotProjectActivity);
   const projectActivityInFlightRef = useRef<Set<string>>(new Set());
-  const drawerWasOpenRef = useRef(false);
   const openSwipeableRef = useRef<SwipeableMethods | null>(null);
   const lastSwipeOpenedAtRef = useRef(0);
   const lastAutoExpandedCodeSessionRef = useRef<string | null>(null);
   const lastAutoExpandedRecentDayRef = useRef<string | null>(null);
   const lastAutoExpandedRecentSessionDayRef = useRef<string | null>(null);
-  const [hiveSessions, setHiveSessions] = useState<HiveSessionSummary[]>([]);
-  const [hiveWorkers, setHiveWorkers] = useState<HiveWorker[]>([]);
-  const [hiveGroups, setHiveGroups] = useState<HiveGroup[]>([]);
-  const [hiveSessionBindingSnapshot, setHiveSessionBindingSnapshot] = useState<
-    HiveSessionBindingSnapshot
-  >({ client: null, scopeKey: "", kinds: {} });
-  // The room mounts only while open; closing tears down its event tail.
-  const [openGroupRoomId, setOpenGroupRoomId] = useState<string | null>(null);
-  const openingWorkerIdRef = useRef<string | null>(null);
-  const workerDmNavigationFenceRef = useRef(
-    createWorkerDmNavigationFence(),
-  );
 
   const pickerProgress = useSharedValue(0);
   const [pickerVisible, setPickerVisible] = useState(false);
@@ -327,39 +846,59 @@ export function SessionDrawer({
   const [pickerPath, setPickerPath] = useState("");
   const [pickerParent, setPickerParent] = useState<string | null>(null);
   const [pickerDirs, setPickerDirs] = useState<DirEntry[]>([]);
-  const MAX_DIR_CACHE = 40;
-  const dirCache = useRef<Map<string, DirCache>>(new Map());
-  const setDirCache = (key: string, value: DirCache) => {
-    dirCache.current.delete(key);
-    dirCache.current.set(key, value);
-    while (dirCache.current.size > MAX_DIR_CACHE) {
-      const oldest = dirCache.current.keys().next().value;
-      if (!oldest) break;
-      dirCache.current.delete(oldest);
-    }
-  };
   const [pickerReady, setPickerReady] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchHits, setSearchHits] = useState<ThreadSearchHitDto[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const pickerHeight = Math.max(300, Math.round(windowHeight * 0.58));
   const archiveExpanded = archiveExpandedMode === activeMode;
 
   useEffect(() => {
-    const fence = workerDmNavigationFenceRef.current;
-    fence.mount();
-    return () => fence.unmount();
-  }, []);
+    if (!isOpen) {
+      setSearchQuery("");
+      setSearchHits([]);
+      setSearchLoading(false);
+      setSearchError(null);
+      return;
+    }
+    const trimmed = searchQuery.trim();
+    if (!trimmed || !client) {
+      setSearchHits([]);
+      setSearchLoading(false);
+      setSearchError(null);
+      return;
+    }
 
-  const invalidateWorkerDmNavigation = useCallback(() => {
-    workerDmNavigationFenceRef.current.invalidate();
-  }, []);
+    const controller = new AbortController();
+    setSearchLoading(true);
+    setSearchError(null);
+    const timer = setTimeout(() => {
+      void client
+        .searchThreads(trimmed, { limit: 20, signal: controller.signal })
+        .then((response) => {
+          if (controller.signal.aborted) return;
+          setSearchHits(response.hits ?? []);
+          setSearchLoading(false);
+        })
+        .catch((error) => {
+          if (controller.signal.aborted) return;
+          setSearchError(
+            error instanceof Error ? error.message : "Search unavailable",
+          );
+          setSearchLoading(false);
+        });
+    }, 220);
 
-  useEffect(() => {
-    invalidateWorkerDmNavigation();
-  }, [activeMode, client, invalidateWorkerDmNavigation, isOpen]);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [client, isOpen, searchQuery]);
 
   const closeDrawer = useCallback(() => {
-    invalidateWorkerDmNavigation();
     onClose();
-  }, [invalidateWorkerDmNavigation, onClose]);
+  }, [onClose]);
 
   const displaySessions = useMemo(
     () =>
@@ -421,115 +960,6 @@ export function SessionDrawer({
     [archiveListItems, chatSessions],
   );
 
-  const hiveSummariesById = useMemo(
-    () => new Map(hiveSessions.map((session) => [session.session_id, session])),
-    [hiveSessions],
-  );
-  const hiveWorkerDmSessionIds = useMemo(
-    () =>
-      new Set(
-        hiveWorkers.flatMap((worker) =>
-          worker.dm_session_id ? [worker.dm_session_id] : []
-        ),
-      ),
-    [hiveWorkers],
-  );
-  const hiveSessionIdsToClassify = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          [...displaySessions, ...archivedThreadSessions]
-            .filter((session) => session.session_type === "hive")
-            .map((session) => session.id),
-        ),
-      ),
-    [archivedThreadSessions, displaySessions],
-  );
-  const hiveSessionBindingScopeKey = useMemo(
-    () =>
-      [
-        ...hiveSessionIdsToClassify,
-        "--worker-dms--",
-        ...Array.from(hiveWorkerDmSessionIds).sort(),
-      ].join("\u0000"),
-    [hiveSessionIdsToClassify, hiveWorkerDmSessionIds],
-  );
-  const hiveSessionBindingKinds =
-    isOpen && activeMode === "hive" && status === "connected" &&
-      hiveSessionBindingSnapshot.client === client &&
-      hiveSessionBindingSnapshot.scopeKey === hiveSessionBindingScopeKey
-      ? hiveSessionBindingSnapshot.kinds
-      : EMPTY_HIVE_SESSION_BINDING_KINDS;
-  const activeHiveSessions = useMemo(
-    () =>
-      chronologicalSessions(displaySessions, "hive").filter((session) =>
-        genericSessionDeleteDisposition({
-          sessionId: session.id,
-          sessionType: session.session_type,
-          workerDmSessionIds: hiveWorkerDmSessionIds,
-          bindingKind: hiveSessionBindingKinds[session.id],
-        }) !== "worker_dm"
-      ),
-    [displaySessions, hiveSessionBindingKinds, hiveWorkerDmSessionIds],
-  );
-  const hiveManagementDestinations = useMemo(
-    () =>
-      HIVE_PRIMARY_NAV_ITEMS.filter((item) =>
-        item.id === "crew" || item.id === "groups"
-      ),
-    [],
-  );
-  const hiveListItems = useMemo<HiveListItem[]>(
-    () => [
-      // Management destinations stay available even before the first Worker
-      // or Group exists, so an empty Hive can be configured from a phone.
-      ...hiveManagementDestinations.map((destination) => ({
-        kind: "management" as const,
-        destination,
-      })),
-      // Workers first: opening one lands in its private DM. Threads keep the
-      // existing companion/run session listing below.
-      ...(hiveWorkers.length > 0
-        ? [
-          { kind: "workers-header" as const, count: hiveWorkers.length },
-          ...hiveWorkers.map((worker) => ({
-            kind: "worker" as const,
-            worker,
-          })),
-        ]
-        : []),
-      // Groups next: opening one lands in its room as a lightweight surface.
-      ...(hiveGroups.length > 0
-        ? [
-          { kind: "groups-header" as const, count: hiveGroups.length },
-          ...hiveGroups.map((group) => ({
-            kind: "group" as const,
-            group,
-          })),
-        ]
-        : []),
-      ...(hiveWorkers.length > 0 || hiveGroups.length > 0
-        ? [{ kind: "threads-header" as const }]
-        : []),
-      ...(activeHiveSessions.length > 0
-        ? activeHiveSessions.map((session) => ({
-          kind: "hive-session" as const,
-          session,
-          summary: hiveSummariesById.get(session.id),
-        }))
-        : [{ kind: "active-empty" as const, label: "No Hive threads yet" }]),
-      ...archiveListItems,
-    ],
-    [
-      activeHiveSessions,
-      archiveListItems,
-      hiveGroups,
-      hiveManagementDestinations,
-      hiveSummariesById,
-      hiveWorkers,
-    ],
-  );
-
   const codeListItems = useMemo<CodeListItem[]>(() => {
     if (codeView === "recent") {
       return recentCodeDayGroups.flatMap((group) => {
@@ -582,16 +1012,31 @@ export function SessionDrawer({
     () => [
       ...(codeListItems.length > 0
         ? codeListItems
-        : [{ kind: "active-empty" as const, label: "No Code threads yet" }]),
+        : [{ kind: "active-empty" as const, label: "No threads yet" }]),
       ...archiveListItems,
     ],
     [archiveListItems, codeListItems],
   );
 
   useEffect(() => {
+    persistedExpandedDirs = new Set(expandedDirs);
+  }, [expandedDirs]);
+
+  useEffect(() => {
+    persistedExpandedRecentDays = new Set(expandedRecentDays);
+  }, [expandedRecentDays]);
+
+  useEffect(() => {
+    persistedCodeView = codeView;
+  }, [codeView]);
+
+  useEffect(() => {
+    if (persistedThreadDensityLoaded) return;
     let active = true;
     void AsyncStorage.getItem(THREAD_DENSITY_STORAGE_KEY).then((stored) => {
+      persistedThreadDensityLoaded = true;
       if (active && (stored === "comfortable" || stored === "compact")) {
+        persistedThreadDensity = stored;
         setThreadDensity(stored);
       }
     });
@@ -599,15 +1044,6 @@ export function SessionDrawer({
       active = false;
     };
   }, []);
-
-  useEffect(() => {
-    if (isOpen && !drawerWasOpenRef.current) {
-      projectActivityCacheRef.current.clear();
-      projectActivityInFlightRef.current.clear();
-      setProjectActivity({});
-    }
-    drawerWasOpenRef.current = isOpen;
-  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) {
@@ -699,55 +1135,90 @@ export function SessionDrawer({
         ),
       );
 
-    for (const directory of directories) {
-      if (
-        directory === "Neutral" ||
-        projectActivityCacheRef.current.has(directory) ||
-        projectActivityInFlightRef.current.has(directory)
-      ) {
-        continue;
-      }
-      projectActivityInFlightRef.current.add(directory);
-      void Promise.all([
-        client.getGitStatus(directory),
-        client.getGitChanges(directory),
-      ])
-        .then(([statusResult, changesResult]) => {
-          if (!statusResult.in_repo || !changesResult.in_repo) {
-            projectActivityCacheRef.current.set(directory, null);
-            setProjectActivity((current) => ({
-              ...current,
-              [directory]: null,
-            }));
-            return;
-          }
-          const summary = changesResult.files.reduce(
-            (result, file: GitChangedFile) => ({
-              additions: result.additions + file.additions,
-              deletions: result.deletions + file.deletions,
-            }),
-            { additions: 0, deletions: 0 },
-          );
-          const activity: ProjectActivity = {
-            branch: statusResult.branch,
-            files: changesResult.files.length,
-            additions: summary.additions,
-            deletions: summary.deletions,
-          };
-          projectActivityCacheRef.current.set(directory, activity);
-          setProjectActivity((current) => ({
-            ...current,
-            [directory]: activity,
-          }));
-        })
-        .catch(() => {
-          projectActivityCacheRef.current.set(directory, null);
-          setProjectActivity((current) => ({ ...current, [directory]: null }));
-        })
-        .finally(() => {
-          projectActivityInFlightRef.current.delete(directory);
-        });
+    const now = Date.now();
+    const staleDirectories = directories.filter((directory) => {
+      if (directory === "Neutral") return false;
+      if (projectActivityInFlightRef.current.has(directory)) return false;
+      const cached = projectActivityStore.get(directory);
+      return !cached || now - cached.fetchedAt >= PROJECT_ACTIVITY_TTL_MS;
+    });
+
+    if (staleDirectories.length === 0) {
+      return;
     }
+
+    let cancelled = false;
+    // Wait until the sheet open spring settles before issuing git status/diff
+    // requests, then batch all directory results into a single state update.
+    const settleTimer = setTimeout(() => {
+      if (cancelled) return;
+      for (const directory of staleDirectories) {
+        projectActivityInFlightRef.current.add(directory);
+      }
+
+      void Promise.all(
+        staleDirectories.map(async (directory) => {
+          try {
+            const [statusResult, changesResult] = await Promise.all([
+              client.getGitStatus(directory),
+              client.getGitChanges(directory),
+            ]);
+            if (!statusResult.in_repo || !changesResult.in_repo) {
+              return [directory, null] as const;
+            }
+            const summary = changesResult.files.reduce(
+              (result, file: GitChangedFile) => ({
+                additions: result.additions + file.additions,
+                deletions: result.deletions + file.deletions,
+              }),
+              { additions: 0, deletions: 0 },
+            );
+            const activity: ProjectActivity = {
+              branch: statusResult.branch,
+              files: changesResult.files.length,
+              additions: summary.additions,
+              deletions: summary.deletions,
+            };
+            return [directory, activity] as const;
+          } catch {
+            return [directory, null] as const;
+          } finally {
+            projectActivityInFlightRef.current.delete(directory);
+          }
+        }),
+      ).then((entries) => {
+        const fetchedAt = Date.now();
+        for (const [directory, activity] of entries) {
+          projectActivityStore.set(directory, { activity, fetchedAt });
+        }
+        if (cancelled) return;
+        setProjectActivity((current) => {
+          let changed = false;
+          const next = { ...current };
+          for (const [directory, activity] of entries) {
+            const prev = current[directory];
+            const same =
+              prev === activity ||
+              (prev != null &&
+                activity != null &&
+                prev.branch === activity.branch &&
+                prev.files === activity.files &&
+                prev.additions === activity.additions &&
+                prev.deletions === activity.deletions);
+            if (!same) {
+              next[directory] = activity;
+              changed = true;
+            }
+          }
+          return changed ? next : current;
+        });
+      });
+    }, PROJECT_ACTIVITY_SETTLE_DELAY_MS);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(settleTimer);
+    };
   }, [
     activeMode,
     client,
@@ -756,116 +1227,6 @@ export function SessionDrawer({
     expandedDirs,
     isOpen,
     recentCodeSessions,
-  ]);
-
-  useEffect(() => {
-    if (!isOpen || activeMode !== "hive" || !client) {
-      return;
-    }
-    let active = true;
-    void client
-      .listHiveSessions()
-      .then((nextSessions) => {
-        if (active) {
-          setHiveSessions(nextSessions);
-        }
-      })
-      .catch(() => {
-        if (active) {
-          setHiveSessions([]);
-        }
-      });
-    void client
-      .listHiveWorkers()
-      .then((response) => {
-        if (active) {
-          setHiveWorkers(response.workers);
-        }
-      })
-      .catch(() => {
-        if (active) {
-          setHiveWorkers([]);
-        }
-      });
-    void client
-      .listHiveGroups()
-      .then((response) => {
-        if (active) {
-          setHiveGroups(response.groups);
-        }
-      })
-      .catch(() => {
-        if (active) {
-          setHiveGroups([]);
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [activeMode, client, isOpen]);
-
-  useEffect(() => {
-    // Never retain an allow decision across a client/user change or while the
-    // exact binding request is in flight.
-    setHiveSessionBindingSnapshot({ client: null, scopeKey: "", kinds: {} });
-    if (
-      !isOpen ||
-      activeMode !== "hive" ||
-      status !== "connected" ||
-      !client ||
-      hiveSessionIdsToClassify.length === 0
-    ) {
-      return;
-    }
-
-    let active = true;
-    const controller = new AbortController();
-    const resolveBinding = async (
-      sessionId: string,
-    ): Promise<readonly [string, HiveSessionBindingKind] | null> => {
-      if (hiveWorkerDmSessionIds.has(sessionId)) {
-        return [sessionId, "worker_dm"] as const;
-      }
-      try {
-        const binding = await client.getHiveWorkerBySession(sessionId, {
-          signal: controller.signal,
-        });
-        if (controller.signal.aborted || binding.session_id !== sessionId) {
-          return null;
-        }
-        return [sessionId, binding.kind] as const;
-      } catch {
-        return null;
-      }
-    };
-
-    void Promise.all(hiveSessionIdsToClassify.map(resolveBinding)).then(
-      (bindings) => {
-        if (!active || controller.signal.aborted) return;
-        const next: Record<string, HiveSessionBindingKind> = {};
-        for (const binding of bindings) {
-          if (binding) next[binding[0]] = binding[1];
-        }
-        setHiveSessionBindingSnapshot({
-          client,
-          scopeKey: hiveSessionBindingScopeKey,
-          kinds: next,
-        });
-      },
-    );
-
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [
-    activeMode,
-    client,
-    hiveSessionBindingScopeKey,
-    hiveSessionIdsToClassify,
-    hiveWorkerDmSessionIds,
-    isOpen,
-    status,
   ]);
 
   useEffect(() => {
@@ -945,6 +1306,14 @@ export function SessionDrawer({
     if (!client || pickerReady) {
       return;
     }
+    const cached = sharedDirCache.get("");
+    if (cached) {
+      setPickerPath(cached.current);
+      setPickerParent(cached.parent);
+      setPickerDirs(cached.directories);
+      setPickerReady(true);
+      return;
+    }
     try {
       const result = await client.browseDirectories();
       const entry: DirCache = {
@@ -952,8 +1321,8 @@ export function SessionDrawer({
         parent: result.parent,
         directories: result.directories,
       };
-      setDirCache("", entry);
-      setDirCache(result.current, entry);
+      setSharedDirCache("", entry);
+      setSharedDirCache(result.current, entry);
       setPickerPath(result.current);
       setPickerParent(result.parent);
       setPickerDirs(result.directories);
@@ -994,7 +1363,7 @@ export function SessionDrawer({
         return;
       }
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      const cached = dirCache.current.get(path);
+      const cached = sharedDirCache.get(path);
       if (cached) {
         setPickerPath(cached.current);
         setPickerParent(cached.parent);
@@ -1008,8 +1377,8 @@ export function SessionDrawer({
           parent: result.parent,
           directories: result.directories,
         };
-        setDirCache(path, entry);
-        setDirCache(result.current, entry);
+        setSharedDirCache(path, entry);
+        setSharedDirCache(result.current, entry);
         setPickerPath(result.current);
         setPickerParent(result.parent);
         setPickerDirs(result.directories);
@@ -1050,7 +1419,7 @@ export function SessionDrawer({
   }, [pickerProgress]);
 
   const pickerStyle = useAnimatedStyle(() => ({
-    opacity: pickerProgress.value,
+    opacity: pickerProgress.value > 0.001 ? 1 : 0,
     transform: [
       {
         translateY: interpolate(
@@ -1060,7 +1429,7 @@ export function SessionDrawer({
         ),
       },
     ],
-  }));
+  }), [pickerHeight]);
 
   const toggleCodeView = () => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -1070,6 +1439,7 @@ export function SessionDrawer({
   const toggleThreadDensity = () => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     const next = threadDensity === "comfortable" ? "compact" : "comfortable";
+    persistedThreadDensity = next;
     setThreadDensity(next);
     void AsyncStorage.setItem(THREAD_DENSITY_STORAGE_KEY, next);
   };
@@ -1216,408 +1586,121 @@ export function SessionDrawer({
     }
   };
 
-  const swipeAction = (
-    label: string,
-    color: string,
-    icon: ReactNode,
-    onPress: () => void,
-  ) => (
-    <GesturePressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      onPress={onPress}
-      style={[styles.swipeAction, { backgroundColor: color }]}
-    >
-      {icon}
-      <Text style={styles.swipeActionLabel}>{label}</Text>
-    </GesturePressable>
-  );
-
-  const renderBotAvatar = (session: SessionResponse, active: boolean) => {
-    const provider = sessionProviderKey(session);
-    const label = sessionProviderLabel(session);
-    const color = provider === "openai"
-      ? t.success
-      : provider === "anthropic"
-      ? t.warning
-      : provider === "minimax" || provider === "openrouter"
-      ? t.userMessage
-      : active
-      ? t.userMessage
-      : t.foreground;
-    return (
-      <View
-        accessibilityLabel={`${label} bot`}
-        style={[
-          styles.botAvatar,
-          {
-            backgroundColor: `${color}14`,
-            borderColor: `${color}24`,
-          },
-        ]}
-      >
-        <Bot size={17} color={color} strokeWidth={1.9} />
-      </View>
-    );
-  };
-
-  const renderSession = (
-    session: SessionResponse,
-    options?: {
-      directory?: string;
-      showProject?: boolean;
-      hiveSummary?: HiveSessionSummary;
-    },
-  ) => {
-    const active = session.id === activeSessionId;
-    const directory = options?.directory ?? sessionProjectDirectory(session);
-    const activity = projectActivity[directory];
-    const branch = session.target_branch ?? activity?.branch ?? null;
-    const modelLabel = sessionModelLabel(
-      session.model_key?.model_id ?? session.model,
-    );
-    const isHive = session.session_type === "hive";
-    const stateLabel = isHive
-      ? hiveRuntimeLabel(options?.hiveSummary, session.agent_state)
-      : sessionStateLabel(session.agent_state);
-    const compact = threadDensity === "compact";
-    const projectLabel = options?.showProject
-      ? dirDisplayName(directory)
-      : null;
-    const primaryMeta = isHive
-      ? [
-        options?.hiveSummary?.runtime?.crew_slug || "Hive Worker",
-        modelLabel ?? sessionProviderLabel(session),
-      ].join(" · ")
-      : [projectLabel, branch, modelLabel].filter(Boolean).join(" · ");
-    const hasActivity = !isHive && activity !== undefined && activity !== null;
-    const activityLabel = isHive
-      ? options?.hiveSummary?.runtime?.sleep_reason ?? null
-      : hasActivity
-      ? activity.files === 0
-        ? "Clean workspace"
-        : `${activity.files} ${activity.files === 1 ? "file" : "files"}`
-      : null;
-    const statusColor = stateLabel === "Working"
-      ? t.success
-      : stateLabel === "Needs input"
-      ? t.warning
-      : stateLabel === "Error"
-      ? t.error
-      : t.mutedForeground;
-    const archived = Boolean(session.archived_at);
-    const pinned = Boolean(session.pinned_at);
-    const genericDeleteAllowed = genericSessionDeleteDisposition({
-      sessionId: session.id,
-      sessionType: session.session_type,
-      workerDmSessionIds: hiveWorkerDmSessionIds,
-      bindingKind: hiveSessionBindingKinds[session.id],
-    }) === "allowed";
-    const swipeableRef = createRef<SwipeableMethods>();
-    const requestGenericDelete = () => {
-      if (!genericDeleteAllowed) return;
+  const handleRequestSessionDelete = useCallback(
+    (session: SessionResponse) => {
       onDeleteSession(
         session.id,
         session.session_type,
         () => hideSessionsLocally([session.id]),
         () => restoreSessionsLocally([session.id]),
       );
-    };
+    },
+    [onDeleteSession],
+  );
 
-    return (
-      <ReanimatedSwipeable
-        key={session.id}
-        ref={swipeableRef}
-        friction={2}
-        leftThreshold={34}
-        rightThreshold={52}
-        dragOffsetFromLeftEdge={12}
-        dragOffsetFromRightEdge={12}
-        overshootLeft={false}
-        overshootRight={false}
-        enableTrackpadTwoFingerGesture
-        containerStyle={styles.swipeContainer}
-        childrenContainerStyle={{ backgroundColor: t.background }}
-        onSwipeableWillOpen={() => {
-          lastSwipeOpenedAtRef.current = Date.now();
-          const next = swipeableRef.current;
-          if (openSwipeableRef.current && openSwipeableRef.current !== next) {
-            openSwipeableRef.current.close();
-          }
-          openSwipeableRef.current = next;
-        }}
-        onSwipeableOpen={() => {
-          lastSwipeOpenedAtRef.current = Date.now();
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-        }}
-        onSwipeableClose={() => {
-          if (openSwipeableRef.current === swipeableRef.current) {
-            openSwipeableRef.current = null;
-          }
-        }}
-        renderLeftActions={(_progress, _translation, methods) => (
-          <View style={styles.swipeActionGroup}>
-            {archived
-              ? swipeAction(
-                "Restore",
-                t.success,
-                <ArchiveRestore size={19} color={t.onAccent} strokeWidth={2} />,
-                () =>
-                  void runArchiveChange(session, false, methods),
-              )
-              : swipeAction(
-                pinned ? "Unpin" : "Pin",
-                t.userMessage,
-                pinned
-                  ? <PinOff size={19} color={t.onAccent} strokeWidth={2} />
-                  : <Pin size={19} color={t.onAccent} strokeWidth={2} />,
-                () => void runPinChange(session, !pinned, methods),
-              )}
-          </View>
-        )}
-        renderRightActions={(_progress, _translation, methods) => (
-          <View style={styles.swipeActionGroup}>
-            {!archived
-              ? swipeAction(
-                "Archive",
-                t.warning,
-                <Archive size={19} color={t.onAccent} strokeWidth={2} />,
-                () =>
-                  void runArchiveChange(session, true, methods),
-              )
-              : null}
-            {genericDeleteAllowed
-              ? swipeAction(
-                "Delete",
-                t.error,
-                <Trash2 size={19} color={t.onAccent} strokeWidth={2} />,
-                () => {
-                  methods.close();
-                  requestGenericDelete();
-                },
-              )
-              : null}
-          </View>
-        )}
-      >
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ selected: active }}
-          accessibilityActions={[
-            {
-              name: archived ? "restore" : "togglePin",
-              label: archived ? "Restore" : pinned ? "Unpin" : "Pin",
-            },
-            ...(!archived ? [{ name: "archive", label: "Archive" }] : []),
-            ...(genericDeleteAllowed
-              ? [{ name: "delete", label: "Delete" }]
-              : []),
-          ]}
-          onAccessibilityAction={(event) => {
-            switch (event.nativeEvent.actionName) {
-              case "restore":
-                void runArchiveChange(session, false);
-                break;
-              case "togglePin":
-                void runPinChange(session, !pinned);
-                break;
-              case "archive":
-                void runArchiveChange(session, true);
-                break;
-              case "delete":
-                requestGenericDelete();
-                break;
-            }
-          }}
-          onPress={() => {
-            if (openSwipeableRef.current === swipeableRef.current) {
-              // Web may emit a Pressable click for the pointer-up that opened
-              // the swipe tray. Do not interpret that same release as a
-              // request to close it; a later deliberate row tap can close.
-              if (Date.now() - lastSwipeOpenedAtRef.current < 350) {
-                return;
-              }
-              swipeableRef.current?.close();
-              return;
-            }
-            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            invalidateWorkerDmNavigation();
-            if (isHive) {
-              onSelectHiveSession(session.id);
-            } else {
-              onSelectSession(session);
-            }
-          }}
-          style={[
-            styles.sessionItem,
-            compact && styles.sessionItemCompact,
-            styles.swipeSessionItem,
-            { backgroundColor: t.background },
-            active && { backgroundColor: `${t.userMessage}12` },
-          ]}
-        >
-          <View style={styles.sessionRow}>
-            {isHive ? renderBotAvatar(session, active) : null}
-            <View style={styles.sessionCopy}>
-              <View style={styles.sessionTitleRow}>
-                <Text
-                  numberOfLines={compact ? 1 : 2}
-                  style={[
-                    styles.sessionTitle,
-                    compact && styles.sessionTitleCompact,
-                    { color: active ? t.userMessage : t.foreground },
-                  ]}
-                >
-                  {session.title || "Untitled"}
-                </Text>
-                {pinned
-                  ? <Pin size={13} color={t.userMessage} strokeWidth={2.2} />
-                  : null}
-                {compact
-                  ? (
-                    <Text
-                      style={[styles.sessionTime, { color: t.mutedForeground }]}
-                    >
-                      {formatTime(session.updated_at)}
-                    </Text>
-                  )
-                  : null}
-              </View>
-              {compact
-                ? (
-                  <View style={[styles.sessionMeta, styles.sessionMetaCompact]}>
-                    {stateLabel
-                      ? (
-                        <View
-                          style={[styles.statusDot, {
-                            backgroundColor: statusColor,
-                          }]}
-                        />
-                      )
-                      : null}
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.sessionModel, {
-                        color: t.mutedForeground,
-                      }]}
-                    >
-                      {[primaryMeta, activityLabel].filter(Boolean).join(
-                        " · ",
-                      ) ||
-                        (isHive
-                          ? "Hive Worker"
-                          : session.session_type === "chat"
-                          ? "Agent"
-                          : "Code task")}
-                    </Text>
-                    {hasActivity && activity.additions > 0
-                      ? (
-                        <Text style={[styles.changeStat, { color: t.success }]}>
-                          +{formatThreadMetric(activity.additions)}
-                        </Text>
-                      )
-                      : null}
-                    {hasActivity && activity.deletions > 0
-                      ? (
-                        <Text style={[styles.changeStat, { color: t.error }]}>
-                          −{formatThreadMetric(activity.deletions)}
-                        </Text>
-                      )
-                      : null}
-                  </View>
-                )
-                : (
-                  <>
-                    <View style={styles.sessionMeta}>
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.sessionModel, {
-                          color: t.mutedForeground,
-                        }]}
-                      >
-                        {primaryMeta ||
-                          (isHive
-                            ? "Hive Worker"
-                            : session.session_type === "chat"
-                            ? "Agent"
-                            : "Code task")}
-                      </Text>
-                      <Text
-                        style={[styles.sessionTime, {
-                          color: t.mutedForeground,
-                        }]}
-                      >
-                        {formatTime(session.updated_at)}
-                      </Text>
-                    </View>
-                    <View style={styles.activityMeta}>
-                      {activityLabel
-                        ? (
-                          <Text
-                            style={[styles.activityLabel, {
-                              color: t.mutedForeground,
-                            }]}
-                          >
-                            {activityLabel}
-                          </Text>
-                        )
-                        : (
-                          <Text
-                            style={[styles.activityLabel, {
-                              color: t.mutedForeground,
-                            }]}
-                          >
-                            {isHive
-                              ? "No active schedule"
-                              : directory === "Neutral"
-                              ? "No workspace"
-                              : "Workspace details unavailable"}
-                          </Text>
-                        )}
-                      {hasActivity && activity.additions > 0
-                        ? (
-                          <Text
-                            style={[styles.changeStat, { color: t.success }]}
-                          >
-                            +{activity.additions}
-                          </Text>
-                        )
-                        : null}
-                      {hasActivity && activity.deletions > 0
-                        ? (
-                          <Text style={[styles.changeStat, { color: t.error }]}>
-                            −{activity.deletions}
-                          </Text>
-                        )
-                        : null}
-                      <View style={styles.spacer} />
-                      {stateLabel
-                        ? (
-                          <View style={styles.stateLabel}>
-                            <View
-                              style={[styles.statusDot, {
-                                backgroundColor: statusColor,
-                              }]}
-                            />
-                            <Text
-                              style={[styles.stateText, { color: statusColor }]}
-                            >
-                              {stateLabel}
-                            </Text>
-                          </View>
-                        )
-                        : null}
-                    </View>
-                  </>
-                )}
-            </View>
-          </View>
-        </Pressable>
-      </ReanimatedSwipeable>
-    );
-  };
+  const handleToggleDir = useCallback((directory: string) => {
+    setExpandedDirs((current) => {
+      const next = new Set(current);
+      if (next.has(directory)) {
+        next.delete(directory);
+      } else {
+        next.add(directory);
+      }
+      return next;
+    });
+  }, []);
 
-  const renderArchiveListItem = (item: ArchiveListItem) => {
+  const handleDeleteProject = useCallback(
+    (group: CodeProjectThreadGroup) => {
+      const sessionIds = group.sessions.map((session) => session.id);
+      onDeleteProjectSessions(
+        dirDisplayName(group.directory),
+        sessionIds,
+        () => hideSessionsLocally(sessionIds),
+        restoreSessionsLocally,
+      );
+    },
+    [onDeleteProjectSessions],
+  );
+
+  const handleRunArchiveChange = useCallback(
+    (session: SessionResponse, archived: boolean, swipeable?: SwipeableMethods) => {
+      void runArchiveChange(session, archived, swipeable);
+    },
+    [runArchiveChange],
+  );
+
+  const handleRunPinChange = useCallback(
+    (session: SessionResponse, pinned: boolean, swipeable?: SwipeableMethods) => {
+      void runPinChange(session, pinned, swipeable);
+    },
+    [runPinChange],
+  );
+
+  const handleRunProjectPinChange = useCallback(
+    (
+      group: CodeProjectThreadGroup,
+      pinned: boolean,
+      swipeable?: SwipeableMethods,
+    ) => {
+      void runProjectPinChange(group, pinned, swipeable);
+    },
+    [runProjectPinChange],
+  );
+
+  const handleRunProjectArchiveChange = useCallback(
+    (
+      group: CodeProjectThreadGroup,
+      archived: boolean,
+      swipeable?: SwipeableMethods,
+    ) => {
+      void runProjectArchiveChange(group, archived, swipeable);
+    },
+    [runProjectArchiveChange],
+  );
+
+  const compactRows = threadDensity === "compact";
+
+  const renderSession = useCallback(
+    (
+      session: SessionResponse,
+      options?: {
+        directory?: string;
+        showProject?: boolean;
+      },
+    ) => {
+      const directory = options?.directory ?? sessionProjectDirectory(session);
+      return (
+        <SessionDrawerRow
+          session={session}
+          active={session.id === activeSessionId}
+          directory={directory}
+          showProject={Boolean(options?.showProject)}
+          activity={projectActivity[directory]}
+          compact={compactRows}
+          colors={t}
+          openSwipeableRef={openSwipeableRef}
+          lastSwipeOpenedAtRef={lastSwipeOpenedAtRef}
+          onSelectSession={onSelectSession}
+          onRunArchiveChange={handleRunArchiveChange}
+          onRunPinChange={handleRunPinChange}
+          onRequestDelete={handleRequestSessionDelete}
+        />
+      );
+    },
+    [
+      activeSessionId,
+      compactRows,
+      handleRequestSessionDelete,
+      handleRunArchiveChange,
+      handleRunPinChange,
+      onSelectSession,
+      projectActivity,
+      t,
+    ],
+  );
+
+  const renderArchiveListItem = useCallback((item: ArchiveListItem) => {
     switch (item.kind) {
       case "archive-toggle":
         return (
@@ -1685,512 +1768,155 @@ export function SessionDrawer({
           </Text>
         );
     }
-  };
+  }, [
+    activeMode,
+    archiveExpanded,
+    archiveLoading,
+    renderSession,
+    t.mutedForeground,
+    toggleArchived,
+    visibleArchivedSessions.length,
+  ]);
 
-  const renderChatListItem = ({ item }: { item: ChatListItem }) => {
-    if (item.kind === "session") return renderSession(item.session);
-    if (item.kind === "active-empty") {
-      return (
-        <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
-          {item.label}
-        </Text>
-      );
-    }
-    return renderArchiveListItem(item);
-  };
-
-  const openWorkerDm = async (worker: HiveWorker) => {
-    // A bound DM opens instantly; an unbound Worker ensures its DM first.
-    const intent = workerDmNavigationFenceRef.current.beginIntent();
-    if (worker.dm_session_id) {
-      onSelectHiveSession(worker.dm_session_id);
-      return;
-    }
-    if (!client || openingWorkerIdRef.current) {
-      return;
-    }
-    openingWorkerIdRef.current = worker.id;
-    try {
-      const dm = await client.ensureHiveWorkerDm(worker.id);
-      if (!workerDmNavigationFenceRef.current.isCurrent(intent)) {
-        return;
-      }
-      setHiveWorkers((current) =>
-        current.map((candidate) =>
-          candidate.id === worker.id
-            ? { ...candidate, dm_session_id: dm.session_id }
-            : candidate
-        )
-      );
-      onSelectHiveSession(dm.session_id);
-    } catch {
-      // The drawer stays open; the Worker row remains tappable to retry.
-    } finally {
-      if (openingWorkerIdRef.current === worker.id) {
-        openingWorkerIdRef.current = null;
-      }
-    }
-  };
-
-  const renderWorkerRow = (worker: HiveWorker) => {
-    const color = workerAvatarColor(worker);
-    const paused = worker.status === "paused";
-    const working = worker.dm_agent_state === "running";
-    const statusColor = paused
-      ? t.warning
-      : working
-      ? t.success
-      : t.mutedForeground;
-
-    return (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`Open DM with Worker ${worker.display_name}`}
-        onPress={() => {
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          void openWorkerDm(worker);
-        }}
-        style={[styles.sessionItem, { backgroundColor: t.background }]}
-      >
-        <View style={styles.sessionRow}>
-          <View
-            style={[
-              styles.workerAvatar,
-              { backgroundColor: `${color}22`, borderColor: `${color}55` },
-            ]}
-          >
-            <Text style={[styles.workerAvatarText, { color }]}>
-              {workerInitials(worker.display_name)}
-            </Text>
-          </View>
-          <View style={styles.sessionCopy}>
-            <View style={styles.sessionTitleRow}>
-              <Text
-                numberOfLines={1}
-                style={[styles.sessionTitle, { color: t.foreground }]}
-              >
-                {worker.display_name}
-              </Text>
-            </View>
-            <View style={styles.sessionMeta}>
-              <View
-                style={[styles.statusDot, { backgroundColor: statusColor }]}
-              />
-              <Text
-                numberOfLines={1}
-                style={[styles.sessionModel, { color: t.mutedForeground }]}
-              >
-                {paused
-                  ? `Paused · ${workerMetaLine(worker)}`
-                  : workerMetaLine(worker)}
-              </Text>
-            </View>
-          </View>
-        </View>
-      </Pressable>
-    );
-  };
-
-  const renderHiveManagementRow = (destination: HiveDrawerItem) => {
-    const active = activeHiveView === destination.id;
-    const isWorkers = destination.id === "crew";
-    return (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={isWorkers
-          ? "Manage Hive Workers"
-          : "Manage Hive Groups"}
-        accessibilityState={{ selected: active }}
-        onPress={() => {
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          invalidateWorkerDmNavigation();
-          onSelectHiveView?.(destination.id);
-        }}
-        style={[
-          styles.sessionItem,
-          { backgroundColor: active ? `${t.userMessage}12` : t.background },
-        ]}
-      >
-        <View style={styles.sessionRow}>
-          <View
-            style={[
-              styles.workerAvatar,
-              {
-                backgroundColor: `${t.userMessage}14`,
-                borderColor: `${t.userMessage}33`,
-              },
-            ]}
-          >
-            {isWorkers
-              ? <Bot size={15} color={t.userMessage} strokeWidth={1.8} />
-              : <Users size={15} color={t.userMessage} strokeWidth={1.8} />}
-          </View>
-          <View style={styles.sessionCopy}>
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.sessionTitle,
-                { color: active ? t.userMessage : t.foreground },
-              ]}
-            >
-              {destination.label}
-            </Text>
-            <Text
-              numberOfLines={1}
-              style={[styles.sessionModel, { color: t.mutedForeground }]}
-            >
-              {destination.detail}
-            </Text>
-          </View>
-        </View>
-      </Pressable>
-    );
-  };
-
-  const renderGroupRow = (group: HiveGroup) => {
-    const memberCount = group.members.length;
-    const active = Boolean(group.active_turn_id);
-    return (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`Open group ${group.title}`}
-        onPress={() => {
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          invalidateWorkerDmNavigation();
-          setOpenGroupRoomId(group.id);
-        }}
-        style={[styles.sessionItem, { backgroundColor: t.background }]}
-      >
-        <View style={styles.sessionRow}>
-          <View
-            style={[
-              styles.workerAvatar,
-              {
-                backgroundColor: `${t.mutedForeground}14`,
-                borderColor: `${t.mutedForeground}33`,
-              },
-            ]}
-          >
-            <Users size={15} color={t.mutedForeground} strokeWidth={1.8} />
-          </View>
-          <View style={styles.sessionCopy}>
-            <View style={styles.sessionTitleRow}>
-              <Text
-                numberOfLines={1}
-                style={[styles.sessionTitle, { color: t.foreground }]}
-              >
-                {group.title}
-              </Text>
-            </View>
-            <View style={styles.sessionMeta}>
-              <View
-                style={[
-                  styles.statusDot,
-                  { backgroundColor: active ? t.success : t.mutedForeground },
-                ]}
-              />
-              <Text
-                numberOfLines={1}
-                style={[styles.sessionModel, { color: t.mutedForeground }]}
-              >
-                {memberCount} Worker{memberCount === 1 ? "" : "s"}
-                {active ? " · turn running" : ""}
-              </Text>
-            </View>
-          </View>
-        </View>
-      </Pressable>
-    );
-  };
-
-  const renderHiveListItem = ({ item }: { item: HiveListItem }) => {
-    if (item.kind === "management") {
-      return renderHiveManagementRow(item.destination);
-    }
-    if (item.kind === "workers-header") {
-      return (
-        <Text style={[styles.hiveSectionHeader, { color: t.mutedForeground }]}>
-          Workers · {item.count}
-        </Text>
-      );
-    }
-    if (item.kind === "worker") {
-      return renderWorkerRow(item.worker);
-    }
-    if (item.kind === "threads-header") {
-      return (
-        <Text style={[styles.hiveSectionHeader, { color: t.mutedForeground }]}>
-          Threads
-        </Text>
-      );
-    }
-    if (item.kind === "hive-session") {
-      return renderSession(item.session, { hiveSummary: item.summary });
-    }
-    if (item.kind === "groups-header") {
-      return (
-        <Text style={[styles.hiveSectionHeader, { color: t.mutedForeground }]}>
-          Groups · {item.count}
-        </Text>
-      );
-    }
-    if (item.kind === "group") {
-      return renderGroupRow(item.group);
-    }
-    if (item.kind === "active-empty") {
-      return (
-        <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
-          {item.label}
-        </Text>
-      );
-    }
-    return renderArchiveListItem(item);
-  };
-
-  const renderCodeListItem = ({ item }: { item: CodeListItem }) => {
-    if (
-      item.kind === "archive-toggle" ||
-      item.kind === "archived-session" ||
-      item.kind === "archive-loading" ||
-      item.kind === "archive-empty"
-    ) {
-      return renderArchiveListItem(item);
-    }
-    if (item.kind === "active-empty") {
-      return (
-        <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
-          {item.label}
-        </Text>
-      );
-    }
-    if (item.kind === "session") {
-      return renderSession(item.session, {
-        directory: item.directory,
-        showProject: codeView === "recent",
-      });
-    }
-    if (item.kind === "day") {
-      const expanded = expandedRecentDays.has(item.group.key);
-      return (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`${
-            expanded ? "Collapse" : "Expand"
-          } ${item.group.label} Code tasks`}
-          accessibilityState={{ expanded }}
-          onPress={() => {
-            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            setExpandedRecentDays((current) => {
-              const next = new Set(current);
-              if (next.has(item.group.key)) {
-                next.delete(item.group.key);
-              } else {
-                next.add(item.group.key);
-              }
-              return next;
-            });
-          }}
-          style={styles.dayHeader}
-        >
-          <Text style={[styles.dayLabel, { color: t.mutedForeground }]}>
-            {item.group.label}
+  const renderChatListItem = useCallback(
+    ({ item }: { item: ChatListItem }) => {
+      if (item.kind === "session") return renderSession(item.session);
+      if (item.kind === "active-empty") {
+        return (
+          <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
+            {item.label}
           </Text>
-          <View style={styles.spacer} />
-          {expanded
-            ? (
-              <ChevronDown
-                size={16}
-                color={t.mutedForeground}
-                strokeWidth={1.8}
-              />
-            )
-            : (
-              <ChevronRight
-                size={16}
-                color={t.mutedForeground}
-                strokeWidth={1.8}
-              />
-            )}
-        </Pressable>
-      );
-    }
+        );
+      }
+      return renderArchiveListItem(item);
+    },
+    [renderArchiveListItem, renderSession, t.mutedForeground],
+  );
 
-    const { group } = item;
-    const expanded = expandedDirs.has(group.directory);
-    const pinned = group.pinnedAt > 0;
-    const swipeableRef = createRef<SwipeableMethods>();
-    const sessionIds = group.sessions.map((session) => session.id);
-    return (
-      <ReanimatedSwipeable
-        key={`project:${group.directory}`}
-        ref={swipeableRef}
-        friction={2}
-        leftThreshold={34}
-        rightThreshold={52}
-        dragOffsetFromLeftEdge={12}
-        dragOffsetFromRightEdge={12}
-        overshootLeft={false}
-        overshootRight={false}
-        enableTrackpadTwoFingerGesture
-        containerStyle={styles.projectSwipeContainer}
-        childrenContainerStyle={{ backgroundColor: t.background }}
-        onSwipeableWillOpen={() => {
-          lastSwipeOpenedAtRef.current = Date.now();
-          const next = swipeableRef.current;
-          if (openSwipeableRef.current && openSwipeableRef.current !== next) {
-            openSwipeableRef.current.close();
-          }
-          openSwipeableRef.current = next;
-        }}
-        onSwipeableOpen={() => {
-          lastSwipeOpenedAtRef.current = Date.now();
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-        }}
-        onSwipeableClose={() => {
-          if (openSwipeableRef.current === swipeableRef.current) {
-            openSwipeableRef.current = null;
-          }
-        }}
-        renderLeftActions={(_progress, _translation, methods) => (
-          <View style={styles.swipeActionGroup}>
-            {swipeAction(
-              pinned ? "Unpin" : "Pin",
-              t.userMessage,
-              pinned
-                ? <PinOff size={19} color={t.onAccent} strokeWidth={2} />
-                : <Pin size={19} color={t.onAccent} strokeWidth={2} />,
-              () =>
-                void runProjectPinChange(group, !pinned, methods),
-            )}
-          </View>
-        )}
-        renderRightActions={(_progress, _translation, methods) => (
-          <View style={styles.swipeActionGroup}>
-            {swipeAction(
-              "Archive",
-              t.warning,
-              <Archive size={19} color={t.onAccent} strokeWidth={2} />,
-              () =>
-                void runProjectArchiveChange(group, true, methods),
-            )}
-            {swipeAction(
-              "Delete",
-              t.error,
-              <Trash2 size={19} color={t.onAccent} strokeWidth={2} />,
-              () => {
-                methods.close();
-                onDeleteProjectSessions(
-                  dirDisplayName(group.directory),
-                  sessionIds,
-                  () => hideSessionsLocally(sessionIds),
-                  restoreSessionsLocally,
-                );
-              },
-            )}
-          </View>
-        )}
-      >
-        <View
-          style={[
-            styles.dirHeader,
-            threadDensity === "compact" && styles.dirHeaderCompact,
-            { backgroundColor: t.background },
-          ]}
-        >
+  const renderCodeListItem = useCallback(
+    ({ item }: { item: CodeListItem }) => {
+      if (
+        item.kind === "archive-toggle" ||
+        item.kind === "archived-session" ||
+        item.kind === "archive-loading" ||
+        item.kind === "archive-empty"
+      ) {
+        return renderArchiveListItem(item);
+      }
+      if (item.kind === "active-empty") {
+        return (
+          <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
+            {item.label}
+          </Text>
+        );
+      }
+      if (item.kind === "session") {
+        return renderSession(item.session, {
+          directory: item.directory,
+          showProject: codeView === "recent",
+        });
+      }
+      if (item.kind === "day") {
+        const expanded = expandedRecentDays.has(item.group.key);
+        return (
           <Pressable
             accessibilityRole="button"
+            accessibilityLabel={`${
+              expanded ? "Collapse" : "Expand"
+            } ${item.group.label} Code tasks`}
             accessibilityState={{ expanded }}
-            accessibilityLabel={`${expanded ? "Collapse" : "Expand"} ${
-              dirDisplayName(group.directory)
-            }`}
-            accessibilityActions={[
-              {
-                name: "togglePin",
-                label: pinned ? "Unpin project" : "Pin project",
-              },
-              { name: "archive", label: "Archive project conversations" },
-              { name: "delete", label: "Delete project conversations" },
-            ]}
-            onAccessibilityAction={(event) => {
-              switch (event.nativeEvent.actionName) {
-                case "togglePin":
-                  void runProjectPinChange(group, !pinned);
-                  break;
-                case "archive":
-                  void runProjectArchiveChange(group, true);
-                  break;
-                case "delete":
-                  onDeleteProjectSessions(
-                    dirDisplayName(group.directory),
-                    sessionIds,
-                    () => hideSessionsLocally(sessionIds),
-                    restoreSessionsLocally,
-                  );
-                  break;
-              }
-            }}
             onPress={() => {
-              if (openSwipeableRef.current === swipeableRef.current) {
-                if (Date.now() - lastSwipeOpenedAtRef.current < 350) return;
-                swipeableRef.current?.close();
-                return;
-              }
               void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-              setExpandedDirs((current) => {
+              setExpandedRecentDays((current) => {
                 const next = new Set(current);
-                if (next.has(group.directory)) {
-                  next.delete(group.directory);
+                if (next.has(item.group.key)) {
+                  next.delete(item.group.key);
                 } else {
-                  next.add(group.directory);
+                  next.add(item.group.key);
                 }
                 return next;
               });
             }}
-            style={styles.dirToggle}
+            style={styles.dayHeader}
           >
+            <Text style={[styles.dayLabel, { color: t.mutedForeground }]}>
+              {item.group.label}
+            </Text>
+            <View style={styles.spacer} />
             {expanded
-              ? <ChevronDown size={16} color={t.mutedForeground} />
-              : <ChevronRight size={16} color={t.mutedForeground} />}
-            {expanded
-              ? <FolderOpen size={18} color={t.thinking} strokeWidth={1.7} />
-              : (
-                <Folder
-                  size={18}
+              ? (
+                <ChevronDown
+                  size={16}
                   color={t.mutedForeground}
-                  strokeWidth={1.6}
+                  strokeWidth={1.8}
+                />
+              )
+              : (
+                <ChevronRight
+                  size={16}
+                  color={t.mutedForeground}
+                  strokeWidth={1.8}
                 />
               )}
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.dirName,
-                { color: expanded ? t.foreground : t.mutedForeground },
-              ]}
-            >
-              {dirDisplayName(group.directory)}
-            </Text>
-            {pinned
-              ? <Pin size={13} color={t.userMessage} strokeWidth={2.2} />
-              : null}
           </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`New Code task in ${
-              dirDisplayName(group.directory)
-            }`}
-            hitSlop={8}
-            onPress={() => {
-              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-              onNewSessionWithDir(group.directory);
-            }}
-            style={styles.projectAddButton}
-          >
-            <Plus size={17} color={t.mutedForeground} strokeWidth={1.8} />
-          </Pressable>
-        </View>
-      </ReanimatedSwipeable>
-    );
-  };
+        );
+      }
+
+      return (
+        <ProjectGroupRow
+          group={item.group}
+          expanded={expandedDirs.has(item.group.directory)}
+          compact={compactRows}
+          colors={t}
+          openSwipeableRef={openSwipeableRef}
+          lastSwipeOpenedAtRef={lastSwipeOpenedAtRef}
+          onToggleDir={handleToggleDir}
+          onNewSessionWithDir={onNewSessionWithDir}
+          onRunProjectPinChange={handleRunProjectPinChange}
+          onRunProjectArchiveChange={handleRunProjectArchiveChange}
+          onDeleteProject={handleDeleteProject}
+        />
+      );
+    },
+    [
+      codeView,
+      compactRows,
+      expandedDirs,
+      expandedRecentDays,
+      handleDeleteProject,
+      handleRunProjectArchiveChange,
+      handleRunProjectPinChange,
+      handleToggleDir,
+      onNewSessionWithDir,
+      renderArchiveListItem,
+      renderSession,
+      t,
+    ],
+  );
+
+  const chatKeyExtractor = useCallback((item: ChatListItem) => {
+    if (item.kind === "session") {
+      return `session:${item.session.id}`;
+    }
+    if (item.kind === "archived-session") {
+      return `archived:${item.session.id}`;
+    }
+    return item.kind;
+  }, []);
+
+  const codeKeyExtractor = useCallback((item: CodeListItem) => {
+    if (item.kind === "project") {
+      return `project:${item.group.directory}`;
+    }
+    if (item.kind === "day") return `day:${item.group.key}`;
+    if (item.kind === "session") {
+      return `session:${item.session.id}`;
+    }
+    if (item.kind === "archived-session") {
+      return `archived:${item.session.id}`;
+    }
+    return item.kind;
+  }, []);
 
   const footer = (
     <View style={[styles.bottomBar, { borderTopColor: t.border }]}>
@@ -2200,7 +1926,6 @@ export function SessionDrawer({
             accessibilityRole="button"
             accessibilityLabel="Open settings"
             onPress={() => {
-              invalidateWorkerDmNavigation();
               onOpenSettings();
             }}
             style={styles.iconButton}
@@ -2226,38 +1951,49 @@ export function SessionDrawer({
 
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`New ${activeMode} thread`}
+        accessibilityLabel="New thread"
         onPress={() => {
           void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-          invalidateWorkerDmNavigation();
-          if (activeMode === "hive") {
-            onNewHiveSession();
-          } else {
-            onNewSession(activeMode);
-          }
+          onNewSession("code");
         }}
         style={styles.iconButton}
       >
         <SquarePlus size={22} color={t.mutedForeground} strokeWidth={1.8} />
       </Pressable>
 
-      {activeMode === "code"
-        ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="New Code thread in directory"
-            onPress={showPicker}
-            style={styles.iconButton}
-          >
-            <FolderPlus
-              size={22}
-              color={t.mutedForeground}
-              strokeWidth={1.8}
-            />
-          </Pressable>
-        )
-        : null}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="New thread in directory"
+        onPress={showPicker}
+        style={styles.iconButton}
+      >
+        <FolderPlus
+          size={22}
+          color={t.mutedForeground}
+          strokeWidth={1.8}
+        />
+      </Pressable>
     </View>
+  );
+
+  const trimmedSearchQuery = searchQuery.trim();
+  const handleSelectSearchHit = useCallback(
+    async (hit: ThreadSearchHitDto) => {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      const local = displaySessions.find((item) => item.id === hit.session_id);
+      if (local) {
+        onSelectSession(local);
+        return;
+      }
+      if (!client) return;
+      try {
+        const fetched = await client.getSession(hit.session_id);
+        onSelectSession(fetched.session);
+      } catch {
+        setSearchError("Unable to open thread");
+      }
+    },
+    [client, displaySessions, onSelectSession],
   );
 
   return (
@@ -2271,11 +2007,47 @@ export function SessionDrawer({
       retainContent={false}
     >
       <View style={styles.content}>
-        {activeMode === "code"
-          ? (
-            <View
-              style={[styles.threadControls, { borderBottomColor: t.border }]}
-            >
+        <View
+          style={[
+            styles.threadControls,
+            { borderBottomColor: t.border },
+          ]}
+        >
+          <View
+            style={[
+              styles.searchInputWrap,
+              {
+                backgroundColor: `${t.mutedForeground}0C`,
+                borderColor: t.border,
+              },
+            ]}
+          >
+            <Search size={15} color={t.mutedForeground} strokeWidth={1.8} />
+            <TextInput
+              value={searchQuery}
+              onChangeText={setSearchQuery}
+              placeholder="Search threads…"
+              placeholderTextColor={`${t.mutedForeground}80`}
+              accessibilityLabel="Search threads"
+              returnKeyType="search"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={[styles.searchInput, { color: t.foreground }]}
+            />
+            {searchQuery.length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Clear thread search"
+                hitSlop={8}
+                onPress={() => setSearchQuery("")}
+              >
+                <X size={15} color={t.mutedForeground} strokeWidth={1.9} />
+              </Pressable>
+            ) : null}
+          </View>
+
+          {activeMode === "code" ? (
+            <>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={codeView === "projects"
@@ -2321,25 +2093,82 @@ export function SessionDrawer({
                   ? <Rows3 size={19} color={t.foreground} strokeWidth={1.8} />
                   : <List size={19} color={t.foreground} strokeWidth={1.8} />}
               </Pressable>
-            </View>
-          )
-          : null}
-        {activeMode === "chat"
+            </>
+          ) : null}
+        </View>
+        {trimmedSearchQuery.length > 0 ? (
+          <FlatList
+            style={styles.list}
+            contentContainerStyle={styles.listContent}
+            data={searchHits}
+            keyExtractor={(hit) => `${hit.session_id}:${hit.message_id}`}
+            keyboardShouldPersistTaps="handled"
+            ListEmptyComponent={
+              searchLoading ? (
+                <View style={styles.searchEmptyWrap}>
+                  <ActivityIndicator color={t.thinking} />
+                </View>
+              ) : (
+                <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
+                  {searchError ?? `No matches for "${trimmedSearchQuery}"`}
+                </Text>
+              )
+            }
+            renderItem={({ item: hit }) => (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Open ${hit.session_title || "Untitled"}`}
+                onPress={() => void handleSelectSearchHit(hit)}
+                style={[
+                  styles.searchHitRow,
+                  {
+                    borderColor: t.border,
+                    backgroundColor:
+                      hit.session_id === activeSessionId
+                        ? `${t.userMessage}12`
+                        : t.background,
+                  },
+                ]}
+              >
+                <View style={styles.searchHitHeader}>
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.sessionTitle,
+                      {
+                        color:
+                          hit.session_id === activeSessionId
+                            ? t.userMessage
+                            : t.foreground,
+                      },
+                    ]}
+                  >
+                    {hit.session_title || "Untitled"}
+                  </Text>
+                  <Text
+                    style={[styles.sessionTime, { color: t.mutedForeground }]}
+                  >
+                    {formatTime(hit.created_at)}
+                  </Text>
+                </View>
+                <Text
+                  numberOfLines={2}
+                  style={[styles.searchHitSnippet, { color: t.mutedForeground }]}
+                >
+                  {hit.snippet.replace(/\s+/g, " ").trim()}
+                </Text>
+              </Pressable>
+            )}
+            showsVerticalScrollIndicator={false}
+          />
+        ) : activeMode === "chat"
           ? (
             <FlatList
               style={styles.list}
               contentContainerStyle={styles.listContent}
               data={chatListItems}
-              keyExtractor={(item) => {
-                if (item.kind === "session") {
-                  return `session:${item.session.id}`;
-                }
-                if (item.kind === "archived-session") {
-                  return `archived:${item.session.id}`;
-                }
-                return item.kind;
-              }}
-              extraData={displaySessions}
+              keyExtractor={chatKeyExtractor}
+              extraData={activeSessionId}
               renderItem={renderChatListItem}
               windowSize={7}
               maxToRenderPerBatch={10}
@@ -2348,68 +2177,13 @@ export function SessionDrawer({
               showsVerticalScrollIndicator={false}
             />
           )
-          : activeMode === "hive"
-          ? (
-            openGroupRoomId
-              ? (
-                <HiveGroupRoomView
-                  groupId={openGroupRoomId}
-                  onBack={() => {
-                    invalidateWorkerDmNavigation();
-                    setOpenGroupRoomId(null);
-                  }}
-                />
-              )
-              : (
-                <FlatList
-                  style={styles.list}
-                  contentContainerStyle={styles.listContent}
-                  data={hiveListItems}
-                  keyExtractor={(item) => {
-                    if (item.kind === "management") {
-                      return `management:${item.destination.id}`;
-                    }
-                    if (item.kind === "worker") {
-                      return `worker:${item.worker.id}`;
-                    }
-                    if (item.kind === "group") return `group:${item.group.id}`;
-                    if (item.kind === "hive-session") {
-                      return `hive:${item.session.id}`;
-                    }
-                    if (item.kind === "archived-session") {
-                      return `archived:${item.session.id}`;
-                    }
-                    return item.kind;
-                  }}
-                  extraData={displaySessions}
-                  renderItem={renderHiveListItem}
-                  windowSize={7}
-                  maxToRenderPerBatch={10}
-                  initialNumToRender={14}
-                  removeClippedSubviews={false}
-                  showsVerticalScrollIndicator={false}
-                />
-              )
-          )
           : (
             <FlatList
               style={styles.list}
               contentContainerStyle={styles.listContent}
               data={codeDisplayItems}
-              keyExtractor={(item) => {
-                if (item.kind === "project") {
-                  return `project:${item.group.directory}`;
-                }
-                if (item.kind === "day") return `day:${item.group.key}`;
-                if (item.kind === "session") {
-                  return `session:${item.session.id}`;
-                }
-                if (item.kind === "archived-session") {
-                  return `archived:${item.session.id}`;
-                }
-                return item.kind;
-              }}
-              extraData={displaySessions}
+              keyExtractor={codeKeyExtractor}
+              extraData={activeSessionId}
               renderItem={renderCodeListItem}
               windowSize={7}
               maxToRenderPerBatch={12}
@@ -2732,7 +2506,46 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 10,
+    gap: 8,
+  },
+  searchInputWrap: {
+    flex: 1,
+    minWidth: 0,
+    height: 36,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+  },
+  searchInput: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 13,
+    paddingVertical: 0,
+  },
+  searchEmptyWrap: {
+    paddingVertical: 32,
+    alignItems: "center",
+  },
+  searchHitRow: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginBottom: 6,
+    gap: 4,
+  },
+  searchHitHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  searchHitSnippet: {
+    fontSize: 12,
+    lineHeight: 17,
   },
   threadControlButton: {
     width: 36,

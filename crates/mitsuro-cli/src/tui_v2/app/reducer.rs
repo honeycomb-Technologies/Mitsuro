@@ -48,15 +48,6 @@ pub enum UiAction {
         action: DecisionAction,
     },
     ArtifactActivated(PartId),
-    ArtifactToggled(PartId),
-    ArtifactFullscreenChanged {
-        part_id: PartId,
-        fullscreen: bool,
-    },
-    ArtifactFollowLiveChanged {
-        part_id: PartId,
-        follow_live: bool,
-    },
     MotionPreferenceChanged(MotionPreference),
     ThemeChanged(crate::tui_v2::presentation::theme::ThemeKind),
     MotionAdvancedTo(u64),
@@ -85,6 +76,7 @@ pub fn reduce(state: &mut UiState, action: UiAction) -> Vec<UiEffect> {
             state.focus = FocusTarget::Composer;
             state.transcript = Default::default();
             state.artifacts.clear();
+            state.bump_artifacts_version();
             Vec::new()
         }
         UiAction::OverlayOpened(kind) => open_overlay(state, kind),
@@ -193,32 +185,7 @@ pub fn reduce(state: &mut UiState, action: UiAction) -> Vec<UiEffect> {
                 .entry(part_id)
                 .or_default()
                 .toggle_expanded();
-            Vec::new()
-        }
-        UiAction::ArtifactToggled(part_id) => {
-            state
-                .artifacts
-                .entry(part_id)
-                .or_default()
-                .toggle_expanded();
-            Vec::new()
-        }
-        UiAction::ArtifactFullscreenChanged {
-            part_id,
-            fullscreen,
-        } => {
-            state
-                .artifacts
-                .entry(part_id)
-                .or_default()
-                .set_fullscreen(fullscreen);
-            Vec::new()
-        }
-        UiAction::ArtifactFollowLiveChanged {
-            part_id,
-            follow_live,
-        } => {
-            state.artifacts.entry(part_id).or_default().follow_live = follow_live;
+            state.bump_artifacts_version();
             Vec::new()
         }
         UiAction::MotionPreferenceChanged(preference) => {
@@ -288,6 +255,12 @@ fn invoke(state: &mut UiState, action: ActionId) -> Vec<UiEffect> {
         ActionId::OpenPlanGoal => open_overlay(state, OverlayKind::PlanGoal),
         ActionId::ToggleSidebar => {
             state.sidebar_visible = !state.sidebar_visible;
+            if !state.sidebar_visible
+                && matches!(state.focus, FocusTarget::PlanDock | FocusTarget::PluginDock)
+            {
+                state.dock.plugin_focused = false;
+                state.focus = FocusTarget::Composer;
+            }
             Vec::new()
         }
         ActionId::OpenExtensions => open_overlay(state, OverlayKind::ExtensionsCenter),
@@ -404,16 +377,13 @@ fn unwind_nearest(state: &mut UiState) -> Vec<UiEffect> {
         if let Some(artifact) = state.artifacts.get_mut(part_id) {
             if artifact.fullscreen {
                 artifact.fullscreen = false;
+                state.bump_artifacts_version();
                 return Vec::new();
             }
         }
     }
 
     if let Some(overlay) = &mut state.overlay {
-        if overlay.phase.is_nested() {
-            overlay.phase = OverlayPhase::Ready;
-            return Vec::new();
-        }
         let id = overlay.id;
         close_overlay(state, id);
         return Vec::new();
@@ -421,8 +391,12 @@ fn unwind_nearest(state: &mut UiState) -> Vec<UiEffect> {
 
     if matches!(
         state.focus,
-        FocusTarget::Artifact { .. } | FocusTarget::Transcript { .. }
+        FocusTarget::Artifact { .. }
+            | FocusTarget::Transcript { .. }
+            | FocusTarget::PlanDock
+            | FocusTarget::PluginDock
     ) {
+        state.dock.plugin_focused = false;
         state.focus = FocusTarget::Composer;
         return Vec::new();
     }
@@ -489,6 +463,7 @@ fn activate_focused(state: &mut UiState) -> Vec<UiEffect> {
         .entry(part_id)
         .or_default()
         .toggle_expanded();
+    state.bump_artifacts_version();
     Vec::new()
 }
 
@@ -499,6 +474,7 @@ fn toggle_focused_fullscreen(state: &mut UiState) -> Vec<UiEffect> {
     };
     let artifact = state.artifacts.entry(part_id.clone()).or_default();
     artifact.set_fullscreen(!artifact.fullscreen);
+    state.bump_artifacts_version();
     state.focus = FocusTarget::Artifact { part_id };
     Vec::new()
 }
@@ -509,6 +485,7 @@ fn toggle_focused_follow_live(state: &mut UiState) -> Vec<UiEffect> {
     };
     let artifact = state.artifacts.entry(part_id.clone()).or_default();
     artifact.follow_live = !artifact.follow_live;
+    state.bump_artifacts_version();
     Vec::new()
 }
 
@@ -554,7 +531,7 @@ mod tests {
                 width: 120,
                 height: 36,
             },
-            UiAction::ArtifactToggled(part_id.clone()),
+            UiAction::ArtifactActivated(part_id.clone()),
             UiAction::FocusChanged(FocusTarget::Artifact { part_id }),
             UiAction::Invoke(ActionId::ToggleFullscreen),
             UiAction::MotionPreferenceChanged(MotionPreference::Off),

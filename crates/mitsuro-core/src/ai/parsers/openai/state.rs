@@ -63,6 +63,14 @@ impl OpenAIParser {
         Ok(emitted.insert(key))
     }
 
+    pub(super) fn mark_encrypted_reasoning_emitted(&self, key: String) -> anyhow::Result<bool> {
+        let mut emitted = self
+            .encrypted_reasoning_emitted
+            .lock()
+            .map_err(|error| anyhow::anyhow!("Encrypted reasoning state lock poisoned: {error}"))?;
+        Ok(emitted.insert(key))
+    }
+
     /// Lock tool accumulators with proper error handling
     pub(super) fn lock_tool_accumulators(
         &self,

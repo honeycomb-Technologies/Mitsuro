@@ -7,12 +7,10 @@ use mitsuro_core::agent::loop_events::LoopStopReason;
 use mitsuro_core::storage::Database;
 use mitsuro_core::SessionManager;
 
-use crate::apns::{ApnsEventType, ApnsPayload, ApnsService};
 use crate::push::{PushEventType, PushPayload, PushService};
 
-pub(crate) const APNS_CATEGORY_TOOL_APPROVAL: &str = "TOOL_APPROVAL";
-pub(crate) const APNS_CATEGORY_CHAT_SESSION: &str = "CHAT_SESSION";
-pub(crate) const APNS_CATEGORY_HIVE_SESSION: &str = "HIVE_SESSION";
+pub(crate) const NOTIFICATION_CATEGORY_TOOL_APPROVAL: &str = "TOOL_APPROVAL";
+pub(crate) const NOTIFICATION_CATEGORY_CHAT_SESSION: &str = "CHAT_SESSION";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NotificationTerminalDisposition {
@@ -94,72 +92,6 @@ pub(crate) fn chat_session_notification_data(kind: &str, session_id: &str) -> Va
     })
 }
 
-pub(crate) fn hive_session_notification_data(
-    kind: &str,
-    session_id: &str,
-    level: Option<&str>,
-    title: Option<&str>,
-) -> Value {
-    let mut data = json!({
-        "type": "hive_update",
-        "kind": kind,
-        "sessionId": session_id,
-        "focus": "hive",
-    });
-
-    if let Some(level) = level.filter(|value| !value.trim().is_empty()) {
-        data["level"] = Value::String(level.to_string());
-    }
-
-    if let Some(title) = title.map(str::trim).filter(|value| !value.is_empty()) {
-        data["title"] = Value::String(title.to_string());
-    }
-
-    data
-}
-
-pub(crate) fn with_hive_focus_ids(
-    mut data: Value,
-    worker_id: Option<&str>,
-    group_id: Option<&str>,
-) -> Value {
-    if let Some(id) = worker_id.map(str::trim).filter(|value| !value.is_empty()) {
-        data["workerId"] = Value::String(id.to_string());
-    }
-    if let Some(id) = group_id.map(str::trim).filter(|value| !value.is_empty()) {
-        data["groupId"] = Value::String(id.to_string());
-    }
-    data
-}
-
-pub(crate) fn resolve_hive_focus(
-    db_path: &Path,
-    session_id: &str,
-) -> (Option<String>, Option<String>) {
-    let Ok(db) = Database::new(db_path) else {
-        return (None, None);
-    };
-    let worker_id = db
-        .conn()
-        .query_row(
-            "SELECT id FROM hive_workers WHERE dm_session_id = ?1 LIMIT 1",
-            [session_id],
-            |row| row.get::<_, String>(0),
-        )
-        .ok();
-    let group_id = db
-        .conn()
-        .query_row(
-            "SELECT group_id FROM hive_runs
-             WHERE session_id = ?1 AND group_id IS NOT NULL
-             ORDER BY created_at DESC LIMIT 1",
-            [session_id],
-            |row| row.get::<_, String>(0),
-        )
-        .ok();
-    (worker_id, group_id)
-}
-
 pub(crate) fn tool_approval_notification_data(
     request_id: &str,
     session_id: &str,
@@ -199,41 +131,11 @@ pub(crate) fn fire_push(
     }
 }
 
-pub(crate) fn fire_apns(
-    apns_service: &Option<Arc<ApnsService>>,
-    user_id: Option<&str>,
-    payload: ApnsPayload,
-    event_type: ApnsEventType,
-) {
-    if let Some(svc) = apns_service.clone() {
-        let uid = user_id.map(String::from);
-        tokio::spawn(async move {
-            let live_payload = payload.clone();
-            let (stats, live_stats) = tokio::join!(
-                svc.notify_user_durable(uid.as_deref(), payload, event_type),
-                svc.notify_live_activities(uid.as_deref(), &live_payload, event_type),
-            );
-            tracing::info!(
-                event_type = event_type.as_str(),
-                attempted = stats.attempted,
-                sent = stats.sent,
-                stale_removed = stats.stale_removed,
-                failed = stats.failed,
-                live_activity_attempted = live_stats.attempted,
-                live_activity_sent = live_stats.sent,
-                live_activity_failed = live_stats.failed,
-                "APNs event dispatched"
-            );
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        chat_session_notification_data, hive_session_notification_data,
-        notification_terminal_disposition, tool_approval_notification_data, with_hive_focus_ids,
-        NotificationTerminalDisposition,
+        chat_session_notification_data, notification_terminal_disposition,
+        tool_approval_notification_data, NotificationTerminalDisposition,
     };
     use mitsuro_core::agent::loop_events::LoopStopReason;
 
@@ -248,41 +150,14 @@ mod tests {
     }
 
     #[test]
-    fn hive_session_notification_data_carries_focus_kind_and_metadata() {
-        let data =
-            hive_session_notification_data("user_message", "session-2", Some("info"), Some("Crew"));
-
-        assert_eq!(data["type"], "hive_update");
-        assert_eq!(data["kind"], "user_message");
-        assert_eq!(data["sessionId"], "session-2");
-        assert_eq!(data["focus"], "hive");
-        assert_eq!(data["level"], "info");
-        assert_eq!(data["title"], "Crew");
-    }
-
-    #[test]
     fn tool_approval_notification_data_carries_focus() {
-        let data = tool_approval_notification_data("req-1", "session-3", "bash", "hive");
+        let data = tool_approval_notification_data("req-1", "session-3", "bash", "chat");
 
         assert_eq!(data["type"], "tool_approval");
         assert_eq!(data["requestId"], "req-1");
         assert_eq!(data["sessionId"], "session-3");
         assert_eq!(data["toolName"], "bash");
-        assert_eq!(data["focus"], "hive");
-    }
-
-    #[test]
-    fn hive_notification_data_can_carry_worker_and_group_ids() {
-        let data = with_hive_focus_ids(
-            hive_session_notification_data("user_message", "session-2", Some("info"), Some("Crew")),
-            Some("worker-9"),
-            Some("group-3"),
-        );
-
-        assert_eq!(data["workerId"], "worker-9");
-        assert_eq!(data["groupId"], "group-3");
-        assert_eq!(data["sessionId"], "session-2");
-        assert_eq!(data["focus"], "hive");
+        assert_eq!(data["focus"], "chat");
     }
 
     #[test]

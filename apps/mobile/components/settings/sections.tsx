@@ -27,7 +27,6 @@ import {
 } from "lucide-react-native";
 
 import type {
-  McpServerResponse,
   PortEntry,
   PreviewSettings,
   PreviewSettingsPatch,
@@ -39,6 +38,7 @@ import type { ColorScheme } from "@mitsuro/ui";
 import * as Haptics from "../../platform/haptics";
 import { openURL } from "../../platform/linking";
 import { useThemeContext } from "../../hooks/useTheme";
+import { ProviderLogo, hasProviderLogoSvg } from "../brand";
 import { GlassCard } from "../ui/GlassCard";
 import {
   ActiveOAuthFlow,
@@ -80,116 +80,6 @@ export function SettingsHeader({ onClose }: { onClose?: () => void }) {
         </Pressable>
       ) : null}
     </View>
-  );
-}
-export function DiagnosticsSection({
-  mode,
-  runId,
-  eventCount,
-  nativePayloadCount,
-  approximateBytes,
-  uploadState,
-  completionPending,
-  isConnected,
-  onStart,
-  onStopAndUpload,
-  onUpload,
-}: {
-  mode: "baseline" | "stress";
-  runId: string | null;
-  eventCount: number;
-  nativePayloadCount: number;
-  approximateBytes: number;
-  uploadState: "idle" | "pending" | "uploading" | "uploaded" | "failed" | "unavailable";
-  completionPending: boolean;
-  isConnected: boolean;
-  onStart: () => void;
-  onStopAndUpload: () => void;
-  onUpload: () => void;
-}) {
-  const { theme } = useThemeContext();
-  const t = theme.colors;
-  const statusTone = uploadState === "uploaded"
-    ? "success"
-    : uploadState === "failed" || uploadState === "unavailable"
-      ? "error"
-      : mode === "stress" || uploadState === "pending"
-        ? "warning"
-        : "neutral";
-
-  return (
-    <>
-      <GlassCard compact>
-        <View style={styles.stack}>
-          <View style={styles.subsectionHeader}>
-            <View style={styles.rowContent}>
-              <Text style={[styles.rowTitle, { color: t.foreground }]}>Stress capture</Text>
-              <Text style={[styles.rowSubtitle, { color: t.mutedForeground }]}>
-                {runId ? `Run ${runId.slice(-12)}` : "Recorder starting…"}
-              </Text>
-            </View>
-            <Pill
-              label={mode === "stress" ? "Recording" : uploadState}
-              tone={statusTone}
-            />
-          </View>
-
-          <View style={styles.pillRow}>
-            <Pill label={`${eventCount} events`} tone="info" />
-            {nativePayloadCount > 0 ? (
-              <Pill label={`${nativePayloadCount} native reports`} tone="warning" />
-            ) : null}
-            <Pill label={`${Math.ceil(approximateBytes / 1024)} KB`} />
-            <Pill label="No chat or file content" tone="success" />
-          </View>
-
-          <View style={styles.actionsWrap}>
-            {mode === "stress" ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={isConnected
-                  ? "Stop and upload diagnostic capture"
-                  : "Stop and save diagnostic capture"}
-                onPress={onStopAndUpload}
-                style={[styles.smallActionBtn, { borderColor: t.border }]}
-              >
-                <Square size={14} color={t.warning} strokeWidth={1.8} />
-                <Text style={[styles.smallActionText, { color: t.warning }]}>Stop & {isConnected ? "upload" : "save"}</Text>
-              </Pressable>
-            ) : (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Start diagnostic capture"
-                onPress={onStart}
-                disabled={!runId || completionPending || uploadState === "uploading"}
-                style={[styles.smallActionBtn, { borderColor: t.border }]}
-              >
-                <Play size={14} color={t.userMessage} strokeWidth={1.8} />
-                <Text style={[styles.smallActionText, { color: t.userMessage }]}>Start 10-minute capture</Text>
-              </Pressable>
-            )}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={mode === "stress"
-                ? "Upload diagnostic checkpoint"
-                : "Upload diagnostics now"}
-              onPress={onUpload}
-              disabled={!isConnected || uploadState === "uploading" || (eventCount === 0 && nativePayloadCount === 0)}
-              style={[styles.smallActionBtn, { borderColor: t.border }]}
-            >
-              {uploadState === "uploading" ? (
-                <ActivityIndicator color={t.foreground} size="small" />
-              ) : (
-                <Upload size={14} color={t.foreground} strokeWidth={1.8} />
-              )}
-              <Text style={[styles.smallActionText, { color: t.foreground }]}>
-                {mode === "stress" ? "Upload checkpoint" : "Upload now"}
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-      </GlassCard>
-    </>
   );
 }
 
@@ -362,33 +252,43 @@ export function ProvidersSection({
   providersLoading,
   providers,
   providerForms,
+  providerUrlForms,
+  providerContextForms,
   providerBusyKey,
   providerMessage,
   activeOAuthFlow,
   oauthCode,
   onProviderFormChange,
+  onProviderUrlFormChange,
+  onProviderContextFormChange,
   onSaveCredential,
   onDeleteCredential,
   onStartOAuth,
   onExchangeOAuthCode,
   onRevokeOAuth,
   onOauthCodeChange,
+  onRefreshModels,
 }: {
   isConnected: boolean;
   providersLoading: boolean;
   providers: ProviderStatus[];
   providerForms: ProviderFormState;
+  providerUrlForms: ProviderFormState;
+  providerContextForms: ProviderFormState;
   providerBusyKey: string | null;
   providerMessage: string | null;
   activeOAuthFlow: ActiveOAuthFlow | null;
   oauthCode: string;
   onProviderFormChange: (providerId: string, value: string) => void;
+  onProviderUrlFormChange: (providerId: string, value: string) => void;
+  onProviderContextFormChange: (providerId: string, value: string) => void;
   onSaveCredential: (providerId: string) => void;
   onDeleteCredential: (providerId: string) => void;
   onStartOAuth: (providerId: string) => void;
   onExchangeOAuthCode: () => void;
   onRevokeOAuth: (providerId: string) => void;
   onOauthCodeChange: (value: string) => void;
+  onRefreshModels?: () => void;
 }) {
   const { theme } = useThemeContext();
   const t = theme.colors;
@@ -396,12 +296,225 @@ export function ProvidersSection({
   const [expandedProviderId, setExpandedProviderId] = useState<string | null>(
     null,
   );
+  const cloudProviders = providers.filter((provider) => !provider.is_local);
+  const localProviders = providers.filter((provider) => Boolean(provider.is_local));
+
+  const renderProviderRow = (provider: ProviderStatus) => {
+    const draft = providerForms[provider.id] ?? "";
+    const urlDraft =
+      providerUrlForms[provider.id] ??
+      provider.base_url ??
+      provider.default_base_url ??
+      "";
+    const contextDraft =
+      providerContextForms[provider.id] ??
+      (provider.context_window != null ? String(provider.context_window) : "");
+    const expanded = expandedProviderId === provider.id;
+    const isLocal = Boolean(provider.is_local);
+    const ready = provider.configured || provider.has_oauth;
+    const canSave = isLocal ? Boolean(urlDraft.trim()) : Boolean(draft.trim());
+
+    return (
+      <View key={provider.id} style={[styles.subsection, { borderColor: t.border }]}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded }}
+          onPress={() =>
+            setExpandedProviderId((current) =>
+              current === provider.id ? null : provider.id,
+            )
+          }
+          style={styles.subsectionHeader}
+        >
+          <View
+            style={[
+              styles.providerLogoBadge,
+              {
+                backgroundColor: g.background,
+                borderColor: ready ? t.border : g.border,
+              },
+            ]}
+          >
+            {hasProviderLogoSvg(provider.id) ? (
+              <ProviderLogo
+                providerId={provider.id}
+                label={provider.name}
+                color={ready ? t.foreground : t.mutedForeground}
+                size={16}
+              />
+            ) : (
+              <Cpu
+                size={15}
+                color={ready ? t.foreground : t.mutedForeground}
+                strokeWidth={1.8}
+              />
+            )}
+          </View>
+          <View style={styles.rowContent}>
+            <Text style={[styles.rowTitle, { color: t.foreground }]}>{provider.name}</Text>
+            {isLocal && (provider.base_url || provider.default_base_url) ? (
+              <Text
+                numberOfLines={1}
+                style={[styles.rowSubtitle, { color: t.mutedForeground }]}
+              >
+                {provider.base_url ?? provider.default_base_url}
+                {provider.context_window ? ` · ${provider.context_window} ctx` : ""}
+              </Text>
+            ) : null}
+          </View>
+          <Text
+            style={[
+              styles.rowSubtitle,
+              { color: ready ? t.success : t.mutedForeground },
+            ]}
+          >
+            {ready ? (isLocal ? "Connected" : "Ready") : "Not configured"}
+          </Text>
+          {expanded ? (
+            <ChevronDown size={16} color={t.mutedForeground} />
+          ) : (
+            <ChevronRight size={16} color={t.mutedForeground} />
+          )}
+        </Pressable>
+
+        {expanded ? (
+          <>
+            {isLocal ? (
+              <>
+                <View
+                  style={[
+                    styles.inputWrap,
+                    { backgroundColor: g.background, borderColor: g.border },
+                  ]}
+                >
+                  <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>
+                    ENDPOINT URL
+                  </Text>
+                  <TextInput
+                    style={[styles.input, { color: t.foreground }]}
+                    value={urlDraft}
+                    onChangeText={(value) => onProviderUrlFormChange(provider.id, value)}
+                    placeholder={provider.default_base_url ?? "http://127.0.0.1:8080"}
+                    placeholderTextColor={`${t.mutedForeground}60`}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                </View>
+
+                <View
+                  style={[
+                    styles.inputWrap,
+                    { backgroundColor: g.background, borderColor: g.border },
+                  ]}
+                >
+                  <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>
+                    CONTEXT LIMIT (OPTIONAL)
+                  </Text>
+                  <TextInput
+                    style={[styles.input, { color: t.foreground }]}
+                    value={contextDraft}
+                    onChangeText={(value) =>
+                      onProviderContextFormChange(provider.id, value)
+                    }
+                    placeholder="Auto (e.g. 10240 for 12GB GPU)"
+                    placeholderTextColor={`${t.mutedForeground}60`}
+                    keyboardType="number-pad"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                </View>
+              </>
+            ) : null}
+
+            <View
+              style={[
+                styles.inputWrap,
+                { backgroundColor: g.background, borderColor: g.border },
+              ]}
+            >
+              <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>
+                {isLocal ? "API KEY (OPTIONAL)" : "API KEY"}
+              </Text>
+              <TextInput
+                style={[styles.input, { color: t.foreground }]}
+                value={draft}
+                onChangeText={(value) => onProviderFormChange(provider.id, value)}
+                placeholder={
+                  isLocal
+                    ? "Optional bearer token for remote/protected server"
+                    : provider.id === "opencode_go" || provider.id === "opencode"
+                      ? "oc_sk_... (OpenCode Console API key)"
+                      : `Set ${provider.name} key`
+                }
+                placeholderTextColor={`${t.mutedForeground}60`}
+                autoCapitalize="none"
+                autoCorrect={false}
+                secureTextEntry
+              />
+            </View>
+
+            <View style={styles.actionsWrap}>
+              <Pressable
+                onPress={() => onSaveCredential(provider.id)}
+                disabled={!canSave || providerBusyKey === `save:${provider.id}`}
+                style={[styles.smallActionBtn, { borderColor: t.border }]}
+              >
+                {providerBusyKey === `save:${provider.id}` ? (
+                  <ActivityIndicator color={t.userMessage} size="small" />
+                ) : (
+                  <Text style={[styles.smallActionText, { color: t.userMessage }]}>
+                    {isLocal ? (ready ? "Save Endpoint" : "Connect") : "Save Key"}
+                  </Text>
+                )}
+              </Pressable>
+
+              {provider.configured ? (
+                <Pressable
+                  onPress={() => onDeleteCredential(provider.id)}
+                  disabled={providerBusyKey === `delete:${provider.id}`}
+                  style={[styles.smallActionBtn, { borderColor: t.border }]}
+                >
+                  <Text style={[styles.smallActionText, { color: t.error }]}>
+                    {isLocal ? "Disconnect" : "Delete Key"}
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {provider.supports_oauth ? (
+                <Pressable
+                  onPress={() => onStartOAuth(provider.id)}
+                  disabled={providerBusyKey === `oauth:${provider.id}`}
+                  style={[styles.smallActionBtn, { borderColor: t.border }]}
+                >
+                  <Text style={[styles.smallActionText, { color: t.foreground }]}>
+                    Start OAuth
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {provider.has_oauth ? (
+                <Pressable
+                  onPress={() => onRevokeOAuth(provider.id)}
+                  disabled={providerBusyKey === `revoke:${provider.id}`}
+                  style={[styles.smallActionBtn, { borderColor: t.border }]}
+                >
+                  <Text style={[styles.smallActionText, { color: t.warning }]}>
+                    Revoke OAuth
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </>
+        ) : null}
+      </View>
+    );
+  };
 
   return (
     <>
       <GlassCard compact>
         {!isConnected ? (
-          <Text style={[styles.emptyText, { color: t.mutedForeground }]}> 
+          <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
             Connect to a server to manage provider credentials.
           </Text>
         ) : providersLoading ? (
@@ -416,114 +529,45 @@ export function ProvidersSection({
               tone={
                 providerMessage?.includes("saved") ||
                 providerMessage?.includes("connected") ||
-                providerMessage?.includes("revoked")
+                providerMessage?.includes("disconnected") ||
+                providerMessage?.includes("revoked") ||
+                providerMessage?.includes("refreshed")
                   ? "info"
                   : "error"
               }
             />
-            {providers.map((provider) => {
-              const draft = providerForms[provider.id] ?? "";
-              const expanded = expandedProviderId === provider.id;
-              const ready = provider.configured || provider.has_oauth;
-              return (
-                <View key={provider.id} style={[styles.subsection, { borderColor: t.border }]}> 
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityState={{ expanded }}
-                    onPress={() =>
-                      setExpandedProviderId((current) =>
-                        current === provider.id ? null : provider.id,
-                      )
-                    }
-                    style={styles.subsectionHeader}
-                  >
-                    <View style={styles.rowContent}>
-                      <Text style={[styles.rowTitle, { color: t.foreground }]}>{provider.name}</Text>
-                    </View>
-                    <Text
-                      style={[
-                        styles.rowSubtitle,
-                        { color: ready ? t.success : t.mutedForeground },
-                      ]}
-                    >
-                      {ready ? "Ready" : "Not configured"}
-                    </Text>
-                    {expanded ? (
-                      <ChevronDown size={16} color={t.mutedForeground} />
-                    ) : (
-                      <ChevronRight size={16} color={t.mutedForeground} />
-                    )}
-                  </Pressable>
-
-                  {expanded ? (
-                    <>
-                  <View
-                    style={[
-                      styles.inputWrap,
-                      { backgroundColor: g.background, borderColor: g.border },
-                    ]}
-                  >
-                    <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>API KEY</Text>
-                    <TextInput
-                      style={[styles.input, { color: t.foreground }]}
-                      value={draft}
-                      onChangeText={(value) => onProviderFormChange(provider.id, value)}
-                      placeholder={`Set ${provider.name} key`}
-                      placeholderTextColor={`${t.mutedForeground}60`}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      secureTextEntry
-                    />
-                  </View>
-
-                  <View style={styles.actionsWrap}>
-                    <Pressable
-                      onPress={() => onSaveCredential(provider.id)}
-                      disabled={!draft.trim() || providerBusyKey === `save:${provider.id}`}
-                      style={[styles.smallActionBtn, { borderColor: t.border }]}
-                    >
-                      {providerBusyKey === `save:${provider.id}` ? (
-                        <ActivityIndicator color={t.userMessage} size="small" />
-                      ) : (
-                        <Text style={[styles.smallActionText, { color: t.userMessage }]}>Save Key</Text>
-                      )}
-                    </Pressable>
-
-                    {provider.configured ? (
-                      <Pressable
-                        onPress={() => onDeleteCredential(provider.id)}
-                        disabled={providerBusyKey === `delete:${provider.id}`}
-                        style={[styles.smallActionBtn, { borderColor: t.border }]}
-                      >
-                        <Text style={[styles.smallActionText, { color: t.error }]}>Delete Key</Text>
-                      </Pressable>
-                    ) : null}
-
-                    {provider.supports_oauth ? (
-                      <Pressable
-                        onPress={() => onStartOAuth(provider.id)}
-                        disabled={providerBusyKey === `oauth:${provider.id}`}
-                        style={[styles.smallActionBtn, { borderColor: t.border }]}
-                      >
-                        <Text style={[styles.smallActionText, { color: t.foreground }]}>Start OAuth</Text>
-                      </Pressable>
-                    ) : null}
-
-                    {provider.has_oauth ? (
-                      <Pressable
-                        onPress={() => onRevokeOAuth(provider.id)}
-                        disabled={providerBusyKey === `revoke:${provider.id}`}
-                        style={[styles.smallActionBtn, { borderColor: t.border }]}
-                      >
-                        <Text style={[styles.smallActionText, { color: t.warning }]}>Revoke OAuth</Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                    </>
-                  ) : null}
-                </View>
-              );
-            })}
+            {onRefreshModels ? (
+              <View style={styles.actionsWrap}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Refresh model catalog"
+                  disabled={providerBusyKey === "refresh:models"}
+                  onPress={onRefreshModels}
+                  style={[styles.smallActionBtn, { borderColor: t.border }]}
+                >
+                  <RefreshCw size={14} color={t.foreground} strokeWidth={1.8} />
+                  <Text style={[styles.smallActionText, { color: t.foreground }]}>
+                    {providerBusyKey === "refresh:models"
+                      ? "Refreshing models…"
+                      : "Refresh models"}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+            {cloudProviders.map(renderProviderRow)}
+            {localProviders.length > 0 ? (
+              <>
+                <Text
+                  style={[
+                    styles.inputLabel,
+                    { color: t.mutedForeground, marginTop: 8 },
+                  ]}
+                >
+                  LOCAL & SELF-HOSTED
+                </Text>
+                {localProviders.map(renderProviderRow)}
+              </>
+            ) : null}
 
             {activeOAuthFlow ? (
               <View style={[styles.subsection, { borderColor: t.border }]}> 
@@ -584,98 +628,6 @@ export function ProvidersSection({
                 )}
               </View>
             ) : null}
-          </View>
-        )}
-      </GlassCard>
-    </>
-  );
-}
-
-export function McpSection({
-  isConnected,
-  loading,
-  mcpServers,
-  busyKey,
-  message,
-  onReload,
-  onToggle,
-}: {
-  isConnected: boolean;
-  loading: boolean;
-  mcpServers: McpServerResponse[];
-  busyKey: string | null;
-  message: string | null;
-  onReload: () => void;
-  onToggle: (server: McpServerResponse) => void;
-}) {
-  const { theme } = useThemeContext();
-  const t = theme.colors;
-
-  return (
-    <>
-      <GlassCard compact>
-        {!isConnected ? (
-          <Text style={[styles.emptyText, { color: t.mutedForeground }]}>Connect to a server to inspect MCP servers.</Text>
-        ) : loading ? (
-          <View style={styles.loadingRow}>
-            <ActivityIndicator color={t.userMessage} size="small" />
-            <Text style={[styles.loadingText, { color: t.mutedForeground }]}>Loading MCP servers…</Text>
-          </View>
-        ) : (
-          <View style={styles.stack}>
-            <MessageBanner text={message} />
-            <View style={styles.actionsWrap}>
-              <Pressable
-                onPress={onReload}
-                disabled={busyKey === "reload"}
-                style={[styles.smallActionBtn, { borderColor: t.border }]}
-              >
-                <RefreshCw size={14} color={t.foreground} strokeWidth={1.8} />
-                <Text style={[styles.smallActionText, { color: t.foreground }]}>Reload Config</Text>
-              </Pressable>
-            </View>
-
-            {mcpServers.map((server) => (
-              <View key={server.name} style={[styles.subsection, { borderColor: t.border }]}> 
-                <View style={styles.subsectionHeader}>
-                  <View style={styles.rowContent}>
-                    <Text style={[styles.rowTitle, { color: t.foreground }]}>{server.name}</Text>
-                    <Text style={[styles.rowSubtitle, { color: t.mutedForeground }]}> 
-                      {server.server_type} • {server.tool_count} tools
-                    </Text>
-                  </View>
-                  <Pill
-                    label={server.connected ? "Connected" : server.status}
-                    tone={server.connected ? "success" : server.error ? "error" : "warning"}
-                  />
-                </View>
-
-                {server.tools.length ? (
-                  <Text style={[styles.rowSubtitle, { color: t.mutedForeground }]}> 
-                    {server.tools.map((tool) => tool.name).join(", ")}
-                  </Text>
-                ) : null}
-                {server.error ? (
-                  <Text style={[styles.errorText, { color: t.error }]}>{server.error}</Text>
-                ) : null}
-
-                <View style={styles.actionsWrap}>
-                  <Pressable
-                    onPress={() => onToggle(server)}
-                    disabled={busyKey === server.name}
-                    style={[styles.smallActionBtn, { borderColor: t.border }]}
-                  >
-                    {busyKey === server.name ? (
-                      <ActivityIndicator color={t.userMessage} size="small" />
-                    ) : (
-                      <Text style={[styles.smallActionText, { color: t.userMessage }]}> 
-                        {server.connected ? "Disconnect" : "Connect"}
-                      </Text>
-                    )}
-                  </Pressable>
-                </View>
-              </View>
-            ))}
           </View>
         )}
       </GlassCard>

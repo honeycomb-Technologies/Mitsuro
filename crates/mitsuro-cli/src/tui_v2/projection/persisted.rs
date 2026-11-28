@@ -19,6 +19,7 @@ pub struct PersistedMessage {
 }
 
 impl PersistedMessage {
+    #[cfg(test)]
     pub fn new(id: impl Into<String>, message: ModelMessage) -> Self {
         Self {
             id: Some(id.into()),
@@ -63,6 +64,16 @@ pub(super) fn project_persisted_messages(
                     .id
                     .clone()
                     .unwrap_or_else(|| format!("message:{message_index}"));
+                if attachments.is_empty() {
+                    if let Some(completed) = mitsuro_core::agent::parse_child_completion_text(&text)
+                    {
+                        projection.push_child_completion_notice(
+                            &format!("child-complete:{message_id}"),
+                            &completed,
+                        );
+                        continue;
+                    }
+                }
                 projection.push_user_prompt(&message_id, text, attachments, false);
             }
             Role::Assistant => {
@@ -102,7 +113,14 @@ fn project_assistant_content(
     let mut attachment_ordinal = 0;
     for content in contents {
         match content {
-            Content::Text { text } => projection.append_agent_text(text, Vec::new()),
+            Content::Text { text, citations } => projection.append_agent_text(
+                text,
+                citations
+                    .iter()
+                    .cloned()
+                    .map(super::live::map_citation)
+                    .collect(),
+            ),
             Content::Thinking {
                 thinking,
                 signature,
@@ -195,7 +213,7 @@ fn user_content(contents: &[Content], message_index: usize) -> (String, Vec<Atta
 
     for content in contents {
         match content {
-            Content::Text { text: value } => {
+            Content::Text { text: value, .. } => {
                 if !text.is_empty() {
                     text.push('\n');
                 }
@@ -247,9 +265,7 @@ mod tests {
             &[
                 ModelMessage {
                     role: Role::User,
-                    content: vec![Content::Text {
-                        text: "inspect".to_owned(),
-                    }],
+                    content: vec![Content::text("inspect".to_owned())],
                 },
                 ModelMessage {
                     role: Role::Assistant,

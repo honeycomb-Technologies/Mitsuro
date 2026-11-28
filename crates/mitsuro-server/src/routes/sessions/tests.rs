@@ -10,8 +10,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use mitsuro_core::agent::loop_events::{LoopEvent, LoopStopReason};
 use mitsuro_core::agent::{
-    effective_context_window_for_runtime, AgentCancellation,
-    DelegatedRunStage as CoreDelegatedRunStage, LoopInput, UserHookManager,
+    effective_context_window_for_runtime, AgentCancellation, LoopInput, UserHookManager,
 };
 use mitsuro_core::ai::models::{
     create_model_registry, ApiFormat, ModelCatalogSource, ModelKey, ModelMetadata,
@@ -23,12 +22,9 @@ use mitsuro_core::process::ProcessRegistry;
 use mitsuro_core::skills::SkillsManager;
 use mitsuro_core::storage::credentials::CredentialStore;
 use mitsuro_core::storage::{
-    Database, DelegatedRunAgentSnapshot, DelegatedRunRole, DelegatedRunScope, DelegatedRunSnapshot,
-    DelegatedRunStartInput, DelegatedRunStore, HiveGroupStore, HiveGroupWorkerLaneStore,
-    HiveWorkerStore, NewHiveGroup, NewHiveGroupWorkerLane, NewHiveWorker, PartialAssistantState,
-    PendingInteractionSnapshot, PendingPlanTaskSnapshot, RecoveryDecision,
-    RecoveryNonResumableReason, RecoveryStatus, RecoveryToolCall, RuntimeTraceEvent,
-    RuntimeTraceStore, SessionRecoveryState, SessionType, WorkspaceMode,
+    Database, PartialAssistantState, PendingInteractionSnapshot, PendingPlanTaskSnapshot,
+    RecoveryDecision, RecoveryNonResumableReason, RecoveryStatus, RecoveryToolCall,
+    RuntimeTraceEvent, RuntimeTraceStore, SessionRecoveryState, SessionType, WorkspaceMode,
 };
 use mitsuro_core::tools::registry::ToolRegistry;
 use mitsuro_core::workflow::{
@@ -38,7 +34,7 @@ use mitsuro_core::workflow::{
 use super::crud::{GetSessionQuery, ListSessionsQuery};
 use super::workflow::{execute_workflow_command, get_workflow, WorkflowCommand};
 use super::*;
-use crate::auth::{AuthenticatedUser, CurrentUser};
+use crate::routes::test_support::current_user;
 use crate::types::{
     CreateSessionRequest, PinchRequest, SessionPresenceHeartbeatRequest, UpdateSessionRequest,
 };
@@ -56,6 +52,7 @@ fn create_test_state() -> (AppState, PathBuf) {
     (
         AppState {
             server_port: 3000,
+            db_pool: mitsuro_core::storage::DatabasePool::new(&db_path).expect("db pool"),
             db_path: Arc::new(db_path),
             working_dir: Arc::new(working_dir.clone()),
             ai_client: None,
@@ -70,7 +67,11 @@ fn create_test_state() -> (AppState, PathBuf) {
             session_locks: Arc::new(RwLock::new(HashMap::new())),
             session_inputs: Arc::new(RwLock::new(HashMap::new())),
             session_presence: Arc::new(RwLock::new(HashMap::new())),
-            delegated_state: Arc::new(RwLock::new(HashMap::new())),
+            session_control_leases: Arc::new(RwLock::new(
+                crate::control_leases::SessionControlLeaseRegistry::default(),
+            )),
+            agent_streams: Arc::new(RwLock::new(crate::agent_streams::AgentStreamHub::default())),
+            sync_hub: Arc::new(crate::sync_hub::SyncHub::default()),
             remote_access: Arc::new(RwLock::new(crate::remote_access::RemoteAccessConfig {
                 enabled: true,
                 token: "test-token".to_string(),
@@ -79,9 +80,10 @@ fn create_test_state() -> (AppState, PathBuf) {
             peak_rss_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             peak_virtual_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             push_service: None,
-            apns_service: None,
             oauth_flows: Arc::new(Mutex::new(HashMap::new())),
-            hive_runtime: crate::hive_runtime::HiveRuntimeManager::new(),
+            scheduler: crate::scheduler::SchedulerService::new(),
+            terminal_manager: Arc::new(crate::routes::terminals::TerminalManager::production()),
+            browser_runtime: Arc::new(crate::routes::browser::AtlasRuntime::default()),
         },
         temp_dir,
     )
@@ -97,11 +99,167 @@ fn create_test_user(state: &AppState, user_id: &str) {
         .expect("user should insert");
 }
 
-fn current_user(user_id: &str, home_dir: &std::path::Path) -> CurrentUser {
-    CurrentUser(AuthenticatedUser {
-        user_id: Some(user_id.to_string()),
-        home_dir: Some(home_dir.to_path_buf()),
-    })
+async fn code_control_headers(state: &AppState, session_id: &str) -> HeaderMap {
+    let lease = state
+        .session_control_leases
+        .write()
+        .await
+        .take(session_id, "server-test-controller".to_owned(), false)
+        .expect("test controller should acquire the exact Code session lease");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        crate::control_leases::CONTROL_LEASE_HEADER,
+        lease.lease_token.parse().expect("lease token header value"),
+    );
+    headers
+}
+
+fn create_owned_code_session(state: &AppState, user_id: &str, title: &str) -> String {
+    SessionManager::new(Database::new(&state.db_path).expect("database should open"))
+        .create_session_for_user_with_config(
+            title,
+            None,
+            Some(state.working_dir.to_string_lossy().as_ref()),
+            Some(state.working_dir.to_string_lossy().as_ref()),
+            WorkspaceMode::Selected,
+            Some(user_id),
+            None,
+            SessionType::Code,
+        )
+        .expect("Code session should create")
+}
+
+#[tokio::test]
+async fn code_agent_control_is_exact_owner_scoped_and_public_summary_has_no_token() {
+    let (state, _temp_dir) = create_test_state();
+    create_test_user(&state, "alice");
+    create_test_user(&state, "bob");
+    let session_id = create_owned_code_session(&state, "alice", "Controlled Code Agent");
+
+    let denied = get_session_control(
+        State(state.clone()),
+        Some(current_user("bob", state.working_dir.as_ref())),
+        Path(session_id.clone()),
+    )
+    .await;
+    assert!(matches!(denied, Err(AppError::NotFound(_))));
+
+    let Json(taken) = take_session_control(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id.clone()),
+        Json(crate::types::TakeSessionControlRequest {
+            client_id: "canvas-a".to_owned(),
+            force: false,
+        }),
+    )
+    .await
+    .expect("owner should take control");
+    assert_eq!(taken.lease.client_id, "canvas-a");
+
+    let Json(summary) = get_session_control(
+        State(state),
+        Some(current_user("alice", std::path::Path::new("/tmp"))),
+        Path(session_id),
+    )
+    .await
+    .expect("owner should read summary");
+    assert_eq!(summary.ttl_seconds, 15);
+    assert_eq!(
+        summary
+            .controller
+            .as_ref()
+            .map(|value| value.client_id.as_str()),
+        Some("canvas-a")
+    );
+    let json = serde_json::to_value(summary).expect("summary should serialize");
+    assert!(json.get("lease_token").is_none());
+    assert!(json["controller"].get("lease_token").is_none());
+}
+
+#[tokio::test]
+async fn code_agent_observer_stream_is_exact_owner_scoped() {
+    let (state, _temp_dir) = create_test_state();
+    create_test_user(&state, "alice");
+    create_test_user(&state, "bob");
+    let session_id = create_owned_code_session(&state, "alice", "Observed Code Agent");
+
+    let denied = observe_agent_stream(
+        State(state.clone()),
+        Some(current_user("bob", state.working_dir.as_ref())),
+        Path(session_id.clone()),
+        Query(super::stream::ObserveAgentStreamQuery::default()),
+    )
+    .await;
+    assert!(matches!(denied, Err(AppError::NotFound(_))));
+
+    let stream = observe_agent_stream(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id),
+        Query(super::stream::ObserveAgentStreamQuery::default()),
+    )
+    .await
+    .expect("owner can attach an observer");
+    drop(stream);
+}
+
+#[tokio::test]
+async fn code_agent_surfaces_co_control_and_transfer_cleanly_for_same_owner() {
+    let (state, _temp_dir) = create_test_state();
+    create_test_user(&state, "alice");
+    let session_id = create_owned_code_session(&state, "alice", "Lease Transfer");
+    let Json(first) = take_session_control(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id.clone()),
+        Json(crate::types::TakeSessionControlRequest {
+            client_id: "canvas-a".to_owned(),
+            force: false,
+        }),
+    )
+    .await
+    .expect("first claim");
+
+    let Json(second) = take_session_control(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id.clone()),
+        Json(crate::types::TakeSessionControlRequest {
+            client_id: "canvas-b".to_owned(),
+            force: false,
+        }),
+    )
+    .await
+    .expect("seamless transfer for same owner");
+    assert_eq!(second.lease.client_id, "canvas-b");
+    assert_ne!(first.lease.lease_token, second.lease.lease_token);
+
+    state
+        .session_control_leases
+        .write()
+        .await
+        .authorize_mutation(&session_id, Some(&first.lease.lease_token))
+        .expect("co-active same-owner surface should authorize");
+    state
+        .session_control_leases
+        .write()
+        .await
+        .authorize_mutation(&session_id, Some(&second.lease.lease_token))
+        .expect("replacement token should authorize");
+
+    let Json(heartbeat) = heartbeat_session_control(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id),
+        Json(crate::types::HeartbeatSessionControlRequest {
+            client_id: "canvas-b".to_owned(),
+            lease_token: second.lease.lease_token,
+        }),
+    )
+    .await
+    .expect("current controller heartbeat");
+    assert_eq!(heartbeat.ttl_seconds, 15);
 }
 
 #[tokio::test]
@@ -275,7 +433,7 @@ async fn workflow_routes_require_ownership_and_explicit_activation() {
     let Json(snapshot) = get_workflow(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        Path(session_id),
+        Path(session_id.clone()),
     )
     .await
     .expect("workflow should load");
@@ -283,386 +441,123 @@ async fn workflow_routes_require_ownership_and_explicit_activation() {
         snapshot.expect("workflow should exist").aggregate_revision,
         activated.snapshot.aggregate_revision
     );
-}
 
-#[tokio::test]
-async fn worker_dm_generic_workflow_commands_are_fenced_before_mutation_or_wake() {
-    let (state, _temp_dir) = create_test_state();
-    create_test_user(&state, "alice");
-    let session_manager =
-        SessionManager::new(Database::new(&state.db_path).expect("database should open"));
-    let session_id = session_manager
-        .create_session_for_user_with_config(
-            "Worker DM",
-            None,
-            Some(state.working_dir.to_string_lossy().as_ref()),
-            Some(state.working_dir.to_string_lossy().as_ref()),
-            WorkspaceMode::Selected,
-            Some("alice"),
-            None,
-            SessionType::Hive,
-        )
-        .expect("Worker DM should create");
-    session_manager
-        .update_session_work_mode(&session_id, mitsuro_core::storage::WorkMode::Plan)
-        .expect("test should enter Plan mode");
-    HiveWorkerStore::new(Database::new(&state.db_path).expect("database should open"))
-        .create(&NewHiveWorker {
-            user_id: Some("alice".into()),
-            dm_session_id: Some(session_id.clone()),
-            ..NewHiveWorker::new("workflow-worker")
-        })
-        .expect("Worker should create");
-    let user = || Some(current_user("alice", state.working_dir.as_ref()));
-    let denied_create = execute_workflow_command(
+    let Json(paused) = execute_workflow_command(
         State(state.clone()),
-        user(),
+        Some(current_user("alice", state.working_dir.as_ref())),
         Path(session_id.clone()),
-        Json(WorkflowCommand::CreateGoal {
-            operation_id: "worker-goal-create".into(),
-            goal: CreateGoalInput {
-                title: "Worker-owned Goal".into(),
-                objective: "Never enter the generic Agent loop".into(),
-                constraints: vec![],
-                criteria: vec![CriterionInput {
-                    description: "Daemon owns execution".into(),
-                    required: true,
-                }],
-                token_budget: None,
-            },
+        Json(WorkflowCommand::PauseGoal {
+            operation_id: "route-pause".into(),
+            goal_id: activated.snapshot.goal.id.clone(),
+            expected_revision: activated.snapshot.aggregate_revision,
+            reason: "User paused execution".into(),
         }),
-    )
-    .await;
-    assert!(matches!(
-        denied_create,
-        Err(AppError::Conflict(message)) if message.contains("/hive/workers/")
-    ));
-    assert!(WorkflowManager::new(state.db_path.as_ref().clone())
-        .unwrap()
-        .get_snapshot(&session_id)
-        .unwrap()
-        .is_none());
-
-    let created = WorkflowManager::new(state.db_path.as_ref().clone())
-        .unwrap()
-        .create_goal_with_plan(
-            &session_id,
-            CreateGoalInput {
-                title: "Worker-owned Goal".into(),
-                objective: "Never enter the generic Agent loop".into(),
-                constraints: vec![],
-                criteria: vec![CriterionInput {
-                    description: "Daemon owns execution".into(),
-                    required: true,
-                }],
-                token_budget: None,
-            },
-            PlanProposalInput {
-                title: "Worker plan".into(),
-                rationale: None,
-                source_message_id: None,
-                predecessor_id: None,
-                legacy_markdown: None,
-                steps: vec![StepProposalInput {
-                    display_key: "1".into(),
-                    description: "Use the Worker control plane".into(),
-                    context: None,
-                    parent_display_key: None,
-                    dependencies: vec![],
-                    acceptance_criteria: vec!["No generic wake".into()],
-                    required: true,
-                }],
-            },
-            "worker-goal-test-fixture",
-            "test",
-        )
-        .expect("Worker Goal fixture should create atomically");
-    let original_revision = created.snapshot.aggregate_revision;
-    let (workflow_tx, mut workflow_rx) = tokio::sync::mpsc::unbounded_channel();
-    state
-        .session_inputs
-        .write()
-        .await
-        .insert(session_id.clone(), workflow_tx);
-
-    let denied = execute_workflow_command(
-        State(state.clone()),
-        user(),
-        Path(session_id.clone()),
-        Json(WorkflowCommand::ActivateGoal {
-            operation_id: "generic-worker-activate".into(),
-            goal_id: created.snapshot.goal.id.clone(),
-            expected_revision: original_revision,
-        }),
-    )
-    .await;
-    assert!(matches!(
-        denied,
-        Err(AppError::Conflict(message)) if message.contains("/hive/workers/")
-    ));
-    assert!(
-        workflow_rx.try_recv().is_err(),
-        "no generic wake may escape"
-    );
-    assert_eq!(
-        session_manager
-            .get_session(&session_id)
-            .unwrap()
-            .unwrap()
-            .work_mode,
-        mitsuro_core::storage::WorkMode::Plan
-    );
-    let Json(after) = get_workflow(State(state.clone()), user(), Path(session_id))
-        .await
-        .expect("Worker Goal should remain readable");
-    let after = after.expect("Worker Goal should still exist");
-    assert_eq!(after.aggregate_revision, original_revision);
-    assert_eq!(after.goal.status, mitsuro_core::workflow::GoalStatus::Draft);
-}
-
-#[tokio::test]
-async fn every_worker_dm_generic_command_is_rejected_while_primary_hive_is_unchanged() {
-    let (state, _temp_dir) = create_test_state();
-    create_test_user(&state, "alice");
-    let session_manager =
-        SessionManager::new(Database::new(&state.db_path).expect("database should open"));
-    let neutral_dm = session_manager
-        .create_session_for_user_with_config(
-            "Neutral Worker DM",
-            None,
-            None,
-            None,
-            WorkspaceMode::Neutral,
-            Some("alice"),
-            None,
-            SessionType::Hive,
-        )
-        .expect("neutral DM should create");
-    HiveWorkerStore::new(Database::new(&state.db_path).expect("database should open"))
-        .create(&NewHiveWorker {
-            user_id: Some("alice".into()),
-            dm_session_id: Some(neutral_dm.clone()),
-            ..NewHiveWorker::new("neutral-worker")
-        })
-        .expect("Worker should create");
-    let goal = CreateGoalInput {
-        title: "Workspace-first Goal".into(),
-        objective: "Attach one exact workspace first".into(),
-        constraints: vec![],
-        criteria: vec![CriterionInput {
-            description: "Workspace is explicit".into(),
-            required: true,
-        }],
-        token_budget: None,
-    };
-    let denied = execute_workflow_command(
-        State(state.clone()),
-        Some(current_user("alice", state.working_dir.as_ref())),
-        Path(neutral_dm.clone()),
-        Json(WorkflowCommand::CreateGoal {
-            operation_id: "neutral-worker-create".into(),
-            goal: goal.clone(),
-        }),
-    )
-    .await;
-    assert!(matches!(
-        denied,
-        Err(AppError::Conflict(message)) if message.contains("/hive/workers/")
-    ));
-    assert!(WorkflowManager::new(state.db_path.as_ref().clone())
-        .unwrap()
-        .get_snapshot(&neutral_dm)
-        .unwrap()
-        .is_none());
-
-    let primary_hive = session_manager
-        .create_session_for_user_with_config(
-            "Primary Hive",
-            None,
-            Some(state.working_dir.to_string_lossy().as_ref()),
-            Some(state.working_dir.to_string_lossy().as_ref()),
-            WorkspaceMode::Selected,
-            Some("alice"),
-            None,
-            SessionType::Hive,
-        )
-        .expect("primary Hive should create");
-    let primary = execute_workflow_command(
-        State(state.clone()),
-        Some(current_user("alice", state.working_dir.as_ref())),
-        Path(primary_hive),
-        Json(WorkflowCommand::CreateGoal {
-            operation_id: "primary-hive-create".into(),
-            goal,
-        }),
-    )
-    .await;
-    assert!(
-        primary.is_ok(),
-        "primary Hive compatibility must remain unchanged"
-    );
-}
-
-#[tokio::test]
-async fn generic_worker_dm_delete_fails_closed_without_daemon_or_mutation() {
-    let (state, _temp_dir) = create_test_state();
-    create_test_user(&state, "alice");
-    let session_manager =
-        SessionManager::new(Database::new(&state.db_path).expect("database should open"));
-    let worker_dm = session_manager
-        .create_session_for_user_with_config(
-            "Durable Worker DM",
-            None,
-            None,
-            None,
-            WorkspaceMode::Neutral,
-            Some("alice"),
-            None,
-            SessionType::Hive,
-        )
-        .expect("Worker DM should create");
-    let worker = HiveWorkerStore::new(Database::new(&state.db_path).expect("database should open"))
-        .create(&NewHiveWorker {
-            user_id: Some("alice".into()),
-            dm_session_id: Some(worker_dm.clone()),
-            ..NewHiveWorker::new("durable-worker")
-        })
-        .expect("Worker should create");
-
-    for guarded in [
-        state
-            .hive_runtime
-            .pause_session_for_user(&state, &worker_dm, Some("alice"), None)
-            .await,
-        state
-            .hive_runtime
-            .schedule_session_for_user(
-                &state,
-                worker_dm.clone(),
-                chrono::Utc::now() + chrono::Duration::minutes(5),
-                "test_worker_wake",
-                "test worker sleep",
-                Some("alice"),
-                None,
-            )
-            .await,
-        state
-            .hive_runtime
-            .resume_session_for_user(state.clone(), worker_dm.clone(), Some("alice"), None)
-            .await,
-    ] {
-        assert!(matches!(
-            crate::hive_runtime::control_plane_app_error(
-                guarded.expect_err("generic Worker control must fail closed")
-            ),
-            AppError::Conflict(message) if message.contains("typed Worker")
-        ));
-    }
-    let stop_error = state
-        .hive_runtime
-        .cancel_session_for_user(&state, &worker_dm, Some("alice"), None)
-        .await
-        .expect_err("Worker Stop must fail closed without the daemon");
-    assert!(matches!(
-        crate::hive_runtime::control_plane_app_error(stop_error),
-        AppError::BadGateway(message) if message.contains("daemon control plane")
-    ));
-    let send_error = state
-        .hive_runtime
-        .send_message_for_user(
-            state.clone(),
-            worker_dm.clone(),
-            "must not persist",
-            Some("alice"),
-            None,
-        )
-        .await
-        .expect_err("Worker send must fail closed without the daemon");
-    let steer_error = state
-        .hive_runtime
-        .steer_for_user(
-            &state,
-            &worker_dm,
-            "pending-stop-test",
-            Vec::new(),
-            Some("alice"),
-            None,
-        )
-        .await
-        .expect_err("Worker steering must fail closed without the daemon");
-    let response_error = state
-        .hive_runtime
-        .user_response_and_subscribe_for_user(
-            &state,
-            &worker_dm,
-            "run-stop-test",
-            "tool-stop-test",
-            "must not persist",
-            Some("alice"),
-            None,
-        )
-        .await
-        .expect_err("Worker response must fail closed without the daemon");
-    for error in [send_error, steer_error, response_error] {
-        assert!(error.to_string().contains("daemon control plane"));
-    }
-
-    let manager_error = state
-        .hive_runtime
-        .delete_session_for_user(&state, &worker_dm, Some("alice"), None)
-        .await
-        .expect_err("manager defense must reject generic Worker deletion");
-    assert!(matches!(
-        crate::hive_runtime::control_plane_app_error(manager_error),
-        AppError::Conflict(message) if message.contains("/api/hive/workers")
-    ));
-    let route_error = delete_session(
-        State(state.clone()),
-        Some(current_user("alice", state.working_dir.as_ref())),
-        Path(worker_dm.clone()),
     )
     .await
-    .expect_err("route defense must reject generic Worker deletion");
-    assert!(matches!(
-        route_error,
-        AppError::Conflict(message) if message.contains("/api/hive/workers")
-    ));
-
-    let database = Database::new(&state.db_path).expect("database should reopen");
-    assert!(SessionManager::new(Database::new(&state.db_path).unwrap())
-        .get_session(&worker_dm)
-        .unwrap()
-        .is_some());
-    let persisted_binding: Option<String> = database
-        .conn()
-        .query_row(
-            "SELECT dm_session_id FROM hive_workers WHERE id = ?1",
-            [worker.id.as_str()],
-            |row| row.get(0),
-        )
-        .expect("Worker binding should remain");
-    assert_eq!(persisted_binding.as_deref(), Some(worker_dm.as_str()));
-    let controller_count: i64 = database
-        .conn()
-        .query_row(
-            "SELECT COUNT(*) FROM hive_controllers WHERE session_id = ?1",
-            [worker_dm.as_str()],
-            |row| row.get(0),
-        )
-        .expect("controller count should load");
+    .expect("goal should pause");
     assert_eq!(
-        controller_count, 0,
-        "rejection must not create a controller"
+        paused.snapshot.goal.status,
+        mitsuro_core::workflow::GoalStatus::Paused
     );
-    let message_count: i64 = database
-        .conn()
-        .query_row(
-            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
-            [worker_dm.as_str()],
-            |row| row.get(0),
-        )
-        .expect("message count should load");
-    assert_eq!(message_count, 0, "rejection must not persist content");
+    assert!(
+        matches!(workflow_rx.try_recv(), Ok(LoopInput::WorkflowUpdated { operation_id, .. }) if operation_id == "route-pause")
+    );
+    assert!(
+        matches!(workflow_rx.try_recv(), Ok(LoopInput::Cancel)),
+        "pause must interrupt an in-flight provider"
+    );
+    assert!(workflow_rx.try_recv().is_err());
+
+    let Json(resumed) = execute_workflow_command(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id.clone()),
+        Json(WorkflowCommand::ResumeGoal {
+            operation_id: "route-resume".into(),
+            goal_id: paused.snapshot.goal.id.clone(),
+            expected_revision: paused.snapshot.aggregate_revision,
+        }),
+    )
+    .await
+    .expect("goal should resume");
+    assert!(
+        matches!(workflow_rx.try_recv(), Ok(LoopInput::WorkflowUpdated { operation_id, .. }) if operation_id == "route-resume")
+    );
+    let Json(replayed_pause) = execute_workflow_command(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id.clone()),
+        Json(WorkflowCommand::PauseGoal {
+            operation_id: "route-pause".into(),
+            goal_id: activated.snapshot.goal.id.clone(),
+            expected_revision: activated.snapshot.aggregate_revision,
+            reason: "User paused execution".into(),
+        }),
+    )
+    .await
+    .expect("pause retry should replay its original receipt");
+    assert_eq!(
+        replayed_pause.snapshot.aggregate_revision,
+        paused.snapshot.aggregate_revision
+    );
+    assert!(
+        workflow_rx.try_recv().is_err(),
+        "stale pause receipt must not cancel the resumed run"
+    );
+    assert_eq!(
+        WorkflowManager::new(state.db_path.as_ref().clone())
+            .unwrap()
+            .get_snapshot(&session_id)
+            .unwrap()
+            .unwrap()
+            .goal
+            .status,
+        mitsuro_core::workflow::GoalStatus::Active
+    );
+
+    let Json(cancelled) = execute_workflow_command(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id.clone()),
+        Json(WorkflowCommand::CancelGoal {
+            operation_id: "route-cancel".into(),
+            goal_id: paused.snapshot.goal.id.clone(),
+            expected_revision: resumed.snapshot.aggregate_revision,
+            reason: Some("User cancelled execution".into()),
+        }),
+    )
+    .await
+    .expect("goal should cancel");
+    assert_eq!(
+        cancelled.snapshot.goal.status,
+        mitsuro_core::workflow::GoalStatus::Cancelled
+    );
+    assert!(
+        matches!(workflow_rx.try_recv(), Ok(LoopInput::WorkflowUpdated { operation_id, .. }) if operation_id == "route-cancel")
+    );
+    assert!(matches!(workflow_rx.try_recv(), Ok(LoopInput::Cancel)));
+    assert!(workflow_rx.try_recv().is_err());
+
+    let Json(replayed_activation) = execute_workflow_command(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id.clone()),
+        Json(WorkflowCommand::ActivateGoal {
+            operation_id: "route-activate".into(),
+            goal_id: approved.snapshot.goal.id.clone(),
+            expected_revision: approved.snapshot.aggregate_revision,
+        }),
+    )
+    .await
+    .expect("old activation receipt should still replay");
+    assert_eq!(
+        replayed_activation.snapshot.aggregate_revision,
+        activated.snapshot.aggregate_revision
+    );
+    assert!(
+        workflow_rx.try_recv().is_err(),
+        "stale activation must not wake a cancelled Goal"
+    );
 }
 
 #[tokio::test]
@@ -672,7 +567,6 @@ async fn generic_session_routes_preserve_hive_ownership_but_allow_user_organizat
     let create = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Orphan Mako".into()),
             model: Some("test:model".into()),
@@ -709,7 +603,6 @@ async fn generic_session_routes_preserve_hive_ownership_but_allow_user_organizat
     let Json(organized) = update_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Path(session_id.clone()),
         Json(UpdateSessionRequest {
             title: None,
@@ -733,7 +626,6 @@ async fn generic_session_routes_preserve_hive_ownership_but_allow_user_organizat
     let update = update_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Path(session_id.clone()),
         Json(UpdateSessionRequest {
             title: Some("Bypassed title".into()),
@@ -751,19 +643,6 @@ async fn generic_session_routes_preserve_hive_ownership_but_allow_user_organizat
     )
     .await;
     assert!(matches!(update, Err(AppError::Conflict(_))));
-
-    let pinch = pinch_session(
-        State(state.clone()),
-        Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
-        Path(session_id.clone()),
-        Json(PinchRequest {
-            preservation_hints: None,
-            direction: None,
-        }),
-    )
-    .await;
-    assert!(matches!(pinch, Err(AppError::Conflict(_))));
     assert_eq!(
         manager
             .get_session(&session_id)
@@ -786,7 +665,6 @@ async fn session_create_persists_full_continuation_contract() {
     let (_, Json(created)) = create_session(
         State(state.clone()),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Continuation Contract".to_string()),
             model: Some("openai/gpt-5.5".to_string()),
@@ -844,7 +722,6 @@ async fn create_session_persists_user_ownership() {
     let result = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Owned Session".to_string()),
             model: None,
@@ -883,7 +760,6 @@ async fn create_session_resolves_relative_workspace_paths_within_user_root() {
     let (_, Json(created)) = create_session(
         State(state),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Relative Workspace".to_string()),
             model: None,
@@ -917,7 +793,6 @@ async fn create_session_accepts_fresh_absolute_workspace_path_with_existing_ance
     let (_, Json(created)) = create_session(
         State(state),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Fresh Workspace".to_string()),
             model: None,
@@ -948,7 +823,6 @@ async fn create_session_rejects_invalid_workspace_payloads() {
     let missing_project_dir = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Invalid Selected Workspace".to_string()),
             model: None,
@@ -977,7 +851,6 @@ async fn create_session_rejects_invalid_workspace_payloads() {
     let neutral_with_project = create_session(
         State(state),
         Some(current_user("alice", std::path::Path::new("/tmp"))),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Invalid Neutral Workspace".to_string()),
             model: None,
@@ -1022,7 +895,6 @@ async fn get_session_rejects_foreign_owner() {
     let result = get_session(
         State(state),
         Some(current_user("bob", std::path::Path::new("/tmp"))),
-        HeaderMap::new(),
         Path(session_id),
         Query(GetSessionQuery {
             limit: None,
@@ -1051,17 +923,18 @@ async fn session_cancel_signals_the_owned_active_run() {
         .await
         .insert(session_id.clone(), input_tx);
     let child_cancellation = AgentCancellation::new().child_token();
-    state.tool_registry.agent_runtime_manager().register(
+    state.tool_registry.child_agent_registry().register(
         "owned-active-child",
-        "active child",
         Some(session_id.clone()),
         child_cancellation.clone(),
     );
 
+    let control_headers = code_control_headers(&state, &session_id).await;
     let Json(response) = cancel_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
         Path(session_id),
+        control_headers,
     )
     .await
     .unwrap_or_else(|_| panic!("owned cancellation should succeed"));
@@ -1069,6 +942,126 @@ async fn session_cancel_signals_the_owned_active_run() {
     assert!(response.ok);
     assert!(matches!(input_rx.recv().await, Some(LoopInput::Cancel)));
     assert!(child_cancellation.is_cancelled());
+}
+
+#[tokio::test]
+async fn legacy_code_agent_cancel_yields_to_explicit_native_control() {
+    let (state, _temp_dir) = create_test_state();
+    create_test_user(&state, "alice");
+    let session_id = create_owned_code_session(&state, "alice", "Controlled Cancellation");
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel();
+    state
+        .session_inputs
+        .write()
+        .await
+        .insert(session_id.clone(), input_tx);
+
+    let legacy = cancel_session(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id.clone()),
+        HeaderMap::new(),
+    )
+    .await
+    .expect("installed client may claim an unowned Code Agent");
+    assert!(legacy.0.ok);
+    assert!(matches!(input_rx.try_recv(), Ok(LoopInput::Cancel)));
+    let renewed = cancel_session(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id.clone()),
+        HeaderMap::new(),
+    )
+    .await
+    .expect("the installed client may renew its compatibility control");
+    assert!(renewed.0.ok);
+    assert!(matches!(input_rx.try_recv(), Ok(LoopInput::Cancel)));
+
+    let lease = state
+        .session_control_leases
+        .write()
+        .await
+        .take(&session_id, "canvas-a".to_owned(), true)
+        .expect("control lease");
+
+    // Seamless co-control: same-owner surfaces can cooperate without 15s 409 lockouts.
+    let co_controlled = cancel_session(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id.clone()),
+        HeaderMap::new(),
+    )
+    .await
+    .expect("same-owner co-control cancellation should succeed");
+    assert!(co_controlled.0.ok);
+    assert!(matches!(input_rx.try_recv(), Ok(LoopInput::Cancel)));
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        crate::control_leases::CONTROL_LEASE_HEADER,
+        lease.lease_token.parse().expect("header value"),
+    );
+    let Json(response) = cancel_session(
+        State(state),
+        Some(current_user("alice", std::path::Path::new("/tmp"))),
+        Path(session_id),
+        headers,
+    )
+    .await
+    .expect("controller cancellation");
+    assert!(response.ok);
+    assert!(matches!(input_rx.recv().await, Some(LoopInput::Cancel)));
+}
+
+#[tokio::test]
+async fn expired_code_agent_lease_allows_seamless_co_control_for_same_owner() {
+    let (mut state, _temp_dir) = create_test_state();
+    create_test_user(&state, "alice");
+    let session_id = create_owned_code_session(&state, "alice", "Expired Control");
+    state.session_control_leases = Arc::new(RwLock::new(
+        crate::control_leases::SessionControlLeaseRegistry::new(std::time::Duration::from_millis(
+            2,
+        )),
+    ));
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel();
+    state
+        .session_inputs
+        .write()
+        .await
+        .insert(session_id.clone(), input_tx);
+    let lease = state
+        .session_control_leases
+        .write()
+        .await
+        .take(&session_id, "canvas-a".to_owned(), false)
+        .expect("short lease");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    let mut stale_headers = HeaderMap::new();
+    stale_headers.insert(
+        crate::control_leases::CONTROL_LEASE_HEADER,
+        lease.lease_token.parse().expect("lease header"),
+    );
+    let resumed = cancel_session(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id.clone()),
+        stale_headers,
+    )
+    .await
+    .expect("expired lease should seamlessly resume for same owner");
+    assert!(resumed.0.ok);
+    assert!(matches!(input_rx.try_recv(), Ok(LoopInput::Cancel)));
+    let legacy = cancel_session(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(session_id),
+        HeaderMap::new(),
+    )
+    .await
+    .expect("installed client may cancel seamlessly");
+    assert!(legacy.0.ok);
+    assert!(matches!(input_rx.try_recv(), Ok(LoopInput::Cancel)));
 }
 
 #[tokio::test]
@@ -1089,9 +1082,8 @@ async fn session_cancel_rejects_a_foreign_owner_without_signalling() {
         .await
         .insert(session_id.clone(), input_tx);
     let child_cancellation = AgentCancellation::new().child_token();
-    state.tool_registry.agent_runtime_manager().register(
+    state.tool_registry.child_agent_registry().register(
         "foreign-owned-child",
-        "foreign child",
         Some(session_id.clone()),
         child_cancellation.clone(),
     );
@@ -1099,13 +1091,24 @@ async fn session_cancel_rejects_a_foreign_owner_without_signalling() {
     let result = cancel_session(
         State(state.clone()),
         Some(current_user("bob", state.working_dir.as_ref())),
-        Path(session_id),
+        Path(session_id.clone()),
+        axum::http::HeaderMap::new(),
     )
     .await;
 
     assert!(matches!(result, Err(AppError::NotFound(_))));
     assert!(input_rx.try_recv().is_err());
     assert!(!child_cancellation.is_cancelled());
+    assert!(
+        state
+            .session_control_leases
+            .write()
+            .await
+            .snapshot(&session_id)
+            .controller
+            .is_none(),
+        "a foreign tenant must not acquire even compatibility control"
+    );
 }
 
 #[tokio::test]
@@ -1118,44 +1121,19 @@ async fn session_cancel_is_idempotent_when_the_run_is_inactive() {
     let session_id = session_manager
         .create_session_for_user("Idle Session", None, None, Some("alice"))
         .expect("session creation should succeed");
-    let now = Utc::now().to_rfc3339();
-    let group_id = "idle-session-detached-group";
-    let pending_id = format!("child-wake-{group_id}");
-    let database = Database::new(&state.db_path).expect("database should open");
-    database
-        .conn()
-        .execute(
-            "INSERT INTO delegation_groups (
-                delegation_group_id, parent_session_id, state, contract_json,
-                parent_continuation_state, parent_continuation_id, created_at, updated_at
-             ) VALUES (?1, ?2, 'running', '{}', 'pending', ?3, ?4, ?4)",
-            (
-                group_id,
-                session_id.as_str(),
-                pending_id.as_str(),
-                now.as_str(),
-            ),
-        )
-        .expect("detached group should insert");
-    session_manager
-        .queue_pending_steering_once(
-            &session_id,
-            &pending_id,
-            r#"[{"type":"text","text":"late child wake"}]"#,
-        )
-        .expect("pending wake should queue");
     let child_cancellation = AgentCancellation::new().child_token();
-    state.tool_registry.agent_runtime_manager().register(
+    state.tool_registry.child_agent_registry().register(
         "owned-idle-child",
-        "idle parent child",
         Some(session_id.clone()),
         child_cancellation.clone(),
     );
 
+    let control_headers = code_control_headers(&state, &session_id).await;
     let Json(first_response) = cancel_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
         Path(session_id.clone()),
+        control_headers.clone(),
     )
     .await
     .unwrap_or_else(|_| panic!("idle cancellation should be idempotent"));
@@ -1163,6 +1141,7 @@ async fn session_cancel_is_idempotent_when_the_run_is_inactive() {
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
         Path(session_id.clone()),
+        control_headers,
     )
     .await
     .unwrap_or_else(|_| panic!("repeated idle cancellation should be idempotent"));
@@ -1170,21 +1149,6 @@ async fn session_cancel_is_idempotent_when_the_run_is_inactive() {
     assert!(first_response.ok);
     assert!(second_response.ok);
     assert!(child_cancellation.is_cancelled());
-    let database = Database::new(&state.db_path).expect("database should reopen");
-    let continuation_state: String = database
-        .conn()
-        .query_row(
-            "SELECT parent_continuation_state FROM delegation_groups
-              WHERE delegation_group_id = ?1",
-            [group_id],
-            |row| row.get(0),
-        )
-        .expect("continuation state should load");
-    assert_eq!(continuation_state, "not_requested");
-    assert!(SessionManager::new(database)
-        .load_pending_steering(&session_id, &pending_id)
-        .expect("pending wake lookup should succeed")
-        .is_none());
 }
 
 #[tokio::test]
@@ -1221,105 +1185,6 @@ async fn load_owned_session_rejects_authenticated_session_for_local_actor() {
 }
 
 #[tokio::test]
-async fn internal_group_worker_lanes_are_hidden_from_generic_session_surfaces() {
-    let (state, temp_dir) = create_test_state();
-    create_test_user(&state, "alice");
-    let user = current_user("alice", &temp_dir);
-    let session_manager =
-        SessionManager::new(Database::new(&state.db_path).expect("database should open"));
-    let dm_session_id = session_manager
-        .create_session_for_user_with_config(
-            "Researcher DM",
-            Some("test:model"),
-            Some(temp_dir.to_string_lossy().as_ref()),
-            Some(temp_dir.to_string_lossy().as_ref()),
-            WorkspaceMode::Selected,
-            Some("alice"),
-            None,
-            SessionType::Hive,
-        )
-        .unwrap();
-    let lane_session_id = session_manager
-        .create_session_for_user_with_config(
-            "Researcher in Release Room",
-            Some("test:model"),
-            Some(temp_dir.to_string_lossy().as_ref()),
-            Some(temp_dir.to_string_lossy().as_ref()),
-            WorkspaceMode::Selected,
-            Some("alice"),
-            None,
-            SessionType::Hive,
-        )
-        .unwrap();
-    let worker = HiveWorkerStore::new(Database::new(&state.db_path).unwrap())
-        .create(&NewHiveWorker {
-            user_id: Some("alice".into()),
-            dm_session_id: Some(dm_session_id.clone()),
-            ..NewHiveWorker::new("researcher")
-        })
-        .unwrap();
-    let group = HiveGroupStore::new(Database::new(&state.db_path).unwrap())
-        .create(&NewHiveGroup {
-            user_id: Some("alice".into()),
-            title: "Release Room".into(),
-            member_worker_ids: vec![worker.id.clone()],
-            ..NewHiveGroup::default()
-        })
-        .unwrap();
-    HiveGroupWorkerLaneStore::new(Database::new(&state.db_path).unwrap())
-        .upsert(&NewHiveGroupWorkerLane::new(
-            group.id,
-            worker.id,
-            lane_session_id.clone(),
-        ))
-        .unwrap();
-    session_manager
-        .set_agent_state(&lane_session_id, "streaming")
-        .unwrap();
-
-    assert!(matches!(
-        super::load_owned_session(&session_manager, &lane_session_id, Some(&user)),
-        Err(AppError::NotFound(_))
-    ));
-    assert!(matches!(
-        delete_session(
-            State(state.clone()),
-            Some(current_user("alice", &temp_dir)),
-            Path(lane_session_id.clone()),
-        )
-        .await,
-        Err(AppError::NotFound(_))
-    ));
-    assert!(session_manager
-        .get_session(&lane_session_id)
-        .unwrap()
-        .is_some());
-    let Json(sessions) = list_sessions(
-        State(state),
-        Some(user),
-        HeaderMap::new(),
-        Query(ListSessionsQuery {
-            working_dir: None,
-            include_archived: true,
-        }),
-    )
-    .await
-    .unwrap();
-    assert!(sessions.iter().any(|session| session.id == dm_session_id));
-    assert!(sessions.iter().all(|session| session.id != lane_session_id));
-    assert!(session_manager
-        .list_active_sessions()
-        .unwrap()
-        .iter()
-        .all(|(session_id, _)| session_id != &lane_session_id));
-    assert!(session_manager
-        .list_active_session_details_for_user(Some("alice"))
-        .unwrap()
-        .iter()
-        .all(|(session, _)| session.id != lane_session_id));
-}
-
-#[tokio::test]
 async fn list_sessions_resolves_relative_working_dir_filter_within_user_root() {
     let (state, temp_dir) = create_test_state();
     create_test_user(&state, "alice");
@@ -1348,7 +1213,6 @@ async fn list_sessions_resolves_relative_working_dir_filter_within_user_root() {
     let Json(response) = list_sessions(
         State(state),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Query(ListSessionsQuery {
             working_dir: Some("repo".to_string()),
             include_archived: false,
@@ -1425,6 +1289,7 @@ async fn session_state_exposes_recovery_live_partial_and_trace_sequence() {
         Some(LoopStopReason::StreamIdleTimeout),
         None,
         PartialAssistantState {
+            citations: Vec::new(),
             text: "partial answer".to_string(),
             thinking: "working notes".to_string(),
             tool_calls: vec![RecoveryToolCall::summary("tool-1", "edit")],
@@ -1453,7 +1318,6 @@ async fn session_state_exposes_recovery_live_partial_and_trace_sequence() {
         State(state),
         Some(current_user("alice", std::path::Path::new("/tmp"))),
         Path(session_id.clone()),
-        Query(state::GetSessionStateQuery::default()),
     )
     .await
     .unwrap_or_else(|_| panic!("session state should load"));
@@ -1496,7 +1360,6 @@ async fn session_state_projects_registered_run_across_durable_idle_launch_gap() 
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
         Path(session_id),
-        Query(state::GetSessionStateQuery::default()),
     )
     .await
     .expect("session state should load");
@@ -1635,178 +1498,6 @@ async fn session_trace_after_sequence_applies_limit_without_changing_snapshot_me
 }
 
 #[tokio::test]
-async fn get_session_state_restores_active_delegated_snapshot_from_durable_run() {
-    let (state, _temp_dir) = create_test_state();
-    let session_manager =
-        SessionManager::new(Database::new(&state.db_path).expect("database should open"));
-    let session_id = session_manager
-        .create_session_for_user("Durable delegated state", None, None, None)
-        .expect("session should create");
-    let store =
-        DelegatedRunStore::new(Database::new(&state.db_path).expect("database should open"));
-    store
-        .create_run(&DelegatedRunStartInput {
-            delegated_run_id: "durable-live-run".to_string(),
-            parent_session_id: session_id.clone(),
-            parent_tool_call_id: Some("tool-durable-live".to_string()),
-            role: DelegatedRunRole::Build,
-            stage: CoreDelegatedRunStage::Created,
-            provider: Some("test".to_string()),
-            model: Some("test:model".to_string()),
-            resumable: true,
-            resumed_from_run_id: None,
-            target_scope: vec![DelegatedRunScope {
-                label: "workspace".to_string(),
-                path: ".".to_string(),
-                kind: "workspace".to_string(),
-            }],
-        })
-        .expect("delegated run should create");
-    store
-        .update_snapshot(
-            "durable-live-run",
-            CoreDelegatedRunStage::Running,
-            &DelegatedRunSnapshot {
-                stage: CoreDelegatedRunStage::Running,
-                agents: vec![DelegatedRunAgentSnapshot {
-                    task_id: "builder-a".to_string(),
-                    agent_name: "builder-a".to_string(),
-                    status: "degraded".to_string(),
-                    tool_count: 4,
-                    tokens: 120,
-                    current_action: Some("degraded".to_string()),
-                    completion_summary: Some("Partial evidence retained".to_string()),
-                    lines_added: 8,
-                    lines_removed: 2,
-                    completed_plan_task: None,
-                }],
-            },
-        )
-        .expect("live snapshot should persist");
-
-    // The in-memory map is intentionally empty, as it would be after a server
-    // restart. The session route must reconstruct active progress from the
-    // durable delegated run snapshot.
-    let Json(response) = get_session_state(
-        State(state),
-        None,
-        Path(session_id),
-        Query(state::GetSessionStateQuery::default()),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("session state should load"));
-    assert_eq!(response.delegated_tools.len(), 1);
-    let snapshot = &response.delegated_tools[0];
-    assert_eq!(snapshot.delegated_run_id, "durable-live-run");
-    assert_eq!(snapshot.tool_call_id, "tool-durable-live");
-    assert!(matches!(
-        snapshot.stage,
-        crate::types::DelegatedRunStage::Running
-    ));
-    assert!(matches!(
-        snapshot.agents.first().map(|agent| agent.status),
-        Some(crate::types::DelegatedProgressStatus::Degraded)
-    ));
-}
-
-#[tokio::test]
-async fn get_session_state_evicts_stale_live_running_and_indexes_old_terminal_runs() {
-    let (state, _temp_dir) = create_test_state();
-    let session_manager =
-        SessionManager::new(Database::new(&state.db_path).expect("database should open"));
-    let session_id = session_manager
-        .create_session_for_user("Canonical delegated state", None, None, None)
-        .expect("session should create");
-    let store =
-        DelegatedRunStore::new(Database::new(&state.db_path).expect("database should open"));
-
-    let create_run = |run_id: &str, tool_call_id: &str| {
-        store
-            .create_run(&DelegatedRunStartInput {
-                delegated_run_id: run_id.to_string(),
-                parent_session_id: session_id.clone(),
-                parent_tool_call_id: Some(tool_call_id.to_string()),
-                role: DelegatedRunRole::Build,
-                stage: CoreDelegatedRunStage::Created,
-                provider: None,
-                model: None,
-                resumable: true,
-                resumed_from_run_id: None,
-                target_scope: vec![DelegatedRunScope {
-                    label: "project".to_string(),
-                    path: ".".to_string(),
-                    kind: "project".to_string(),
-                }],
-            })
-            .expect("delegated run should create");
-        store
-            .finalize_run(
-                run_id,
-                CoreDelegatedRunStage::Complete,
-                &serde_json::json!({"outcome": "success"}),
-                Some("complete"),
-                true,
-            )
-            .expect("delegated run should finalize");
-    };
-
-    create_run("old-terminal-run", "old-terminal-tool");
-    Database::new(&state.db_path)
-        .expect("database should open")
-        .conn()
-        .execute(
-            "UPDATE delegated_runs SET updated_at = '2020-01-01T00:00:00Z'
-             WHERE delegated_run_id = 'old-terminal-run'",
-            [],
-        )
-        .expect("old run should age out of artifact window");
-    for index in 0..24 {
-        create_run(
-            &format!("newer-terminal-run-{index:02}"),
-            &format!("newer-terminal-tool-{index:02}"),
-        );
-    }
-
-    state.delegated_state.write().await.insert(
-        session_id.clone(),
-        vec![crate::types::DelegatedToolStateResponse {
-            delegated_run_id: "old-terminal-run".to_string(),
-            tool_call_id: "old-terminal-tool".to_string(),
-            kind: crate::types::DelegatedToolKind::Build,
-            stage: crate::types::DelegatedRunStage::Running,
-            parent_session_id: Some(session_id.clone()),
-            agents: Vec::new(),
-        }],
-    );
-
-    let Json(response) = get_session_state(
-        State(state),
-        None,
-        Path(session_id),
-        Query(state::GetSessionStateQuery {
-            include_delegated_history: true,
-            delegation_after_cursor: None,
-        }),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("session state should load"));
-    assert!(response.delegated_tools.is_empty());
-    assert!(response
-        .recent_delegated_runs
-        .iter()
-        .all(|run| run.delegated_run_id != "old-terminal-run"));
-    let old_summary = response
-        .delegated_run_summaries
-        .iter()
-        .find(|summary| summary.delegated_run_id == "old-terminal-run")
-        .expect("compact hydration index should retain the old terminal run");
-    assert!(matches!(
-        old_summary.stage,
-        crate::types::DelegatedRunStage::Complete
-    ));
-}
-
-#[tokio::test]
 async fn get_session_state_exposes_awaiting_input_details_after_reload() {
     let (state, _temp_dir) = create_test_state();
     create_test_user(&state, "alice");
@@ -1878,7 +1569,6 @@ async fn get_session_state_exposes_awaiting_input_details_after_reload() {
         State(state),
         Some(current_user("alice", std::path::Path::new("/tmp"))),
         Path(session_id.clone()),
-        Query(state::GetSessionStateQuery::default()),
     )
     .await
     .unwrap_or_else(|_| panic!("session state should load"));
@@ -2062,7 +1752,6 @@ Status: in_progress
     let Json(response) = pinch_session(
         State(state.clone()),
         Some(current_user("alice", workspace)),
-        HeaderMap::new(),
         Path(session_id.clone()),
         Json(PinchRequest {
             preservation_hints: Some("Keep the route semantics intact.".to_string()),
@@ -2127,7 +1816,6 @@ async fn pinch_session_rejects_an_active_session_writer() {
     let result = pinch_session(
         State(state.clone()),
         Some(current_user("alice", workspace)),
-        HeaderMap::new(),
         Path(session_id.clone()),
         Json(PinchRequest {
             preservation_hints: None,
@@ -2176,7 +1864,6 @@ async fn pinch_session_resolves_legacy_relative_working_dir_against_user_home() 
     let Json(response) = pinch_session(
         State(state),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Path(session_id.clone()),
         Json(PinchRequest {
             preservation_hints: None,
@@ -2206,6 +1893,7 @@ fn live_partial_assistant_only_surfaces_for_active_states() {
         None,
         None,
         mitsuro_core::storage::PartialAssistantState {
+            citations: Vec::new(),
             text: "partial".to_string(),
             thinking: "reasoning".to_string(),
             tool_calls: Vec::new(),
@@ -2243,7 +1931,6 @@ async fn create_session_persists_exact_model_key_and_catalog_revision() {
     let (_, Json(created)) = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Exact model".to_string()),
             model: Some("shared-model".to_string()),
@@ -2285,7 +1972,6 @@ async fn session_routes_normalize_blank_model_input_to_none() {
     let (_, Json(created)) = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Whitespace Model".to_string()),
             model: Some("   ".to_string()),
@@ -2306,7 +1992,6 @@ async fn session_routes_normalize_blank_model_input_to_none() {
     let Json(updated) = update_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Path(created.id.clone()),
         Json(UpdateSessionRequest {
             title: None,
@@ -2330,7 +2015,6 @@ async fn session_routes_normalize_blank_model_input_to_none() {
     let Json(cleared) = update_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Path(created.id),
         Json(UpdateSessionRequest {
             title: None,
@@ -2362,7 +2046,6 @@ async fn session_routes_apply_workspace_updates() {
     let (_, Json(created)) = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Workspace Update".to_string()),
             model: None,
@@ -2381,7 +2064,6 @@ async fn session_routes_apply_workspace_updates() {
     let Json(updated) = update_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Path(created.id.clone()),
         Json(UpdateSessionRequest {
             title: None,
@@ -2413,7 +2095,6 @@ async fn session_routes_apply_workspace_updates() {
     let Json(neutral) = update_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Path(created.id),
         Json(UpdateSessionRequest {
             title: None,
@@ -2445,7 +2126,6 @@ async fn session_routes_reject_invalid_workspace_payloads() {
     let (_, Json(created)) = create_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Workspace Validation".to_string()),
             model: None,
@@ -2464,7 +2144,6 @@ async fn session_routes_reject_invalid_workspace_payloads() {
     let result = update_session(
         State(state),
         Some(current_user("alice", std::path::Path::new("/tmp"))),
-        HeaderMap::new(),
         Path(created.id),
         Json(UpdateSessionRequest {
             title: None,
@@ -2506,7 +2185,6 @@ async fn session_routes_reject_working_dir_updates_outside_user_root() {
     let (_, Json(created)) = create_session(
         State(state.clone()),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Json(CreateSessionRequest {
             title: Some("Workspace Validation".to_string()),
             model: None,
@@ -2525,7 +2203,6 @@ async fn session_routes_reject_working_dir_updates_outside_user_root() {
     let result = update_session(
         State(state),
         Some(current_user("alice", &user_root)),
-        HeaderMap::new(),
         Path(created.id),
         Json(UpdateSessionRequest {
             title: None,
@@ -2544,4 +2221,265 @@ async fn session_routes_reject_working_dir_updates_outside_user_root() {
     .await;
 
     assert!(matches!(result, Err(AppError::BadRequest(_))));
+}
+
+#[tokio::test]
+async fn tree_and_wait_routes_enforce_ownership_and_work_end_to_end() {
+    let (state, temp_dir) = create_test_state();
+    create_test_user(&state, "alice");
+    create_test_user(&state, "bob");
+    let alice_root = temp_dir.join("alice-home");
+    let bob_root = temp_dir.join("bob-home");
+    std::fs::create_dir_all(&alice_root).expect("alice root");
+    std::fs::create_dir_all(&bob_root).expect("bob root");
+
+    let (_, Json(created)) = create_session(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        Json(CreateSessionRequest {
+            title: Some("Tree & Waits".to_string()),
+            model: None,
+            model_key: None,
+            project_dir: None,
+            working_dir: None,
+            workspace_mode: None,
+            target_branch: None,
+            session_type: None,
+            permission_mode: None,
+        }),
+    )
+    .await
+    .expect("create session");
+
+    let sessions = open_session_manager(&state).expect("session manager");
+    sessions
+        .save_message(&created.id, "user", r#"[{"type":"text","text":"step 1"}]"#)
+        .unwrap();
+    sessions
+        .save_message(
+            &created.id,
+            "assistant",
+            r#"[{"type":"text","text":"reply 1"}]"#,
+        )
+        .unwrap();
+    sessions
+        .save_message(
+            &created.id,
+            "user",
+            r#"[{"type":"text","text":"branch A"}]"#,
+        )
+        .unwrap();
+
+    // Foreign owner cannot read tree.
+    let foreign = super::tree::get_session_tree(
+        State(state.clone()),
+        Some(current_user("bob", &bob_root)),
+        Path(created.id.clone()),
+    )
+    .await;
+    assert!(foreign.is_err());
+
+    let Json(tree) = super::tree::get_session_tree(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        Path(created.id.clone()),
+    )
+    .await
+    .expect("get tree");
+    assert_eq!(tree.nodes.len(), 3);
+    let target_id = tree.nodes[1].id;
+
+    let Json(switched) = super::tree::switch_session_branch(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        axum::http::HeaderMap::new(),
+        Path(created.id.clone()),
+        Json(
+            serde_json::from_value(serde_json::json!({
+                "target_message_id": target_id,
+                "summarize_abandoned": true
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .expect("switch branch");
+    assert!(switched.branch_summary_message_id.is_some());
+    assert_eq!(switched.active_message_count, 3);
+
+    // Durable waits lifecycle: create, list, cancel.
+    let (status, Json(wait)) = super::waits::create_session_wait(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        axum::http::HeaderMap::new(),
+        Path(created.id.clone()),
+        Json(
+            serde_json::from_value(serde_json::json!({
+                "kind": "webhook",
+                "target_id": "ci-callback",
+                "payload": {"prompt": "Resume after CI passes"}
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .expect("create wait");
+    assert_eq!(status, axum::http::StatusCode::CREATED);
+
+    let Json(listed) = super::waits::list_session_waits(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        Path(created.id.clone()),
+        axum::extract::Query(
+            serde_json::from_value(serde_json::json!({ "pending_only": true })).unwrap(),
+        ),
+    )
+    .await
+    .expect("list waits");
+    assert_eq!(listed.waits.len(), 1);
+    assert_eq!(listed.waits[0].wait_id, wait.wait_id);
+
+    let cancel_status = super::waits::cancel_session_wait(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        axum::http::HeaderMap::new(),
+        Path((created.id.clone(), wait.wait_id.clone())),
+    )
+    .await
+    .expect("cancel wait");
+    assert_eq!(cancel_status, axum::http::StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn continuity_and_draft_routes_prioritize_directory_live_and_draft_then_global() {
+    let (state, temp_dir) = create_test_state();
+    create_test_user(&state, "alice");
+    let alice_root = temp_dir.join("alice-home");
+    let repo_a = alice_root.join("repo-a");
+    let repo_b = alice_root.join("repo-b");
+    std::fs::create_dir_all(&repo_a).expect("repo a");
+    std::fs::create_dir_all(&repo_b).expect("repo b");
+    let repo_a_str = repo_a.to_string_lossy().to_string();
+    let repo_b_str = repo_b.to_string_lossy().to_string();
+
+    let (sess_a1, sess_a2, sess_b1) = {
+        let db = state.db_pool.get().expect("db");
+        let mgr = SessionManager::new(db.into_inner());
+        let a1 = mgr
+            .create_session_for_user("Repo A Idle", None, Some(&repo_a_str), Some("alice"))
+            .expect("a1");
+        let a2 = mgr
+            .create_session_for_user("Repo A Drafted", None, Some(&repo_a_str), Some("alice"))
+            .expect("a2");
+        let b1 = mgr
+            .create_session_for_user("Repo B Active", None, Some(&repo_b_str), Some("alice"))
+            .expect("b1");
+        mitsuro_core::storage::SessionDraftStore::new(mgr.db())
+            .record_active_session(Some("alice"), &b1, Some(&repo_b_str), Some("ios"))
+            .expect("record active");
+        (a1, a2, b1)
+    };
+
+    // PUT /api/sessions/:id/draft saves & fans out live draft.
+    let mut headers = HeaderMap::new();
+    headers.insert("x-mitsuro-client-id", "ios-1".parse().unwrap());
+    headers.insert("x-mitsuro-surface", "ios".parse().unwrap());
+    let Json(saved_draft) = super::continuity::put_session_draft(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        Path(sess_a2.clone()),
+        headers.clone(),
+        Json(mitsuro_protocol::UpdateDraftRequest {
+            text: "draft in repo A".to_string(),
+            cursor_offset: Some(15),
+            base_revision: None,
+            client_id: None,
+            surface: None,
+        }),
+    )
+    .await
+    .expect("put draft");
+    assert_eq!(saved_draft.text, "draft in repo A");
+    assert_eq!(saved_draft.revision, 1);
+
+    // GET /api/sessions/continuity?working_dir=repo_a picks the drafted repo A session.
+    let Json(cont_a) = super::continuity::get_workspace_continuity(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        axum::extract::Query(super::continuity::ContinuityQuery {
+            working_dir: Some(repo_a_str.clone()),
+        }),
+    )
+    .await
+    .expect("continuity repo a");
+    assert_eq!(
+        cont_a.directory_session_id.as_deref(),
+        Some(sess_a2.as_str())
+    );
+    assert_eq!(
+        cont_a.recommended_session_id.as_deref(),
+        Some(sess_a2.as_str())
+    );
+    assert_eq!(
+        cont_a.recommendation_reason.as_deref(),
+        Some("directory_draft")
+    );
+    assert_eq!(
+        cont_a.global_active_session_id.as_deref(),
+        Some(sess_b1.as_str())
+    );
+    assert_eq!(cont_a.global_active_surface.as_deref(), Some("ios"));
+
+    // Global continuity without working_dir recommends repo B active session.
+    let Json(cont_global) = super::continuity::get_workspace_continuity(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        axum::extract::Query(super::continuity::ContinuityQuery { working_dir: None }),
+    )
+    .await
+    .expect("continuity global");
+    assert_eq!(
+        cont_global.recommended_session_id.as_deref(),
+        Some(sess_b1.as_str())
+    );
+    assert_eq!(cont_global.active_drafts.len(), 1);
+
+    // Live session in repo A beats drafted session in repo A.
+    {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        state
+            .session_inputs
+            .write()
+            .await
+            .insert(sess_a1.clone(), tx);
+    }
+    let Json(cont_a_live) = super::continuity::get_workspace_continuity(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        axum::extract::Query(super::continuity::ContinuityQuery {
+            working_dir: Some(repo_a_str),
+        }),
+    )
+    .await
+    .expect("continuity repo a live");
+    assert_eq!(
+        cont_a_live.recommended_session_id.as_deref(),
+        Some(sess_a1.as_str())
+    );
+    assert_eq!(
+        cont_a_live.recommendation_reason.as_deref(),
+        Some("directory_live")
+    );
+
+    // DELETE /api/sessions/:id/draft clears draft and bumps revision.
+    let Json(cleared) = super::continuity::delete_session_draft(
+        State(state),
+        Some(current_user("alice", &alice_root)),
+        Path(sess_a2),
+        headers,
+    )
+    .await
+    .expect("delete draft");
+    assert!(cleared.text.is_empty());
+    assert_eq!(cleared.revision, 2);
 }

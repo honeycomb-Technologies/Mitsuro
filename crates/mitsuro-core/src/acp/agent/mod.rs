@@ -76,9 +76,7 @@ fn acp_model_id_for_key(key: &ModelKey) -> String {
 }
 
 fn decode_acp_model_id(model_id: &str) -> Option<ModelKey> {
-    let encoded = model_id
-        .strip_prefix(ACP_MODEL_KEY_PREFIX)
-        .or_else(|| model_id.strip_prefix(crate::identity::legacy::ACP_MODEL_KEY_PREFIX))?;
+    let encoded = model_id.strip_prefix(ACP_MODEL_KEY_PREFIX)?;
     let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
     serde_json::from_slice(&bytes).ok()
 }

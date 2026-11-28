@@ -321,9 +321,9 @@ pub fn overlay_hints(kind: &OverlayKind, capability: CapabilityProfile) -> &'sta
         }
         OverlayKind::Connections => {
             if ascii {
-                "Up/Down choose | Enter continue | Esc close"
+                "Up/Down choose | Enter open | e edit | d disconnect | Esc close"
             } else {
-                "↑/↓ choose  ·  Enter continue  ·  Esc close"
+                "↑/↓ choose  ·  Enter open  ·  e edit  ·  d disconnect  ·  Esc close"
             }
         }
         OverlayKind::ThemeAppearance => {
@@ -343,9 +343,9 @@ pub fn overlay_hints(kind: &OverlayKind, capability: CapabilityProfile) -> &'sta
         }
         OverlayKind::ExtensionsCenter => {
             if ascii {
-                "Up/Down choose | Enter toggle | Esc close"
+                "Enter toggle | Tab view | Type filter | Esc close"
             } else {
-                "↑/↓ choose  ·  Enter toggle  ·  Esc close"
+                "Enter toggle  ·  Tab view  ·  Type filter  ·  Esc close"
             }
         }
         OverlayKind::FileArtifactInspector { .. } => {
@@ -353,6 +353,13 @@ pub fn overlay_hints(kind: &OverlayKind, capability: CapabilityProfile) -> &'sta
                 "PgUp/PgDn scroll | c copy | Esc close"
             } else {
                 "PgUp/PgDn scroll  ·  c copy  ·  Esc close"
+            }
+        }
+        OverlayKind::SubagentInspector { .. } => {
+            if ascii {
+                "Up/Down scroll | c copy | x stop | Esc close"
+            } else {
+                "↑/↓ scroll  ·  c copy  ·  x stop  ·  Esc close"
             }
         }
         OverlayKind::AttachmentPreview => "Esc close",

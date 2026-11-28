@@ -6,10 +6,11 @@ use chrono::{DateTime, Utc};
 use crate::agent::context_ledger::ContextLedger;
 use crate::ai::types::ModelMessage;
 use crate::storage::{
-    is_compaction_flush_memory, is_current_snapshot, AgentMemory, MemoryStore, MemoryType,
+    build_hermes_memory_files_prompt, is_compaction_flush_memory, is_current_snapshot, AgentMemory,
+    Database, MemoryStore, MemoryType,
 };
 
-use super::{open_context_database, truncate_utf8, truncate_utf8_bytes};
+use super::{truncate_utf8, truncate_utf8_bytes};
 
 /// Maximum number of memories injected per type (highest relevance first,
 /// preserving store recency for equal scores).
@@ -27,13 +28,30 @@ const MAX_MEMORY_CONTEXT_BYTES: usize = 2 * 1024;
 /// compaction flush memories are never injected; exact archived history belongs
 /// in compaction segments and `search_compaction_segments`.
 pub(super) fn build_memory_context(
-    db_path: &Path,
+    db: Option<Database>,
     project_dir: Option<&str>,
     user_id: Option<&str>,
     conversation: &[ModelMessage],
-) -> String {
-    let Some(db) = open_context_database(db_path, "building memory context") else {
-        return String::new();
+) -> (String, Option<Database>) {
+    let hermes_files_block = build_hermes_memory_files_prompt(project_dir.map(Path::new), user_id);
+    let (sqlite_block, db) = build_sqlite_memory_context(db, project_dir, user_id, conversation);
+    let combined = match (hermes_files_block.is_empty(), sqlite_block.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => hermes_files_block,
+        (true, false) => sqlite_block,
+        (false, false) => format!("{hermes_files_block}\n\n{sqlite_block}"),
+    };
+    (combined, db)
+}
+
+fn build_sqlite_memory_context(
+    db: Option<Database>,
+    project_dir: Option<&str>,
+    user_id: Option<&str>,
+    conversation: &[ModelMessage],
+) -> (String, Option<Database>) {
+    let Some(db) = db else {
+        return (String::new(), None);
     };
     let store = MemoryStore::new(db);
     let query_terms = relevance_terms(conversation);
@@ -43,8 +61,9 @@ pub(super) fn build_memory_context(
         .filter(|memory| !is_current_snapshot(memory))
         .filter(|memory| !is_compaction_flush_memory(memory))
         .collect::<Vec<_>>();
+    let db = store.into_db();
     if memories.is_empty() {
-        return String::new();
+        return (String::new(), Some(db));
     }
 
     let mut sections: Vec<String> = Vec::new();
@@ -63,12 +82,26 @@ pub(super) fn build_memory_context(
         MemoryType::Project,
         MemoryType::Reference,
     ] {
+        // User preferences and behavioral feedback/corrections apply across every
+        // task regardless of lexical token overlap with the latest prompt.
+        // Project and reference memories remain relevance-gated to keep context lean.
+        let always_include = matches!(memory_type, MemoryType::User | MemoryType::Feedback);
         let mut typed = memories
             .iter()
             .filter(|memory| memory.memory_type == *memory_type)
             .filter_map(|memory| {
                 let score = memory_relevance_score(memory, &query_terms);
-                (score > 0.0).then_some((score, memory))
+                if score > 0.0 || always_include {
+                    let rank = if score > 0.0 {
+                        score + 1.0
+                    } else {
+                        recency_multiplier(&memory.updated_at)
+                            * (0.5 + 0.5 * (memory.confidence as f32).clamp(0.05, 1.0))
+                    };
+                    Some((rank, memory))
+                } else {
+                    None
+                }
             })
             .collect::<Vec<_>>();
         typed.sort_by(|left, right| {
@@ -108,13 +141,13 @@ pub(super) fn build_memory_context(
     }
 
     if !injected_any {
-        return String::new();
+        return (String::new(), Some(db));
     }
 
     sections.push("[/PERSISTENT MEMORY]".to_string());
     let context = sections.join("\n");
     if context.len() <= MAX_MEMORY_CONTEXT_BYTES {
-        return context;
+        return (context, Some(db));
     }
 
     const END_MARKER: &str =
@@ -124,7 +157,7 @@ pub(super) fn build_memory_context(
         MAX_MEMORY_CONTEXT_BYTES.saturating_sub(END_MARKER.len()),
     );
     bounded.push_str(END_MARKER);
-    bounded
+    (bounded, Some(db))
 }
 
 fn memory_relevance_score(memory: &AgentMemory, query_terms: &BTreeSet<String>) -> f32 {
@@ -281,13 +314,4 @@ fn is_generic_relevance_term(token: &str) -> bool {
 fn memory_preview(content: &str) -> String {
     let compact = content.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_utf8(&compact, MAX_MEMORY_CONTENT_CHARS)
-}
-
-pub(super) fn format_memory_kind(memory_type: MemoryType) -> &'static str {
-    match memory_type {
-        MemoryType::User => "User",
-        MemoryType::Feedback => "Feedback",
-        MemoryType::Project => "Project",
-        MemoryType::Reference => "Reference",
-    }
 }

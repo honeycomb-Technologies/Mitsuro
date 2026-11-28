@@ -16,87 +16,21 @@ use crate::agent::{LoopInput, OrchestratorServices, RunBudget, RunProvenance, Ru
 use crate::ai::client::CallOptions;
 use crate::ai::types::{Content, Role};
 use crate::skills::SkillsManager;
+#[cfg(test)]
+use crate::storage::Database;
 use crate::storage::SessionType;
-use crate::storage::{Database, DelegationStore};
 
 use super::content::convert_acp_content;
 use super::PromptProcessor;
 use crate::acp::error::AcpError;
 use crate::acp::session::SessionState;
+use crate::acp::source_references::{cited_text_content, SourceReferences};
 use crate::acp::tools::{
     create_tool_call_complete, create_tool_call_failed, create_tool_call_start,
     text_to_tool_content, tool_name_to_kind,
 };
 
 impl PromptProcessor {
-    /// Project canonical durable delegation state/events through standard ACP
-    /// tool calls. The session-scoped cursor fences reconnect and polling
-    /// duplicates while the storage query enforces parent-session ownership.
-    pub(crate) async fn replay_delegation_state<C: AcpClient>(
-        &self,
-        session: &SessionState,
-        connection: &C,
-    ) -> Result<(), AcpError> {
-        let store = DelegationStore::new(
-            Database::new(&self.db_path)
-                .map_err(|error| AcpError::InternalError(error.to_string()))?,
-        );
-        let (initialized, cursor) = {
-            let projection = session.delegation_projection.lock().map_err(|_| {
-                AcpError::InternalError("ACP delegation projection poisoned".into())
-            })?;
-            (projection.is_initialized(), projection.cursor())
-        };
-
-        let updates = if !initialized {
-            // Fence the snapshot before reading group state. Events committed
-            // after this cursor remain eligible for the next replay instead of
-            // being skipped behind a newer cursor paired with stale groups.
-            let latest_cursor = store
-                .list_latest_session_events(&session.id.to_string(), 1)
-                .map_err(|error| AcpError::InternalError(error.to_string()))?
-                .last()
-                .map(|event| event.event_id)
-                .unwrap_or(0);
-            let groups = store
-                .list_groups_for_session(&session.id.to_string(), 1000)
-                .map_err(|error| AcpError::InternalError(error.to_string()))?;
-            session
-                .delegation_projection
-                .lock()
-                .map_err(|_| AcpError::InternalError("ACP delegation projection poisoned".into()))?
-                .hydrate(&groups, latest_cursor)
-        } else {
-            let events = store
-                .list_session_events_after(&session.id.to_string(), cursor, 1000)
-                .map_err(|error| AcpError::InternalError(error.to_string()))?;
-            let mut projection = session.delegation_projection.lock().map_err(|_| {
-                AcpError::InternalError("ACP delegation projection poisoned".into())
-            })?;
-            let mut updates = Vec::new();
-            for event in events {
-                // Resolve only through the event's session-filtered group id;
-                // projection never accepts an event queried for another owner.
-                let group = store
-                    .get_group(&event.delegation_group_id)
-                    .map_err(|error| AcpError::InternalError(error.to_string()))?;
-                if group
-                    .as_ref()
-                    .is_some_and(|group| group.parent_session_id != session.id.to_string())
-                {
-                    continue;
-                }
-                updates.extend(projection.apply_event(&event, group.as_ref()));
-            }
-            updates
-        };
-
-        for update in updates {
-            send_update(session, connection, update).await?;
-        }
-        Ok(())
-    }
-
     /// Process an ACP prompt through Mitsuro's canonical agentic orchestrator.
     pub async fn process_prompt<C: AcpClient>(
         &self,
@@ -210,30 +144,35 @@ impl PromptProcessor {
         let mut tool_output = HashMap::<String, String>::new();
         let mut delegated_tools = AcpDelegatedToolProjection::default();
         let mut last_error = None::<String>;
+        let mut source_references = SourceReferences::default();
 
-        self.replay_delegation_state(session, connection).await?;
-        // ACP has no delegation push extension. A 400ms storage cadence keeps
-        // live lifecycle updates responsive without opening/querying SQLite at
-        // token-stream frequency; tool-result and finish boundaries replay
-        // immediately below.
-        let mut delegation_tick = tokio::time::interval(std::time::Duration::from_millis(400));
-        delegation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            let event = tokio::select! {
-                event = event_rx.recv() => event,
-                _ = delegation_tick.tick() => {
-                    self.replay_delegation_state(session, connection).await?;
-                    continue;
-                }
-            };
-            let Some(event) = event else {
-                break;
-            };
+        while let Some(event) = event_rx.recv().await {
+            if !matches!(
+                &event,
+                LoopEvent::TextDelta { .. }
+                    | LoopEvent::TextDeltaWithCitations { .. }
+                    | LoopEvent::Usage { .. }
+            ) {
+                flush_source_references(session, connection, &mut source_references).await?;
+            }
+            if matches!(&event, LoopEvent::TurnComplete { .. }) {
+                source_references.end_response();
+            }
             match event {
-                LoopEvent::TextDelta { delta }
-                | LoopEvent::TextDeltaWithCitations { delta, .. } => {
+                LoopEvent::TextDelta { delta } => {
                     send_text_update(session, connection, false, delta).await?;
+                }
+                LoopEvent::TextDeltaWithCitations { delta, citations } => {
+                    source_references.extend(&citations);
+                    let content = cited_text_content(delta, &citations);
+                    send_update(
+                        session,
+                        connection,
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(AcpContent::Text(
+                            content,
+                        ))),
+                    )
+                    .await?;
                 }
                 LoopEvent::ThinkingDelta { thinking } => {
                     send_text_update(session, connection, true, thinking).await?;
@@ -291,7 +230,6 @@ impl PromptProcessor {
                         create_tool_call_complete(&id, vec![text_to_tool_content(&output)])
                     };
                     send_update(session, connection, SessionUpdate::ToolCallUpdate(update)).await?;
-                    self.replay_delegation_state(session, connection).await?;
                 }
                 LoopEvent::ToolApprovalRequired {
                     id,
@@ -388,7 +326,6 @@ impl PromptProcessor {
                     last_error = Some(error);
                 }
                 LoopEvent::Finished { stop_reason, .. } => {
-                    self.replay_delegation_state(session, connection).await?;
                     return convert_loop_stop_reason(stop_reason, last_error);
                 }
                 LoopEvent::AgentBackgroundStarted {
@@ -396,13 +333,10 @@ impl PromptProcessor {
                     agent_type,
                     description,
                 } => {
-                    self.replay_delegation_state(session, connection).await?;
-                    if !canonical_delegation_group_projected(session, &delegated_run_id) {
-                        if let Some(update) =
-                            delegated_tools.started(delegated_run_id, agent_type, description)
-                        {
-                            send_update(session, connection, update).await?;
-                        }
+                    if let Some(update) =
+                        delegated_tools.started(delegated_run_id, agent_type, description)
+                    {
+                        send_update(session, connection, update).await?;
                     }
                 }
                 LoopEvent::AgentBackgroundCompleted {
@@ -411,16 +345,10 @@ impl PromptProcessor {
                     success,
                     summary,
                 } => {
-                    self.replay_delegation_state(session, connection).await?;
-                    if !canonical_delegation_group_projected(session, &delegated_run_id) {
-                        if let Some(update) = delegated_tools.completed(
-                            delegated_run_id,
-                            agent_type,
-                            success,
-                            summary,
-                        ) {
-                            send_update(session, connection, update).await?;
-                        }
+                    if let Some(update) =
+                        delegated_tools.completed(delegated_run_id, agent_type, success, summary)
+                    {
+                        send_update(session, connection, update).await?;
                     }
                 }
                 LoopEvent::ToolCallPreparing { .. }
@@ -442,26 +370,26 @@ impl PromptProcessor {
                 | LoopEvent::TitleGenerated { .. }
                 | LoopEvent::WebSearchResults { .. }
                 | LoopEvent::WebFetchResult { .. }
-                | LoopEvent::ClassifierDecision { .. }
-                | LoopEvent::TeammateSpawned { .. }
-                | LoopEvent::TeammateTaskCompleted { .. }
-                | LoopEvent::TeammateTaskFailed { .. }
-                | LoopEvent::TeammateCancelled { .. } => {}
+                | LoopEvent::ClassifierDecision { .. } => {}
             }
         }
 
+        flush_source_references(session, connection, &mut source_references).await?;
         Err(AcpError::InternalError(
             "canonical agent loop ended without a terminal event".to_string(),
         ))
     }
 }
 
-fn canonical_delegation_group_projected(session: &SessionState, group_id: &str) -> bool {
-    session
-        .delegation_projection
-        .lock()
-        .map(|projection| projection.contains_group(group_id))
-        .unwrap_or(false)
+async fn flush_source_references<C: AcpClient>(
+    session: &SessionState,
+    connection: &C,
+    references: &mut SourceReferences,
+) -> Result<(), AcpError> {
+    if let Some(text) = references.take_text() {
+        send_text_update(session, connection, false, text).await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -698,6 +626,116 @@ pub(super) fn convert_loop_stop_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cited_sources_survive_tool_finish_cancel_error_and_closed_stream_boundaries() {
+        use crate::acp::{create_notification_channel, AcpOutbound};
+        use crate::ai::types::Citation;
+
+        for terminal in [
+            Some(LoopStopReason::Completed),
+            Some(LoopStopReason::UserAbort),
+            Some(LoopStopReason::ProviderError),
+            None,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let db_path = directory.path().join("acp.db");
+            Database::new(&db_path).unwrap();
+            let processor =
+                PromptProcessor::with_db_path(Arc::new(crate::tools::ToolRegistry::new()), db_path);
+            let session = SessionState::new(
+                agent_client_protocol::SessionId::from("citation-test"),
+                Some(directory.path().to_path_buf()),
+                None,
+            );
+            let (connection, mut notifications) = create_notification_channel();
+            let (events, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (inputs, _input_rx) = tokio::sync::mpsc::unbounded_channel();
+            let source = Citation {
+                url: "https://example.com/first".into(),
+                title: "First source".into(),
+                cited_text: "Answer".into(),
+            };
+            events
+                .send(LoopEvent::TextDeltaWithCitations {
+                    delta: "Answer".into(),
+                    citations: vec![source.clone()],
+                })
+                .unwrap();
+            events
+                .send(LoopEvent::TextDeltaWithCitations {
+                    delta: String::new(),
+                    citations: vec![source],
+                })
+                .unwrap();
+            events
+                .send(LoopEvent::ToolCallStart {
+                    id: "read-1".into(),
+                    name: "read".into(),
+                })
+                .unwrap();
+            events
+                .send(LoopEvent::TextDeltaWithCitations {
+                    delta: "More evidence".into(),
+                    citations: vec![Citation {
+                        url: "https://example.com/second".into(),
+                        title: "Second source".into(),
+                        cited_text: "More evidence".into(),
+                    }],
+                })
+                .unwrap();
+            if let Some(stop_reason) = terminal.clone() {
+                events
+                    .send(LoopEvent::Finished {
+                        session_id: "citation-test".into(),
+                        stop_reason,
+                    })
+                    .unwrap();
+            }
+            drop(events);
+
+            let result = processor
+                .bridge_loop_events(&session, &connection, &mut event_rx, &inputs)
+                .await;
+            assert_eq!(
+                result.is_ok(),
+                matches!(
+                    terminal,
+                    Some(LoopStopReason::Completed | LoopStopReason::UserAbort)
+                )
+            );
+            let mut text = String::new();
+            let mut order = Vec::new();
+            let mut annotated_chunks = 0;
+            while let Ok(AcpOutbound::Notification(notification)) = notifications.try_recv() {
+                match notification.update {
+                    SessionUpdate::AgentMessageChunk(ContentChunk {
+                        content: AcpContent::Text(content),
+                        ..
+                    }) => {
+                        if content.meta.is_some() {
+                            annotated_chunks += 1;
+                        }
+                        order.push(if content.text.contains("Sources:") {
+                            "sources"
+                        } else {
+                            "text"
+                        });
+                        text.push_str(&content.text);
+                    }
+                    SessionUpdate::ToolCall(_) => order.push("tool"),
+                    _ => {}
+                }
+            }
+            assert_eq!(annotated_chunks, 3);
+            assert_eq!(text.matches("https://example.com/first").count(), 1);
+            assert_eq!(text.matches("https://example.com/second").count(), 1);
+            assert_eq!(
+                order,
+                ["text", "text", "sources", "tool", "text", "sources"]
+            );
+        }
+    }
 
     fn expect_tool_call(update: SessionUpdate) -> ToolCall {
         match update {

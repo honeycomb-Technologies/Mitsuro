@@ -284,25 +284,6 @@ impl Agent for MitsuroAgent {
                 tracing::error!("Failed to replay ACP session history: {}", error);
                 AcpSchemaError::internal_error()
             })?;
-        {
-            let notification_tx = self.notification_tx.read().await;
-            let tx = notification_tx
-                .as_ref()
-                .ok_or_else(AcpSchemaError::internal_error)?;
-            let bridge = NotificationBridge::new(tx.clone());
-            self.processor
-                .read()
-                .await
-                .replay_delegation_state(&session, &bridge)
-                .await
-                .map_err(|error| {
-                    tracing::error!(
-                        session_id = %session.id,
-                        "Failed to replay ACP delegation state: {error}"
-                    );
-                    AcpSchemaError::internal_error()
-                })?;
-        }
 
         let current_mode = session
             .get_mode()
@@ -466,10 +447,22 @@ impl MitsuroAgent {
                 continue;
             }
 
+            let mut references = crate::acp::source_references::SourceReferences::default();
             for content in message.content {
                 let update = match content {
-                    Content::Text { text } => {
-                        let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+                    Content::Text {
+                        mut text,
+                        citations,
+                    } => {
+                        if message.role == Role::Assistant {
+                            references.extend(&citations);
+                            if let Some(sources) = references.take_text() {
+                                text.push_str(&sources);
+                            }
+                        }
+                        let content =
+                            crate::acp::source_references::cited_text_content(text, &citations);
+                        let chunk = ContentChunk::new(ContentBlock::Text(content));
                         match message.role {
                             Role::User => SessionUpdate::UserMessageChunk(chunk),
                             Role::Assistant | Role::Tool => SessionUpdate::AgentMessageChunk(chunk),

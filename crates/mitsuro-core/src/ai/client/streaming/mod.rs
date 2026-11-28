@@ -81,7 +81,11 @@ impl AiClient {
         // A receiver is returned only after the provider accepts the request,
         // so typed transient HTTP failures and definite connect failures can be
         // retried here without duplicating visible deltas or local tool work.
-        let retry_config = RetryConfig::interactive_stream();
+        let retry_config = if self.provider_id().is_local() {
+            RetryConfig::local_interactive_stream()
+        } else {
+            RetryConfig::interactive_stream()
+        };
         with_retry(&retry_config, || async {
             self.call_streaming_once(messages.clone(), &canonical_options, attempt_policy)
                 .await
@@ -163,9 +167,82 @@ mod tests {
     fn user_message() -> ModelMessage {
         ModelMessage {
             role: Role::User,
-            content: vec![Content::Text {
-                text: "reply with ok".to_string(),
-            }],
+            content: vec![Content::text("reply with ok".to_string())],
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_parallel_policy_matches_dispatched_request_and_diagnostics() {
+        for (provider, model) in [
+            (ProviderId::Grok, "grok-4.6"),
+            (ProviderId::OpenAI, "gpt-5.5"),
+        ] {
+            for requested in [None, Some(false), Some(true)] {
+                let server = Server::http("127.0.0.1:0").unwrap();
+                let url = format!("http://{}", server.server_addr());
+                let (body_tx, body_rx) = std_mpsc::channel();
+                let server_thread = thread::spawn(move || {
+                    let mut request = server
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap()
+                        .unwrap();
+                    let mut body = String::new();
+                    request.as_reader().read_to_string(&mut body).unwrap();
+                    body_tx
+                        .send(serde_json::from_str::<serde_json::Value>(&body).unwrap())
+                        .unwrap();
+                    let payload = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
+                    request
+                        .respond(Response::from_string(payload).with_header(
+                            Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+                        ))
+                        .unwrap();
+                });
+                let client = AiClient::new(
+                    AiClientConfig {
+                        model: model.into(),
+                        provider_id: provider,
+                        api_format: ApiFormat::OpenAIResponses,
+                        base_url: Some(url),
+                        ..Default::default()
+                    },
+                    "fixture-key".into(),
+                );
+                let options = CallOptions {
+                    parallel_tool_calls: requested,
+                    tools: Some(vec![crate::ai::types::AiTool {
+                        name: "read".into(),
+                        description: "Read a fixture".into(),
+                        input_schema: serde_json::json!({"type":"object","properties":{}}),
+                        prompt: None,
+                    }]),
+                    ..Default::default()
+                };
+                let messages = vec![user_message()];
+                let diagnostic = client.request_diagnostics(&messages, &options);
+                let mut stream = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client.call_streaming_with_attempt_policy(
+                        messages,
+                        &options,
+                        RemoteAttemptPolicy::GovernedSingleAttempt,
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                while tokio::time::timeout(Duration::from_secs(5), stream.recv())
+                    .await
+                    .unwrap()
+                    .is_some()
+                {}
+                let body = body_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let expected = requested.unwrap_or(true);
+                assert_eq!(body["parallel_tool_calls"], expected);
+                assert_eq!(diagnostic.effective_request.parallel_tool_calls, expected);
+                assert!(body.get("tool_choice").is_none());
+                server_thread.join().unwrap();
+            }
         }
     }
 
@@ -281,6 +358,93 @@ mod tests {
             .expect("second body should be recorded");
         assert_eq!(first_body, second_body);
         assert_eq!(text, "ok");
+        assert!(finished);
+    }
+
+    #[tokio::test]
+    async fn local_provider_503_reload_retries_and_sends_coding_sampling_defaults() {
+        let server = Server::http("127.0.0.1:0").expect("test server should bind");
+        let url = format!("http://{}", server.server_addr());
+        let (body_tx, body_rx) = std_mpsc::channel();
+        let server_thread = thread::spawn(move || {
+            for attempt in 0..3 {
+                let mut request = server.recv().expect("request should arrive");
+                let mut body = String::new();
+                request
+                    .as_reader()
+                    .read_to_string(&mut body)
+                    .expect("request body should be readable");
+                body_tx.send(body).expect("body should be recorded");
+
+                if attempt < 2 {
+                    let response = Response::from_string(
+                        r#"{"error":{"message":"Model not ready: loading. Try again in 5 s."}}"#,
+                    )
+                    .with_status_code(503)
+                    .with_header(
+                        Header::from_bytes("Retry-After", "0")
+                            .expect("retry header should be valid"),
+                    );
+                    request.respond(response).expect("503 should be sent");
+                } else {
+                    let response = Response::from_string(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ready\"},\"finish_reason\":null}]}\n\n\
+                         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                         data: [DONE]\n\n",
+                    )
+                    .with_header(
+                        Header::from_bytes("Content-Type", "text/event-stream")
+                            .expect("content type should be valid"),
+                    );
+                    request.respond(response).expect("SSE should be sent");
+                }
+            }
+        });
+
+        let client = AiClient::new(
+            AiClientConfig {
+                model: "mlx-community/Qwen3.5-9B-4bit".to_string(),
+                max_tokens: 128,
+                base_url: Some(url),
+                auth_header: AuthHeader::Bearer,
+                provider_id: ProviderId::Exo,
+                api_format: ApiFormat::OpenAI,
+                custom_headers: Default::default(),
+            },
+            String::new(),
+        );
+        let mut stream = client
+            .call_streaming(vec![user_message()], &CallOptions::default())
+            .await
+            .expect("local 503 reload should retry until runner is ready");
+
+        let mut text = String::new();
+        let mut finished = false;
+        while let Some(part) = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("stream should not stall")
+        {
+            match part {
+                StreamPart::TextDelta { delta } => text.push_str(&delta),
+                StreamPart::Finish { .. } => {
+                    finished = true;
+                    break;
+                }
+                StreamPart::Error { error } => panic!("unexpected stream error: {error}"),
+                _ => {}
+            }
+        }
+
+        server_thread.join().expect("server thread should finish");
+        let first_body: serde_json::Value = serde_json::from_str(
+            &body_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("first body should be recorded"),
+        )
+        .expect("request body should be valid json");
+        assert_eq!(first_body["presence_penalty"], serde_json::json!(0.0));
+        assert_eq!(first_body["temperature"], serde_json::json!(0.6));
+        assert_eq!(text, "ready");
         assert!(finished);
     }
 

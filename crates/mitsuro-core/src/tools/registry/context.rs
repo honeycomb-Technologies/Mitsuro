@@ -7,7 +7,6 @@ use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::loop_events::LoopEvent;
-use crate::agent::subagent::AgentProgress;
 use crate::agent::ProviderCallTraceContext;
 use crate::ai::client::AiClient;
 use crate::ai::models::ModelKey;
@@ -16,7 +15,7 @@ use crate::ai::types::ModelMessage;
 use crate::mcp::McpManager;
 use crate::process::{CommandEnvironmentPolicy, ProcessRegistry};
 use crate::skills::SkillsManager;
-use crate::storage::{HiveGroupRunContext, WorkspaceMode};
+use crate::storage::WorkspaceMode;
 use crate::tools::git_identity::GitIdentity;
 
 use super::{DelegationPolicy, PermissionMode, ToolRegistry};
@@ -105,6 +104,88 @@ impl FileObservationTracker {
         paths.sort();
         paths
     }
+
+    /// Seed the tracker from files already successfully read or authored earlier
+    /// in the same durable conversation so follow-up user turns do not hit
+    /// spurious `read_required` rejections. Only paths that still exist on disk
+    /// (verified via `canonicalize`) are recorded.
+    pub fn seed_from_conversation(
+        &self,
+        messages: &[crate::ai::types::ModelMessage],
+        working_dir: &Path,
+    ) {
+        use crate::ai::types::Content;
+        use std::collections::HashMap;
+
+        let mut candidate_calls: HashMap<&str, Vec<String>> = HashMap::new();
+        for message in messages {
+            for block in &message.content {
+                match block {
+                    Content::ToolUse { id, name, input } => {
+                        let paths = extract_observed_paths_from_tool_use(name, input);
+                        if !paths.is_empty() {
+                            candidate_calls.insert(id.as_str(), paths);
+                        }
+                    }
+                    Content::ToolResult {
+                        tool_use_id,
+                        is_error,
+                        ..
+                    } => {
+                        if is_error.unwrap_or(false) {
+                            continue;
+                        }
+                        if let Some(raw_paths) = candidate_calls.get(tool_use_id.as_str()) {
+                            for raw in raw_paths {
+                                let candidate = Path::new(raw);
+                                let resolved = if candidate.is_absolute() {
+                                    candidate.to_path_buf()
+                                } else {
+                                    working_dir.join(candidate)
+                                };
+                                if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+                                    self.record(canonical);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn extract_observed_paths_from_tool_use(name: &str, input: &serde_json::Value) -> Vec<String> {
+    match name {
+        "read" | "write" | "edit" | "multiedit" => input
+            .get("file_path")
+            .or_else(|| input.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(|path| vec![path.to_string()])
+            .unwrap_or_default(),
+        "apply_patch" => input
+            .get("patch")
+            .or_else(|| input.get("input"))
+            .and_then(serde_json::Value::as_str)
+            .map(|patch| {
+                patch
+                    .lines()
+                    .filter_map(|line| {
+                        line.strip_prefix("*** Update File: ")
+                            .or_else(|| line.strip_prefix("*** Add File: "))
+                            .or_else(|| line.strip_prefix("*** Move to: "))
+                    })
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 /// Output chunk from a streaming tool (like bash)
@@ -158,8 +239,6 @@ pub struct ToolContext {
     pub tool_use_id: Option<String>,
     /// Whether plan mode is active (restricts write tools)
     pub plan_mode: bool,
-    /// Channel for delegated agent progress updates (explore, build, plan, verify)
-    pub agent_progress_tx: Option<mpsc::UnboundedSender<AgentProgress>>,
     /// Current user-selected model (for non-Anthropic providers, subagents use this)
     pub current_model: Option<String>,
     /// Exact provider/auth/transport identity for the current run.
@@ -196,9 +275,6 @@ pub struct ToolContext {
     pub provider_call_trace: Option<ProviderCallTraceContext>,
     /// Shared file-observation tracker used to enforce observe-before-edit policy.
     pub file_observations: Arc<FileObservationTracker>,
-    /// Group linkage when this execution is one member run of a Hive group
-    /// turn. post_to_group requires it and enforces its per-run message cap.
-    pub hive_group_run: Option<HiveGroupRunContext>,
 }
 
 impl Default for ToolContext {
@@ -224,7 +300,6 @@ impl Default for ToolContext {
             output_tx: None,
             tool_use_id: None,
             plan_mode: false,
-            agent_progress_tx: None,
             current_model: None,
             current_model_key: None,
             ai_client: None,
@@ -240,7 +315,6 @@ impl Default for ToolContext {
             loop_event_tx: None,
             provider_call_trace: None,
             file_observations: Arc::new(FileObservationTracker::default()),
-            hive_group_run: None,
         }
     }
 }
@@ -376,12 +450,6 @@ impl ToolContext {
         self
     }
 
-    /// Add delegated agent progress channel to context
-    pub fn with_agent_progress(mut self, tx: mpsc::UnboundedSender<AgentProgress>) -> Self {
-        self.agent_progress_tx = Some(tx);
-        self
-    }
-
     /// Set the current user-selected model (for non-Anthropic provider subagents)
     pub fn with_current_model(mut self, model: String) -> Self {
         self.current_model = Some(model);
@@ -464,12 +532,6 @@ impl ToolContext {
     /// Attach a shared file-observation tracker.
     pub fn with_file_observation_tracker(mut self, tracker: Arc<FileObservationTracker>) -> Self {
         self.file_observations = tracker;
-        self
-    }
-
-    /// Attach the group linkage of a Hive group member run.
-    pub fn with_hive_group_run(mut self, group_run: Option<HiveGroupRunContext>) -> Self {
-        self.hive_group_run = group_run;
         self
     }
 
@@ -652,5 +714,84 @@ impl ToolContext {
         }
 
         Ok(final_path)
+    }
+}
+
+#[cfg(test)]
+mod observation_seeding_tests {
+    use super::FileObservationTracker;
+    use crate::ai::types::{Content, ModelMessage, Role};
+    use serde_json::json;
+
+    #[test]
+    fn seeds_only_existing_files_from_successful_session_tool_results() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let read_file = dir.path().join("limiter.rs");
+        let patched_file = dir.path().join("config.rs");
+        let failed_file = dir.path().join("secret.rs");
+        std::fs::write(&read_file, "fn a() {}").unwrap();
+        std::fs::write(&patched_file, "fn b() {}").unwrap();
+        std::fs::write(&failed_file, "fn c() {}").unwrap();
+
+        let messages = vec![
+            ModelMessage {
+                role: Role::Assistant,
+                content: vec![
+                    Content::ToolUse {
+                        id: "c1".into(),
+                        name: "read".into(),
+                        input: json!({ "file_path": "limiter.rs" }),
+                    },
+                    Content::ToolUse {
+                        id: "c2".into(),
+                        name: "apply_patch".into(),
+                        input: json!({ "patch": "*** Begin Patch\n*** Update File: config.rs\n@@\n*** End Patch" }),
+                    },
+                    Content::ToolUse {
+                        id: "c3".into(),
+                        name: "read".into(),
+                        input: json!({ "file_path": "secret.rs" }),
+                    },
+                    Content::ToolUse {
+                        id: "c4".into(),
+                        name: "read".into(),
+                        input: json!({ "file_path": "deleted.rs" }),
+                    },
+                ],
+            },
+            ModelMessage {
+                role: Role::User,
+                content: vec![
+                    Content::ToolResult {
+                        tool_use_id: "c1".into(),
+                        output: json!({ "ok": true }),
+                        is_error: Some(false),
+                    },
+                    Content::ToolResult {
+                        tool_use_id: "c2".into(),
+                        output: json!({ "ok": true }),
+                        is_error: None,
+                    },
+                    Content::ToolResult {
+                        tool_use_id: "c3".into(),
+                        output: json!({ "error": "denied" }),
+                        is_error: Some(true),
+                    },
+                    Content::ToolResult {
+                        tool_use_id: "c4".into(),
+                        output: json!({ "ok": true }),
+                        is_error: Some(false),
+                    },
+                ],
+            },
+        ];
+
+        let tracker = FileObservationTracker::new();
+        tracker.seed_from_conversation(&messages, dir.path());
+
+        assert!(tracker.contains(&std::fs::canonicalize(&read_file).unwrap()));
+        assert!(tracker.contains(&std::fs::canonicalize(&patched_file).unwrap()));
+        assert!(!tracker.contains(&std::fs::canonicalize(&failed_file).unwrap()));
+        assert_eq!(tracker.snapshot().len(), 2);
     }
 }

@@ -3,23 +3,19 @@ use std::sync::Arc;
 
 use tokio::sync::OwnedMutexGuard;
 
-use mitsuro_core::agent::autonomy::coordinator_prompt::system_prompt_for_session;
 use mitsuro_core::ai::client::{AiClient, CallOptions};
 use mitsuro_core::ai::models::{ModelKey, ModelLookupError, ModelMetadata, ProjectModelRef};
-use mitsuro_core::ai::providers::ProviderId;
 use mitsuro_core::ai::types::{ModelMessage, WebFetchConfig, WebSearchConfig};
 use mitsuro_core::plan::{has_active_workflow_or_plan, PlanManager};
 use mitsuro_core::storage::{
-    Database, HiveRuntimeStateStore, ProjectSettings, SessionInfo, SessionType, WorkMode,
-    WorkspaceMode,
+    Database, ProjectSettings, SessionInfo, SessionType, WorkMode, WorkspaceMode,
 };
 use mitsuro_core::tools::registry::PermissionMode;
 use mitsuro_core::SessionManager;
 
 use super::super::session_access::{current_user_id, load_owned_session, request_workspace_scope};
 use super::tools::{
-    apply_thinking_config, chat_system_prompt, filter_code_tools_for_mode,
-    filter_tools_for_session_type,
+    apply_thinking_config, filter_code_tools_for_mode, filter_tools_for_session_type,
 };
 use crate::ai_bootstrap::{
     persist_current_model_key_selection, persist_current_model_selection, resolve_preferred_model,
@@ -48,7 +44,6 @@ pub(super) struct ChatSessionContext {
     pub(super) session_type: SessionType,
     pub(super) permission_mode: PermissionMode,
     pub(super) execution_tool_allowlist: Option<std::collections::HashSet<String>>,
-    pub(super) hive_crew_slug: Option<String>,
     pub(super) user_id: Option<String>,
     pub(super) guard: OwnedMutexGuard<()>,
 }
@@ -167,24 +162,23 @@ pub(super) async fn prepare_chat_route_session(
             Ok(PreparedChatRouteSession {
                 session_id: id.to_string(),
                 is_first_message: messages.is_empty(),
-                pending_model_update: (session.session_type != SessionType::Hive)
-                    .then(|| {
-                        requested_model
-                            .persisted()
-                            .map(|model| model.map(ToOwned::to_owned))
-                    })
-                    .flatten(),
+                pending_model_update: requested_model
+                    .persisted()
+                    .map(|model| model.map(ToOwned::to_owned)),
             })
         }
         None => {
             let db = Database::new(&state.db_path)?;
             let sm = SessionManager::new(db);
             let title = SessionManager::generate_title_from_content(&req.message);
-            let default_mode_without_paths = if requested_session_type == SessionType::Chat {
-                WorkspaceMode::Neutral
+            // Interactive sessions run strictly in unified Code mode (legacy
+            // `"chat"` requests upgrade seamlessly while Hive remains distinct).
+            let effective_session_type = if requested_session_type == SessionType::Chat {
+                SessionType::Code
             } else {
-                WorkspaceMode::Selected
+                requested_session_type
             };
+            let default_mode_without_paths = WorkspaceMode::Selected;
             let default_workspace = workspace_scope.base_dir.to_string_lossy().to_string();
             let workspace = normalize_resolved_requested_workspace(
                 req.working_dir.as_deref(),
@@ -246,7 +240,7 @@ pub(super) async fn prepare_chat_route_session(
                 workspace.workspace_mode,
                 user_id.as_deref(),
                 initial_target_branch,
-                requested_session_type,
+                effective_session_type,
                 req.permission_mode.unwrap_or_default(),
             )?;
             if let Some(selection) = initial_selection.as_ref() {
@@ -495,35 +489,6 @@ async fn optional_model_selection(
     }
 }
 
-async fn resolve_default_vision_model(state: &AppState) -> Option<ChatModelSelection> {
-    let providers_with_auth = {
-        let store = state.credential_store.read().await;
-        store.providers_with_auth()
-    };
-
-    let (recent_models, models_by_provider) = state
-        .model_registry
-        .get_organized_models(&providers_with_auth)
-        .await;
-
-    if let Some(model) = recent_models.iter().find(|model| model.supports_vision) {
-        return Some(ChatModelSelection::exact(model.clone()));
-    }
-
-    for provider in ProviderId::all() {
-        if !providers_with_auth.contains(provider) {
-            continue;
-        }
-        if let Some(models) = models_by_provider.get(provider) {
-            if let Some(model) = models.iter().find(|model| model.supports_vision) {
-                return Some(ChatModelSelection::exact(model.clone()));
-            }
-        }
-    }
-
-    None
-}
-
 async fn select_model_selection_for_chat_request(
     state: &AppState,
     requested_model: RequestedModel<'_>,
@@ -582,14 +547,18 @@ async fn select_model_selection_for_chat_request(
         return Ok(effective);
     }
 
-    resolve_default_vision_model(state)
-        .await
-        .map(Some)
-        .ok_or_else(|| {
-            AppError::BadRequest(
-                "No vision-capable model is configured. Configure OpenAI, Anthropic, or another vision model before sending images.".to_string(),
-            )
-        })
+    // Never silently substitute a different model to make the request
+    // succeed. Name the resolved model so the user can change it.
+    let detail = match effective.as_ref() {
+        Some(selection) => format!(
+            "The resolved model '{}' does not support image input. Select a vision-capable model before sending images.",
+            selection.model_id
+        ),
+        None => {
+            "No model is configured for this session. Select a vision-capable model before sending images.".to_string()
+        }
+    };
+    Err(AppError::BadRequest(detail))
 }
 
 #[cfg(test)]
@@ -714,7 +683,19 @@ pub(super) async fn setup_chat_session_with_guard(
             )
             .await
     }
-    .ok_or_else(|| AppError::BadRequest("No AI credentials configured".to_string()))?;
+    .ok_or_else(|| {
+        if let Some(key) = effective_selection
+            .as_ref()
+            .and_then(ChatModelSelection::key)
+        {
+            AppError::BadRequest(format!(
+                "Credentials for {} are missing or expired. Re-authenticate or save an API key in Settings → Providers.",
+                key.provider
+            ))
+        } else {
+            AppError::BadRequest("No AI credentials configured".to_string())
+        }
+    })?;
     let resolved_model = ai_client.config().model.clone();
     let resolved_key = ai_client.resolved_model().key.clone();
 
@@ -760,8 +741,14 @@ pub(super) async fn setup_chat_session_with_guard(
     let raw_messages = session_manager.load_session_messages(session_id)?;
     let conversation = parse_stored_model_messages(session_id, raw_messages, "chat conversation");
 
+    // Legacy stored "chat" sessions execute on the unified Code agent stream.
+    let effective_session_type = if session.session_type == SessionType::Chat {
+        SessionType::Code
+    } else {
+        session.session_type
+    };
     tracing::info!(
-        session_type = ?session.session_type,
+        session_type = ?effective_session_type,
         session_id = %session_id,
         "Filtering tools for session type"
     );
@@ -770,7 +757,7 @@ pub(super) async fn setup_chat_session_with_guard(
         .disabled_tools
         .as_deref()
         .unwrap_or_default();
-    let ai_tools = if session.session_type == SessionType::Code {
+    let ai_tools = if effective_session_type == SessionType::Code {
         filter_code_tools_for_mode(
             all_tools,
             session.permission_mode,
@@ -781,16 +768,21 @@ pub(super) async fn setup_chat_session_with_guard(
             &ai_client.config().model,
         )
     } else {
-        filter_tools_for_session_type(all_tools, session.session_type)
+        filter_tools_for_session_type(all_tools, effective_session_type)
             .into_iter()
             .filter(|tool| !disabled_tool_names.iter().any(|name| name == &tool.name))
             .collect()
     };
-    let hosted_web_tools = session.session_type != SessionType::Code;
+    // Only enable provider-hosted web_search / web_fetch when the unified Code
+    // tool surface does not already supply local `web_search` / `web_fetch`
+    // tools; sending both causes duplicate tool names or provider 400s (e.g.
+    // OpenRouter rejecting `openrouter:web_search` alongside local tools).
+    let has_local_web_search = ai_tools.iter().any(|tool| tool.name == "web_search");
+    let has_local_web_fetch = ai_tools.iter().any(|tool| tool.name == "web_fetch");
     let hosted_web_search =
-        hosted_web_tools && !disabled_tool_names.iter().any(|name| name == "web_search");
+        !has_local_web_search && !disabled_tool_names.iter().any(|name| name == "web_search");
     let hosted_web_fetch =
-        hosted_web_tools && !disabled_tool_names.iter().any(|name| name == "web_fetch");
+        !has_local_web_fetch && !disabled_tool_names.iter().any(|name| name == "web_fetch");
     let model_metadata = state.model_registry.get_model_by_key(&resolved_key).await;
     let effective_thinking_level =
         normalize_thinking_level_for_model(thinking_level, model_metadata.as_ref());
@@ -815,22 +807,10 @@ pub(super) async fn setup_chat_session_with_guard(
         reasoning_control,
         fast_mode: fast_mode && fast_mode_format.is_some(),
         fast_mode_format,
-        system_prompt: match session.session_type {
-            SessionType::Chat => Some(chat_system_prompt()),
-            SessionType::Hive => system_prompt_for_session(SessionType::Hive),
-            SessionType::Code => None, // uses default Krusty coding assistant prompt
-        },
+        system_prompt: None,
         ..Default::default()
     };
-    if effective_thinking_level.is_enabled() {
-        apply_thinking_config(effective_thinking_level, &mut options);
-    }
-
-    let hive_runtime = if session.session_type == SessionType::Hive {
-        HiveRuntimeStateStore::new(Database::new(&state.db_path)?).get_state(session_id)?
-    } else {
-        None
-    };
+    apply_thinking_config(effective_thinking_level, &mut options);
 
     Ok(ChatSessionContext {
         ai_client,
@@ -841,10 +821,9 @@ pub(super) async fn setup_chat_session_with_guard(
         working_dir,
         project_dir,
         work_mode: effective_work_mode,
-        session_type: session.session_type,
+        session_type: effective_session_type,
         permission_mode: session.permission_mode,
         execution_tool_allowlist: None,
-        hive_crew_slug: hive_runtime.and_then(|runtime| runtime.crew_slug),
         user_id,
         guard,
     })
@@ -889,6 +868,9 @@ pub(super) async fn refresh_chat_code_tool_surface(
         .tools
         .as_ref()
         .is_some_and(|tools| tools.len() > 1);
+    if !ctx.options.codex_parallel_tool_calls {
+        ctx.options.parallel_tool_calls = Some(false);
+    }
 }
 
 fn normalize_thinking_level_for_model(

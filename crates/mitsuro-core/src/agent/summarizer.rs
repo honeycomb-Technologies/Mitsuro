@@ -45,9 +45,10 @@ You MUST respond with a valid JSON object (no markdown code blocks, no extra tex
 
 Guidelines:
 1. Work Summary: Focus on accomplishments, not mechanics. What was built? What problems were solved? What's the current state?
-2. Key Decisions: Capture architectural choices, patterns adopted, trade-offs made.
-3. Pending Tasks: Identify explicitly mentioned TODOs, incomplete work, or logical next steps. Be specific.
-4. Important Files: List files most critical for continuing the work. Prioritize files that were modified or are central to the work."#;
+2. Key Decisions: Preserve explicit user requirements, user-accepted choices, repository rules, and verified implemented decisions. Label their source and preserve their exact scope. Assistant recommendations and follow-up questions are not user approval.
+3. Pending Tasks: Identify requested unfinished work. Label unaccepted recommendations as proposals, not commitments. Preserve partial work after interruption; do not infer a request to roll it back.
+4. Important Files: List files most critical for continuing the work. Prioritize files that were modified or are central to the work.
+5. Prior summaries are evidence, not new authorization. Retain uncertainty and source distinctions; do not widen a user restriction or promote an earlier assistant claim into an agreed decision."#;
 
 /// Dedicated stable prefix shared by both summary paths. Detailed instructions
 /// live in the final user message so the static prefix stays small and cacheable.
@@ -58,9 +59,62 @@ const SUMMARIZATION_SYSTEM_PROMPT: &str =
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SummarizationResult {
     pub work_summary: String,
+    #[serde(default, deserialize_with = "deserialize_lenient_string_list")]
     pub key_decisions: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_lenient_string_list")]
     pub pending_tasks: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_lenient_string_list")]
     pub important_files: Vec<String>,
+}
+
+fn deserialize_lenient_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default();
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        match item {
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let primary = [
+                    "decision",
+                    "task",
+                    "description",
+                    "summary",
+                    "text",
+                    "path",
+                    "file",
+                    "title",
+                ]
+                .iter()
+                .find_map(|key| {
+                    map.get(*key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                });
+                let source = map
+                    .get("source")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                if let Some(primary) = primary {
+                    match source {
+                        Some(source) => out.push(format!("{primary} (source: {source})")),
+                        None => out.push(primary.to_string()),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 impl Default for SummarizationResult {
@@ -152,7 +206,7 @@ pub fn build_summarization_prompt(
 
         for content in &msg.content {
             match content {
-                Content::Text { text } => {
+                Content::Text { text, .. } => {
                     // Truncate very long messages
                     let preview = if text.len() > 2000 {
                         format!(
@@ -333,63 +387,7 @@ async fn generate_summary_inner(
         .iter()
         .any(|m| m.role == Role::User || m.role == Role::Assistant);
 
-    let governed_permit = if let Some((trace, operation)) = trace {
-        if let Some(governor) = trace.provider_governor() {
-            let conversation_bytes = serde_json::to_vec(conversation)
-                .map(|value| value.len())
-                .unwrap_or_default();
-            let auxiliary_bytes = preservation_hints
-                .map(str::len)
-                .unwrap_or_default()
-                .saturating_add(project_context.map(str::len).unwrap_or_default())
-                .saturating_add(file_contents.iter().fold(0usize, |total, (path, content)| {
-                    total
-                        .saturating_add(path.len())
-                        .saturating_add(content.len())
-                }))
-                .saturating_add(ranked_files.len().saturating_mul(256));
-            let reservation = super::bounded_reservation(
-                conversation_bytes
-                    .saturating_add(SUMMARIZATION_SYSTEM_PROMPT.len())
-                    .saturating_add(auxiliary_bytes)
-                    .saturating_add(2)
-                    .saturating_div(3)
-                    .saturating_add(128),
-                SUMMARIZATION_MAX_TOKENS,
-            );
-            let slot = super::WorkerProviderCallSlot::child(
-                super::WorkerProviderCallKind::CompactionSummary,
-                u32::try_from(trace.turn()).unwrap_or(u32::MAX),
-                0,
-                operation,
-            )?;
-            match governor.admit(slot, reservation)? {
-                super::WorkerProviderAdmission::Allowed(permit) => Some(permit),
-                super::WorkerProviderAdmission::Gated(decision) => {
-                    anyhow::bail!(
-                        "Hive Worker compaction provider call gated: {}",
-                        serde_json::to_string(&decision)?
-                    )
-                }
-                super::WorkerProviderAdmission::AlreadyStarted(call) => anyhow::bail!(
-                    "Hive Worker compaction provider call {} was already Started and was not replayed",
-                    call.provider_call_id
-                ),
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let provider_call_id = governed_permit
-        .as_ref()
-        .map(|permit| permit.provider_call_id().to_string());
-    let attempt_policy = if governed_permit.is_some() {
-        RemoteAttemptPolicy::GovernedSingleAttempt
-    } else {
-        RemoteAttemptPolicy::ConfiguredRetries
-    };
+    let attempt_policy = RemoteAttemptPolicy::ConfiguredRetries;
     let started_at = std::time::Instant::now();
     let response = if has_conversation {
         let appended_message = build_summarization_user_message(
@@ -442,34 +440,15 @@ async fn generate_summary_inner(
     };
 
     if let Some((trace, operation)) = trace {
-        if let Some(provider_call_id) = provider_call_id.clone() {
-            trace
-                .record_simple_call_with_id(
-                    provider_call_id,
-                    operation,
-                    client.provider_id(),
-                    model,
-                    started_at,
-                    &response,
-                )
-                .await;
-        } else {
-            trace
-                .record_simple_call(
-                    operation,
-                    client.provider_id(),
-                    model,
-                    started_at,
-                    &response,
-                )
-                .await;
-        }
-    }
-    if let (Some(permit), Ok(result)) = (governed_permit.as_ref(), response.as_ref()) {
-        permit.complete(super::WorkerProviderCompletion::acknowledged(
-            super::WorkerProviderTerminalOutcome::Completed,
-            result.usage.clone(),
-        ))?;
+        trace
+            .record_simple_call(
+                operation,
+                client.provider_id(),
+                model,
+                started_at,
+                &response,
+            )
+            .await;
     }
 
     parse_summary_response(&response?.text)
@@ -548,9 +527,13 @@ fn parse_summary_response(response: &str) -> Result<SummarizationResult> {
     })
 }
 
-/// Extract JSON from response, handling potential markdown wrapping
+/// Extract JSON from response, handling potential markdown wrapping or `<think>` blocks
 fn extract_json(response: &str) -> String {
-    let trimmed = response.trim();
+    let trimmed = if let Some(after_think) = response.rfind("</think>") {
+        response[after_think + "</think>".len()..].trim()
+    } else {
+        response.trim()
+    };
 
     // If it starts with {, assume it's raw JSON
     if trimmed.starts_with('{') {
@@ -616,5 +599,19 @@ Done!"#;
         let result = parse_summary_response(input).unwrap();
         assert_eq!(result.work_summary, "Built a feature");
         assert_eq!(result.key_decisions, vec!["Used Rust"]);
+    }
+
+    #[test]
+    fn test_parse_summary_accepts_structured_decision_objects_and_think_prefix() {
+        let input = r#"<think>Summarizing the session.</think>
+{"work_summary":"Fixed expiry.","key_decisions":[{"decision":"Reset clears bucket","source":"src/limiter.rs"}],"pending_tasks":["Add test"],"important_files":[{"path":"src/limiter.rs"}]}"#;
+        let result = parse_summary_response(input).unwrap();
+        assert_eq!(result.work_summary, "Fixed expiry.");
+        assert_eq!(
+            result.key_decisions,
+            vec!["Reset clears bucket (source: src/limiter.rs)"]
+        );
+        assert_eq!(result.pending_tasks, vec!["Add test"]);
+        assert_eq!(result.important_files, vec!["src/limiter.rs"]);
     }
 }

@@ -1,7 +1,7 @@
 use tokio::sync::RwLock;
 use tracing::warn;
 
-use crate::skills::SkillsManager;
+use crate::skills::{SkillPermission, SkillsManager};
 
 use super::{truncate_utf8, truncate_utf8_bytes};
 
@@ -26,25 +26,52 @@ pub fn build_skills_context(
         }
     };
 
-    let skills = guard.list_model_skills(include_project_skills);
+    let mut skills = guard.list_model_skills(include_project_skills);
     if skills.is_empty() {
         return String::new();
     }
+    // Prioritize project skills and native Mitsuro skills ahead of third-party
+    // global roots, and deprioritize cloud/IDE-only skills so large global
+    // folders cannot starve local skills via alphabetical truncation.
+    skills.sort_by(|left, right| {
+        skill_prompt_rank(left)
+            .cmp(&skill_prompt_rank(right))
+            .then_with(|| left.name.cmp(&right.name))
+    });
 
     let total_skills = skills.len();
-    let mut context = String::from(
-        "[AVAILABLE SKILLS]\n\nSkills follow the Agent Skills standard and are loaded on demand. Invoke one through `tool_search` with action=execute, tool=skill, and arguments={\"skill\":\"name\"}. Loading instructions never relaxes the parent tool permission policy.\n\n",
-    );
+    let header = "[AVAILABLE SKILLS]\n\nSkills follow the Agent Skills standard and are loaded on demand. For `allow` skills, call `read` directly on the listed `SKILL.md` path (or use `tool_search` -> `skill`). For `ask` skills, invoke through `tool_search(action: \"execute\", tool: \"skill\", arguments: {\"skill\": \"name\"})`. Loading instructions never relaxes the parent tool permission policy.\n\n";
+    let footer = "\nPolicies: allow loads directly via `read` or `skill`; ask requires mediated `skill` execution in a supervised parent session. Denied, disabled, and user-only skills are not advertised.\n";
+    // Reserve space for the omitted-skills notice and footer so budget bounding
+    // trims tail entries cleanly without truncating the omitted count itself.
+    let omitted_reserve = 96;
+    let entry_budget = MAX_SKILLS_CONTEXT_BYTES
+        .saturating_sub(footer.len())
+        .saturating_sub(omitted_reserve);
+
+    let mut context = String::from(header);
+    let mut shown_skills = 0usize;
     for info in skills.into_iter().take(MAX_SKILL_ITEMS) {
-        context.push_str(&format!(
-            "- **{}** ({}; {}): {}\n",
-            info.name,
-            info.origin,
-            info.permission,
-            truncate_utf8(&info.description, MAX_SKILL_DESCRIPTION_CHARS)
-        ));
+        let mut entry = if info.permission == SkillPermission::Allow {
+            format!(
+                "- **{}** ({}; {}; path: {}): {}\n",
+                info.name,
+                info.origin,
+                info.permission,
+                info.path.display(),
+                truncate_utf8(&info.description, MAX_SKILL_DESCRIPTION_CHARS)
+            )
+        } else {
+            format!(
+                "- **{}** ({}; {}): {}\n",
+                info.name,
+                info.origin,
+                info.permission,
+                truncate_utf8(&info.description, MAX_SKILL_DESCRIPTION_CHARS)
+            )
+        };
         if !info.tags.is_empty() {
-            context.push_str(&format!(
+            entry.push_str(&format!(
                 "  Tags: {}\n",
                 info.tags
                     .iter()
@@ -54,16 +81,19 @@ pub fn build_skills_context(
                     .join(", ")
             ));
         }
+        if context.len() + entry.len() > entry_budget {
+            break;
+        }
+        context.push_str(&entry);
+        shown_skills += 1;
     }
-    if total_skills > MAX_SKILL_ITEMS {
+    if total_skills > shown_skills {
         context.push_str(&format!(
             "- ... {} more skills omitted from prompt; invoke a known skill by name.\n",
-            total_skills - MAX_SKILL_ITEMS
+            total_skills - shown_skills
         ));
     }
-    context.push_str(
-        "\nPolicies: allow loads normally; ask is available only in a supervised parent session. Denied, disabled, and user-only skills are not advertised.\nTo use: `tool_search(action: \"execute\", tool: \"skill\", arguments: {\"skill\": \"name\"})`\n",
-    );
+    context.push_str(footer);
 
     if context.len() <= MAX_SKILLS_CONTEXT_BYTES {
         return context;
@@ -73,6 +103,18 @@ pub fn build_skills_context(
     let mut bounded = truncate_utf8_bytes(&context, MAX_SKILLS_CONTEXT_BYTES - MARKER.len());
     bounded.push_str(MARKER);
     bounded
+}
+
+fn skill_prompt_rank(info: &crate::skills::SkillInfo) -> u8 {
+    if info.source == crate::skills::SkillSource::Project {
+        0
+    } else if info.origin == "mitsuro" {
+        1
+    } else if !info.is_cloud_only() {
+        2
+    } else {
+        3
+    }
 }
 
 #[cfg(test)]
@@ -137,8 +179,42 @@ mod tests {
         let context = build_skills_context(&RwLock::new(manager), true);
 
         assert!(context.contains("visible-skill"));
+        assert!(context.contains("SKILL.md"));
         assert!(!context.contains("disabled-skill"));
         assert!(!context.contains("denied-skill"));
         assert!(!context.contains("user-only-skill"));
+    }
+
+    #[test]
+    fn allow_skills_expose_direct_read_path_while_ask_skills_stay_mediated() {
+        let temp = TempDir::new().expect("temp dir");
+        let global = temp.path().join("skills");
+        for name in ["allow-skill", "ask-skill"] {
+            let dir = global.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {name} desc\n---\nbody"),
+            )
+            .unwrap();
+        }
+        let mut manager = SkillsManager::new(global, None);
+        manager
+            .set_skill_permission("ask-skill", SkillPermission::Ask)
+            .unwrap();
+        let context = build_skills_context(&RwLock::new(manager), true);
+
+        let allow_line = context
+            .lines()
+            .find(|line| line.contains("**allow-skill**"))
+            .expect("allow skill line");
+        let ask_line = context
+            .lines()
+            .find(|line| line.contains("**ask-skill**"))
+            .expect("ask skill line");
+
+        assert!(allow_line.contains("path:"));
+        assert!(allow_line.contains("SKILL.md"));
+        assert!(!ask_line.contains("path:"));
     }
 }

@@ -5,15 +5,14 @@
 //! context, external references).
 
 use async_trait::async_trait;
-use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::storage::{
-    is_compaction_flush_memory, is_current_snapshot, is_current_snapshot_title,
-    refresh_current_snapshot, resolve_worker_conversation_with_conn, AgentMemory,
-    CanonicalMemoryInput, Database, HiveMemoryReader, MemoryAclScope, MemoryNamespace,
-    MemorySource, MemoryStore, MemoryType,
+    add_memory_file_entry, is_compaction_flush_memory, is_current_snapshot,
+    is_current_snapshot_title, read_memory_file, refresh_current_snapshot,
+    remove_memory_file_entry, replace_memory_file_text, set_memory_file_content, AgentMemory,
+    Database, MemoryFileScope, MemoryStore, MemoryType,
 };
 use crate::tools::parse_params;
 use crate::tools::registry::{Tool, ToolContext, ToolResult};
@@ -33,6 +32,10 @@ struct Params {
     memory_id: Option<String>,
     #[serde(default)]
     include_content: Option<bool>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    old_text: Option<String>,
 }
 
 #[async_trait]
@@ -42,26 +45,28 @@ impl Tool for MemoryTool {
     }
 
     fn description(&self) -> &str {
-        "Save, update, or delete persistent memories that survive across sessions. Use to remember user preferences, feedback, project context, and external references."
+        "Read, add, replace, remove, or compact always-loaded bounded memory files (USER.md, global MEMORY.md, project .mitsuro/MEMORY.md), and manage structured SQLite memories across sessions."
     }
 
     fn prompt(&self) -> Option<&str> {
         Some(
-            r#"Save memories when you learn something worth retaining across sessions:
-- User role, expertise, or preferences -> memory_type "user"
-- Corrections to your approach or confirmed conventions -> memory_type "feedback"
-- Project decisions, deadlines, ongoing work context -> memory_type "project"
-- Pointers to external systems (issue trackers, dashboards) -> memory_type "reference"
+            r#"Use bounded memory files for concise durable facts that should be present on every turn:
+- scope "user" (~/.mitsuro/USER.md, 1400 chars): user role, preferences, communication style, hardware/workflow rules
+- scope "global" (~/.mitsuro/MEMORY.md, 2400 chars): machine-wide environment, tool paths, cross-repo conventions
+- scope "project" (<project>/.mitsuro/MEMORY.md, 2400 chars): repo build/test commands, architectural traps, conventions
 
-Do NOT save: code patterns (derivable from code), git history, debugging solutions, compaction summaries, or current conversation context.
+Memory file actions:
+- "file_read": Inspect one scope ("user", "global", "project") or "all" with char budget usage
+- "file_add": Append one crisp bullet to `scope` (requires scope, content)
+- "file_replace": Replace `old_text` with `content` inside `scope` (requires scope, old_text, content)
+- "file_remove": Remove lines matching `old_text` from `scope` (requires scope, old_text)
+- "file_set": Atomically replace full `scope` file content within char budget (use to compact when nearing 85%)
 
-Do NOT call the memory tool for generic/non-project questions unless the user explicitly asks about stored memory.
-
-Actions:
-- "save": Create a new memory (requires memory_type, title, content)
-- "update": Update an existing memory (requires memory_id, plus title and/or content)
-- "delete": Delete a memory (requires memory_id)
-- "list": List memory previews (optionally filtered by memory_type; full content is omitted unless include_content is true and the user asked for stored memory)"#,
+Structured SQLite memory actions:
+- "save": Create a new SQLite memory (requires memory_type, title, content)
+- "update": Update an existing SQLite memory (requires memory_id, plus title and/or content)
+- "delete": Delete a SQLite memory (requires memory_id)
+- "list": List SQLite memory previews (optionally filtered by memory_type)"#,
         )
     }
 
@@ -71,29 +76,48 @@ Actions:
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["save", "update", "delete", "list"],
+                    "enum": [
+                        "file_read",
+                        "file_add",
+                        "file_replace",
+                        "file_remove",
+                        "file_set",
+                        "save",
+                        "update",
+                        "delete",
+                        "list"
+                    ],
                     "description": "The operation to perform"
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["user", "global", "project", "all"],
+                    "description": "Bounded memory file scope for file_* actions"
+                },
+                "old_text": {
+                    "type": "string",
+                    "description": "Target substring for file_replace or line filter for file_remove"
                 },
                 "memory_type": {
                     "type": "string",
                     "enum": ["user", "feedback", "project", "reference"],
-                    "description": "Category of memory (required for save, optional filter for list)"
+                    "description": "Category of SQLite memory (required for save, optional filter for list)"
                 },
                 "title": {
                     "type": "string",
-                    "description": "Short label for the memory (required for save, optional for update)"
+                    "description": "Short label for SQLite memory (required for save, optional for update)"
                 },
                 "content": {
                     "type": "string",
-                    "description": "Memory content (required for save, optional for update)"
+                    "description": "Memory content (entry/replacement/full text for file_* or SQLite save/update)"
                 },
                 "memory_id": {
                     "type": "string",
-                    "description": "Memory ID (required for update and delete)"
+                    "description": "SQLite memory ID (required for update and delete)"
                 },
                 "include_content": {
                     "type": "boolean",
-                    "description": "For list only: include full memory content. Defaults to false; use only when the user explicitly asks to inspect stored memory."
+                    "description": "For list only: include full memory content."
                 }
             },
             "required": ["action"],
@@ -106,6 +130,11 @@ Actions:
             Ok(p) => p,
             Err(e) => return e,
         };
+
+        // Bounded Hermes memory files work even without a SQLite db handle.
+        if params.action.starts_with("file_") {
+            return execute_memory_file_action(&params, ctx);
+        }
 
         let Some(db_path) = ctx.db_path.as_deref() else {
             return ToolResult::error("memory tool requires database access");
@@ -124,144 +153,119 @@ Actions:
             .as_deref()
             .map(|p| p.to_string_lossy().to_string());
         let user_id = ctx.user_id.as_deref();
-        let hive_scope = match resolve_hive_tool_scope(ctx, db_path) {
-            Ok(scope) => scope,
-            Err(error) => {
-                return ToolResult::error(format!(
-                    "memory scope could not be resolved safely: {error}"
-                ))
-            }
-        };
 
         match params.action.as_str() {
-            "save" => execute_save(
-                &store,
-                db_path,
-                &params,
-                project_dir.as_deref(),
-                user_id,
-                hive_scope.as_ref(),
-                ctx.session_id.as_deref(),
-            ),
-            "update" => execute_update(&store, db_path, &params, user_id, hive_scope.as_ref()),
-            "delete" => execute_delete(&store, db_path, &params, user_id, hive_scope.as_ref()),
-            "list" => execute_list(
-                &store,
-                &params,
-                project_dir.as_deref(),
-                user_id,
-                hive_scope.as_ref(),
-            ),
+            "save" => execute_save(&store, db_path, &params, project_dir.as_deref(), user_id),
+            "update" => execute_update(&store, db_path, &params, user_id),
+            "delete" => execute_delete(&store, db_path, &params, user_id),
+            "list" => execute_list(&store, &params, project_dir.as_deref(), user_id),
             other => ToolResult::invalid_parameters(format!(
-                "Unknown action '{}'. Valid actions: save, update, delete, list",
+                "Unknown action '{}'. Valid actions: file_read, file_add, file_replace, file_remove, file_set, save, update, delete, list",
                 other
             )),
         }
     }
 }
 
-struct HiveToolScope {
-    worker_namespace_id: Option<String>,
-    conversation_id: Option<String>,
-    group_id: Option<String>,
-}
+fn execute_memory_file_action(params: &Params, ctx: &ToolContext) -> ToolResult {
+    let project_dir = ctx.project_dir.as_deref();
+    let is_local_owner = ctx.user_id.is_none();
 
-impl HiveToolScope {
-    fn reader<'a>(
-        &'a self,
-        user_id: Option<&'a str>,
-        project_dir: Option<&'a str>,
-    ) -> HiveMemoryReader<'a> {
-        HiveMemoryReader {
-            user_id,
-            project_dir,
-            worker_namespace_id: self.worker_namespace_id.as_deref(),
-            conversation_id: self.conversation_id.as_deref(),
-            group_id: self.group_id.as_deref(),
-        }
-    }
-}
-
-fn resolve_hive_tool_scope(
-    ctx: &ToolContext,
-    db_path: &std::path::Path,
-) -> anyhow::Result<Option<HiveToolScope>> {
-    let Some(session_id) = ctx.session_id.as_deref() else {
-        anyhow::ensure!(
-            ctx.hive_group_run.is_none(),
-            "group Worker memory access has no conversation session"
-        );
-        return Ok(None);
-    };
-    let db = Database::new(db_path)?;
-    let binding = resolve_worker_conversation_with_conn(db.conn(), session_id)?;
-
-    if let Some(run) = ctx.hive_group_run.as_ref() {
-        let binding = binding.ok_or_else(|| {
-            anyhow::anyhow!("group Worker memory access has no persisted lane binding")
-        })?;
-        anyhow::ensure!(
-            binding.group_id.as_deref() == Some(run.group_id.as_str())
-                && binding.worker.id == run.worker_id,
-            "group Worker memory access does not match its persisted lane"
-        );
-        anyhow::ensure!(
-            binding.worker.user_id.as_deref() == ctx.user_id.as_deref(),
-            "group Worker memory access does not match the session owner"
-        );
-        return Ok(Some(HiveToolScope {
-            worker_namespace_id: Some(binding.worker.memory_namespace_id),
-            conversation_id: Some(session_id.to_string()),
-            group_id: binding.group_id,
-        }));
-    }
-
-    if let Some(binding) = binding {
-        anyhow::ensure!(
-            binding.group_id.is_none(),
-            "internal group Worker lanes require an explicit group run scope"
-        );
-        anyhow::ensure!(
-            binding.worker.user_id.as_deref() == ctx.user_id.as_deref(),
-            "Worker memory access does not match the session owner"
-        );
-        return Ok(Some(HiveToolScope {
-            worker_namespace_id: Some(binding.worker.memory_namespace_id),
-            conversation_id: Some(session_id.to_string()),
-            group_id: None,
-        }));
-    }
-
-    let session_type = db
-        .conn()
-        .query_row(
-            "SELECT session_type FROM sessions WHERE id = ?1",
-            [session_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    if session_type.as_deref() == Some("hive") {
-        return Ok(Some(HiveToolScope {
-            worker_namespace_id: None,
-            conversation_id: Some(session_id.to_string()),
-            group_id: None,
-        }));
-    }
-    Ok(None)
-}
-
-fn tool_canonical_key(title: &str) -> String {
-    let slug = title
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_lowercase()
+    if params.action == "file_read" {
+        let requested = params.scope.as_deref().unwrap_or("all");
+        if requested.eq_ignore_ascii_case("all") {
+            let mut files = Vec::new();
+            let scopes: &[MemoryFileScope] = if is_local_owner {
+                &[
+                    MemoryFileScope::User,
+                    MemoryFileScope::Global,
+                    MemoryFileScope::Project,
+                ]
             } else {
-                '-'
+                &[MemoryFileScope::Project]
+            };
+            for &scope in scopes {
+                if let Ok(snapshot) = read_memory_file(scope, project_dir) {
+                    files.push(snapshot);
+                }
             }
-        })
-        .collect::<String>();
-    format!("tool.memory:{slug}")
+            return ToolResult::success_data(json!({ "files": files }));
+        }
+        let scope = match MemoryFileScope::parse(requested) {
+            Ok(scope) => scope,
+            Err(err) => return ToolResult::invalid_parameters(err.to_string()),
+        };
+        if !is_local_owner && !matches!(scope, MemoryFileScope::Project) {
+            return ToolResult::error_with_code(
+                "forbidden_scope",
+                "Global/user memory files are only accessible in single-tenant local mode",
+            );
+        }
+        return match read_memory_file(scope, project_dir) {
+            Ok(snapshot) => ToolResult::success_data(json!(snapshot)),
+            Err(err) => ToolResult::error(err.to_string()),
+        };
+    }
+
+    let Some(scope_raw) = params.scope.as_deref() else {
+        return ToolResult::invalid_parameters(format!("'{}' requires scope", params.action));
+    };
+    let scope = match MemoryFileScope::parse(scope_raw) {
+        Ok(scope) => scope,
+        Err(err) => return ToolResult::invalid_parameters(err.to_string()),
+    };
+    if !is_local_owner && !matches!(scope, MemoryFileScope::Project) {
+        return ToolResult::error_with_code(
+            "forbidden_scope",
+            "Global/user memory files are only writable in single-tenant local mode",
+        );
+    }
+
+    match params.action.as_str() {
+        "file_add" => {
+            let Some(content) = params.content.as_deref() else {
+                return ToolResult::invalid_parameters("'file_add' requires content");
+            };
+            match add_memory_file_entry(scope, project_dir, content) {
+                Ok(snapshot) => ToolResult::success_data(json!(snapshot)),
+                Err(err) => ToolResult::error_with_code("memory_file_error", err.to_string()),
+            }
+        }
+        "file_replace" => {
+            let Some(old_text) = params.old_text.as_deref() else {
+                return ToolResult::invalid_parameters("'file_replace' requires old_text");
+            };
+            let Some(content) = params.content.as_deref() else {
+                return ToolResult::invalid_parameters("'file_replace' requires content");
+            };
+            match replace_memory_file_text(scope, project_dir, old_text, content) {
+                Ok(snapshot) => ToolResult::success_data(json!(snapshot)),
+                Err(err) => ToolResult::error_with_code("memory_file_error", err.to_string()),
+            }
+        }
+        "file_remove" => {
+            let Some(old_text) = params.old_text.as_deref() else {
+                return ToolResult::invalid_parameters("'file_remove' requires old_text");
+            };
+            match remove_memory_file_entry(scope, project_dir, old_text) {
+                Ok((snapshot, removed)) => ToolResult::success_data(json!({
+                    "removed_lines": removed,
+                    "file": snapshot,
+                })),
+                Err(err) => ToolResult::error_with_code("memory_file_error", err.to_string()),
+            }
+        }
+        "file_set" => {
+            let Some(content) = params.content.as_deref() else {
+                return ToolResult::invalid_parameters("'file_set' requires content");
+            };
+            match set_memory_file_content(scope, project_dir, content) {
+                Ok(snapshot) => ToolResult::success_data(json!(snapshot)),
+                Err(err) => ToolResult::error_with_code("memory_file_error", err.to_string()),
+            }
+        }
+        other => ToolResult::invalid_parameters(format!("Unknown memory file action '{other}'")),
+    }
 }
 
 fn execute_save(
@@ -270,8 +274,6 @@ fn execute_save(
     params: &Params,
     project_dir: Option<&str>,
     user_id: Option<&str>,
-    hive_scope: Option<&HiveToolScope>,
-    session_id: Option<&str>,
 ) -> ToolResult {
     let Some(type_str) = params.memory_type.as_deref() else {
         return ToolResult::invalid_parameters("'save' requires memory_type");
@@ -292,25 +294,7 @@ fn execute_save(
         return ToolResult::invalid_parameters("'save' requires non-empty content");
     };
 
-    let saved = if let Some(scope) = hive_scope {
-        let mut input =
-            CanonicalMemoryInput::new(memory_type, tool_canonical_key(title), title, content);
-        input.project_dir = project_dir.map(str::to_string);
-        input.user_id = user_id.map(str::to_string);
-        input.source = MemorySource::Tool;
-        input.source_session_id = session_id.map(str::to_string);
-        if let Some(namespace_id) = scope.worker_namespace_id.as_deref() {
-            input.namespace = MemoryNamespace::Crew;
-            input.namespace_id = Some(namespace_id.to_string());
-            input.acl_scope = MemoryAclScope::Worker;
-        } else {
-            input.namespace = MemoryNamespace::Hive;
-            input.acl_scope = MemoryAclScope::Owner;
-        }
-        store.save_canonical(&input)
-    } else {
-        store.save(memory_type, title, content, project_dir, user_id)
-    };
+    let saved = store.save(memory_type, title, content, project_dir, user_id);
 
     match saved {
         Ok(memory) => {
@@ -338,7 +322,6 @@ fn execute_update(
     db_path: &std::path::Path,
     params: &Params,
     user_id: Option<&str>,
-    hive_scope: Option<&HiveToolScope>,
 ) -> ToolResult {
     let Some(id) = params.memory_id.as_deref().filter(|i| !i.is_empty()) else {
         return ToolResult::invalid_parameters("'update' requires memory_id");
@@ -362,7 +345,7 @@ fn execute_update(
     if is_current_snapshot(&existing) {
         return ToolResult::invalid_parameters("Current Snapshot is managed automatically");
     }
-    if !can_mutate_memory(&existing, user_id, hive_scope) {
+    if !can_mutate_memory(&existing, user_id) {
         return ToolResult::error(format!(
             "failed to update memory: memory '{}' not found",
             id
@@ -398,7 +381,6 @@ fn execute_delete(
     db_path: &std::path::Path,
     params: &Params,
     user_id: Option<&str>,
-    hive_scope: Option<&HiveToolScope>,
 ) -> ToolResult {
     let Some(id) = params.memory_id.as_deref().filter(|i| !i.is_empty()) else {
         return ToolResult::invalid_parameters("'delete' requires memory_id");
@@ -413,7 +395,7 @@ fn execute_delete(
     if is_current_snapshot(&existing) {
         return ToolResult::invalid_parameters("Current Snapshot is managed automatically");
     }
-    if !can_mutate_memory(&existing, user_id, hive_scope) {
+    if !can_mutate_memory(&existing, user_id) {
         return ToolResult::error(format!(
             "failed to delete memory: memory '{}' not found",
             id
@@ -441,22 +423,12 @@ fn execute_delete(
     }
 }
 
-fn can_mutate_memory(
-    memory: &crate::storage::AgentMemory,
-    user_id: Option<&str>,
-    hive_scope: Option<&HiveToolScope>,
-) -> bool {
+fn can_mutate_memory(memory: &crate::storage::AgentMemory, user_id: Option<&str>) -> bool {
     let owner_matches = match user_id {
         Some(uid) => memory.user_id.as_deref() == Some(uid),
         None => memory.user_id.is_none(),
     };
-    if !owner_matches {
-        return false;
-    }
-    match hive_scope {
-        Some(scope) => MemoryStore::visible_to_hive_reader(memory, &scope.reader(user_id, None)),
-        None => MemoryStore::visible_to_standard_reader(memory),
-    }
+    owner_matches && MemoryStore::visible_to_standard_reader(memory)
 }
 
 const MEMORY_LIST_PREVIEW_CHARS: usize = 280;
@@ -466,7 +438,6 @@ fn execute_list(
     params: &Params,
     project_dir: Option<&str>,
     user_id: Option<&str>,
-    hive_scope: Option<&HiveToolScope>,
 ) -> ToolResult {
     let type_filter = if let Some(type_str) = params.memory_type.as_deref() {
         match type_str.parse::<MemoryType>() {
@@ -481,19 +452,10 @@ fn execute_list(
     } else {
         None
     };
-    let memories = if let Some(scope) = hive_scope {
-        let mut memories = store.list_for_hive_reader(&scope.reader(user_id, project_dir));
-        if let Some(memory_type) = type_filter {
-            memories.retain(|memory| memory.memory_type == memory_type);
-        }
-        memories
-    } else {
-        let mut memories = store.list_for_standard_reader(project_dir, user_id);
-        if let Some(memory_type) = type_filter {
-            memories.retain(|memory| memory.memory_type == memory_type);
-        }
-        memories
-    };
+    let mut memories = store.list_for_standard_reader(project_dir, user_id);
+    if let Some(memory_type) = type_filter {
+        memories.retain(|memory| memory.memory_type == memory_type);
+    }
 
     let include_content = params.include_content.unwrap_or(false);
     let entries: Vec<Value> = memories
@@ -790,138 +752,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hive_worker_list_does_not_reveal_another_workers_private_memory() {
-        let (mut researcher_ctx, _tmp) = test_ctx();
-        let db_path = researcher_ctx.db_path.clone().expect("db path");
-        let db = Database::new(&db_path).expect("database");
-        db.conn()
-            .execute_batch(
-                "INSERT INTO sessions (id, title, created_at, updated_at, session_type)
-                 VALUES ('researcher-dm', 'Researcher', '2026-08-16T00:00:00.000000Z',
-                         '2026-08-16T00:00:00.000000Z', 'hive');
-                 INSERT INTO sessions (id, title, created_at, updated_at, session_type)
-                 VALUES ('builder-dm', 'Builder', '2026-08-16T00:00:00.000000Z',
-                         '2026-08-16T00:00:00.000000Z', 'hive');
-                 INSERT INTO sessions (id, title, created_at, updated_at, session_type)
-                 VALUES ('ordinary-code', 'Ordinary Code', '2026-08-16T00:00:00.000000Z',
-                         '2026-08-16T00:00:00.000000Z', 'code');
-                 INSERT INTO sessions (id, title, created_at, updated_at, session_type)
-                 VALUES ('unbound-group-lane', 'Unbound lane', '2026-08-16T00:00:00.000000Z',
-                         '2026-08-16T00:00:00.000000Z', 'hive');",
-            )
-            .expect("seed hive sessions");
-        let workers = crate::storage::HiveWorkerStore::new(Database::new(&db_path).expect("db"));
-        let researcher = workers
-            .create(&crate::storage::NewHiveWorker::new("researcher"))
-            .expect("researcher");
-        let builder = workers
-            .create(&crate::storage::NewHiveWorker::new("builder"))
-            .expect("builder");
-        workers
-            .bind_dm_session(&researcher.id, Some("researcher-dm"))
-            .expect("bind researcher");
-        workers
-            .bind_dm_session(&builder.id, Some("builder-dm"))
-            .expect("bind builder");
-
-        researcher_ctx.session_id = Some("researcher-dm".into());
-        let builder_ctx = ToolContext {
-            db_path: Some(db_path.clone()),
-            session_id: Some("builder-dm".into()),
-            ..Default::default()
-        };
-        let ordinary_ctx = ToolContext {
-            db_path: Some(db_path.clone()),
-            session_id: Some("ordinary-code".into()),
+    async fn memory_file_actions_read_add_replace_compact_and_remove() {
+        let project = tempfile::tempdir().expect("project dir");
+        let ctx = ToolContext {
+            working_dir: project.path().to_path_buf(),
+            project_dir: Some(project.path().to_path_buf()),
             ..Default::default()
         };
 
-        let save_result = MemoryTool
+        let added = MemoryTool
             .execute(
                 json!({
-                    "action": "save",
-                    "memory_type": "project",
-                    "title": "Researcher private",
-                    "content": "researcher-private-marker"
+                    "action": "file_add",
+                    "scope": "project",
+                    "content": "Always cap cargo jobs to 4"
                 }),
-                &researcher_ctx,
+                &ctx,
             )
             .await;
-        assert!(!save_result.is_error, "save failed: {}", save_result.output);
+        assert!(!added.is_error, "{}", added.output);
 
-        let researcher_list = MemoryTool
-            .execute(
-                json!({ "action": "list", "include_content": true }),
-                &researcher_ctx,
-            )
+        let read = MemoryTool
+            .execute(json!({"action": "file_read", "scope": "project"}), &ctx)
             .await;
-        let researcher_parsed: Value = serde_json::from_str(&researcher_list.output).unwrap();
-        assert_eq!(researcher_parsed["data"]["count"], 1);
-        assert_eq!(
-            researcher_parsed["data"]["memories"][0]["content"],
-            "researcher-private-marker"
-        );
+        assert!(!read.is_error);
+        assert!(read.output.contains("Always cap cargo jobs to 4"));
 
-        let builder_list = MemoryTool
-            .execute(
-                json!({ "action": "list", "include_content": true }),
-                &builder_ctx,
-            )
-            .await;
-        let builder_parsed: Value = serde_json::from_str(&builder_list.output).unwrap();
-        assert_eq!(builder_parsed["data"]["count"], 0);
-
-        let ordinary_list = MemoryTool
-            .execute(
-                json!({ "action": "list", "include_content": true }),
-                &ordinary_ctx,
-            )
-            .await;
-        let ordinary_parsed: Value = serde_json::from_str(&ordinary_list.output).unwrap();
-        assert_eq!(ordinary_parsed["data"]["count"], 0);
-
-        let parsed: Value = serde_json::from_str(&save_result.output).unwrap();
-        let id = parsed["data"]["id"].as_str().unwrap().to_string();
-        let update = MemoryTool
+        let replaced = MemoryTool
             .execute(
                 json!({
-                    "action": "update",
-                    "memory_id": id.clone(),
-                    "content": "builder cannot change this"
+                    "action": "file_replace",
+                    "scope": "project",
+                    "old_text": "cap cargo jobs to 4",
+                    "content": "pass -j 4 -- --test-threads=4"
                 }),
-                &builder_ctx,
+                &ctx,
             )
             .await;
-        assert!(update.is_error);
-        let ordinary_update = MemoryTool
+        assert!(!replaced.is_error, "{}", replaced.output);
+
+        let compacted = MemoryTool
             .execute(
                 json!({
-                    "action": "update",
-                    "memory_id": id,
-                    "content": "ordinary Code cannot change this"
+                    "action": "file_set",
+                    "scope": "project",
+                    "content": "- Use -j 4"
                 }),
-                &ordinary_ctx,
+                &ctx,
             )
             .await;
-        assert!(ordinary_update.is_error);
+        assert!(!compacted.is_error, "{}", compacted.output);
 
-        let unresolved_group_ctx = ToolContext {
-            db_path: Some(db_path),
-            session_id: Some("unbound-group-lane".into()),
-            hive_group_run: Some(crate::storage::HiveGroupRunContext {
-                group_id: "missing-group".into(),
-                group_turn_id: "turn-1".into(),
-                run_id: "run-1".into(),
-                worker_id: researcher.id,
-                max_member_messages_per_turn: 1,
-                context_window_messages: 10,
-            }),
-            ..Default::default()
-        };
-        let unresolved = MemoryTool
-            .execute(json!({ "action": "list" }), &unresolved_group_ctx)
+        let removed = MemoryTool
+            .execute(
+                json!({
+                    "action": "file_remove",
+                    "scope": "project",
+                    "old_text": "-j 4"
+                }),
+                &ctx,
+            )
             .await;
-        assert!(unresolved.is_error);
-        assert!(unresolved.output.contains("persisted lane binding"));
+        assert!(!removed.is_error, "{}", removed.output);
     }
 }

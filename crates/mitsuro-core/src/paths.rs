@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{constants::ui, identity::CONFIG_DIR_NAME};
+use crate::identity::CONFIG_DIR_NAME;
 
 pub const HIVE_SOUL_FILE: &str = "HIVE_SOUL.md";
 pub const HIVE_IDENTITY_FILE: &str = "HIVE_IDENTITY.md";
@@ -12,6 +12,12 @@ pub const HIVE_USER_FILE: &str = "HIVE_USER.md";
 pub const HIVE_HEARTBEAT_FILE: &str = "HIVE_HEARTBEAT.md";
 pub const HIVE_MEMORY_FILE: &str = "HIVE_MEMORY.md";
 pub const HIVE_CHANNELS_FILE: &str = "HIVE_CHANNELS.md";
+pub const USER_MEMORY_FILE: &str = "USER.md";
+pub const GLOBAL_MEMORY_FILE: &str = "MEMORY.md";
+pub const PROJECT_MEMORY_FILE: &str = "MEMORY.md";
+pub const GLOBAL_AGENTS_FILE: &str = "AGENTS.md";
+pub const SYSTEM_PROMPT_OVERRIDE_FILE: &str = "SYSTEM.md";
+pub const SYSTEM_PROMPT_APPEND_FILE: &str = "APPEND_SYSTEM.md";
 
 /// Get the mitsuro config directory (~/.mitsuro)
 pub fn config_dir() -> PathBuf {
@@ -26,7 +32,8 @@ pub fn config_dir() -> PathBuf {
 
 /// Cargo builds integration-test dependencies without `cfg(test)`, so the
 /// compile-time flag alone cannot protect the real user config directory. Test
-/// harness executables have a stable `target/<profile>/deps/<name>-<hash>`
+/// harness executables have either the classic `target/<profile>/deps/<name>-<hash>`
+/// shape or Cargo 1.100+'s `target/<profile>/build/<pkg>/<hash>/out/<name>-<hash>`
 /// shape; rustdoc uses a `rustdoctest*` temporary directory.
 fn running_under_cargo_test() -> bool {
     if cfg!(test) {
@@ -36,6 +43,10 @@ fn running_under_cargo_test() -> bool {
     std::env::current_exe()
         .map(|path| executable_looks_like_test_harness(&path))
         .unwrap_or(false)
+}
+
+fn is_cargo_hex_hash(segment: &str) -> bool {
+    segment.len() >= 16 && segment.chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
 fn executable_looks_like_test_harness(executable: &Path) -> bool {
@@ -49,11 +60,10 @@ fn executable_looks_like_test_harness(executable: &Path) -> bool {
         return true;
     }
 
-    let Some(parent_name) = executable
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-    else {
+    let Some(parent) = executable.parent() else {
+        return false;
+    };
+    let Some(parent_name) = parent.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
     let Some(stem) = executable.file_stem().and_then(|stem| stem.to_str()) else {
@@ -62,8 +72,30 @@ fn executable_looks_like_test_harness(executable: &Path) -> bool {
     let Some((_, hash)) = stem.rsplit_once('-') else {
         return false;
     };
+    if !is_cargo_hex_hash(hash) {
+        return false;
+    }
 
-    parent_name == "deps" && hash.len() >= 16 && hash.chars().all(|ch| ch.is_ascii_hexdigit())
+    if parent_name == "deps" {
+        return true;
+    }
+
+    // Cargo 1.100+ build-dir layout: `.../build/<unit>/<hash>/out/<name>-<hash>`
+    if parent_name == "out" {
+        let hash_dir = parent
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str());
+        let build_dir = parent
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str());
+        return hash_dir.is_some_and(is_cargo_hex_hash) && build_dir == Some("build");
+    }
+
+    false
 }
 
 fn isolated_test_config_dir() -> PathBuf {
@@ -96,6 +128,36 @@ pub fn project_state_dir(project_root: &Path) -> PathBuf {
 /// Get the per-project reports directory (<project>/.mitsuro/reports)
 pub fn project_reports_dir(project_root: &Path) -> PathBuf {
     project_state_dir(project_root).join("reports")
+}
+
+/// Get the always-loaded bounded user profile file (`~/.mitsuro/USER.md`).
+pub fn user_memory_path() -> PathBuf {
+    config_dir().join(USER_MEMORY_FILE)
+}
+
+/// Get the always-loaded bounded global machine/environment memory file (`~/.mitsuro/MEMORY.md`).
+pub fn global_memory_path() -> PathBuf {
+    config_dir().join(GLOBAL_MEMORY_FILE)
+}
+
+/// Get the always-loaded bounded per-project memory file (`<project>/.mitsuro/MEMORY.md`).
+pub fn project_memory_path(project_root: &Path) -> PathBuf {
+    project_state_dir(project_root).join(PROJECT_MEMORY_FILE)
+}
+
+/// Get the optional global user instructions file (`~/.mitsuro/AGENTS.md`).
+pub fn global_agents_path() -> PathBuf {
+    config_dir().join(GLOBAL_AGENTS_FILE)
+}
+
+/// Get the optional user base system-prompt override (`~/.mitsuro/SYSTEM.md`).
+pub fn system_prompt_override_path() -> PathBuf {
+    config_dir().join(SYSTEM_PROMPT_OVERRIDE_FILE)
+}
+
+/// Get the optional user base system-prompt append (`~/.mitsuro/APPEND_SYSTEM.md`).
+pub fn system_prompt_append_path() -> PathBuf {
+    config_dir().join(SYSTEM_PROMPT_APPEND_FILE)
 }
 
 /// Get the global Hive home directory (~/.mitsuro/hive)
@@ -177,16 +239,6 @@ pub fn hive_crew_member_file_path_for_home(
     file_name: &str,
 ) -> PathBuf {
     hive_crew_member_dir_for_home(home_dir, member_slug).join(file_name)
-}
-
-/// Get the extensions directory (~/.mitsuro/extensions)
-pub fn extensions_dir() -> PathBuf {
-    config_dir().join(ui::EXTENSIONS_DIR_NAME)
-}
-
-/// Get the installable plugins directory (~/.mitsuro/plugins)
-pub fn plugins_dir() -> PathBuf {
-    config_dir().join(ui::PLUGINS_DIR_NAME)
 }
 
 /// Get the logs directory (~/.mitsuro/logs)
@@ -341,5 +393,21 @@ mod tests {
                 .join("reviewer")
                 .join("SOUL.md")
         );
+    }
+
+    #[test]
+    fn test_harness_detection_covers_classic_and_build_dir_layouts() {
+        assert!(executable_looks_like_test_harness(Path::new(
+            "/repo/target/debug/deps/path_isolation-93c6099c5f22b44b"
+        )));
+        assert!(executable_looks_like_test_harness(Path::new(
+            "/repo/target/debug/build/mitsuro-core/93c6099c5f22b44b/out/path_isolation-93c6099c5f22b44b"
+        )));
+        assert!(!executable_looks_like_test_harness(Path::new(
+            "/repo/target/release/mitsuro"
+        )));
+        assert!(!executable_looks_like_test_harness(Path::new(
+            "/usr/local/bin/mitsuro-0123456789abcdef"
+        )));
     }
 }

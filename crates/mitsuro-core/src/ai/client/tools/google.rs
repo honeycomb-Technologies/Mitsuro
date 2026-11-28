@@ -115,7 +115,12 @@ impl AiClient {
 
         let body =
             apply_request_body_transform(body, self.provider_id(), self.config().api_format, model);
-        let request = self.build_request(&self.config().api_url());
+        let session_id = options
+            .session_id
+            .as_deref()
+            .or(options.prompt_cache_key.as_deref());
+        let request =
+            self.build_request_with_session(&self.config().google_non_streaming_url(), session_id);
         let response = match request.json(&body).send().await {
             Ok(r) => r,
             Err(e) => {

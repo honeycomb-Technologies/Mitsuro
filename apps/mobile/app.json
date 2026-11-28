@@ -4,7 +4,7 @@
     "slug": "krusty",
     "version": "0.10.1",
     "orientation": "portrait",
-    "icon": "./assets/icons/ios-light.png",
+    "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
     "scheme": [
       "mitsuro",
@@ -13,40 +13,12 @@
     "splash": {
       "backgroundColor": "#0e0e11"
     },
-    "ios": {
-      "supportsTablet": true,
-      "bundleIdentifier": "io.krusty.mobile",
-      "backgroundColor": "#0e0e11",
-      "icon": {
-        "light": "./assets/icons/ios-light.png",
-        "dark": "./assets/icons/ios-dark.png",
-        "tinted": "./assets/icons/ios-tinted.png"
-      },
-      "infoPlist": {
-        "UIBackgroundModes": [
-          "remote-notification",
-          "fetch"
-        ],
-        "NSAppTransportSecurity": {
-          "NSAllowsLocalNetworking": true
-        }
-      },
-      "config": {
-        "usesNonExemptEncryption": false
-      },
-      "buildNumber": "289"
-    },
     "android": {
       "package": "io.krusty.mobile",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0e0e11"
       }
-    },
-    "web": {
-      "bundler": "metro",
-      "output": "single",
-      "favicon": "./assets/favicon.png"
     },
     "plugins": [
       "expo-router",
@@ -83,65 +55,13 @@
         }
       ],
       [
-        "expo-widgets",
-        {
-          "groupIdentifier": "group.io.krusty.mobile",
-          "enablePushNotifications": true,
-          "frequentUpdates": true,
-          "widgets": [
-            {
-              "name": "HiveWidget",
-              "displayName": "Hive Status",
-              "description": "Daily updates and status from your Hive Workers",
-              "supportedFamilies": [
-                "systemSmall",
-                "systemMedium",
-                "systemLarge",
-                "accessoryCircular",
-                "accessoryRectangular",
-                "accessoryInline"
-              ],
-              "contentMarginsDisabled": false
-            },
-            {
-              "name": "MakoWidget",
-              "displayName": "Hive Status (Compatibility)",
-              "description": "Keeps an existing Hive status widget active during the Mitsuro transition",
-              "supportedFamilies": [
-                "systemSmall",
-                "systemMedium",
-                "systemLarge",
-                "accessoryCircular",
-                "accessoryRectangular",
-                "accessoryInline"
-              ],
-              "contentMarginsDisabled": false
-            },
-            {
-              "name": "ChatWidget",
-              "displayName": "Mitsuro Chat",
-              "description": "Active chat status and quick launch",
-              "supportedFamilies": [
-                "systemSmall",
-                "systemMedium",
-                "accessoryCircular",
-                "accessoryRectangular"
-              ],
-              "contentMarginsDisabled": false
-            }
-          ]
-        }
-      ],
-      [
         "expo-build-properties",
         {
-          "ios": {
-            "deploymentTarget": "16.4",
-            "buildReactNativeFromSource": true
+          "android": {
+            "usesCleartextTraffic": true
           }
         }
-      ],
-      "./plugins/withGhosttyHostAccessory"
+      ]
     ],
     "experiments": {
       "typedRoutes": true

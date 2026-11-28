@@ -58,20 +58,21 @@ test("thread selectors isolate modes and sort newest first", () => {
   );
 });
 
-test("Code project groups are ordered by their latest thread", () => {
+test("Code project groups unify legacy chat sessions while excluding hive", () => {
   const groups = codeProjectThreadGroups([
     session("a-old", "code", "2026-01-01T00:00:00Z", "/repo/a"),
     session("a-new", "code", "2026-04-01T00:00:00Z", "/repo/a"),
     session("b-new", "code", "2026-05-01T00:00:00Z", "/repo/b"),
     session("chat", "chat", "2026-06-01T00:00:00Z"),
+    session("hive", "hive", "2026-07-01T00:00:00Z"),
   ]);
 
   assert.deepEqual(
     groups.map((group) => group.directory),
-    ["/repo/b", "/repo/a"],
+    ["Neutral", "/repo/b", "/repo/a"],
   );
   assert.deepEqual(
-    groups[1]?.sessions.map((item) => item.id),
+    groups[2]?.sessions.map((item) => item.id),
     ["a-new", "a-old"],
   );
 });
@@ -124,13 +125,11 @@ test("header titles hide placeholders and keep meaningful thread names", () => {
   );
 });
 
-test("horizontal swipes move between adjacent modes without wrapping", () => {
-  assert.equal(modeForHorizontalSwipe("chat", -80, 0), "code");
-  assert.equal(modeForHorizontalSwipe("code", -80, 0), "hive");
-  assert.equal(modeForHorizontalSwipe("hive", 80, 0), "code");
-  assert.equal(modeForHorizontalSwipe("chat", 80, 0), null);
-  assert.equal(modeForHorizontalSwipe("hive", -80, 0), null);
-  assert.equal(modeForHorizontalSwipe("code", 20, -800), "hive");
+test("horizontal swipes stay in consolidated Code mode", () => {
+  assert.equal(modeForHorizontalSwipe("code", -80, 0), null);
+  assert.equal(modeForHorizontalSwipe("code", 80, 0), null);
+  assert.equal(modeForHorizontalSwipe("code", -20, -800), null);
+  assert.equal(modeForHorizontalSwipe("code", 20, 800), null);
   assert.equal(modeForHorizontalSwipe("code", 20, 200), null);
 });
 
@@ -200,6 +199,20 @@ function createStreamingHarness() {
     async cancelSession() {
       cancelCalls += 1;
     },
+    async getSession(id: string) {
+      return {
+        session: { id, title: "Running", session_type: "chat", mode: "build", model: null, token_count: 0 },
+        messages: [],
+      };
+    },
+    async getSessionState() {
+      return {
+        id: "session-running", agent_state: "idle", mode: "build",
+        permission_mode: "autonomous", recovery: null,
+        pending_interactions: [], delegated_tools: [], recent_delegated_runs: [],
+        last_event_sequence: null, live_partial_assistant: null,
+      };
+    },
     async setSessionPresence() {
       return undefined;
     },
@@ -263,7 +276,12 @@ test("explicit Stop still cancels server work", async () => {
   await Promise.resolve();
 
   harness.store.getState().stopStreaming();
+  assert.equal(harness.store.getState().isStreaming, true);
   await send;
+
+  for (let attempt = 0; attempt < 100 && harness.store.getState().isStreaming; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 
   assert.equal(harness.cancelCalls(), 1);
   assert.equal(harness.store.getState().isStreaming, false);

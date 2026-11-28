@@ -11,9 +11,11 @@ pub enum SlashCommand {
     InitializeProject,
     Appearance,
     Compact,
+    Tree,
     Help,
     Processes,
     Extensions,
+    Dock,
     PlanGoal,
     Permissions,
     Update,
@@ -62,7 +64,7 @@ pub const DEFINITIONS: &[SlashDefinition] = &[
     },
     SlashDefinition {
         primary: "/auth",
-        aliases: &[],
+        aliases: &["/connections", "/connect", "/providers"],
         description: "Manage connections",
     },
     SlashDefinition {
@@ -81,6 +83,11 @@ pub const DEFINITIONS: &[SlashDefinition] = &[
         description: "Compact this conversation",
     },
     SlashDefinition {
+        primary: "/tree",
+        aliases: &["/branch"],
+        description: "Inspect or switch conversation branches",
+    },
+    SlashDefinition {
         primary: "/cmd",
         aliases: &["/help"],
         description: "Show all controls",
@@ -94,6 +101,11 @@ pub const DEFINITIONS: &[SlashDefinition] = &[
         primary: "/extensions",
         aliases: &["/skills", "/plugins", "/mcp", "/hooks"],
         description: "Manage extensions and services",
+    },
+    SlashDefinition {
+        primary: "/dock",
+        aliases: &["/plugin", "/game"],
+        description: "Open a bottom dock plugin (snake, gameboy, list, close)",
     },
     SlashDefinition {
         primary: "/plan",
@@ -111,6 +123,21 @@ pub const DEFINITIONS: &[SlashDefinition] = &[
         description: "Install the available Mitsuro update",
     },
 ];
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SkillSlashItem {
+    pub name: String,
+    pub description: String,
+    pub origin: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlashSuggestion {
+    pub command: String,
+    pub description: String,
+    pub badge: Option<String>,
+    pub is_skill: bool,
+}
 
 pub fn suggestions(input: &str) -> Vec<&'static SlashDefinition> {
     let query = input.trim();
@@ -133,6 +160,97 @@ pub fn suggestions(input: &str) -> Vec<&'static SlashDefinition> {
         .collect()
 }
 
+/// Built-in commands + discovered skills for composer `/` autocomplete.
+/// Supports `/<skill-name>` and `/skill:<skill-name>` (disambiguates collisions).
+pub fn suggestions_with_skills(input: &str, skills: &[SkillSlashItem]) -> Vec<SlashSuggestion> {
+    let query = input.trim();
+    if !query.starts_with('/')
+        || query.contains(char::is_whitespace)
+        || query.get(1..).is_some_and(|value| value.contains('/'))
+    {
+        return Vec::new();
+    }
+    let query_lower = query.to_ascii_lowercase();
+    let mut out: Vec<SlashSuggestion> = suggestions(input)
+        .into_iter()
+        .map(|def| SlashSuggestion {
+            command: def.primary.to_owned(),
+            description: def.description.to_owned(),
+            badge: None,
+            is_skill: false,
+        })
+        .collect();
+
+    let skill_query = query_lower
+        .strip_prefix("/skill:")
+        .or_else(|| query_lower.strip_prefix('/'))
+        .unwrap_or("");
+    let explicit_prefix = query_lower.starts_with("/skill:");
+
+    for skill in skills {
+        let name_lower = skill.name.to_ascii_lowercase();
+        let matches = if explicit_prefix {
+            skill_query.is_empty() || name_lower.contains(skill_query)
+        } else if skill_query.is_empty() {
+            true
+        } else if skill_query.len() == 1 {
+            name_lower.starts_with(skill_query)
+        } else {
+            name_lower.contains(skill_query)
+        };
+        if !matches {
+            continue;
+        }
+        let collides = is_builtin_command_name(&format!("/{name_lower}"));
+        let command = if explicit_prefix || collides {
+            format!("/skill:{}", skill.name)
+        } else {
+            format!("/{}", skill.name)
+        };
+        out.push(SlashSuggestion {
+            command,
+            description: skill.description.clone(),
+            badge: Some(skill.origin.clone()),
+            is_skill: true,
+        });
+    }
+    out
+}
+
+fn is_builtin_command_name(slash_name: &str) -> bool {
+    DEFINITIONS.iter().any(|def| {
+        def.primary.eq_ignore_ascii_case(slash_name)
+            || def
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(slash_name))
+    })
+}
+
+/// Extract a skill name from `/skill:<name>` or `/<unknown-command>`.
+pub fn extract_skill_invocation<'a>(
+    name: &'a str,
+    arguments: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    let trimmed = name.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("/skill:")
+        .or_else(|| trimmed.strip_prefix("/SKILL:"))
+    {
+        let skill_name = rest.trim();
+        if !skill_name.is_empty() {
+            return Some((skill_name, arguments));
+        }
+        return None;
+    }
+    let skill_name = trimmed.strip_prefix('/')?.trim();
+    if skill_name.is_empty() {
+        None
+    } else {
+        Some((skill_name, arguments))
+    }
+}
+
 pub fn parse(input: &str) -> SlashInput<'_> {
     let trimmed = input.trim();
     if !trimmed.starts_with('/') || trimmed.contains('\n') {
@@ -151,13 +269,15 @@ pub fn parse(input: &str) -> SlashInput<'_> {
         "/load" => SlashCommand::Sessions,
         "/model" => SlashCommand::Model,
         "/fast" => SlashCommand::Fast,
-        "/auth" => SlashCommand::Connections,
+        "/auth" | "/connections" | "/connect" | "/providers" => SlashCommand::Connections,
         "/init" => SlashCommand::InitializeProject,
         "/theme" => SlashCommand::Appearance,
         "/pinch" | "/compact" => SlashCommand::Compact,
+        "/tree" | "/branch" => SlashCommand::Tree,
         "/cmd" | "/help" => SlashCommand::Help,
         "/ps" | "/processes" => SlashCommand::Processes,
         "/skills" | "/plugins" | "/extensions" | "/mcp" | "/hooks" => SlashCommand::Extensions,
+        "/dock" | "/plugin" | "/game" => SlashCommand::Dock,
         "/plan" | "/goal" => SlashCommand::PlanGoal,
         "/permissions" | "/perm" => SlashCommand::Permissions,
         "/update" => SlashCommand::Update,
@@ -191,6 +311,16 @@ mod tests {
                 "{name} must start a fresh home conversation"
             );
         }
+        for name in ["/auth", "/connections", "/connect", "/providers"] {
+            assert_eq!(
+                parse(name),
+                SlashInput::Known {
+                    command: SlashCommand::Connections,
+                    arguments: "",
+                },
+                "{name} must open connections"
+            );
+        }
     }
 
     #[test]
@@ -212,8 +342,11 @@ mod tests {
         let all = suggestions("/");
         assert_eq!(all.len(), DEFINITIONS.len());
         assert!(all.iter().any(|command| command.primary == "/permissions"));
+        assert!(all.iter().any(|command| command.primary == "/tree"));
         assert!(all.iter().any(|command| command.primary == "/update"));
         assert_eq!(suggestions("/plugins")[0].primary, "/extensions");
+        assert_eq!(suggestions("/connections")[0].primary, "/auth");
+        assert_eq!(suggestions("/conn")[0].primary, "/auth");
         assert!(suggestions("/tmp/project").is_empty());
         assert!(suggestions("/model now").is_empty());
     }

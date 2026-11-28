@@ -8,7 +8,7 @@ import {
   type StyleProp,
   type ViewStyle,
 } from "react-native";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Animated, {
@@ -64,6 +64,8 @@ export function AppBottomSheet({
   const { height: windowHeight } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const [mounted, setMounted] = useState(visible);
+  const mountedRef = useRef(mounted);
+  mountedRef.current = mounted;
   const progress = useSharedValue(visible ? 1 : 0);
   const dragOffset = useSharedValue(0);
   const isClosing = useSharedValue(0);
@@ -103,6 +105,10 @@ export function AppBottomSheet({
       isClosing.value = 0;
       dragOffset.value = 0;
       progress.value = withSpring(1, SPRING);
+      return;
+    }
+
+    if (!mountedRef.current) {
       return;
     }
 
@@ -163,10 +169,12 @@ export function AppBottomSheet({
       interpolate(progress.value, [0, 1], [sheetHeight, 0]) + downwardDrag;
     return {
       height: sheetHeight,
-      opacity: progress.value,
+      // Binary opacity prevents Android HWUI from allocating a full-screen
+      // offscreen alpha FBO saveLayer on every frame of the slide animation.
+      opacity: progress.value > 0.001 ? 1 : 0,
       transform: [{ translateY }],
     };
-  });
+  }, [sheetHeight]);
 
   const backdropStyle = useAnimatedStyle(() => ({
     opacity: interpolate(progress.value, [0, 1], [0, 1]),
@@ -174,48 +182,52 @@ export function AppBottomSheet({
       progress.value > 0.05 ? ("auto" as const) : ("none" as const),
   }));
 
-  const dragGesture = Gesture.Pan()
-    .activeOffsetY([-10, 10])
-    .failOffsetX([-24, 24])
-    .onBegin(() => {
-      // A new gesture cancels any stale close-in-progress flag.
-      isClosing.value = 0;
-    })
-    .onUpdate((event) => {
-      dragOffset.value = Math.max(0, event.translationY);
-    })
-    .onEnd((event) => {
-      const shouldClose =
-        event.translationY > CLOSE_DISTANCE ||
-        event.translationY > sheetHeight * CLOSE_FRACTION ||
-        event.velocityY > CLOSE_VELOCITY;
+  const dragGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .activeOffsetY([-10, 10])
+        .failOffsetX([-24, 24])
+        .onBegin(() => {
+          // A new gesture cancels any stale close-in-progress flag.
+          isClosing.value = 0;
+        })
+        .onUpdate((event) => {
+          dragOffset.value = Math.max(0, event.translationY);
+        })
+        .onEnd((event) => {
+          const shouldClose =
+            event.translationY > CLOSE_DISTANCE ||
+            event.translationY > sheetHeight * CLOSE_FRACTION ||
+            event.velocityY > CLOSE_VELOCITY;
 
-      if (shouldClose) {
-        // Finish from the current finger position. Keep progress at 1 and only
-        // animate dragOffset so we do not double-count the sheet height.
-        isClosing.value = 1;
-        const remaining = Math.max(0, sheetHeight - dragOffset.value);
-        const projected = Math.min(
-          280,
-          Math.max(140, remaining / Math.max(event.velocityY / 1000, 1.2)),
-        );
-        dragOffset.value = withTiming(
-          sheetHeight,
-          {
-            duration: projected,
-            easing: Easing.out(Easing.cubic),
-          },
-          (finished) => {
-            if (finished) {
-              runOnJS(close)();
-            }
-          },
-        );
-        return;
-      }
-      dragOffset.value = withSpring(0, SPRING);
-      isClosing.value = 0;
-    });
+          if (shouldClose) {
+            // Finish from the current finger position. Keep progress at 1 and only
+            // animate dragOffset so we do not double-count the sheet height.
+            isClosing.value = 1;
+            const remaining = Math.max(0, sheetHeight - dragOffset.value);
+            const projected = Math.min(
+              280,
+              Math.max(140, remaining / Math.max(event.velocityY / 1000, 1.2)),
+            );
+            dragOffset.value = withTiming(
+              sheetHeight,
+              {
+                duration: projected,
+                easing: Easing.out(Easing.cubic),
+              },
+              (finished) => {
+                if (finished) {
+                  runOnJS(close)();
+                }
+              },
+            );
+            return;
+          }
+          dragOffset.value = withSpring(0, SPRING);
+          isClosing.value = 0;
+        }),
+    [close, dragOffset, isClosing, sheetHeight],
+  );
 
   if (!mounted) {
     return null;

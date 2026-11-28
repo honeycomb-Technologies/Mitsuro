@@ -36,14 +36,6 @@ impl Tool for WebFetchTool {
         "Fetch a live HTTP/HTTPS URL and return readable text. Supports HTML and text-like content. Use after web_search or when the user provides a specific URL."
     }
 
-    fn prompt(&self) -> Option<&str> {
-        Some(
-            r#"Use for current web pages or user-provided URLs. Prefer web_search first when you need to discover sources.
-
-Only fetch URLs that are relevant to the user's request. The local fallback extracts readable text from HTML/text; PDFs and JavaScript-rendered pages may require a provider-hosted web tool or browser-capable workflow."#,
-        )
-    }
-
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",

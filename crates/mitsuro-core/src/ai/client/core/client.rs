@@ -2,7 +2,8 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
 use crate::ai::client::config::{
-    normalized_prompt_cache_key, AiClientConfig, CallOptions, EffectiveRequestSettings,
+    normalized_prompt_cache_key, resolve_parallel_tool_calls, AiClientConfig, CallOptions,
+    EffectiveRequestSettings,
 };
 use crate::ai::client::streaming::codex::session::CodexWsPool;
 use crate::ai::model_profile::{build_system_prompt_sections, SystemPromptSections};
@@ -50,6 +51,9 @@ pub struct AiClient {
     pub(super) config: AiClientConfig,
     pub(super) api_key: String,
     pub(crate) codex_ws_pool: CodexWsPool,
+    /// Stable fallback session ID for providers like OpenCode Go that require
+    /// `x-opencode-session` even on non-conversational calls (title, compaction).
+    pub(super) fallback_session_id: String,
     /// Immutable provider/model/capability row used for the lifetime of this
     /// client. Dynamic catalog refreshes cannot alter an in-flight run.
     resolved_model: ResolvedModelRuntime,
@@ -66,6 +70,7 @@ impl AiClient {
             config,
             api_key,
             codex_ws_pool: CodexWsPool::default(),
+            fallback_session_id: format!("ses_mitsuro_{}", uuid::Uuid::new_v4().simple()),
             resolved_model,
         }
     }
@@ -104,13 +109,9 @@ impl AiClient {
             config,
             api_key,
             codex_ws_pool: CodexWsPool::default(),
+            fallback_session_id: format!("ses_mitsuro_{}", uuid::Uuid::new_v4().simple()),
             resolved_model,
         })
-    }
-
-    /// Alias for new() - backwards compatible
-    pub fn with_api_key(config: AiClientConfig, api_key: String) -> Self {
-        Self::new(config, api_key)
     }
 
     /// Get the API key
@@ -166,6 +167,16 @@ impl AiClient {
             options.effective_request_settings_for_runtime(&self.resolved_model);
         effective_request.max_tokens = canonical.max_tokens;
         effective_request.tool_count = canonical.tools.as_ref().map_or(0, Vec::len);
+        effective_request.parallel_tool_calls = resolve_parallel_tool_calls(
+            Some(&canonical),
+            self.config.parallel_tool_call_transport(),
+            canonical
+                .tools
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty())
+                || canonical.web_search.is_some(),
+        )
+        .unwrap_or(false);
         let mut tool_names = canonical
             .tools
             .as_deref()

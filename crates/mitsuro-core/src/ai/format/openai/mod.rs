@@ -76,9 +76,7 @@ mod tests {
         let messages = vec![ModelMessage {
             role: Role::User,
             content: vec![
-                Content::Text {
-                    text: "Describe this".to_string(),
-                },
+                Content::text("Describe this".to_string()),
                 Content::Image {
                     image: ImageContent {
                         url: None,
@@ -142,9 +140,7 @@ mod tests {
                         thinking: "private ordinary reasoning".to_string(),
                         signature: "opaque-signature".to_string(),
                     },
-                    Content::Text {
-                        text: "Visible answer".to_string(),
-                    },
+                    Content::text("Visible answer".to_string()),
                 ],
             }];
 
@@ -172,9 +168,7 @@ mod tests {
                             thinking: "private tool reasoning".to_string(),
                             signature: "opaque-signature".to_string(),
                         },
-                        Content::Text {
-                            text: "I will inspect that file.".to_string(),
-                        },
+                        Content::text("I will inspect that file.".to_string()),
                         Content::ToolUse {
                             id: "call_read".to_string(),
                             name: "read".to_string(),
@@ -210,5 +204,63 @@ mod tests {
             assert!(!serialized.contains("[Thinking]"));
             assert!(matches!(messages[0].content[0], Content::Thinking { .. }));
         }
+    }
+
+    #[test]
+    fn convert_messages_openai_responses_replays_matching_provider_encrypted_reasoning() {
+        let format = OpenAIFormat::new(ApiFormat::OpenAIResponses);
+        let grok_sig = responses_input::encode_responses_encrypted_reasoning(
+            ProviderId::Grok,
+            "gAAA_grok_cipher_1",
+        );
+        let openai_sig = responses_input::encode_responses_encrypted_reasoning(
+            ProviderId::OpenAI,
+            "gAAA_openai_cipher_2",
+        );
+        let messages = vec![
+            ModelMessage {
+                role: Role::Assistant,
+                content: vec![
+                    Content::Thinking {
+                        thinking: "internal summary".to_string(),
+                        signature: grok_sig.clone(),
+                    },
+                    Content::Thinking {
+                        thinking: "foreign openai summary".to_string(),
+                        signature: openai_sig,
+                    },
+                    Content::ToolUse {
+                        id: "call_read".to_string(),
+                        name: "read".to_string(),
+                        input: serde_json::json!({ "path": "README.md" }),
+                    },
+                ],
+            },
+            ModelMessage {
+                role: Role::Tool,
+                content: vec![Content::ToolResult {
+                    tool_use_id: "call_read".to_string(),
+                    output: Value::String("ok".to_string()),
+                    is_error: Some(false),
+                }],
+            },
+        ];
+
+        let grok_converted = format.convert_messages(&messages, Some(ProviderId::Grok));
+        let grok_input = responses_input::convert_messages_for_responses_api(grok_converted);
+        assert_eq!(grok_input.len(), 3);
+        assert_eq!(grok_input[0]["type"], "reasoning");
+        assert_eq!(grok_input[0]["encrypted_content"], "gAAA_grok_cipher_1");
+        assert_eq!(grok_input[0]["summary"], serde_json::json!([]));
+        assert_eq!(grok_input[1]["type"], "function_call");
+        assert_eq!(grok_input[2]["type"], "function_call_output");
+
+        // Chat Completions must never emit Responses reasoning items.
+        let chat_format = OpenAIFormat::new(ApiFormat::OpenAI);
+        let chat_converted = chat_format.convert_messages(&messages, Some(ProviderId::Grok));
+        assert_eq!(chat_converted.len(), 2);
+        assert!(!chat_converted
+            .iter()
+            .any(|item| item.get("type") == Some(&serde_json::json!("reasoning"))));
     }
 }

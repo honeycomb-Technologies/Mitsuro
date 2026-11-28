@@ -9,9 +9,9 @@ pub(super) fn convert_content(
     strip_images: bool,
 ) -> Option<Value> {
     match content {
-        Content::Text { text } => Some(serde_json::json!({
+        Content::Text { text, citations } => Some(serde_json::json!({
             "type": "text",
-            "text": text
+            "text": crate::ai::format::provider_text(text, citations)
         })),
         Content::ToolUse { id, name, input } => Some(serde_json::json!({
             "type": "tool_use",
@@ -146,7 +146,12 @@ fn thinking_content(
     include_thinking: bool,
     include_signature: bool,
 ) -> Option<Value> {
-    if !include_thinking || (include_signature && signature.is_empty()) {
+    if !include_thinking
+        || crate::ai::format::openai::responses_input::is_responses_encrypted_reasoning_signature(
+            signature,
+        )
+        || (include_signature && signature.is_empty())
+    {
         return None;
     }
 
@@ -171,6 +176,14 @@ mod tests {
     #[test]
     fn signed_anthropic_thinking_rejects_unsigned_cross_provider_history() {
         assert!(thinking_content("reasoning", "", true, true).is_none());
+
+        let responses_sig =
+            crate::ai::format::openai::responses_input::encode_responses_encrypted_reasoning(
+                crate::ai::providers::ProviderId::Grok,
+                "gAAA_grok_ciphertext",
+            );
+        assert!(thinking_content("reasoning", &responses_sig, true, true).is_none());
+        assert!(thinking_content("reasoning", &responses_sig, true, false).is_none());
 
         let signed = thinking_content("reasoning", "signature", true, true)
             .expect("signed Anthropic thinking should be retained");

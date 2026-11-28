@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::ai::providers::ProviderId;
 use crate::ai::types::AiTool;
+use crate::storage::WorkMode;
 
 /// Default tool execution timeout (2 minutes)
 pub(crate) const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -13,105 +14,108 @@ pub(crate) const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const DELEGATED_TOOL_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Maximum number of function tools in the default coding-agent request.
-pub const DEFAULT_CODE_TOOL_LIMIT: usize = 10;
+pub const DEFAULT_CODE_TOOL_LIMIT: usize = 16;
 
-const STANDARD_CODE_TOOLS: &[&str] = &[
-    "AskUserQuestion",
-    "agent",
-    "apply_patch",
-    "bash",
-    "enter_plan_mode",
-    "glob",
-    "grep",
-    "read",
-    "tool_search",
-];
-
+/// Minimal universal hot-wire coding surface shared across all providers.
+///
+/// Keeps every provider on the exact same lean, reliable core (`read`, `edit`,
+/// `write`, `bash`, `glob`, `grep`, `web_search`, `web_fetch`, `spawn_agent`,
+/// `AskUserQuestion`, plus `tool_search` for on-demand access to deferred
+/// specialists like `memory`, `skill`, `apply_patch`, `processes`, `threads`,
+/// `browser_check`, and MCP tools).
 const STANDARD_EDIT_WRITE_TOOLS: &[&str] = &[
     "AskUserQuestion",
-    "agent",
     "bash",
     "edit",
     "enter_plan_mode",
     "glob",
     "grep",
     "read",
+    "spawn_agent",
     "tool_search",
+    "web_fetch",
+    "web_search",
     "write",
+];
+
+const STANDARD_CODE_TOOLS: &[&str] = &[
+    "AskUserQuestion",
+    "apply_patch",
+    "bash",
+    "enter_plan_mode",
+    "glob",
+    "grep",
+    "read",
+    "spawn_agent",
+    "tool_search",
+    "web_fetch",
+    "web_search",
 ];
 
 const PLAN_MODE_TOOLS: &[&str] = &[
     "AskUserQuestion",
-    "agent",
     "glob",
     "grep",
     "read",
+    "spawn_agent",
     "tool_search",
+    "web_fetch",
+    "web_search",
     "workflow_propose",
 ];
 
 const ACTIVE_PLAN_TOOLS: &[&str] = &[
     "AskUserQuestion",
-    "agent",
     "apply_patch",
     "bash",
+    "glob",
+    "grep",
     "read",
+    "spawn_agent",
     "task_complete",
     "task_start",
     "tool_search",
+    "web_fetch",
+    "web_search",
     "workflow_update",
 ];
 
 const ACTIVE_PLAN_EDIT_WRITE_TOOLS: &[&str] = &[
     "AskUserQuestion",
-    "agent",
     "bash",
     "edit",
+    "glob",
+    "grep",
     "read",
+    "spawn_agent",
     "task_complete",
     "task_start",
     "tool_search",
+    "web_fetch",
+    "web_search",
     "workflow_update",
     "write",
 ];
 
-/// Active implementation plans add canonical lifecycle tools to the normal
-/// coding surface. Keeping these direct is intentional: lifecycle and user
-/// interaction tools are intercepted by the orchestrator and cannot be safely
-/// emulated by nested registry dispatch.
-const ACTIVE_PLAN_TOOL_LIMIT: usize = 9;
-const ACTIVE_PLAN_EDIT_WRITE_TOOL_LIMIT: usize = 10;
+/// Active implementation plans keep the full minimal coding surface alongside
+/// canonical lifecycle tools without ever truncating any listed tool.
+const ACTIVE_PLAN_TOOL_LIMIT: usize = ACTIVE_PLAN_TOOLS.len();
+const ACTIVE_PLAN_EDIT_WRITE_TOOL_LIMIT: usize = ACTIVE_PLAN_EDIT_WRITE_TOOLS.len();
 
 /// Mutation grammar exposed directly to a model family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MutationToolSurface {
-    /// GPT/Codex models reliably produce the structured multi-file patch grammar.
-    #[default]
+    /// Structured multi-file patch grammar (available on explicit opt-in or via `tool_search`).
     ApplyPatch,
-    /// Grok, Claude, Gemini, Kimi, and generic models are more reliable with
-    /// exact replacement plus whole-file creation tools.
+    /// Universal exact replacement plus whole-file creation tools (`edit` + `write`).
+    /// Reliable across every provider (OpenAI/Codex, Anthropic, Grok, Gemini, MiniMax, Z.ai, OpenRouter).
+    #[default]
     EditWrite,
 }
 
 impl MutationToolSurface {
-    pub fn for_model(provider: ProviderId, model_id: &str) -> Self {
-        if provider == ProviderId::Grok {
-            return Self::EditWrite;
-        }
-
-        let model = model_id.trim().to_ascii_lowercase();
-        if provider == ProviderId::OpenAI
-            || model.contains("codex")
-            || model.starts_with("gpt-")
-            || model.contains("/gpt-")
-            || model.starts_with("o1")
-            || model.starts_with("o3")
-            || model.starts_with("o4")
-        {
-            Self::ApplyPatch
-        } else {
-            Self::EditWrite
-        }
+    pub fn for_model(_provider: ProviderId, _model_id: &str) -> Self {
+        Self::EditWrite
     }
 }
 
@@ -150,7 +154,7 @@ impl ToolRequestPolicy {
             plan_mode,
             active_plan,
             supervised_approval_available,
-            mutation_surface: MutationToolSurface::ApplyPatch,
+            mutation_surface: MutationToolSurface::EditWrite,
             disabled_tools: disabled_tools.iter().cloned().collect(),
         }
     }
@@ -201,7 +205,7 @@ impl ToolRequestPolicy {
                 self.permission_mode != PermissionMode::Supervised
                     || self.supervised_approval_available
                     || (!tool_policy(&tool.name).requires_supervised_approval
-                        && !matches!(tool.name.as_str(), "agent" | "tool_search"))
+                        && !matches!(tool.name.as_str(), "spawn_agent" | "agent" | "tool_search"))
             })
             .collect::<Vec<_>>();
 
@@ -233,7 +237,20 @@ pub struct ToolPolicy {
     pub requires_supervised_approval: bool,
     pub retry_timeout_once: bool,
     pub allowed_in_plan_mode: bool,
+    /// Whether an interrupted execution of this tool can be safely replayed
+    /// from scratch on crash recovery without duplicating external side effects.
+    pub replay_safe: bool,
     pub timeout_override: Option<Duration>,
+}
+
+/// Whether a tool belongs to the standard direct hot-wire coding surface.
+pub fn is_standard_direct_wire_tool(name: &str) -> bool {
+    STANDARD_EDIT_WRITE_TOOLS.contains(&name)
+}
+
+/// Whether a concrete tool call is safe to auto-replay after a process crash.
+pub fn tool_call_is_replay_safe(name: &str, params: &Value) -> bool {
+    tool_policy_for_call(name, params).replay_safe
 }
 
 /// Runtime authorization result for a concrete tool call.
@@ -264,17 +281,8 @@ impl ToolPolicy {
             requires_supervised_approval: false,
             retry_timeout_once: true,
             allowed_in_plan_mode: true,
+            replay_safe: true,
             timeout_override: None,
-        }
-    }
-
-    const fn read_only_with_timeout(timeout_override: Duration) -> Self {
-        Self {
-            category: ToolCategory::ReadOnly,
-            requires_supervised_approval: false,
-            retry_timeout_once: true,
-            allowed_in_plan_mode: true,
-            timeout_override: Some(timeout_override),
         }
     }
 
@@ -284,6 +292,7 @@ impl ToolPolicy {
             requires_supervised_approval: false,
             retry_timeout_once: false,
             allowed_in_plan_mode: true,
+            replay_safe: false,
             timeout_override: Some(timeout_override),
         }
     }
@@ -294,6 +303,7 @@ impl ToolPolicy {
             requires_supervised_approval: false,
             retry_timeout_once: false,
             allowed_in_plan_mode: true,
+            replay_safe: false,
             timeout_override: None,
         }
     }
@@ -304,6 +314,7 @@ impl ToolPolicy {
             requires_supervised_approval: true,
             retry_timeout_once: false,
             allowed_in_plan_mode: true,
+            replay_safe: false,
             timeout_override: None,
         }
     }
@@ -314,6 +325,7 @@ impl ToolPolicy {
             requires_supervised_approval: true,
             retry_timeout_once: false,
             allowed_in_plan_mode: false,
+            replay_safe: false,
             timeout_override: None,
         }
     }
@@ -324,6 +336,7 @@ impl ToolPolicy {
             requires_supervised_approval: true,
             retry_timeout_once: false,
             allowed_in_plan_mode: false,
+            replay_safe: false,
             timeout_override: Some(timeout_override),
         }
     }
@@ -632,7 +645,12 @@ impl DelegationPolicy {
         if self.is_subagent()
             && matches!(
                 tool_name,
-                "agent" | "skill" | "enter_plan_mode" | "set_work_mode" | "set_workspace_context"
+                "spawn_agent"
+                    | "agent"
+                    | "skill"
+                    | "enter_plan_mode"
+                    | "set_work_mode"
+                    | "set_workspace_context"
             )
         {
             return Err(format!(
@@ -749,11 +767,68 @@ pub fn tool_category(name: &str) -> ToolCategory {
 /// This extends the name-only policy with argument-aware intent detection for
 /// polymorphic tools. In particular, `agent(agent_type = "build")` is
 /// write-capable even though other agent subtypes are read-only delegations.
+/// Canonical direct Code tool surface for an effective work mode.
+///
+/// Single source shared by the agent loop's mode transitions and the HTTP
+/// session/mode-override routes so per-turn allowlist validation never runs
+/// against stale or divergent schemas.
+pub fn filter_code_tools_for_mode(
+    tools: Vec<AiTool>,
+    permission_mode: PermissionMode,
+    work_mode: WorkMode,
+    has_active_plan: bool,
+    disabled_tools: &[String],
+    provider: ProviderId,
+    model: &str,
+) -> Vec<AiTool> {
+    ToolRequestPolicy::code(
+        permission_mode,
+        work_mode == WorkMode::Plan,
+        has_active_plan,
+        true,
+        disabled_tools,
+    )
+    .with_mutation_surface(MutationToolSurface::for_model(provider, model))
+    .filter(tools)
+}
+
 pub fn tool_policy_for_call(name: &str, params: &Value) -> ToolPolicy {
     match name {
-        "agent" => agent_tool_policy(params),
+        "spawn_agent" | "agent" => agent_tool_policy(params),
         "tool_search" => tool_search_policy(params),
+        "processes" => processes_tool_policy(params),
+        "skill" => skill_tool_policy(params),
+        "git" => git_tool_policy(params),
+        "projects" => projects_tool_policy(params),
         _ => tool_policy(name),
+    }
+}
+
+fn git_tool_policy(params: &Value) -> ToolPolicy {
+    match params.get("action").and_then(Value::as_str) {
+        Some("status" | "diff" | "log" | "branches") => ToolPolicy::read_only(),
+        _ => ToolPolicy::write(),
+    }
+}
+
+fn projects_tool_policy(params: &Value) -> ToolPolicy {
+    match params.get("action").and_then(Value::as_str) {
+        Some("list" | "get") => ToolPolicy::read_only(),
+        _ => ToolPolicy::write(),
+    }
+}
+
+fn skill_tool_policy(params: &Value) -> ToolPolicy {
+    match params.get("action").and_then(Value::as_str) {
+        None | Some("read" | "list") => ToolPolicy::read_only(),
+        _ => ToolPolicy::write(),
+    }
+}
+
+fn processes_tool_policy(params: &Value) -> ToolPolicy {
+    match params.get("action").and_then(Value::as_str) {
+        Some("list" | "status" | "ports") => ToolPolicy::read_only(),
+        _ => ToolPolicy::write(),
     }
 }
 
@@ -790,23 +865,10 @@ fn tool_search_policy(params: &Value) -> ToolPolicy {
 }
 
 fn agent_tool_policy(params: &Value) -> ToolPolicy {
-    match agent_call_action(params) {
-        "message" | "interrupt" => ToolPolicy::interactive(),
-        // A followup steers a live child when one exists, but the same call
-        // resumes a terminal child as a new run. Authorize the maximum side
-        // effect of the wrapper so a write-capable durable contract cannot be
-        // restarted through an approval-free interactive call.
-        "followup" => ToolPolicy::write_with_timeout(DELEGATED_TOOL_TIMEOUT),
-        "list" | "status" | "wait" => ToolPolicy::read_only_with_timeout(DELEGATED_TOOL_TIMEOUT),
-        "resume" => ToolPolicy::write_with_timeout(DELEGATED_TOOL_TIMEOUT),
-        _ if agent_call_requests_write(params) => {
-            ToolPolicy::write_with_timeout(DELEGATED_TOOL_TIMEOUT)
-        }
-        // A read-capable spawn is read-only with respect to the workspace, but
-        // it creates a durable run and starts provider work. Retrying it after
-        // the outer timeout would create a second child after the first run's
-        // lease has been cancelled, so run-start calls are non-retryable.
-        _ => ToolPolicy::read_only_without_retry_with_timeout(DELEGATED_TOOL_TIMEOUT),
+    if agent_call_requests_write(params) {
+        ToolPolicy::write_with_timeout(DELEGATED_TOOL_TIMEOUT)
+    } else {
+        ToolPolicy::read_only_without_retry_with_timeout(DELEGATED_TOOL_TIMEOUT)
     }
 }
 
@@ -818,25 +880,17 @@ pub fn agent_call_action(params: &Value) -> &str {
 }
 
 pub fn agent_call_starts_run(params: &Value) -> bool {
-    // A terminal followup may resume internally, but a live followup is only
-    // mailbox steering. Keep definite run accounting separate from the
-    // conservative write authorization applied to every followup.
     matches!(agent_call_action(params), "spawn" | "resume")
 }
 
-/// Whether an Agent call needs the delegated-progress execution bridge.
-///
-/// Unlike `agent_call_starts_run`, this is intentionally conservative: a
-/// followup can be mailbox-only for a live child or become a new durable run
-/// after the tool resolves the referenced record. Installing a progress sender
-/// for both cases is harmless; the executor decides whether to detach that
-/// sender from the returned result, once it knows whether a background run was
-/// actually started.
 pub fn agent_call_may_start_run(params: &Value) -> bool {
     matches!(agent_call_action(params), "spawn" | "resume" | "followup")
 }
 
 pub fn agent_call_requests_write(params: &Value) -> bool {
+    if params.get("mode").and_then(Value::as_str) == Some("write") {
+        return true;
+    }
     if agent_call_action(params) == "resume" {
         return true;
     }
@@ -950,16 +1004,22 @@ fn resolved_agent_call_capabilities(params: &Value) -> ResolvedAgentCallCapabili
 /// Resolve the canonical policy for a tool name.
 pub fn tool_policy(name: &str) -> ToolPolicy {
     match name {
-        "agent" => ToolPolicy::read_only_without_retry_with_timeout(DELEGATED_TOOL_TIMEOUT),
+        "spawn_agent" | "agent" => {
+            ToolPolicy::read_only_without_retry_with_timeout(DELEGATED_TOOL_TIMEOUT)
+        }
         "read"
         | "browser_check"
+        | "diagnostics"
         | "glob"
         | "grep"
         | "list"
+        | "search_compaction_segments"
+        | "threads"
         | "web_search"
         | "web_fetch"
         | "skill"
         | "tool_search"
+        | "workflow_read"
         | "mcp__list_resources"
         | "mcp__list_resource_templates"
         | "mcp__read_resource"
@@ -968,8 +1028,9 @@ pub fn tool_policy(name: &str) -> ToolPolicy {
         | "mcp__list_tools" => ToolPolicy::read_only(),
         "AskUserQuestion" | "PlanConfirm" | "enter_plan_mode" | "memory" | "set_work_mode"
         | "task_start" | "task_complete" | "add_subtask" | "set_dependency"
-        | "workflow_propose" | "workflow_update" | "send_user_message" | "sleep"
-        | "autonomous_task" | "report" => ToolPolicy::interactive(),
+        | "workflow_propose" | "workflow_update" | "send_user_message" | "report" => {
+            ToolPolicy::interactive()
+        }
         "set_workspace_context" => ToolPolicy::interactive_with_supervised_approval(),
         _ => ToolPolicy::write(),
     }

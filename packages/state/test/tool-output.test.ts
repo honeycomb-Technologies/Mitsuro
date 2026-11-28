@@ -671,3 +671,95 @@ Deno.test("late nonterminal progress cannot reopen a terminal delegated run", ()
 		"terminal card should be returned unchanged",
 	);
 });
+
+Deno.test("spawn_agent foreground result parses child_session_id, response, and stats", () => {
+	const args = {
+		task: "Audit auth token refresh",
+		mode: "read",
+		model: "fast",
+	};
+	assertEquals(
+		resolveDelegatedKind("spawn_agent", args),
+		"explore",
+		"read-mode spawn_agent must classify as explore",
+	);
+	assertEquals(
+		resolveDelegatedKind("spawn_agent", { task: "Fix parser", mode: "write" }),
+		"build",
+		"write-mode spawn_agent must classify as build",
+	);
+
+	const artifact = parseDelegatedArtifactState(
+		"spawn_agent",
+		JSON.stringify({
+			ok: true,
+			data: {
+				child_session_id: "child-sess-42",
+				mode: "read",
+				model: "fast",
+				success: true,
+				stop_reason: "end_turn",
+				response: "Verified refresh flow in oauth.rs.",
+				tool_calls: 4,
+				tokens_used: 1820,
+				worktree: false,
+			},
+		}),
+		args,
+	);
+	assertEquals(artifact?.delegatedRunId, "child-sess-42", "child_session_id must bind delegatedRunId");
+	assertEquals(artifact?.stage, "complete", "successful foreground spawn_agent must complete");
+	assertEquals(artifact?.outcome, "success", "outcome must reflect success");
+	assertEquals(artifact?.agents.length, 1, "spawn_agent must expose one child row");
+	assertEquals(artifact?.agents[0]?.taskId, "session:child-sess-42", "child row must link to child session");
+	assertEquals(artifact?.agents[0]?.toolCount, 4, "tool call count must be captured");
+	assertEquals(artifact?.agents[0]?.tokens, 1820, "token usage must be captured");
+});
+
+Deno.test("spawn_agent background launch stays visibly running with child session id", () => {
+	const artifact = parseDelegatedArtifactState(
+		"spawn_agent",
+		JSON.stringify({
+			ok: true,
+			data: {
+				child_session_id: "child-bg-9",
+				status: "running",
+				background: true,
+				mode: "write",
+				model: "inherit",
+				worktree: true,
+				message: "Background agent launched.",
+			},
+		}),
+		{ task: "Refactor transport retries", mode: "write", worktree: true, background: true },
+	);
+	assertEquals(artifact?.kind, "build", "write background spawn_agent must classify as build");
+	assertEquals(artifact?.stage, "running", "background launch must stay running");
+	assertEquals(artifact?.delegatedRunId, "child-bg-9", "child session id must survive");
+	assertEquals(artifact?.agents[0]?.status, "running", "child row must remain running");
+});
+
+Deno.test("structured bash and grep envelopes unwrap cleanly while diff envelopes remain intact", () => {
+	const bashOutput = formatToolOutputForDisplay(
+		"bash",
+		JSON.stringify({ ok: true, data: { exit_code: 0, output: "all checks passed\n" } }),
+	);
+	assertEquals(bashOutput, "all checks passed\n", "bash envelope should display plain stdout");
+
+	const grepOutput = formatToolOutputForDisplay(
+		"grep",
+		JSON.stringify({ ok: true, data: { matches: ["src/a.rs:10: fn foo()", "src/b.rs:22: fn bar()"] } }),
+	);
+	assertEquals(
+		grepOutput,
+		"src/a.rs:10: fn foo()\nsrc/b.rs:22: fn bar()",
+		"grep matches array should format line by line",
+	);
+
+	const editEnvelope = JSON.stringify({ ok: true, diff: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b" });
+	assertEquals(
+		formatToolOutputForDisplay("edit", editEnvelope),
+		editEnvelope,
+		"diff envelopes must remain structured for ToolDiffViewer",
+	);
+});

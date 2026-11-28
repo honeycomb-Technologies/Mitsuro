@@ -4,10 +4,15 @@ mod shared;
 
 pub(super) use continuation::{assistant_fingerprint_from_response, prepare_codex_ws_request};
 
-use serde_json::Value;
-use tracing::debug;
+use std::collections::HashSet;
 
-use super::super::super::config::{normalized_prompt_cache_key, CallOptions, CodexReasoningEffort};
+use serde_json::Value;
+use tracing::{debug, warn};
+
+use super::super::super::config::{
+    apply_parallel_tool_call_policy, normalized_prompt_cache_key, CallOptions,
+    CodexReasoningEffort, ParallelToolCallTransport,
+};
 use super::super::super::core::AiClient;
 use crate::ai::format::openai::OpenAIFormat;
 use crate::ai::format::FormatHandler;
@@ -18,6 +23,54 @@ fn build_codex_input_messages(
     messages: &[ModelMessage],
     volatile_context: Option<&str>,
 ) -> Vec<Value> {
+    build_codex_input_messages_with_prior_calls(messages, volatile_context, None)
+}
+
+fn build_codex_input_messages_with_prior_calls(
+    messages: &[ModelMessage],
+    volatile_context: Option<&str>,
+    prior_tool_use_ids: Option<&HashSet<&str>>,
+) -> Vec<Value> {
+    // OpenAI Responses / ChatGPT Codex WebSocket strictly requires every
+    // `function_call` to have a matching `function_call_output` (and vice versa).
+    // Interrupted turns (e.g. server restart mid-tool-approval) can leave orphaned
+    // `ToolUse` blocks in history; synthesize interrupted placeholder outputs and
+    // drop orphaned `ToolResult` blocks so resumed threads never fail with 400 /
+    // `invalid_request_error`. For warm `previous_response_id` deltas, callers pass
+    // `prior_tool_use_ids` from the full history so valid delta tool outputs are kept.
+    let mut tool_use_ids: HashSet<&str> = prior_tool_use_ids.cloned().unwrap_or_default();
+    let mut tool_result_ids: HashSet<&str> = HashSet::new();
+    for msg in messages.iter().filter(|m| m.role != Role::System) {
+        for content in &msg.content {
+            match content {
+                Content::ToolUse { id, .. } => {
+                    tool_use_ids.insert(id.as_str());
+                }
+                Content::ToolResult { tool_use_id, .. } => {
+                    tool_result_ids.insert(tool_use_id.as_str());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let orphaned_use_count = messages
+        .iter()
+        .filter(|m| m.role != Role::System)
+        .flat_map(|m| m.content.iter())
+        .filter(
+            |c| matches!(c, Content::ToolUse { id, .. } if !tool_result_ids.contains(id.as_str())),
+        )
+        .count();
+    let orphaned_result_count = tool_result_ids.difference(&tool_use_ids).count();
+    if orphaned_use_count > 0 || orphaned_result_count > 0 {
+        warn!(
+            orphaned_tool_uses = orphaned_use_count,
+            orphaned_tool_results = orphaned_result_count,
+            "Sanitizing orphaned tool call/result pairs for Codex Responses input"
+        );
+    }
+
     let mut input_messages: Vec<Value> = Vec::new();
 
     for msg in messages.iter().filter(|m| m.role != Role::System) {
@@ -34,21 +87,42 @@ fn build_codex_input_messages(
             .any(|c| matches!(c, Content::ToolResult { .. }));
 
         if has_tool_results {
+            let mut attached_media: Vec<Content> = Vec::new();
             for content in &msg.content {
-                if let Content::ToolResult {
-                    tool_use_id,
-                    output,
-                    ..
-                } = content
-                {
-                    let output_str = match output {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
+                match content {
+                    Content::ToolResult {
+                        tool_use_id,
+                        output,
+                        ..
+                    } => {
+                        if !tool_use_ids.contains(tool_use_id.as_str()) {
+                            continue;
+                        }
+                        let output_str = match output {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        input_messages.push(serde_json::json!({
+                            "type": "function_call_output",
+                            "call_id": tool_use_id,
+                            "output": output_str
+                        }));
+                    }
+                    Content::Image { .. } => attached_media.push(content.clone()),
+                    _ => {}
+                }
+            }
+            if !attached_media.is_empty() {
+                let mut user_blocks = vec![Content::text(
+                    "[Attached image(s) returned by tool execution]".to_string(),
+                )];
+                user_blocks.extend(attached_media);
+                let user_content = content::build_codex_user_content(&user_blocks);
+                if !user_content.is_empty() {
                     input_messages.push(serde_json::json!({
-                        "type": "function_call_output",
-                        "call_id": tool_use_id,
-                        "output": output_str
+                        "type": "message",
+                        "role": "user",
+                        "content": user_content
                     }));
                 }
             }
@@ -74,6 +148,7 @@ fn build_codex_input_messages(
                 }));
             }
 
+            let mut orphaned_call_ids: Vec<&str> = Vec::new();
             for content in &msg.content {
                 if let Content::ToolUse { id, name, input } = content {
                     input_messages.push(serde_json::json!({
@@ -82,7 +157,17 @@ fn build_codex_input_messages(
                         "name": name,
                         "arguments": input.to_string()
                     }));
+                    if !tool_result_ids.contains(id.as_str()) {
+                        orphaned_call_ids.push(id.as_str());
+                    }
                 }
+            }
+            for orphan_id in orphaned_call_ids {
+                input_messages.push(serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": orphan_id,
+                    "output": "[Tool execution was interrupted - session resumed]"
+                }));
             }
             continue;
         }
@@ -163,7 +248,6 @@ impl AiClient {
             "input": input_messages,
             "tools": [],
             "tool_choice": "auto",
-            "parallel_tool_calls": options.codex_parallel_tool_calls,
             "store": false,
             "stream": true,
             "include": [],
@@ -215,6 +299,11 @@ impl AiClient {
             options.tools.as_ref().map(|t| t.len()).unwrap_or(0)
         );
 
+        apply_parallel_tool_call_policy(
+            &mut body,
+            Some(options),
+            ParallelToolCallTransport::ChatGptCodex,
+        );
         apply_request_body_transform(
             body,
             self.provider_id(),
@@ -232,6 +321,56 @@ mod tests {
     use crate::ai::providers::ProviderId;
     use crate::ai::types::{Content, ModelMessage, Role};
 
+    #[test]
+    fn codex_history_preserves_citations_for_user_assistant_and_tool_preambles() {
+        let citations = vec![crate::ai::types::Citation {
+            url: "https://example.com/docs".into(),
+            title: "Docs".into(),
+            cited_text: "Answer".into(),
+        }];
+        let expected = crate::ai::format::provider_text("Answer", &citations).into_owned();
+        for role in [Role::User, Role::Assistant] {
+            let message = ModelMessage {
+                role: role.clone(),
+                content: vec![Content::Text {
+                    text: "Answer".into(),
+                    citations: citations.clone(),
+                }],
+            };
+            let (role, kind) = if role == Role::User {
+                ("user", "input_text")
+            } else {
+                ("assistant", "output_text")
+            };
+            assert_eq!(
+                super::build_codex_input_messages(&[message], None),
+                vec![
+                    serde_json::json!({"type":"message","role":role,"content":[{"type":kind,"text":expected}]})
+                ]
+            );
+        }
+        let message = ModelMessage {
+            role: Role::Assistant,
+            content: vec![
+                Content::Text {
+                    text: "Answer".into(),
+                    citations,
+                },
+                Content::ToolUse {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({}),
+                },
+            ],
+        };
+        let items = super::build_codex_input_messages(&[message], None);
+        assert_eq!(
+            items[0],
+            serde_json::json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":expected}]})
+        );
+        assert_eq!(items[1]["type"], "function_call");
+    }
+
     fn openai_responses_client() -> AiClient {
         AiClient::new(
             AiClientConfig {
@@ -243,6 +382,35 @@ mod tests {
             },
             "test-key".to_string(),
         )
+    }
+
+    #[test]
+    fn codex_parallel_policy_matches_body_and_transport_diagnostics() {
+        let client = openai_responses_client();
+        let format = OpenAIFormat::new(ApiFormat::OpenAIResponses);
+        for legacy in [false, true] {
+            for requested in [None, Some(false), Some(true)] {
+                let options = client.canonical_call_options(
+                    "gpt-5.5",
+                    &CallOptions {
+                        parallel_tool_calls: requested,
+                        codex_parallel_tool_calls: legacy,
+                        ..Default::default()
+                    },
+                );
+                let body =
+                    client.build_chatgpt_codex_body(&[], "system", None, 128, &options, &format);
+                let expected = requested.unwrap_or(legacy);
+                assert_eq!(body["parallel_tool_calls"], expected);
+                assert_eq!(
+                    client
+                        .request_diagnostics(&[], &options)
+                        .effective_request
+                        .parallel_tool_calls,
+                    expected
+                );
+            }
+        }
     }
 
     #[test]
@@ -258,9 +426,7 @@ mod tests {
         );
         let messages = vec![ModelMessage {
             role: Role::User,
-            content: vec![Content::Text {
-                text: "hello".to_string(),
-            }],
+            content: vec![Content::text("hello".to_string())],
         }];
 
         let body = client.build_chatgpt_codex_body(
@@ -284,9 +450,7 @@ mod tests {
         let options = CallOptions::default();
         let messages = vec![ModelMessage {
             role: Role::User,
-            content: vec![Content::Text {
-                text: "continue".to_string(),
-            }],
+            content: vec![Content::text("continue".to_string())],
         }];
 
         let body = client.build_chatgpt_codex_body(
@@ -340,9 +504,7 @@ mod tests {
         };
         let messages = vec![ModelMessage {
             role: Role::User,
-            content: vec![Content::Text {
-                text: "continue".to_string(),
-            }],
+            content: vec![Content::text("continue".to_string())],
         }];
 
         let body = client.build_chatgpt_codex_body(
@@ -374,5 +536,65 @@ mod tests {
 
         assert!(body.get("prompt_cache_key").is_none());
         assert!(body.get("prompt_cache_options").is_none());
+    }
+
+    #[test]
+    fn codex_input_synthesizes_missing_outputs_for_orphaned_tool_calls_and_drops_stray_results() {
+        let messages = vec![
+            ModelMessage {
+                role: Role::User,
+                content: vec![Content::text("analyze codebase".to_string())],
+            },
+            ModelMessage {
+                role: Role::Assistant,
+                content: vec![
+                    Content::ToolUse {
+                        id: "call_interrupted_1".to_string(),
+                        name: "bash".to_string(),
+                        input: serde_json::json!({"command": "git status"}),
+                    },
+                    Content::ToolUse {
+                        id: "call_interrupted_2".to_string(),
+                        name: "list".to_string(),
+                        input: serde_json::json!({"path": "."}),
+                    },
+                ],
+            },
+            ModelMessage {
+                role: Role::Tool,
+                content: vec![Content::ToolResult {
+                    tool_use_id: "call_nonexistent".to_string(),
+                    output: serde_json::json!("orphan output"),
+                    is_error: None,
+                }],
+            },
+            ModelMessage {
+                role: Role::User,
+                content: vec![Content::text("try again".to_string())],
+            },
+        ];
+
+        let items = super::build_codex_input_messages(&messages, None);
+        let types_and_ids: Vec<(&str, Option<&str>)> = items
+            .iter()
+            .map(|item| {
+                (
+                    item["type"].as_str().unwrap_or(""),
+                    item.get("call_id").and_then(serde_json::Value::as_str),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            types_and_ids,
+            vec![
+                ("message", None),
+                ("function_call", Some("call_interrupted_1")),
+                ("function_call", Some("call_interrupted_2")),
+                ("function_call_output", Some("call_interrupted_1")),
+                ("function_call_output", Some("call_interrupted_2")),
+                ("message", None),
+            ]
+        );
     }
 }

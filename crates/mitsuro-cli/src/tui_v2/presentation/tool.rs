@@ -5,6 +5,7 @@
 //! re-diff / re-highlight every frame. Visual quality is unchanged.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, VecDeque},
     hash::{Hash, Hasher},
     sync::Arc,
@@ -25,6 +26,8 @@ use crate::tui_v2::{
 
 /// Bounded cache of fully built expanded code/diff panels (quality-preserving).
 const ARTIFACT_VIEW_CACHE_CAP: usize = 48;
+
+static EMPTY_ARTIFACT_LINES: Lazy<Arc<Vec<ArtifactLine>>> = Lazy::new(|| Arc::new(Vec::new()));
 
 static ARTIFACT_VIEW_CACHE: Lazy<Mutex<ArtifactViewCache>> =
     Lazy::new(|| Mutex::new(ArtifactViewCache::new(ARTIFACT_VIEW_CACHE_CAP)));
@@ -152,9 +155,9 @@ pub enum ArtifactPanelKind {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolDisplay {
-    pub label: String,
+    pub label: Cow<'static, str>,
     pub summary: String,
-    pub metadata: String,
+    pub metadata: &'static str,
     pub status: StatusKind,
     pub expandable: bool,
     pub expanded: bool,
@@ -167,19 +170,19 @@ pub struct ToolDisplay {
 
 impl ToolDisplay {
     pub fn from_part(part: &ToolPart, expanded: bool) -> Self {
-        let (classified_kind, classified_lang) = classify_tool(part);
+        let (classified_kind, classified_lang) = classify_tool(part, expanded);
         let expandable = tool_has_expandable_body(part);
-        // Collapsed: summary row only — no syntect, no line materialization.
+        // Collapsed: summary row only — no syntect, no line materialization, no language lookup.
         // Expanded: full quality panel, content-keyed cache for code/diff.
         let (panel_kind, artifact_lines, language) = if expanded {
             resolve_artifact_view(part, classified_kind, classified_lang)
         } else {
-            (classified_kind, Arc::new(Vec::new()), classified_lang)
+            (classified_kind, Arc::clone(&EMPTY_ARTIFACT_LINES), None)
         };
         Self {
-            label: tool_label(&part.name).to_owned(),
+            label: tool_label(&part.name),
             summary: tool_summary(part),
-            metadata: status_label(part).to_owned(),
+            metadata: status_label(part),
             status: status_kind(part),
             expandable,
             expanded,
@@ -197,27 +200,43 @@ impl ToolDisplay {
     }
 }
 
-fn classify_tool(part: &ToolPart) -> (ArtifactPanelKind, Option<String>) {
-    let name = part.name.to_ascii_lowercase();
-    match name.as_str() {
-        "bash" | "shell" | "terminal" => (ArtifactPanelKind::Terminal, None),
-        // Delegated sub-agents: scrollable chat of dialog + tool use.
-        "agent" | "subagent" => (ArtifactPanelKind::AgentChat, None),
-        "read" | "read_file" => {
+fn classify_tool(part: &ToolPart, expanded: bool) -> (ArtifactPanelKind, Option<String>) {
+    let n = part.name.as_str();
+    if n.eq_ignore_ascii_case("bash")
+        || n.eq_ignore_ascii_case("shell")
+        || n.eq_ignore_ascii_case("terminal")
+    {
+        (ArtifactPanelKind::Terminal, None)
+    } else if is_agent_tool(n) {
+        (ArtifactPanelKind::AgentChat, None)
+    } else if n.eq_ignore_ascii_case("read") || n.eq_ignore_ascii_case("read_file") {
+        let language = if expanded {
             let path = field(part, "path")
                 .or_else(|| field(part, "file_path"))
                 .unwrap_or("");
-            let language = (!path.is_empty()).then(|| language_from_path(path));
-            (ArtifactPanelKind::Code, language)
-        }
-        "write" | "write_file" | "edit" | "str_replace" | "apply_patch" | "multiedit" => {
+            (!path.is_empty()).then(|| language_from_path(path))
+        } else {
+            None
+        };
+        (ArtifactPanelKind::Code, language)
+    } else if n.eq_ignore_ascii_case("write")
+        || n.eq_ignore_ascii_case("write_file")
+        || n.eq_ignore_ascii_case("edit")
+        || n.eq_ignore_ascii_case("str_replace")
+        || n.eq_ignore_ascii_case("apply_patch")
+        || n.eq_ignore_ascii_case("multiedit")
+    {
+        let language = if expanded {
             let path = field(part, "path")
                 .or_else(|| field(part, "file_path"))
                 .unwrap_or("file");
-            // Prefer Diff when we can form one; fall back at resolve time.
-            (ArtifactPanelKind::Diff, Some(language_from_path(path)))
-        }
-        _ => (ArtifactPanelKind::Generic, None),
+            Some(language_from_path(path))
+        } else {
+            None
+        };
+        (ArtifactPanelKind::Diff, language)
+    } else {
+        (ArtifactPanelKind::Generic, None)
     }
 }
 
@@ -239,7 +258,6 @@ fn tool_has_expandable_body(part: &ToolPart) -> bool {
         ArtifactContent::WebDocument(document) => {
             !document.content.text.is_empty() || document.content.truncated()
         }
-        ArtifactContent::DurableReference { .. } => true,
     }
 }
 
@@ -319,11 +337,6 @@ fn artifact_content_key(part: &ToolPart) -> u64 {
             document.content.text.hash(&mut hasher);
             document.content.omitted_bytes.hash(&mut hasher);
         }
-        ArtifactContent::DurableReference { label, reference } => {
-            5u8.hash(&mut hasher);
-            label.hash(&mut hasher);
-            reference.hash(&mut hasher);
-        }
     }
     if let Some(warning) = &part.artifact.warning {
         warning.message.hash(&mut hasher);
@@ -336,32 +349,50 @@ fn artifact_content_key(part: &ToolPart) -> u64 {
     hasher.finish()
 }
 
-fn tool_label(name: &str) -> &str {
-    match name.to_ascii_lowercase().as_str() {
-        "bash" | "shell" | "terminal" => "Bash",
-        "read" | "read_file" => "Read",
-        "write" | "write_file" => "Write",
-        "edit" | "str_replace" | "apply_patch" | "multiedit" => "Patch",
-        "grep" | "search" => "Search",
-        "glob" | "list" | "list_files" => "Files",
-        "web_search" => "Web",
-        "web_fetch" | "fetch" => "Fetch",
-        "agent" | "subagent" => "Agent",
-        "askuserquestion" => "Question",
-        "planconfirm" => "Plan",
-        _ if name.is_empty() => "Tool",
-        _ => name,
+fn tool_label(name: &str) -> Cow<'static, str> {
+    if name.eq_ignore_ascii_case("bash")
+        || name.eq_ignore_ascii_case("shell")
+        || name.eq_ignore_ascii_case("terminal")
+    {
+        Cow::Borrowed("Bash")
+    } else if name.eq_ignore_ascii_case("read") || name.eq_ignore_ascii_case("read_file") {
+        Cow::Borrowed("Read")
+    } else if name.eq_ignore_ascii_case("write") || name.eq_ignore_ascii_case("write_file") {
+        Cow::Borrowed("Write")
+    } else if name.eq_ignore_ascii_case("edit")
+        || name.eq_ignore_ascii_case("str_replace")
+        || name.eq_ignore_ascii_case("apply_patch")
+        || name.eq_ignore_ascii_case("multiedit")
+    {
+        Cow::Borrowed("Patch")
+    } else if name.eq_ignore_ascii_case("grep") || name.eq_ignore_ascii_case("search") {
+        Cow::Borrowed("Search")
+    } else if name.eq_ignore_ascii_case("glob")
+        || name.eq_ignore_ascii_case("list")
+        || name.eq_ignore_ascii_case("list_files")
+    {
+        Cow::Borrowed("Files")
+    } else if name.eq_ignore_ascii_case("web_search") {
+        Cow::Borrowed("Web")
+    } else if name.eq_ignore_ascii_case("web_fetch") || name.eq_ignore_ascii_case("fetch") {
+        Cow::Borrowed("Fetch")
+    } else if is_agent_tool(name) {
+        Cow::Borrowed("Agent")
+    } else if name.eq_ignore_ascii_case("askuserquestion") {
+        Cow::Borrowed("Question")
+    } else if name.eq_ignore_ascii_case("planconfirm") {
+        Cow::Borrowed("Plan")
+    } else if name.is_empty() {
+        Cow::Borrowed("Tool")
+    } else {
+        Cow::Owned(name.to_owned())
     }
 }
 
 fn tool_summary(part: &ToolPart) -> String {
-    let name = part.name.to_ascii_lowercase();
     // Structured multi-question payloads render as junk (`questions[0] …`).
     // The decision dock owns the real prompt — keep the tool row quiet.
-    if matches!(
-        name.as_str(),
-        "askuserquestion" | "planconfirm" | "plan_confirm"
-    ) {
+    if is_interactive_tool(&part.name) {
         return String::new();
     }
     const PRIORITY: &[&str] = &[
@@ -370,6 +401,7 @@ fn tool_summary(part: &ToolPart) -> String {
         "file_path",
         "pattern",
         "query",
+        "task",
         "description",
         "agent_type",
         "url",
@@ -442,14 +474,15 @@ fn status_kind(part: &ToolPart) -> StatusKind {
 }
 
 fn is_agent_tool(name: &str) -> bool {
-    matches!(name.to_ascii_lowercase().as_str(), "agent" | "subagent")
+    name.eq_ignore_ascii_case("spawn_agent")
+        || name.eq_ignore_ascii_case("agent")
+        || name.eq_ignore_ascii_case("subagent")
 }
 
 fn is_interactive_tool(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "askuserquestion" | "planconfirm" | "plan_confirm"
-    )
+    name.eq_ignore_ascii_case("askuserquestion")
+        || name.eq_ignore_ascii_case("planconfirm")
+        || name.eq_ignore_ascii_case("plan_confirm")
 }
 
 fn field<'a>(part: &'a ToolPart, key: &str) -> Option<&'a str> {
@@ -461,16 +494,19 @@ fn field<'a>(part: &'a ToolPart, key: &str) -> Option<&'a str> {
         .or_else(|| field_suffix(part, key))
 }
 
-/// Match nested flattened keys (`edits[0].old_string`, `data.content`, …).
+/// Match nested flattened keys (`edits[0].old_string`, `data.content`, …) without allocating.
 fn field_suffix<'a>(part: &'a ToolPart, key: &str) -> Option<&'a str> {
-    let key_lower = key.to_ascii_lowercase();
     part.arguments.fields.iter().find_map(|field| {
-        let fk = field.key.to_ascii_lowercase();
-        let leaf = fk
+        if !field.key.contains(['.', '[', ']']) {
+            return None;
+        }
+        let leaf = field
+            .key
             .rsplit(['.', '[', ']'])
             .find(|s| !s.is_empty())
-            .unwrap_or(fk.as_str());
-        (leaf == key_lower).then_some(field.value.as_str())
+            .unwrap_or(field.key.as_str());
+        leaf.eq_ignore_ascii_case(key)
+            .then_some(field.value.as_str())
     })
 }
 
@@ -485,7 +521,9 @@ fn build_artifact_view(part: &ToolPart) -> (ArtifactPanelKind, Vec<ArtifactLine>
     let name = part.name.to_ascii_lowercase();
     match name.as_str() {
         "bash" | "shell" | "terminal" => (ArtifactPanelKind::Terminal, terminal_lines(part), None),
-        "agent" | "subagent" => (ArtifactPanelKind::AgentChat, agent_chat_lines(part), None),
+        "spawn_agent" | "agent" | "subagent" => {
+            (ArtifactPanelKind::AgentChat, agent_chat_lines(part), None)
+        }
         "read" | "read_file" => {
             let path = field(part, "path")
                 .or_else(|| field(part, "file_path"))
@@ -529,22 +567,33 @@ fn build_artifact_view(part: &ToolPart) -> (ArtifactPanelKind, Vec<ArtifactLine>
 fn agent_chat_lines(part: &ToolPart) -> Vec<ArtifactLine> {
     let text = artifact_text(part).unwrap_or("");
     if text.is_empty() {
+        let fallback = generic_lines(&part.artifact);
+        if !fallback.is_empty() {
+            return fallback;
+        }
         return vec![ArtifactLine::plain(
             ArtifactLineKind::Meta,
-            "  (no stream yet — expand while the agent runs)",
+            "  (waiting for subagent output…)",
         )];
     }
     text.lines()
         .map(|line| {
-            let kind = if line.starts_with("assistant") {
+            let trimmed = line.trim_start();
+            let kind = if trimmed.starts_with("assistant") {
                 ArtifactLineKind::Plain
-            } else if line.starts_with('✓') || line.starts_with("+") {
+            } else if trimmed.starts_with('✓') || trimmed.starts_with('+') {
                 ArtifactLineKind::Add
-            } else if line.starts_with('×') || line.starts_with('x') {
+            } else if trimmed.starts_with('×') || trimmed.starts_with("error:") {
                 ArtifactLineKind::Remove
-            } else if line.starts_with("──") || line.starts_with("  think") {
+            } else if trimmed.starts_with("──")
+                || trimmed.starts_with("think")
+                || trimmed.starts_with("[spawn_agent")
+            {
                 ArtifactLineKind::Meta
-            } else if line.starts_with('·') || line.starts_with("tool") {
+            } else if trimmed.starts_with('·')
+                || trimmed.starts_with('▸')
+                || trimmed.starts_with("tool")
+            {
                 ArtifactLineKind::Header
             } else {
                 ArtifactLineKind::Plain
@@ -1024,12 +1073,6 @@ fn generic_lines(artifact: &ArtifactModel) -> Vec<ArtifactLine> {
                     .map(|line| ArtifactLine::plain(ArtifactLineKind::Plain, line)),
             );
             lines
-        }
-        ArtifactContent::DurableReference { label, reference } => {
-            vec![ArtifactLine::plain(
-                ArtifactLineKind::Meta,
-                format!("{label}: {reference}"),
-            )]
         }
     };
     if let Some(warning) = &artifact.warning {

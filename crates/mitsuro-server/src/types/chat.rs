@@ -157,6 +157,9 @@ pub struct ChatRequest {
     #[serde(default)]
     /// Deprecated compatibility field. Chat research is automatic and this value is ignored.
     pub research_enabled: Option<bool>,
+    /// Optional pre-creation draft key (e.g. `new:<dir>`) to clear atomically on submit.
+    #[serde(default)]
+    pub draft_key: Option<String>,
 }
 
 #[derive(Deserialize)]

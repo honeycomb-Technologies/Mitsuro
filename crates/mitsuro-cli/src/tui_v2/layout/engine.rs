@@ -33,6 +33,8 @@ pub struct TranscriptRequest<'a> {
     pub items: &'a [Arc<MeasuredPart>],
     pub spacing_before: &'a [u16],
     pub expandable: &'a [crate::tui_v2::model::artifact::PartId],
+    /// Optional O(1) index-aligned expandability mask matching `items`.
+    pub expandable_mask: Option<&'a [bool]>,
     pub anchor: AnchorMode,
     pub new_content_count: usize,
 }
@@ -533,7 +535,11 @@ impl LayoutEngine {
                     intent: InteractionIntent::Scroll(ScrollRegionId::Transcript),
                 });
                 for part in &transcript.parts {
-                    let intent = if transcript_request.expandable.contains(&part.part_id) {
+                    let is_expandable = transcript_request
+                        .expandable_mask
+                        .and_then(|mask| mask.get(part.part_index).copied())
+                        .unwrap_or_else(|| transcript_request.expandable.contains(&part.part_id));
+                    let intent = if is_expandable {
                         InteractionIntent::ToggleArtifact(part.part_id.clone())
                     } else {
                         InteractionIntent::Focus(FocusTarget::Transcript {
@@ -548,8 +554,14 @@ impl LayoutEngine {
                     });
                     if let Some(measured) = transcript_request
                         .items
-                        .iter()
-                        .find(|measured| measured.key.part_id == part.part_id)
+                        .get(part.part_index)
+                        .filter(|m| m.key.part_id == part.part_id)
+                        .or_else(|| {
+                            transcript_request
+                                .items
+                                .iter()
+                                .find(|measured| measured.key.part_id == part.part_id)
+                        })
                     {
                         append_link_interactions(&mut interactions, measured, part, content_area);
                     }
@@ -648,10 +660,6 @@ impl LayoutEngine {
             snapshot,
             invalidation,
         }
-    }
-
-    pub fn previous(&self) -> Option<&LayoutSnapshot> {
-        self.previous.as_ref()
     }
 }
 

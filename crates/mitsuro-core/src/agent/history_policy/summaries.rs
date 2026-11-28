@@ -5,9 +5,11 @@ use super::{
     unique_file_count, MAX_BASH_OUTPUT_CHARS, MAX_LIST_ITEMS, MAX_MATCH_ITEMS, MAX_PREVIEW_CHARS,
 };
 
-const MAX_BASH_ERROR_SUMMARY_OUTPUT_CHARS: usize = 700;
-const MAX_AGENT_FINDINGS_HEAD_CHARS: usize = 1_900;
-const MAX_AGENT_FINDINGS_TAIL_CHARS: usize = 900;
+const MAX_BASH_ERROR_SUMMARY_OUTPUT_CHARS: usize = 1_500;
+const MAX_BASH_HEAD_CHARS: usize = 4_000;
+const MAX_BASH_TAIL_CHARS: usize = 12_000;
+const MAX_AGENT_FINDINGS_HEAD_CHARS: usize = 6_000;
+const MAX_AGENT_FINDINGS_TAIL_CHARS: usize = 4_000;
 const MAX_AGENT_DETAIL_CHARS: usize = 600;
 const MAX_AGENT_PATH_CHARS: usize = 300;
 const MAX_AGENT_REPORTS: usize = 12;
@@ -40,7 +42,7 @@ pub(super) fn summarize_tool_result(
         "edit" => summarize_edit(parsed, is_error),
         "multiedit" => summarize_multiedit(parsed, is_error),
         "apply_patch" => summarize_apply_patch(parsed, is_error),
-        "agent" => summarize_agent(parsed, is_error),
+        "spawn_agent" | "agent" => summarize_agent(parsed, is_error),
         "explore" => {
             summarize_structured_or_large_text_tool(parsed, "explore", raw_output, is_error)
         }
@@ -59,7 +61,7 @@ pub(super) fn summarized_result(tool_name: &str, parsed: &Value, raw_output: &st
         "edit" => summarize_edit_result(parsed),
         "multiedit" => summarize_multiedit_result(parsed),
         "apply_patch" => summarize_apply_patch_result(parsed),
-        "agent" => summarize_agent_result(parsed),
+        "spawn_agent" | "agent" => summarize_agent_result(parsed),
         "explore" | "build" => json!({
             "preview": truncate_utf8(raw_output, MAX_PREVIEW_CHARS),
         }),
@@ -738,15 +740,19 @@ fn summarize_grep_result(parsed: &Value) -> Value {
             .iter()
             .take(MAX_MATCH_ITEMS)
             .map(|entry| {
-                json!({
+                let mut item = json!({
                     "file": entry.get("file").and_then(|value| value.as_str()).unwrap_or(""),
                     "line_number": entry.get("line_number").and_then(|value| value.as_u64()),
                     "line": entry
                         .get("line")
                         .and_then(|value| value.as_str())
-                        .map(|line| truncate_utf8(line, 200))
+                        .map(|line| truncate_utf8(line, 240))
                         .unwrap_or_default(),
-                })
+                });
+                if entry.get("context").and_then(Value::as_bool) == Some(true) {
+                    item["context"] = json!(true);
+                }
+                item
             })
             .collect::<Vec<_>>();
 
@@ -822,7 +828,13 @@ fn summarize_bash_result(parsed: &Value) -> Value {
     let output_preview = payload
         .get("output")
         .and_then(|value| value.as_str())
-        .map(|output| truncate_utf8(output, MAX_BASH_OUTPUT_CHARS))
+        .map(|output| {
+            if output.len() <= MAX_BASH_OUTPUT_CHARS {
+                output.to_string()
+            } else {
+                truncate_utf8_head_tail(output, MAX_BASH_HEAD_CHARS, MAX_BASH_TAIL_CHARS)
+            }
+        })
         .unwrap_or_default();
 
     json!({

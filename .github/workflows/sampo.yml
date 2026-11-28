@@ -52,21 +52,25 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if ! git diff --quiet -- Cargo.lock apps/mobile/app.json apps/mobile/package.json; then
             git add Cargo.lock apps/mobile/app.json apps/mobile/package.json
-            git commit -m "chore(release): keep Cargo.lock pins and sync Expo version"
+            git commit -m "chore(release): keep Cargo.lock pins and sync interface versions"
             git push origin release/sampo
           fi
-          if ! gh pr list --repo "$GITHUB_REPOSITORY" --head release/sampo --base main --state open --json number --jq 'length | tostring' | grep -qx 0; then
+          if gh pr list --repo "$GITHUB_REPOSITORY" --head release/sampo --base main --state open --json number --jq 'length | tostring' | grep -qx 0; then
+            if ! gh pr create --repo "$GITHUB_REPOSITORY" --base main --head release/sampo \
+              --title "Version (Sampo)" \
+              --body "Sampo version bump, lockfile pins, and Expo sync. Merging tags and starts Release binaries."; then
+              echo "Could not open the Version PR with GITHUB_TOKEN." >&2
+              echo "Enable: Settings → Actions → General → Allow GitHub Actions to create and approve pull requests." >&2
+              echo "Or open https://github.com/${GITHUB_REPOSITORY}/compare/main...release/sampo" >&2
+              exit 1
+            fi
+          else
             echo "Release PR already open"
-            exit 0
           fi
-          if ! gh pr create --repo "$GITHUB_REPOSITORY" --base main --head release/sampo \
-            --title "Version (Sampo)" \
-            --body "Sampo version bump, lockfile pins, and Expo sync. Merging tags and starts Release binaries."; then
-            echo "Could not open the Version PR with GITHUB_TOKEN." >&2
-            echo "Enable: Settings → Actions → General → Allow GitHub Actions to create and approve pull requests." >&2
-            echo "Or open https://github.com/${GITHUB_REPOSITORY}/compare/main...release/sampo" >&2
-            exit 1
-          fi
+          # Pushes and PRs created with GITHUB_TOKEN do not emit pull_request
+          # workflow events; dispatch CI explicitly so all required status checks
+          # run on the exact release/sampo tip commit.
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref release/sampo
 
       - name: Start binary release for the new v* tag
         if: steps.sampo.outputs.published == 'true'

@@ -28,7 +28,16 @@ pub(crate) fn layout_transcript(
     let mut parts = Vec::new();
     let mut selection_rows = Vec::new();
 
-    for (item, start) in items.iter().zip(starts) {
+    // Jump directly to the first possibly-visible item via binary search on prefix starts.
+    let first_candidate = starts
+        .partition_point(|&start| start < scroll_top)
+        .saturating_sub(1);
+    for idx in first_candidate..items.len() {
+        let start = starts[idx];
+        if start >= visible_end {
+            break;
+        }
+        let item = &items[idx];
         let end = start.saturating_add(item.height());
         let visible_start = start.max(scroll_top);
         let visible_part_end = end.min(visible_end);
@@ -49,6 +58,7 @@ pub(crate) fn layout_transcript(
             viewport.y,
         );
         parts.push(part_layout(
+            idx,
             item,
             viewport,
             visible_start..visible_part_end,
@@ -85,7 +95,6 @@ fn resolve_scroll(
     match anchor_mode {
         AnchorMode::FollowLive => (maximum_scroll, None),
         AnchorMode::ScrollTop(offset) => ((*offset).min(maximum_scroll), None),
-        AnchorMode::Top => (0, None),
         AnchorMode::Fixed(anchor) => {
             let absolute_row = items
                 .iter()
@@ -137,6 +146,7 @@ fn append_selection_rows(
 }
 
 fn part_layout(
+    part_index: usize,
     item: &MeasuredPart,
     viewport: Rect,
     visible: std::ops::Range<u32>,
@@ -164,6 +174,7 @@ fn part_layout(
         .unwrap_or(u16::MAX);
 
     PartLayout {
+        part_index,
         part_id: item.key.part_id.clone(),
         revision: item.key.revision,
         full_height: item.height(),

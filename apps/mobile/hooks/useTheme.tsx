@@ -1,7 +1,6 @@
-import { createContext, useContext, useState, useCallback, type ReactNode } from 'react';
+import { createContext, useContext, useMemo, useState, type ReactNode } from 'react';
 import { useColorScheme } from 'react-native';
 import {
-  createTheme,
   darkTheme,
   lightTheme,
   type Theme,
@@ -33,9 +32,13 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       : colorScheme;
 
   const theme = resolved === 'dark' ? darkTheme : lightTheme;
+  const value = useMemo(
+    () => ({ theme, colorScheme, setColorScheme }),
+    [colorScheme, theme],
+  );
 
   return (
-    <ThemeContext.Provider value={{ theme, colorScheme, setColorScheme }}>
+    <ThemeContext.Provider value={value}>
       {children}
     </ThemeContext.Provider>
   );

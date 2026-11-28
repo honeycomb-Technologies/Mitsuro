@@ -28,6 +28,11 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
+    /// Return the underlying database connection for reuse across context builders.
+    pub fn into_db(self) -> Database {
+        self.db
+    }
+
     /// Open a memory store.
     ///
     /// Production schema upgrades are migration-owned. The `CREATE IF NOT
@@ -657,46 +662,6 @@ pub(crate) fn save_canonical_in_transaction(
         .ok_or_else(|| anyhow::anyhow!("canonical memory not found after insert"))?;
     write_revision(tx, &memory, MemoryRevisionEvent::Created)?;
     Ok(memory)
-}
-
-pub(crate) fn load_canonical_for_provenance_from_connection(
-    conn: &rusqlite::Connection,
-    input: &CanonicalMemoryInput,
-) -> Result<Option<AgentMemory>> {
-    let input = NormalizedCanonicalInput::new(input)?;
-    if input.source_session_id.is_none() || input.source_message_id.is_none() {
-        bail!("canonical provenance lookup requires session and message ids");
-    }
-    let sql = format!(
-        "SELECT {MEMORY_SELECT_COLUMNS}
-         FROM agent_memories
-         WHERE canonical_key = ?1
-           AND project_dir IS ?2
-           AND user_id IS ?3
-           AND namespace = ?4
-           AND namespace_id IS ?5
-           AND source = ?6
-           AND source_session_id IS ?7
-           AND source_message_id IS ?8
-         ORDER BY created_at ASC
-         LIMIT 1"
-    );
-    Ok(conn
-        .query_row(
-            &sql,
-            params![
-                input.canonical_key,
-                input.project_dir,
-                input.user_id,
-                input.namespace.as_str(),
-                input.namespace_id,
-                input.source.as_str(),
-                input.source_session_id,
-                input.source_message_id,
-            ],
-            |row| Ok(row_to_memory(row)),
-        )
-        .optional()?)
 }
 
 struct NormalizedCanonicalInput<'a> {

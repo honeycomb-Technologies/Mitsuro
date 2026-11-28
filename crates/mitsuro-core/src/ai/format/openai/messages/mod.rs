@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 use tracing::debug;
 
+use super::responses_input::decode_responses_encrypted_reasoning;
 use super::OpenAIFormat;
 use crate::ai::format::needs_role_alternation_filler;
 use crate::ai::providers::ProviderId;
@@ -14,7 +15,7 @@ impl OpenAIFormat {
     pub(super) fn convert_messages_impl(
         &self,
         messages: &[ModelMessage],
-        _provider_id: Option<ProviderId>,
+        provider_id: Option<ProviderId>,
     ) -> Vec<Value> {
         let mut tool_use_ids: HashSet<String> = HashSet::new();
         let mut tool_result_ids: HashSet<String> = HashSet::new();
@@ -60,25 +61,49 @@ impl OpenAIFormat {
                 .any(|c| matches!(c, Content::ToolResult { .. }));
 
             if has_tool_results {
+                let mut attached_image_parts: Vec<Value> = Vec::new();
                 for content in &msg.content {
-                    if let Content::ToolResult {
-                        tool_use_id,
-                        output,
-                        ..
-                    } = content
-                    {
-                        let output_str = match output {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        result.push(serde_json::json!({
-                            "role": "tool",
-                            "tool_call_id": tool_use_id,
-                            "content": output_str
-                        }));
+                    match content {
+                        Content::ToolResult {
+                            tool_use_id,
+                            output,
+                            ..
+                        } => {
+                            let output_str = match output {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            result.push(serde_json::json!({
+                                "role": "tool",
+                                "tool_call_id": tool_use_id,
+                                "content": output_str
+                            }));
+                        }
+                        Content::Image { image, detail } => {
+                            if let Some(part) =
+                                parts::user_image_part(self, image, detail.as_deref())
+                            {
+                                attached_image_parts.push(part);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                last_role = Some("tool");
+                if !attached_image_parts.is_empty() {
+                    let mut user_parts = Vec::with_capacity(1 + attached_image_parts.len());
+                    user_parts.push(parts::user_text_part(
+                        self,
+                        "[Attached image(s) returned by tool execution]",
+                    ));
+                    user_parts.extend(attached_image_parts);
+                    result.push(serde_json::json!({
+                        "role": "user",
+                        "content": user_parts
+                    }));
+                    last_role = Some("user");
+                } else {
+                    last_role = Some("tool");
+                }
                 continue;
             }
 
@@ -102,10 +127,12 @@ impl OpenAIFormat {
                 let mut tool_calls = Vec::new();
                 let mut text_content = String::new();
                 let mut orphaned_tool_ids: Vec<String> = Vec::new();
+                let mut reasoning_items: Vec<Value> = Vec::new();
 
                 for content in &msg.content {
                     match content {
-                        Content::Text { text } => text_content.push_str(text),
+                        Content::Text { text, citations } => text_content
+                            .push_str(&crate::ai::format::provider_text(text, citations)),
                         Content::ToolUse { id, name, input } => {
                             if orphaned_ids.contains(&id) {
                                 orphaned_tool_ids.push(id.clone());
@@ -119,13 +146,27 @@ impl OpenAIFormat {
                                 }
                             }));
                         }
-                        // Persisted reasoning is not portable OpenAI assistant text. Keep it in
-                        // canonical history, but do not replay it as visible model-facing content.
+                        // Replay opaque Responses API encrypted reasoning items for the
+                        // originating provider so multi-turn tool loops preserve reasoning
+                        // state and prompt prefix caching; never flatten visible thinking
+                        // into assistant plaintext.
+                        Content::Thinking { signature, .. } if self.is_responses_format() => {
+                            if let Some(encrypted_content) =
+                                decode_responses_encrypted_reasoning(signature, provider_id)
+                            {
+                                reasoning_items.push(serde_json::json!({
+                                    "type": "reasoning",
+                                    "summary": [],
+                                    "encrypted_content": encrypted_content
+                                }));
+                            }
+                        }
                         Content::Thinking { .. } | Content::RedactedThinking { .. } => {}
                         _ => {}
                     }
                 }
 
+                result.extend(reasoning_items);
                 let mut msg_obj = serde_json::json!({
                     "role": "assistant",
                     "tool_calls": tool_calls
@@ -154,13 +195,30 @@ impl OpenAIFormat {
             let mut text_parts: Vec<String> = Vec::new();
             let mut user_parts: Vec<Value> = Vec::new();
             let mut has_user_images = false;
+            let mut reasoning_items: Vec<Value> = Vec::new();
 
             for content in &msg.content {
                 match content {
-                    Content::Text { text } if !text.is_empty() => {
-                        text_parts.push(text.clone());
+                    Content::Text { text, citations }
+                        if !text.is_empty() || !citations.is_empty() =>
+                    {
+                        let text = crate::ai::format::provider_text(text, citations);
+                        text_parts.push(text.to_string());
                         if role == "user" {
-                            user_parts.push(parts::user_text_part(self, text));
+                            user_parts.push(parts::user_text_part(self, &text));
+                        }
+                    }
+                    Content::Thinking { signature, .. }
+                        if role == "assistant" && self.is_responses_format() =>
+                    {
+                        if let Some(encrypted_content) =
+                            decode_responses_encrypted_reasoning(signature, provider_id)
+                        {
+                            reasoning_items.push(serde_json::json!({
+                                "type": "reasoning",
+                                "summary": [],
+                                "encrypted_content": encrypted_content
+                            }));
                         }
                     }
                     // OpenAI-compatible APIs do not accept our durable thinking blocks. In
@@ -178,7 +236,16 @@ impl OpenAIFormat {
 
             let text = text_parts.join("\n\n");
 
-            if role == "user" && has_user_images && !user_parts.is_empty() {
+            if role == "assistant" && !reasoning_items.is_empty() {
+                result.extend(reasoning_items);
+                if !text.is_empty() {
+                    result.push(serde_json::json!({
+                        "role": role,
+                        "content": text
+                    }));
+                }
+                last_role = Some(role);
+            } else if role == "user" && has_user_images && !user_parts.is_empty() {
                 result.push(serde_json::json!({
                     "role": role,
                     "content": user_parts
@@ -194,5 +261,56 @@ impl OpenAIFormat {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+    use crate::ai::types::ImageContent;
+    use serde_json::json;
+
+    #[test]
+    fn tool_result_with_image_attachment_emits_followup_user_image_message() {
+        let format = OpenAIFormat::new(crate::ai::models::ApiFormat::OpenAI);
+        let messages = vec![
+            ModelMessage {
+                role: Role::Assistant,
+                content: vec![Content::ToolUse {
+                    id: "call_img".to_string(),
+                    name: "read".to_string(),
+                    input: json!({ "file_path": "shot.png" }),
+                }],
+            },
+            ModelMessage {
+                role: Role::User,
+                content: vec![
+                    Content::ToolResult {
+                        tool_use_id: "call_img".to_string(),
+                        output: json!({ "ok": true, "attached_multimodal": true }),
+                        is_error: None,
+                    },
+                    Content::Image {
+                        image: ImageContent {
+                            url: None,
+                            base64: Some("iVBORw0KGgo=".to_string()),
+                            media_type: Some("image/png".to_string()),
+                        },
+                        detail: None,
+                    },
+                ],
+            },
+        ];
+
+        let converted = format.convert_messages_impl(&messages, Some(ProviderId::OpenAI));
+        assert_eq!(converted.len(), 3);
+        assert_eq!(converted[1]["role"], "tool");
+        assert_eq!(converted[1]["tool_call_id"], "call_img");
+        assert_eq!(converted[2]["role"], "user");
+        let parts = converted[2]["content"]
+            .as_array()
+            .expect("multimodal parts");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1]["type"], "image_url");
     }
 }

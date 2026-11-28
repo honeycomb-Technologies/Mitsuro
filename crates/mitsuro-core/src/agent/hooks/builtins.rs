@@ -62,13 +62,13 @@ impl SafetyHook {
             return HookResult::Block { reason };
         }
 
-        tracing::warn!(
+        tracing::debug!(
             command = command,
             file_operation = operation.kind.as_str(),
             detected_command = operation.command,
             recommended_tool = operation.recommended_tool,
             segment = operation.segment,
-            "Bash file-operation misuse detected; allowing read-only compatibility fallback"
+            "Bash read-only file command allowed via compatibility fallback"
         );
         HookResult::Continue
     }

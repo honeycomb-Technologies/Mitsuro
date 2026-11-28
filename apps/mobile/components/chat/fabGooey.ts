@@ -8,18 +8,23 @@ export const GOOEY_PAD = 24;
 export const GOOEY_SMIN = 18;
 export const MAX_GOOEY_PILLS = 6;
 export const FAB_POUR_OPEN_SPRING = {
-  damping: 24,
-  stiffness: 198,
-  mass: 0.96,
+  damping: 22,
+  stiffness: 340,
+  mass: 0.72,
 } as const;
-/** Shared beat between successive surfaces in every FAB pour branch. */
-export const FAB_POUR_OPEN_STAGGER_MS = 58;
-export const FAB_POUR_CLOSE_MS = 160;
+/** Unified beat between successive surfaces in every FAB pour branch. */
+export const FAB_POUR_OPEN_STAGGER_MS = 24;
+export const FAB_POUR_CLOSE_STAGGER_MS = 20;
+export const FAB_POUR_CLOSE_MS = 175;
+export const FAB_POUR_SETTLE_MS = 230;
+/** Shared micro-interaction duration across FAB hover, edit, and drag states. */
+export const FAB_INTERACTION_MS = 140;
+export const FAB_REORDER_LONG_PRESS_MS = 320;
 /** Opaque graphite yields only after fixed native glass has committed. */
-export const FAB_MATERIAL_CROSSFADE_MS = 120;
+export const FAB_MATERIAL_CROSSFADE_MS = 100;
 /** Shared content reveal inside a traveling FAB surface. */
-export const FAB_POUR_GLYPH_REVEAL_END = 0.42;
-export const FAB_POUR_GLYPH_SETTLE_Y = 10;
+export const FAB_POUR_GLYPH_REVEAL_END = 0.45;
+export const FAB_POUR_GLYPH_SETTLE_Y = 8;
 /** Silhouette only — never a GlassView. Keep true; the native layer still defers Core import. */
 export const FAB_GOOEY_ENABLED = true;
 export type GooeyOrientation = 'vertical' | 'horizontal';
@@ -69,6 +74,45 @@ float mergePill(float field, float2 p, float halfPill, float index, float progre
   return smin(field, d, u_smin);
 }
 
+float evalMergedField(float2 p, float halfPill) {
+  float field = roundedRectSDF(
+    p - u_anchor,
+    float2(halfPill, halfPill),
+    u_radius
+  );
+  if (u_count > 0.5) { field = mergePill(field, p, halfPill, 0.0, u_p0); }
+  if (u_count > 1.5) { field = mergePill(field, p, halfPill, 1.0, u_p1); }
+  if (u_count > 2.5) { field = mergePill(field, p, halfPill, 2.0, u_p2); }
+  if (u_count > 3.5) { field = mergePill(field, p, halfPill, 3.0, u_p3); }
+  if (u_count > 4.5) { field = mergePill(field, p, halfPill, 4.0, u_p4); }
+  if (u_count > 5.5) { field = mergePill(field, p, halfPill, 5.0, u_p5); }
+  return field;
+}
+
+float minPill(float field, float2 p, float halfPill, float index, float progress) {
+  if (progress <= 0.008) {
+    return field;
+  }
+  float2 center = pillCenter(index, progress);
+  float d = roundedRectSDF(p - center, float2(halfPill, halfPill), u_radius);
+  return min(field, d);
+}
+
+float evalSeparateField(float2 p, float halfPill) {
+  float field = roundedRectSDF(
+    p - u_anchor,
+    float2(halfPill, halfPill),
+    u_radius
+  );
+  if (u_count > 0.5) { field = minPill(field, p, halfPill, 0.0, u_p0); }
+  if (u_count > 1.5) { field = minPill(field, p, halfPill, 1.0, u_p1); }
+  if (u_count > 2.5) { field = minPill(field, p, halfPill, 2.0, u_p2); }
+  if (u_count > 3.5) { field = minPill(field, p, halfPill, 3.0, u_p3); }
+  if (u_count > 4.5) { field = minPill(field, p, halfPill, 4.0, u_p4); }
+  if (u_count > 5.5) { field = minPill(field, p, halfPill, 5.0, u_p5); }
+  return field;
+}
+
 float endpointMotion(float progress) {
   return min(abs(progress), abs(1.0 - progress));
 }
@@ -98,20 +142,34 @@ half4 main(float2 xy) {
 
   float2 p = xy;
   float halfPill = u_pill * 0.5;
-  float field = roundedRectSDF(
-    p - u_anchor,
-    float2(halfPill, halfPill),
-    u_radius
-  );
-
-  if (u_count > 0.5) { field = mergePill(field, p, halfPill, 0.0, u_p0); }
-  if (u_count > 1.5) { field = mergePill(field, p, halfPill, 1.0, u_p1); }
-  if (u_count > 2.5) { field = mergePill(field, p, halfPill, 2.0, u_p2); }
-  if (u_count > 3.5) { field = mergePill(field, p, halfPill, 3.0, u_p3); }
-  if (u_count > 4.5) { field = mergePill(field, p, halfPill, 4.0, u_p4); }
-  if (u_count > 5.5) { field = mergePill(field, p, halfPill, 5.0, u_p5); }
+  float field = evalMergedField(p, halfPill);
 
   float edge = 1.0 - smoothstep(-0.85, 0.85, field);
+  if (edge <= 0.001) {
+    return half4(0.0);
+  }
+
+  // Translucent Liquid Glass mode: render only the refractive liquid meniscus
+  // connecting moving glass pills (with directional specular rim), leaving the
+  // moving pill interiors crystal-clear so live backdrop blur never darkens.
+  if (u_color.a < 0.95) {
+    float separate = evalSeparateField(p, halfPill);
+    float neckMask = smoothstep(-2.2, 1.2, separate);
+    float rim = smoothstep(-2.8, -0.4, field) * (1.0 - smoothstep(-0.4, 0.85, field));
+    float2 grad = float2(
+      evalMergedField(p + float2(1.0, 0.0), halfPill) - evalMergedField(p - float2(1.0, 0.0), halfPill),
+      evalMergedField(p + float2(0.0, 1.0), halfPill) - evalMergedField(p - float2(0.0, 1.0), halfPill)
+    );
+    float2 normal = grad / max(length(grad), 0.0001);
+    float spec = clamp(dot(normal, float2(-0.35, -0.94)), 0.0, 1.0);
+    float bodyAlpha = u_color.a * edge * neckMask * bridgeVisibility;
+    float rimAlpha = rim * (0.14 + 0.20 * spec) * smoothstep(-3.0, 0.2, separate) * bridgeVisibility;
+    float3 rimColor = mix(float3(0.60, 0.51, 0.65), float3(0.91, 0.90, 0.92), spec);
+    float outAlpha = clamp(bodyAlpha + rimAlpha, 0.0, 0.78);
+    float3 outPremul = u_color.rgb * bodyAlpha + rimColor * rimAlpha;
+    return half4(outPremul, outAlpha);
+  }
+
   float alpha = u_color.a * edge * bridgeVisibility;
   // Skia shaders return premultiplied colors. Straight RGB leaks through the
   // transparent Android canvas as a tinted rectangle and duplicate halos.
@@ -182,6 +240,12 @@ export function gooeyFill(scheme: 'dark' | 'light'): string {
   return scheme === 'dark'
     ? 'rgba(25, 24, 29, 1)'
     : 'rgba(246, 243, 238, 1)';
+}
+
+export function gooeyGlassFill(scheme: 'dark' | 'light'): string {
+  return scheme === 'dark'
+    ? 'rgba(14, 14, 17, 0.40)'
+    : 'rgba(246, 243, 238, 0.44)';
 }
 
 export function parseGooeyFill(css: string): [number, number, number, number] {

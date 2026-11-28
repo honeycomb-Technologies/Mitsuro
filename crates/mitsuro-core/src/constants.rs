@@ -27,12 +27,3 @@ pub mod ai {
     /// Default model ID (fallback when no model is selected)
     pub const DEFAULT_MODEL: &str = "claude-haiku-4-5-20251001";
 }
-
-/// UI configuration
-pub mod ui {
-    /// Extensions subdirectory name
-    pub const EXTENSIONS_DIR_NAME: &str = "extensions";
-
-    /// Installable plugins subdirectory name
-    pub const PLUGINS_DIR_NAME: &str = "plugins";
-}

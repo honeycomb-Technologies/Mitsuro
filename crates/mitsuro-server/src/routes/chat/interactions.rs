@@ -1,16 +1,14 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use axum::{
     extract::State,
     http::HeaderMap,
-    response::sse::{Event, KeepAlive, Sse},
+    response::sse::{Event, Sse},
     Json,
 };
 use serde_json::json;
-use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use mitsuro_core::agent::plan_handler::parse_plan_confirm_choice;
@@ -18,23 +16,19 @@ use mitsuro_core::agent::LoopInput;
 use mitsuro_core::ai::types::{Content, ModelMessage, Role};
 use mitsuro_core::plan::PlanManager;
 use mitsuro_core::storage::{
-    hash_request_bytes, Database, HiveControllerEventStore, HiveControllerStore,
-    HiveIdempotencyStore, IdempotencyClaim, PendingInteractionSnapshot, SessionRecoveryState,
-    SessionType, WorkMode,
+    Database, PendingInteractionSnapshot, SessionRecoveryState, SessionType, WorkMode,
 };
 use mitsuro_core::tools::registry::PermissionMode;
 use mitsuro_core::SessionManager;
 
-use super::super::session_access::{current_user_id, load_owned_session};
+use super::super::session_access::load_owned_session;
 use super::content::{build_user_content, validate_content_blocks};
 use super::session::{refresh_chat_code_tool_surface, setup_chat_session, RequestedModel};
 use super::stream::start_orchestrator_sse;
 use super::tools::apply_thinking_config;
 use crate::auth::CurrentUser;
 use crate::error::AppError;
-use crate::types::{
-    AgenticEvent, SteerRequest, ThinkingLevel, ToolApprovalRequest, ToolResultRequest,
-};
+use crate::types::{SteerRequest, ThinkingLevel, ToolApprovalRequest, ToolResultRequest};
 use crate::AppState;
 
 /// Releases only the transient continuation execution lease when route setup
@@ -115,28 +109,14 @@ pub(super) async fn steer(
 
     let content = build_user_content(&req.message, &req.content)?;
     let pending_id = uuid::Uuid::new_v4().to_string();
-    if session.session_type == SessionType::Hive {
-        let idempotency_key = super::super::hive::idempotency_key_from_headers(&headers)?;
-        let result = state
-            .hive_runtime
-            .steer_for_user(
-                &state,
-                &req.session_id,
-                &pending_id,
-                content,
-                current_user_id(user.as_ref()),
-                idempotency_key.as_deref(),
-            )
-            .await
-            .map_err(hive_control_error)?;
-        return Ok(Json(json!({
-            "status": result.status.as_str(),
-            "pending_id": pending_id,
-            "active_run_id": result.active_run_id,
-            "staged_input_id": result.staged_input_id,
-            "successor_run_id": result.successor_run_id,
-        })));
-    }
+
+    crate::control_leases::authorize_code_agent_mutation(
+        &state,
+        &req.session_id,
+        session.session_type,
+        &headers,
+    )
+    .await?;
 
     let sender = state
         .session_inputs
@@ -151,8 +131,33 @@ pub(super) async fn steer(
             ))
         })?;
 
+    let content_value = serde_json::to_value(&content)?;
     let content_json = serde_json::to_string(&content)?;
     session_manager.queue_pending_steering(&req.session_id, &pending_id, &content_json)?;
+    let (origin_client_id, origin_surface) = crate::sync_hub::extract_client_origin(&headers);
+    let user_id = user.as_ref().and_then(|u| u.0.user_id.clone());
+
+    state
+        .sync_hub
+        .clear_draft(
+            &state.db_pool,
+            &req.session_id,
+            Some(&req.session_id),
+            user_id.as_deref(),
+            origin_client_id.as_deref(),
+            origin_surface.as_deref(),
+        )
+        .await;
+    state
+        .sync_hub
+        .emit_user_message_added(
+            &req.session_id,
+            user_id,
+            origin_client_id,
+            origin_surface,
+            content_value,
+        )
+        .await;
 
     let input = LoopInput::Steer {
         pending_id: Some(pending_id.clone()),
@@ -203,30 +208,14 @@ pub(super) async fn tool_result(
 ) -> Result<Sse<ReceiverStream<Result<Event, Infallible>>>, AppError> {
     let session_manager = SessionManager::new(Database::new(&state.db_path)?);
     let session = load_owned_session(&session_manager, &req.session_id, user.as_ref())?;
-    if session.session_type == SessionType::Hive {
-        let run_id = resolve_pending_hive_run(
-            &state,
-            &req.session_id,
-            &req.tool_call_id,
-            req.run_id.as_deref(),
-            PendingHiveInteraction::UserResponse,
-        )?;
-        let idempotency_key = super::super::hive::idempotency_key_from_headers(&headers)?;
-        let receiver = state
-            .hive_runtime
-            .user_response_and_subscribe_for_user(
-                &state,
-                &req.session_id,
-                &run_id,
-                &req.tool_call_id,
-                &req.result,
-                current_user_id(user.as_ref()),
-                idempotency_key.as_deref(),
-            )
-            .await
-            .map_err(hive_control_error)?;
-        return Ok(hive_response_sse(receiver));
-    }
+
+    crate::control_leases::authorize_code_agent_mutation(
+        &state,
+        &req.session_id,
+        session.session_type,
+        &headers,
+    )
+    .await?;
 
     let mut ctx = setup_chat_session(
         &state,
@@ -284,6 +273,13 @@ pub(super) async fn tool_result(
             ctx.work_mode
         };
         let result = start_orchestrator_sse(&state, ctx, work_mode, permission_mode, false).await;
+        if result.is_ok() {
+            let user_id = user.as_ref().and_then(|u| u.0.user_id.clone());
+            state
+                .sync_hub
+                .emit_interaction_resolved(&req.session_id, user_id, &req.tool_call_id, &req.result)
+                .await;
+        }
         return claim_lease.complete(result);
     }
 
@@ -341,6 +337,13 @@ pub(super) async fn tool_result(
 
     let work_mode = ctx.work_mode;
     let result = start_orchestrator_sse(&state, ctx, work_mode, permission_mode, false).await;
+    if result.is_ok() {
+        let user_id = user.as_ref().and_then(|u| u.0.user_id.clone());
+        state
+            .sync_hub
+            .emit_interaction_resolved(&req.session_id, user_id, &req.tool_call_id, &req.result)
+            .await;
+    }
     claim_lease.complete(result)
 }
 
@@ -350,15 +353,13 @@ fn persist_user_text_once(
 ) -> Result<(), AppError> {
     let already_persisted = ctx.conversation.last().is_some_and(|message| {
         message.role == Role::User
-            && matches!(message.content.as_slice(), [Content::Text { text: existing }] if existing == text)
+            && matches!(message.content.as_slice(), [Content::Text { text: existing, .. }] if existing == text)
     });
     if already_persisted {
         return Ok(());
     }
 
-    let content = vec![Content::Text {
-        text: text.to_string(),
-    }];
+    let content = vec![Content::text(text.to_string())];
     let content_json = serde_json::to_string(&content)?;
     ctx.conversation.push(ModelMessage {
         role: Role::User,
@@ -432,54 +433,26 @@ pub(super) async fn tool_approval(
     headers: HeaderMap,
     Json(req): Json<ToolApprovalRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let idempotency_key = super::super::hive::idempotency_key_from_headers(&headers)?;
-    submit_tool_approval(&state, user.as_ref(), req, idempotency_key.as_deref()).await
+    submit_tool_approval(&state, user.as_ref(), req, &headers).await
 }
 
 pub(crate) async fn submit_tool_approval(
     state: &AppState,
     user: Option<&CurrentUser>,
     req: ToolApprovalRequest,
-    idempotency_key: Option<&str>,
+    headers: &HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let session_manager = SessionManager::new(Database::new(&state.db_path)?);
     let session = load_owned_session(&session_manager, &req.session_id, user)?;
 
-    if session.session_type == SessionType::Hive {
-        let run_id = resolve_pending_hive_run(
-            state,
-            &req.session_id,
-            &req.tool_call_id,
-            req.run_id.as_deref(),
-            PendingHiveInteraction::ToolApproval,
-        )?;
-        state
-            .hive_runtime
-            .tool_approval_for_user(
-                state,
-                &req.session_id,
-                &run_id,
-                &req.tool_call_id,
-                req.approved,
-                current_user_id(user),
-                idempotency_key,
-            )
-            .await
-            .map_err(hive_control_error)?;
-        return Ok(Json(json!({"status": "ok"})));
-    }
+    crate::control_leases::authorize_code_agent_mutation(
+        state,
+        &req.session_id,
+        session.session_type,
+        headers,
+    )
+    .await?;
 
-    let request_hash = idempotency_key.map(|_| {
-        hash_request_bytes(
-            serde_json::to_vec(&json!({
-                "session_id": req.session_id,
-                "tool_call_id": req.tool_call_id,
-                "approved": req.approved,
-            }))
-            .unwrap_or_default(),
-        )
-    });
-    let idempotency_scope = format!("chat-session:{}", req.session_id);
     let sender = {
         let inputs = state.session_inputs.read().await;
         inputs.get(&req.session_id).cloned()
@@ -494,50 +467,6 @@ pub(crate) async fn submit_tool_approval(
         }
         return Err(AppError::NotFound("No active session".into()));
     };
-    if let (Some(key), Some(request_hash)) = (idempotency_key, request_hash.as_deref()) {
-        match HiveIdempotencyStore::new(Database::new(&state.db_path)?).claim(
-            &idempotency_scope,
-            "tool_approval",
-            key,
-            request_hash,
-            chrono::Utc::now(),
-            Duration::from_secs(24 * 60 * 60),
-        )? {
-            IdempotencyClaim::Replay(record) => {
-                return Ok(Json(
-                    record.response.unwrap_or_else(|| json!({"status": "ok"})),
-                ));
-            }
-            IdempotencyClaim::InProgress(_) => {
-                if !recovery_has_pending_tool_approval(
-                    &session_manager,
-                    &req.session_id,
-                    &req.tool_call_id,
-                )? {
-                    let response = json!({"status": "ok"});
-                    let _ = HiveIdempotencyStore::new(Database::new(&state.db_path)?).complete(
-                        &idempotency_scope,
-                        "tool_approval",
-                        key,
-                        request_hash,
-                        Some(&req.tool_call_id),
-                        &response,
-                        chrono::Utc::now(),
-                    );
-                    return Ok(Json(response));
-                }
-                return Err(AppError::Conflict(
-                    "This tool approval is already being processed".into(),
-                ));
-            }
-            IdempotencyClaim::Conflict { .. } => {
-                return Err(AppError::Conflict(
-                    "Idempotency-Key was already used for a different tool approval".into(),
-                ));
-            }
-            IdempotencyClaim::Claimed(_) => {}
-        }
-    }
     if sender
         .send(LoopInput::ToolApproval {
             tool_call_id: req.tool_call_id.clone(),
@@ -545,131 +474,17 @@ pub(crate) async fn submit_tool_approval(
         })
         .is_err()
     {
-        if let (Some(key), Some(request_hash)) = (idempotency_key, request_hash.as_deref()) {
-            let _ = HiveIdempotencyStore::new(Database::new(&state.db_path)?).release(
-                &idempotency_scope,
-                "tool_approval",
-                key,
-                request_hash,
-            );
-        }
         return Err(AppError::Conflict(format!(
             "Session {} is no longer accepting tool approvals",
             req.session_id
         )));
     }
-    let response = json!({"status": "ok"});
-    if let (Some(key), Some(request_hash)) = (idempotency_key, request_hash.as_deref()) {
-        if let Err(error) = HiveIdempotencyStore::new(Database::new(&state.db_path)?).complete(
-            &idempotency_scope,
-            "tool_approval",
-            key,
-            request_hash,
-            Some(&req.tool_call_id),
-            &response,
-            chrono::Utc::now(),
-        ) {
-            tracing::warn!(
-                session_id = %req.session_id,
-                tool_call_id = %req.tool_call_id,
-                error = %error,
-                "Tool approval succeeded but idempotency completion could not be persisted"
-            );
-        }
-    }
-    Ok(Json(response))
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) enum PendingHiveInteraction {
-    ToolApproval,
-    UserResponse,
-}
-
-pub(super) fn resolve_pending_hive_run(
-    state: &AppState,
-    session_id: &str,
-    tool_call_id: &str,
-    requested_run_id: Option<&str>,
-    interaction: PendingHiveInteraction,
-) -> Result<String, AppError> {
-    let controller = HiveControllerStore::new(Database::new(&state.db_path)?)
-        .get_by_session(session_id)?
-        .ok_or_else(|| AppError::Conflict("Hive session has no durable controller".into()))?;
-    let event_store = HiveControllerEventStore::new(Database::new(&state.db_path)?);
-    let pending = match interaction {
-        PendingHiveInteraction::ToolApproval => event_store
-            .list_pending_tool_approvals(&controller.id)?
-            .into_iter()
-            .filter(|event| {
-                event.payload.get("id").and_then(serde_json::Value::as_str) == Some(tool_call_id)
-            })
-            .filter_map(|event| event.run_id)
-            .collect::<std::collections::BTreeSet<_>>(),
-        PendingHiveInteraction::UserResponse => event_store
-            .list_pending_user_response_runs(&controller.id, tool_call_id)?
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>(),
-    };
-
-    if let Some(requested_run_id) = requested_run_id {
-        if pending.contains(requested_run_id) {
-            return Ok(requested_run_id.to_string());
-        }
-        return Err(AppError::Conflict(format!(
-            "Run {requested_run_id} is not awaiting this interaction"
-        )));
-    }
-
-    if pending.len() != 1 {
-        return Err(AppError::Conflict(if pending.is_empty() {
-            "No exact pending Hive run matches this interaction".into()
-        } else {
-            "Multiple Hive runs match this interaction; run_id is required".into()
-        }));
-    }
-    Ok(pending.into_iter().next().expect("one pending run"))
-}
-
-pub(super) fn hive_response_sse(
-    mut receiver: tokio::sync::broadcast::Receiver<AgenticEvent>,
-) -> Sse<ReceiverStream<Result<Event, Infallible>>> {
-    let (tx, rx) = mpsc::channel(32);
-    tokio::spawn(async move {
-        loop {
-            match receiver.recv().await {
-                Ok(event) => {
-                    let terminal = matches!(
-                        event,
-                        AgenticEvent::Finish { .. } | AgenticEvent::Error { .. }
-                    );
-                    let Ok(event) = Event::default().json_data(event) else {
-                        continue;
-                    };
-                    if tx.send(Ok(event)).await.is_err() || terminal {
-                        break;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    let event = AgenticEvent::Lagged {
-                        skipped: usize::try_from(skipped).unwrap_or(usize::MAX),
-                    };
-                    let Ok(event) = Event::default().json_data(event) else {
-                        continue;
-                    };
-                    if tx.send(Ok(event)).await.is_err() {
-                        break;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default())
-}
-
-pub(super) fn hive_control_error(error: anyhow::Error) -> AppError {
-    crate::hive_runtime::control_plane_app_error(error)
+    let user_id = user.and_then(|u| u.0.user_id.clone());
+    state
+        .sync_hub
+        .emit_approval_resolved(&req.session_id, user_id, &req.tool_call_id, req.approved)
+        .await;
+    Ok(Json(json!({"status": "ok"})))
 }
 
 fn recovery_has_pending_tool_approval(

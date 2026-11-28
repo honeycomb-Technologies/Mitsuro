@@ -11,8 +11,6 @@ import * as Haptics from '../../platform/haptics';
 import { useThemeContext } from '../../hooks/useTheme';
 import { useConnection } from '../../hooks/useConnection';
 import type { SessionResponse } from '@mitsuro/api';
-import { HIVE_PRIMARY_NAV_ITEMS } from './hiveDrawerItems';
-import type { HiveTopLevelView } from '../hive/types';
 
 interface DirEntry { name: string; path: string }
 interface DirCache { current: string; parent: string | null; directories: DirEntry[] }
@@ -45,8 +43,6 @@ export interface SessionListProps {
   onNewSessionWithDir: (path: string) => void;
   activeTab: number;
   onTabChange: (index: number) => void;
-  activeHiveView?: HiveTopLevelView;
-  onSelectHiveView?: (view: HiveTopLevelView) => void;
   showPicker?: boolean;
   onPickerDone?: () => void;
 }
@@ -60,8 +56,6 @@ export function SessionList({
   onNewSessionWithDir,
   activeTab,
   onTabChange,
-  activeHiveView,
-  onSelectHiveView,
   showPicker,
   onPickerDone,
 }: SessionListProps) {
@@ -122,16 +116,10 @@ export function SessionList({
     } catch { /* keep current view */ }
   }, [client]);
 
-  const chatSessions = useMemo(() =>
-    sessions.filter(s => s.session_type === 'chat')
-      .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()),
-    [sessions]
-  );
-
-  const groupSessionsByDirectory = (type: SessionResponse['session_type']) => {
+  const unifiedDirGroups = useMemo(() => {
     const groups = new Map<string, SessionResponse[]>();
     for (const s of sessions) {
-      if (s.session_type !== type) continue;
+      if (s.session_type === 'hive') continue;
       const dir = s.project_dir ?? s.working_dir ?? 'Neutral';
       const list = groups.get(dir) ?? [];
       list.push(s);
@@ -145,9 +133,7 @@ export function SessionList({
       if (b === 'Neutral') return 1;
       return a.localeCompare(b);
     });
-  };
-
-  const codeDirGroups = useMemo(() => groupSessionsByDirectory('code'), [sessions]);
+  }, [sessions]);
   const toggleDir = (dir: string) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setExpandedDirs(prev => {
@@ -183,7 +169,7 @@ export function SessionList({
 
   const renderDirAccordion = (groups: [string, SessionResponse[]][], folderColor: string) =>
     groups.length === 0
-      ? <Text style={[styles.emptyText, { color: t.mutedForeground }]}>No sessions</Text>
+      ? <Text style={[styles.emptyText, { color: t.mutedForeground }]}>No threads yet</Text>
       : groups.map(([dir, dirSessions]) => {
           const expanded = expandedDirs.has(dir);
           return (
@@ -203,43 +189,11 @@ export function SessionList({
           );
         });
 
-  const renderHiveViewItem = (
-    view: HiveTopLevelView,
-    title: string,
-    detail: string,
-  ) => {
-    const isActive = activeHiveView === view;
-    return (
-      <Pressable
-        key={view}
-        onPress={() => { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); onSelectHiveView?.(view); }}
-        style={[styles.hiveItem, isActive && { backgroundColor: t.userMessage + '12' }]}
-      >
-        <View style={styles.hiveCopy}>
-          <Text style={[styles.hiveTitle, { color: isActive ? t.userMessage : t.foreground }]}>{title}</Text>
-          <Text style={[styles.hiveDetail, { color: t.mutedForeground }]} numberOfLines={1}>{detail}</Text>
-        </View>
-      </Pressable>
-    );
-  };
-
   return (
     <View style={styles.container}>
       <ScrollView style={styles.listArea} showsVerticalScrollIndicator={false}>
-        {onSelectHiveView && activeTab === 2 && (
-          <>
-            <Text style={[styles.sectionLabel, { color: t.mutedForeground }]}>Hive</Text>
-            {HIVE_PRIMARY_NAV_ITEMS.map((item) =>
-              renderHiveViewItem(item.id, item.label, item.detail),
-            )}
-          </>
-        )}
-        <Text style={[styles.sectionLabel, onSelectHiveView && activeTab === 2 ? styles.codeSection : undefined, { color: t.mutedForeground }]}>Conversations</Text>
-        {chatSessions.length === 0
-          ? <Text style={[styles.sectionEmpty, { color: t.mutedForeground }]}>No conversations</Text>
-          : chatSessions.map(renderSessionItem)}
-        <Text style={[styles.sectionLabel, styles.codeSection, { color: t.mutedForeground }]}>Code</Text>
-        {renderDirAccordion(codeDirGroups, t.thinking)}
+        <Text style={[styles.sectionLabel, { color: t.mutedForeground }]}>Threads</Text>
+        {renderDirAccordion(unifiedDirGroups, t.thinking)}
       </ScrollView>
 
       {/* Inline directory picker */}

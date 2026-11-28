@@ -1,15 +1,18 @@
-import { memo, useEffect, useState } from 'react';
+import { memo, useCallback, useEffect, useState } from 'react';
 import {
   Keyboard,
   Modal,
   Platform,
   Pressable,
   StyleSheet,
+  Text,
   TextInput,
   View,
 } from 'react-native';
-import { ArrowUp } from 'lucide-react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { ArrowUp, Minimize2 } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import * as Haptics from '../../platform/haptics';
 import { AppBottomSheet } from '../sheets/AppBottomSheet';
 
 const WEB_INPUT_STYLE = Platform.OS === 'web'
@@ -67,7 +70,12 @@ export interface ChatBarExpandedEditorProps {
   keyboardAppearance: 'light' | 'dark' | undefined;
 }
 
-function ChatBarExpandedEditorComponent({
+function ChatBarExpandedEditorComponent(props: ChatBarExpandedEditorProps) {
+  if (!props.visible) return null;
+  return <ChatBarExpandedEditorOpen {...props} />;
+}
+
+function ChatBarExpandedEditorOpen({
   visible,
   text,
   onChangeText,
@@ -91,24 +99,58 @@ function ChatBarExpandedEditorComponent({
     0,
     keyboardInset - Math.max(insets.bottom, 8),
   );
+  const handleReduce = useCallback(() => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    Keyboard.dismiss();
+    onClose();
+  }, [onClose]);
+  const charCount = text.length;
 
   return (
     <Modal
       visible={visible}
       transparent
       animationType="none"
-      onRequestClose={onClose}
+      statusBarTranslucent
+      onRequestClose={handleReduce}
     >
-      <View style={styles.expandedEditorModal}>
+      {/* Android Modals render in a separate Dialog window outside the root
+          GestureHandlerRootView; wrap locally so AppBottomSheet's slide-down
+          pan gesture works reliably on Android. */}
+      <GestureHandlerRootView style={styles.expandedEditorModal}>
         <AppBottomSheet
           visible={visible}
-          onClose={onClose}
+          onClose={handleReduce}
           accessibilityLabel="expanded message editor"
           contentStyle={[
             styles.expandedEditorContent,
             { paddingBottom: 12 + keyboardPadding },
           ]}
         >
+          <View style={[styles.expandedEditorHeader, { borderBottomColor: border }]}>
+            <Text style={[styles.expandedEditorTitle, { color: foreground }]}>
+              Message
+            </Text>
+            <View style={styles.expandedEditorHeaderRight}>
+              {charCount > 0 ? (
+                <Text style={[styles.expandedEditorCount, { color: mutedForeground }]}>
+                  {charCount.toLocaleString()}
+                </Text>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Reduce message editor"
+                hitSlop={8}
+                onPress={handleReduce}
+                style={({ pressed }) => [
+                  styles.expandedEditorReduceBtn,
+                  { opacity: pressed ? 0.65 : 1 },
+                ]}
+              >
+                <Minimize2 size={16} color={mutedForeground} strokeWidth={1.9} />
+              </Pressable>
+            </View>
+          </View>
           <TextInput
             autoFocus
             value={text}
@@ -128,7 +170,7 @@ function ChatBarExpandedEditorComponent({
               },
             ]}
           />
-          <View style={styles.expandedEditorFooter}>
+          <View style={[styles.expandedEditorFooter, { borderTopColor: border }]}>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Send expanded message"
@@ -150,7 +192,7 @@ function ChatBarExpandedEditorComponent({
             </Pressable>
           </View>
         </AppBottomSheet>
-      </View>
+      </GestureHandlerRootView>
     </Modal>
   );
 }
@@ -162,16 +204,46 @@ const styles = StyleSheet.create({
   expandedEditorContent: {
     paddingHorizontal: 16,
   },
+  expandedEditorHeader: {
+    minHeight: 42,
+    paddingBottom: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  expandedEditorTitle: {
+    fontSize: 15,
+    fontWeight: '600',
+    letterSpacing: -0.1,
+  },
+  expandedEditorHeaderRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  expandedEditorCount: {
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  expandedEditorReduceBtn: {
+    width: 32,
+    height: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   expandedEditorInput: {
     flex: 1,
     minHeight: 120,
     paddingHorizontal: 2,
-    paddingVertical: 10,
+    paddingVertical: 12,
     fontSize: 16,
     lineHeight: 24,
   },
   expandedEditorFooter: {
-    minHeight: 56,
+    minHeight: 54,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'flex-end',

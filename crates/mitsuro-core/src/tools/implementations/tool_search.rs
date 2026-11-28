@@ -6,7 +6,9 @@ use serde_json::{json, Value};
 
 use crate::storage::ProjectSettings;
 use crate::tools::parse_params;
-use crate::tools::registry::{tool_policy, Tool, ToolCategory, ToolContext, ToolResult};
+use crate::tools::registry::{
+    is_standard_direct_wire_tool, tool_policy, Tool, ToolCategory, ToolContext, ToolResult,
+};
 
 const MAX_SEARCH_RESULTS: usize = 12;
 const MAX_GUIDANCE_CHARS: usize = 8 * 1024;
@@ -15,12 +17,11 @@ const NON_DEFERRED_TOOLS: &[&str] = &[
     "AskUserQuestion",
     "add_subtask",
     "agent",
-    "autonomous_task",
+    "spawn_agent",
     "enter_plan_mode",
     "send_user_message",
     "set_dependency",
     "set_work_mode",
-    "sleep",
     "task_complete",
     "task_start",
     "tool_search",
@@ -48,13 +49,7 @@ impl Tool for ToolSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search for deferred tools, inspect any registered tool, or execute deferred tools; target permissions still apply."
-    }
-
-    fn prompt(&self) -> Option<&str> {
-        Some(
-            "Use search to discover a recommended tool that is not directly available, describe to inspect any registered tool, and execute to call a deferred tool. A direct-only description tells you to call that named tool directly. When a policy error recommends a hidden specialist, route through this tool instead of retrying the blocked command.",
-        )
+        "Discover and run on-demand specialist tools (browser QA, background process control, multi-file patching, skills, memory, planning, MCP); target permissions still apply."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -104,7 +99,7 @@ impl Tool for ToolSearchTool {
                     .get_ai_tools_all()
                     .await
                     .into_iter()
-                    .filter(|tool| is_deferred_tool(&tool.name))
+                    .filter(|tool| is_searchable_deferred_tool(&tool.name, ctx))
                     .filter(|tool| !disabled.iter().any(|name| name == &tool.name))
                     .filter(|tool| delegated_tool_allowed(ctx, &tool.name, &Value::Null))
                     .filter_map(|tool| {
@@ -283,6 +278,19 @@ fn enforce_delegated_policy(
 
 fn is_deferred_tool(name: &str) -> bool {
     !NON_DEFERRED_TOOLS.contains(&name)
+}
+
+fn is_searchable_deferred_tool(name: &str, ctx: &ToolContext) -> bool {
+    if !is_deferred_tool(name) {
+        return false;
+    }
+    // Standard hot-wire tools (`read`, `write`, `edit`, `bash`, `glob`, `grep`,
+    // `web_search`, `web_fetch`) are already directly advertised on ordinary runs;
+    // omit them from deferred search results so discovery highlights genuine specialists.
+    if ctx.execution_tool_allowlist.is_none() && is_standard_direct_wire_tool(name) {
+        return false;
+    }
+    true
 }
 
 fn relevance_score(query: &str, name: &str, description: &str) -> Option<usize> {
@@ -672,5 +680,37 @@ mod tests {
 
         assert!(!result.is_error);
         assert!(result.output.contains("Use the demo workflow"));
+    }
+
+    #[tokio::test]
+    async fn search_omits_standard_direct_wire_tools_on_ordinary_runs() {
+        let registry = Arc::new(ToolRegistry::new());
+        crate::tools::implementations::register_all_tools(&registry).await;
+        let context = ToolContext {
+            working_dir: PathBuf::from("/tmp"),
+            ..Default::default()
+        }
+        .with_tool_registry(Arc::clone(&registry));
+
+        let search = registry
+            .execute(
+                "tool_search",
+                json!({"action": "search", "query": "read"}),
+                &context,
+            )
+            .await
+            .unwrap();
+        let envelope: Value = serde_json::from_str(&search.output).unwrap();
+        let names = envelope["data"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect::<Vec<_>>();
+
+        assert!(!names.contains(&"read"));
+        assert!(!names.contains(&"write"));
+        assert!(!names.contains(&"bash"));
+        assert!(names.contains(&"workflow_read"));
     }
 }

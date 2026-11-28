@@ -1,7 +1,8 @@
 export { createSessionStore } from './session/store';
 export * from './session/types';
 export * from './session/modelSelection';
-export * from './session/hiveSendTarget';
+export { formatCitationSources, getMessageCitations, getMessageCopyText, getMessageText } from './session/messageText';
+export { processStoredMessages } from './session/messages';
 export * from './session/queuedSuccessorRecovery';
 export {
   createDelegatedArtifactState,

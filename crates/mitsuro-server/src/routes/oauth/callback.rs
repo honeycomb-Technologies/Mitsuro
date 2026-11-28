@@ -78,7 +78,10 @@ pub(super) async fn oauth_callback(
             verifier_str,
             redirect_uri,
         } => (state, verifier_str, redirect_uri),
-        OAuthFlowKind::PkceVerifier { .. } | OAuthFlowKind::DeviceFlow { .. } => {
+        OAuthFlowKind::PkceVerifier { .. }
+        | OAuthFlowKind::DeviceFlow { .. }
+        | OAuthFlowKind::Completed
+        | OAuthFlowKind::Failed { .. } => {
             return callback_error_page(
                 provider_id.storage_key().to_string(),
                 "The active sign-in for this provider is not using a browser callback.".to_string(),
@@ -208,19 +211,8 @@ fn callback_page(
         "error": &error,
         "issued_at": issued_at,
     });
-    let legacy_payload = json!({
-        "type": crate::legacy_identity::OAUTH_COMPLETE_EVENT_TYPE,
-        "provider": &provider,
-        "success": success,
-        "error": &error,
-        "issued_at": issued_at,
-    });
     let payload_json = script_safe_json(
         &serde_json::to_string(&payload).unwrap_or_else(|_| "{\"success\":false}".to_string()),
-    );
-    let legacy_payload_json = script_safe_json(
-        &serde_json::to_string(&legacy_payload)
-            .unwrap_or_else(|_| "{\"success\":false}".to_string()),
     );
     let return_url =
         script_safe_json(&serde_json::to_string("/").unwrap_or_else(|_| "\"/\"".to_string()));
@@ -306,12 +298,10 @@ fn callback_page(
   </main>
   <script>
     const payload = {payload_json};
-    const legacyPayload = {legacy_payload_json};
     const returnUrl = {return_url};
 
     try {{
       localStorage.setItem({storage_key:?}, JSON.stringify(payload));
-      localStorage.setItem({legacy_storage_key:?}, JSON.stringify(legacyPayload));
     }} catch (error) {{
       console.debug('oauth localStorage signal failed', error);
     }}
@@ -319,7 +309,6 @@ fn callback_page(
     try {{
       if (window.opener && !window.opener.closed) {{
         window.opener.postMessage(payload, window.location.origin);
-        window.opener.postMessage(legacyPayload, window.location.origin);
         window.opener.focus();
       }}
     }} catch (error) {{
@@ -331,9 +320,6 @@ fn callback_page(
         const channel = new BroadcastChannel({channel_name:?});
         channel.postMessage(payload);
         channel.close();
-        const legacyChannel = new BroadcastChannel({legacy_channel_name:?});
-        legacyChannel.postMessage(legacyPayload);
-        legacyChannel.close();
       }}
     }} catch (error) {{
       console.debug('oauth broadcast signal failed', error);
@@ -353,12 +339,9 @@ fn callback_page(
         headline_text = headline_text,
         message_text = message_text,
         payload_json = payload_json,
-        legacy_payload_json = legacy_payload_json,
         return_url = return_url,
         storage_key = OAUTH_RESULT_STORAGE_KEY,
-        legacy_storage_key = crate::legacy_identity::OAUTH_RESULT_STORAGE_KEY,
         channel_name = OAUTH_RESULT_CHANNEL,
-        legacy_channel_name = crate::legacy_identity::OAUTH_RESULT_CHANNEL,
     );
 
     Html(html).into_response()
@@ -417,17 +400,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn callback_page_signals_canonical_and_deprecated_browser_clients() -> anyhow::Result<()>
-    {
+    async fn callback_page_signals_canonical_browser_clients() -> anyhow::Result<()> {
         let response = callback_success_page("openai".to_string());
         let bytes = body::to_bytes(response.into_body(), usize::MAX).await?;
         let html = String::from_utf8(bytes.to_vec())?;
 
         assert!(html.contains(OAUTH_RESULT_STORAGE_KEY));
         assert!(html.contains(OAUTH_RESULT_CHANNEL));
-        assert!(html.contains(crate::legacy_identity::OAUTH_RESULT_STORAGE_KEY));
-        assert!(html.contains(crate::legacy_identity::OAUTH_RESULT_CHANNEL));
-        assert!(html.contains(crate::legacy_identity::OAUTH_COMPLETE_EVENT_TYPE));
         Ok(())
     }
 }

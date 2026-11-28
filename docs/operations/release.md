@@ -10,20 +10,12 @@ bumps, changelogs, and `v{version}` tags. **Release binaries** is what
 
 ## The path
 
-1. Integrate on the current `codex/release-staging-YYYYMMDD` branch.
-2. Promote staging → `main` (`sh scripts/promote-staging.sh`, then merge).
-3. User-visible work already has a changeset (`.sampo/changesets/`).
-4. **Version (Sampo)** on `main` opens a version PR, or tags if that PR just
-   merged. It restores `Cargo.lock` third-party pins and syncs Expo.
-5. **Release binaries** builds CLI, Hive, and desktop and uploads the GitHub
-   Release. Sampo publish and CI on `main` start this automatically. If it
-   fails, fix the cause and re-run **Release binaries** with the same tag.
-6. Honey: `sh scripts/honey-upgrade.sh v0.9.23` only after
-   `sh scripts/release-status.sh` says the linux archive is present.
-7. TestFlight is separate. After publication, verify that **Mobile →
-   TestFlight** actually started; a Release created with `GITHUB_TOKEN` cannot
-   recursively start it. If absent, dispatch the workflow at the exact
-   protected release tag. It is not a side effect of bumping `app.json`.
+1. Open a PR into `main` with user-visible work documented in `.sampo/changesets/` and enable **Auto-merge (squash)**. `main` enforces all required CI checks without a solo-maintainer self-approval deadlock.
+2. When the PR merges into `main`, **Version (Sampo)** automatically opens (or updates) the `release/sampo` PR, restores `Cargo.lock` third-party pins, syncs Expo, and dispatches **CI** on `release/sampo`.
+3. Enable **Auto-merge (squash)** on the `release/sampo` PR (or squash-merge once green). Merging as a human maintainer triggers **Version (Sampo)** to tag `v{version}` and dispatch **Release binaries**.
+4. **Release binaries** builds CLI + Rune desktop and uploads the GitHub Release assets. If a job fails, fix the cause and re-run **Release binaries** with the same tag.
+5. Verify release assets with `sh scripts/release-status.sh v{version}`. For Honey, review [rework-database-upgrade.md](rework-database-upgrade.md) before any upgrade; `sh scripts/honey-upgrade.sh v{version}` runs only after the linux archive exists.
+6. TestFlight is separate and currently manual (`workflow_dispatch` only) until iOS config returns to `apps/mobile/app.json`.
 
 ```bash
 sh scripts/promote-staging.sh

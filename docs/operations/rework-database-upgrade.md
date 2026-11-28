@@ -1,0 +1,9 @@
+# Rework database upgrade
+
+These notes apply to the Rune / in-process scheduler workspace, not to an older standalone Hive installation. Do not use this as a procedure for switching a production Hive deployment to Rune.
+
+- Before trying a newer binary on an existing installation, stop all writers and take a verified SQLite backup (or use SQLite's online backup facility). Copying the database file alone while WAL writers are active is not a backup. Exercise the upgrade on that copy first.
+- The new scheduler records workspace authority and a durable occurrence identity. A legacy row without a saved scope is **not permission** to run under the server's working directory. Review old schedules and recreate them under the intended workspace instead of widening permissions.
+- If the process exits after dispatching a tool, a queue item or a scheduled run, inspect the thread and the external result before resubmitting. An interrupted run may have changed files even if no result reached the client. Resolving uncertain work manually is safer than automatically repeating a side effect.
+- Schema 90 rebuilds the derived full-text index from canonical user/assistant messages. Allow time and free disk space for the transaction on a large history. The canonical transcript is not rewritten by this migration. Do not operate different binary versions concurrently against that database.
+- For a rollback, stop writers and restore the verified **pre-upgrade** backup with its matching binary. Returning to an older executable alone is not a database downgrade; it may write an incompatible search projection or ignore pending work. Retain the post-upgrade copy for reconciliation.

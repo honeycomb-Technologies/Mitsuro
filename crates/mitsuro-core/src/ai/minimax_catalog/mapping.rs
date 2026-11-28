@@ -5,6 +5,13 @@ use crate::ai::providers::{
 
 use super::types::MiniMaxModel;
 
+const M3_1_REASONING_LEVELS: &[ReasoningEffort] = &[
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::XHigh,
+    ReasoningEffort::Max,
+];
 const M3_REASONING_LEVELS: &[ReasoningEffort] = &[ReasoningEffort::None, ReasoningEffort::High];
 
 struct CuratedCapabilities {
@@ -54,6 +61,17 @@ pub(super) fn parse_model(raw: MiniMaxModel) -> Option<ModelMetadata> {
 
 fn curated_capabilities(id: &str) -> Option<CuratedCapabilities> {
     match id.to_ascii_lowercase().as_str() {
+        "minimax-m3.1-flash" | "minimax-m3.1-flash-preview" => Some(CuratedCapabilities {
+            display_name: "MiniMax M3.1 Flash",
+            context_window: 1_000_000,
+            max_output: 131_072,
+            reasoning_levels: M3_1_REASONING_LEVELS,
+            default_reasoning_level: Some(ReasoningEffort::Max),
+            reasoning_is_mandatory: true,
+            reasoning_control: ReasoningControl::AnthropicAdaptive,
+            supports_vision: true,
+            fast_mode: Some(FastMode::Priority),
+        }),
         "minimax-m3" => Some(CuratedCapabilities {
             display_name: "MiniMax M3",
             context_window: 1_000_000,

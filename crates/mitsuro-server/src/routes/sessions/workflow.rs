@@ -6,7 +6,6 @@ use serde::Deserialize;
 use std::time::Duration;
 
 use mitsuro_core::agent::LoopInput;
-use mitsuro_core::storage::{Database, HiveWorkerStore, SessionType};
 use mitsuro_core::workflow::{
     AttemptProgressInput, AttemptStatus, CompleteStepInput, CreateGoalInput, EditGoalInput,
     PlanProposalInput, SetCriterionInput, StartAttemptInput, WorkflowError, WorkflowManager,
@@ -147,13 +146,19 @@ pub(super) async fn execute_workflow_command(
     Json(command): Json<WorkflowCommand>,
 ) -> Result<Json<WorkflowMutation>, AppError> {
     let session_manager = open_session_manager(&state)?;
-    let session = load_owned_session(&session_manager, &session_id, user.as_ref())?;
-    ensure_not_worker_dm_workflow_command(&state, &session)?;
+    let _session = load_owned_session(&session_manager, &session_id, user.as_ref())?;
     let manager =
         WorkflowManager::new(state.db_path.as_ref().clone()).map_err(map_workflow_error)?;
     let starts_execution = matches!(
         &command,
         WorkflowCommand::ActivateGoal { .. } | WorkflowCommand::ResumeGoal { .. }
+    );
+    let stops_execution = matches!(
+        &command,
+        WorkflowCommand::PauseGoal { .. }
+            | WorkflowCommand::BlockGoal { .. }
+            | WorkflowCommand::CancelGoal { .. }
+            | WorkflowCommand::CompleteGoal { .. }
     );
     let mut execution_guard = if starts_execution {
         state.try_lock_session(&session_id).await
@@ -372,6 +377,20 @@ pub(super) async fn execute_workflow_command(
     }
     .map_err(map_workflow_error)?;
 
+    let live_sender = state.session_inputs.read().await.get(&session_id).cloned();
+    let current = manager
+        .get_snapshot(&session_id)
+        .map_err(map_workflow_error)?;
+    if !current.as_ref().is_some_and(|snapshot| {
+        snapshot.goal.id == mutation.snapshot.goal.id
+            && snapshot.aggregate_revision == mutation.snapshot.aggregate_revision
+            && snapshot.goal.status == mutation.snapshot.goal.status
+    }) {
+        // Idempotency returns the original receipt. It must not repeat stale
+        // control effects after a later command or a replacement Goal.
+        return Ok(Json(mutation));
+    }
+
     // Collaboration mode remains a conversational posture. Only the explicit
     // user activation command switches the session into executable Build mode.
     if matches!(
@@ -382,22 +401,30 @@ pub(super) async fn execute_workflow_command(
             .update_session_work_mode(&session_id, mitsuro_core::storage::WorkMode::Build)?;
     }
 
+    // Existing runs observe every committed workflow change. Explicit stop
+    // controls also interrupt an in-flight provider request; they never wake
+    // an idle session merely to stop it again.
+    let workflow_input = LoopInput::WorkflowUpdated {
+        goal_id: mutation.snapshot.goal.id.clone(),
+        aggregate_revision: mutation.snapshot.aggregate_revision,
+        operation_id: mutation.operation_id.clone(),
+    };
+    let delivered_to_live_run = live_sender
+        .as_ref()
+        .is_some_and(|sender| sender.send(workflow_input).is_ok());
+    if stops_execution {
+        if let Some(sender) = &live_sender {
+            let _ = sender.send(LoopInput::Cancel);
+        }
+    }
+
     if starts_execution
         && matches!(
             mutation.snapshot.goal.status,
             mitsuro_core::workflow::GoalStatus::Active
         )
     {
-        let workflow_input = LoopInput::WorkflowUpdated {
-            goal_id: mutation.snapshot.goal.id.clone(),
-            aggregate_revision: mutation.snapshot.aggregate_revision,
-            operation_id: mutation.operation_id.clone(),
-        };
-        let live_sender = state.session_inputs.read().await.get(&session_id).cloned();
-        if live_sender
-            .as_ref()
-            .is_some_and(|sender| sender.send(workflow_input.clone()).is_ok())
-        {
+        if delivered_to_live_run {
             drop(execution_guard.take());
         } else {
             if execution_guard.is_none() {
@@ -436,37 +463,6 @@ pub(super) async fn execute_workflow_command(
     }
 
     Ok(Json(mutation))
-}
-
-/// Exact Worker DMs expose Goal authoring and lifecycle only through the
-/// Worker-aware HTTP surface. Keep this fence ahead of every WorkflowManager
-/// mutation, session lock, work-mode update, and live LoopInput delivery so a
-/// generic Agent route cannot bypass Worker state or revision authority.
-fn ensure_not_worker_dm_workflow_command(
-    state: &AppState,
-    session: &mitsuro_core::storage::SessionInfo,
-) -> Result<(), AppError> {
-    if session.session_type != SessionType::Hive {
-        return Ok(());
-    }
-
-    let worker_store = HiveWorkerStore::new(Database::new(&state.db_path)?);
-    let Some(worker) = worker_store.get_by_dm_session(&session.id)? else {
-        // Primary Hive remains on its existing compatibility contract.
-        return Ok(());
-    };
-    if worker.user_id != session.user_id
-        || worker.dm_session_id.as_deref() != Some(session.id.as_str())
-    {
-        return Err(AppError::NotFound(format!(
-            "Hive session {} not found",
-            session.id
-        )));
-    }
-    Err(AppError::Conflict(format!(
-        "Worker Goal commands for {} must use /hive/workers/{}/workflow",
-        session.id, worker.id
-    )))
 }
 
 fn map_workflow_error(error: WorkflowError) -> AppError {

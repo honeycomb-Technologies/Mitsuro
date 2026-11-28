@@ -35,7 +35,7 @@ impl AiClient {
 
         let body =
             apply_request_body_transform(body, self.provider_id(), self.config().api_format, model);
-        let request = self.build_request(&self.config().api_url());
+        let request = self.build_request(&self.config().google_non_streaming_url());
         debug!("Google simple call to model: {}", model);
 
         let response = request.json(&body).send().await?;
@@ -87,7 +87,7 @@ impl AiClient {
 
         let body =
             apply_request_body_transform(body, self.provider_id(), self.config().api_format, model);
-        let request = self.build_request(&self.config().api_url());
+        let request = self.build_request(&self.config().google_non_streaming_url());
         let response = request.json(&body).send().await?;
         let response = self.handle_error_response(response).await?;
 

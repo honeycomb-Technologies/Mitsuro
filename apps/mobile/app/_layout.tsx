@@ -12,12 +12,9 @@ import { SplashProvider, useSplashState } from '../hooks/useSplashState';
 import { SplashOverlay } from '../components/splash/SplashOverlay';
 import { NotificationProvider } from '../hooks/useNotifications';
 import { configureMitsuroPerformance } from '@mitsuro/state';
-import { MobileDiagnosticsProvider } from '../diagnostics/MobileDiagnosticsProvider';
-import { installJsHotPathProbe } from '../diagnostics/jsHotPathProbe';
 
 const BOOT_BACKGROUND = '#0e0e11';
 
-installJsHotPathProbe();
 configureMitsuroPerformance(
   __DEV__ ||
     process.env.EXPO_PUBLIC_MITSURO_PERFORMANCE === '1' ||
@@ -128,9 +125,7 @@ export default function RootLayout() {
           <SplashWrapper>
             <ThemeProvider>
               <ConnectionProvider>
-                <MobileDiagnosticsProvider>
-                  <RootNavigator />
-                </MobileDiagnosticsProvider>
+                <RootNavigator />
               </ConnectionProvider>
             </ThemeProvider>
           </SplashWrapper>

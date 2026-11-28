@@ -1,736 +1,713 @@
-//! Sub-agent system for parallel task execution
+//! Lean streaming child-agent engine (`spawn_agent`).
 //!
-//! Enables spawning lightweight agents to explore the codebase.
-//! Sub-agents have read-only access: glob, grep, read.
-//! They cannot modify files or execute arbitrary commands.
-//!
-//! ## Provider-Agnostic Design
-//! Sub-agents inherit the parent's immutable resolved model runtime.
-//!
-//! ## Module Structure
-//! - `build_context`: Shared builder coordination context
-//! - `types`: Core data types (progress, models, tasks, results)
-//! - `tools`: Tool implementations for explorers and builders
-//! - `execution`: Agent loop and API communication
+//! Child agents execute through the exact same streaming `AgenticOrchestrator`
+//! loop as the parent session, persisted as linked child sessions in SQLite
+//! (`parent_session_id = parent`). There is no duplicate non-streaming loop,
+//! no XML report parser, and no localhost SQLite lease-renewal daemon.
 
-pub mod build_context;
-mod dependency;
-mod execution;
-mod identity;
-mod isolation;
-mod lifecycle;
-mod scheduler;
-mod spec;
-mod tools;
-mod types;
+mod runner;
+mod worktree;
 
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{mpsc, Semaphore};
-use tokio::task::JoinSet;
-use tokio::time::sleep;
-use tracing::{info, warn};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Materialize the whole batch immediately. The shared adaptive scheduler owns
-/// provider admission/cooldown; delaying task creation here made genuinely
-/// parallel work appear serial in every client.
-const DEFAULT_STAGGER_MS: u64 = 0;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
-use crate::agent::AgentCancellation;
-use crate::agent::{DelegationCoordinator, DelegationTaskOutcome};
-use crate::ai::client::AiClient;
+pub use runner::{prepare_child_session, run_child_agent, ChildRunParams};
+pub use worktree::{WorktreeDiffSummary, WorktreeHandle};
 
-use self::build_context::SharedBuildContext;
+/// Canonical header prefix for parent steering messages emitted when a
+/// background child agent finishes.
+pub const BACKGROUND_AGENT_COMPLETE_PREFIX: &str = "[BACKGROUND AGENT COMPLETE]";
 
-// Re-export public types
-#[cfg(test)]
-pub(crate) use dependency::MAX_DEPENDENCY_CONTEXT_BYTES;
-pub use dependency::{attach_direct_dependency_evidence, direct_dependency_evidence_block};
-pub use identity::AgentIdentity;
-pub(crate) use isolation::BuildIsolationMaterializationGuard;
-pub use isolation::BuildIsolationSet;
-pub use lifecycle::{
-    AgentMailbox, AgentRuntimeManager, AgentRuntimeSnapshot, AgentRuntimeStatus,
-    ChildCompletionEvent,
-};
-pub(crate) use scheduler::SchedulerPermit;
-pub use scheduler::{
-    AdaptiveConcurrencyPolicy, AgentScheduler, BackpressureSignal, ScheduleRequest,
-    SchedulerSnapshot, SchedulingClass,
-};
-pub use spec::{AgentCapability, AgentContextMode, AgentExecutionProfile, AgentSpec};
-pub use tools::BuilderTools;
-pub use types::{
-    AgentConversationEvent, AgentConversationToolCall, AgentProgress, AgentProgressStatus,
-    DelegatedAcceptanceCheck, DelegatedEvidenceKind, DelegatedEvidenceSummary,
-    DelegatedProcessArtifact, DelegatedTaskHandoff, SubAgentApiError, SubAgentResult, SubAgentTask,
-    SubAgentTermination, TaskObjectiveStatus,
-};
+const MAX_RETAINED_SNAPSHOTS: usize = 64;
+const MAX_RECENT_ACTIVITY_LINES: usize = 160;
 
-// Re-export single agent entry points
-pub(crate) use execution::{execute_single_agent, AgentConfig};
-pub use execution::{execute_single_child, execute_single_explorer};
-
-// Internal execution functions
-use execution::execute_builder_with_progress;
-
-/// Pool for managing concurrent sub-agent execution (used by the Build tool)
-pub struct SubAgentPool {
-    client: Arc<AiClient>,
-    cancellation: AgentCancellation,
-    /// Optional user ceiling. The default scheduler limit is derived from host
-    /// capacity and adapts to observed provider health.
-    concurrency_ceiling: Option<usize>,
-    /// Delay between spawning agents (prevents rate limit storms)
-    stagger_delay: Duration,
-    /// Durable orchestration authority for normalized group/task execution.
-    /// None keeps non-session and migration-era callers on the legacy path.
-    delegation_coordinator: Option<DelegationCoordinator>,
+/// Capability mode for a spawned child agent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnAgentMode {
+    /// Read-only codebase exploration, search, and architectural review.
+    #[default]
+    Read,
+    /// Full coding tools (edits, patches, bash) bounded by parent permission mode.
+    Write,
 }
 
-impl SubAgentPool {
-    pub fn new(client: Arc<AiClient>, cancellation: AgentCancellation) -> Self {
-        Self {
-            client,
-            cancellation,
-            concurrency_ceiling: None,
-            stagger_delay: Duration::from_millis(DEFAULT_STAGGER_MS),
-            delegation_coordinator: None,
+impl SpawnAgentMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
+/// Model / reasoning tier for a spawned child agent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnAgentModel {
+    /// Inherit the parent session's model and default reasoning profile.
+    #[default]
+    Inherit,
+    /// Fast, low-latency exploration (reduced reasoning effort and tighter turn budget).
+    Fast,
+    /// Deep architectural analysis / hard debugging (elevated reasoning effort and thinking).
+    Oracle,
+}
+
+impl SpawnAgentModel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Fast => "fast",
+            Self::Oracle => "oracle",
+        }
+    }
+}
+
+/// Request parameters for spawning one child agent.
+#[derive(Debug, Clone)]
+pub struct SpawnAgentRequest {
+    pub task: String,
+    pub mode: SpawnAgentMode,
+    pub model: SpawnAgentModel,
+    pub worktree: bool,
+    pub background: bool,
+}
+
+/// Completed output of a child agent run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnAgentOutput {
+    pub child_session_id: String,
+    pub mode: SpawnAgentMode,
+    pub model: SpawnAgentModel,
+    pub success: bool,
+    pub stop_reason: String,
+    pub response: String,
+    pub tool_calls: usize,
+    pub tokens_used: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeDiffSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Terminal notification emitted when a `background: true` child finishes,
+/// allowing `mitsuro-server` to wake or steer the parent session.
+#[derive(Debug, Clone)]
+pub struct ChildCompletionEvent {
+    pub child_session_id: String,
+    pub parent_session_id: String,
+    pub user_id: Option<String>,
+    pub working_dir: PathBuf,
+    pub project_dir: Option<PathBuf>,
+    pub mode: SpawnAgentMode,
+    pub model: SpawnAgentModel,
+    pub success: bool,
+    pub stop_reason: String,
+    pub summary: String,
+    pub tool_calls: usize,
+    pub tokens_used: usize,
+    pub worktree: Option<WorktreeDiffSummary>,
+}
+
+impl ChildCompletionEvent {
+    /// Render the concise steering message injected into the parent session.
+    pub fn to_parent_steering_text(&self) -> String {
+        let status = if self.success { "completed" } else { "failed" };
+        let mut text = format!(
+            "{BACKGROUND_AGENT_COMPLETE_PREFIX}\nchild_session_id: {}\nmode: {}\nmodel: {}\nstatus: {} ({})\ntool_calls: {}\ntokens_used: {}\n",
+            self.child_session_id,
+            self.mode.as_str(),
+            self.model.as_str(),
+            status,
+            self.stop_reason,
+            self.tool_calls,
+            self.tokens_used,
+        );
+        if let Some(worktree) = &self.worktree {
+            if let Some(path) = &worktree.worktree_path {
+                text.push_str(&format!("worktree_path: {}\n", path.display()));
+            }
+            if !worktree.changed_files.is_empty() {
+                text.push_str(&format!(
+                    "changed_files: {}\n",
+                    worktree.changed_files.join(", ")
+                ));
+            }
+            if !worktree.diff_stat.is_empty() {
+                text.push_str(&format!("diff_stat:\n{}\n", worktree.diff_stat));
+            }
+        }
+        text.push_str("\nResult:\n");
+        text.push_str(self.summary.trim());
+        text.push_str(
+            "\n\nSynthesize these findings into your ongoing work without repeating work already completed by the child.",
+        );
+        text
+    }
+}
+
+/// Parsed metadata from a persisted/live `[BACKGROUND AGENT COMPLETE]` wake
+/// message so UI layers render it as a subagent completion event instead of a
+/// user-authored chat bubble.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedChildCompletion {
+    pub child_session_id: String,
+    pub mode: String,
+    pub model: String,
+    pub status: String,
+    pub success: bool,
+    pub tool_calls: usize,
+    pub tokens_used: usize,
+    pub result: String,
+}
+
+/// Parse a `[BACKGROUND AGENT COMPLETE]` steering payload if present.
+pub fn parse_child_completion_text(text: &str) -> Option<ParsedChildCompletion> {
+    let trimmed = text.trim_start();
+    let rest = trimmed.strip_prefix(BACKGROUND_AGENT_COMPLETE_PREFIX)?;
+    let mut child_session_id = String::new();
+    let mut mode = String::new();
+    let mut model = String::new();
+    let mut status = String::new();
+    let mut tool_calls = 0usize;
+    let mut tokens_used = 0usize;
+
+    let (header, body) = match rest.split_once("\nResult:\n") {
+        Some((h, b)) => (h, b),
+        None => (rest, ""),
+    };
+    for line in header.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("child_session_id:") {
+            child_session_id = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("mode:") {
+            mode = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("model:") {
+            model = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("status:") {
+            status = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("tool_calls:") {
+            tool_calls = value.trim().parse().unwrap_or(0);
+        } else if let Some(value) = line.strip_prefix("tokens_used:") {
+            tokens_used = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let result = body
+        .strip_suffix("\n\nSynthesize these findings into your ongoing work without repeating work already completed by the child.")
+        .unwrap_or(body)
+        .trim()
+        .to_string();
+    let success = status.starts_with("completed");
+    Some(ParsedChildCompletion {
+        child_session_id,
+        mode,
+        model,
+        status,
+        success,
+        tool_calls,
+        tokens_used,
+        result,
+    })
+}
+
+/// Live lifecycle status of a spawned child agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildAgentStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl ChildAgentStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
     }
 
-    pub fn with_concurrency(mut self, max: usize) -> Self {
-        self.concurrency_ceiling = Some(max.max(1));
-        self
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Running)
+    }
+}
+
+/// Live observable state for one spawned child agent, used by TUI/server UIs
+/// to display active spinners, current tool activity, and clickable live logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildAgentSnapshot {
+    pub child_session_id: String,
+    pub parent_session_id: Option<String>,
+    pub task: String,
+    pub mode: SpawnAgentMode,
+    pub model: SpawnAgentModel,
+    pub background: bool,
+    pub worktree: bool,
+    pub status: ChildAgentStatus,
+    pub current_tool: Option<String>,
+    pub tool_calls: usize,
+    pub tokens_used: usize,
+    pub started_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    pub stop_reason: Option<String>,
+    pub summary: Option<String>,
+    pub recent_activity: Vec<String>,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+#[derive(Debug)]
+struct ActiveChildEntry {
+    parent_session_id: Option<String>,
+    cancellation: CancellationToken,
+}
+
+#[derive(Debug, Default)]
+struct ChildAgentRegistryInner {
+    active: HashMap<String, ActiveChildEntry>,
+    snapshots: HashMap<String, ChildAgentSnapshot>,
+    snapshot_order: VecDeque<String>,
+    completion_tx: Option<mpsc::UnboundedSender<ChildCompletionEvent>>,
+    progress_tx: Option<mpsc::UnboundedSender<ChildAgentSnapshot>>,
+}
+
+/// Process-local registry tracking running child agents and forwarding
+/// background child completion wakes and live snapshots to the host runtime.
+#[derive(Debug, Clone, Default)]
+pub struct ChildAgentRegistry {
+    inner: Arc<Mutex<ChildAgentRegistryInner>>,
+}
+
+impl ChildAgentRegistry {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Backward-compatible confirmation of the inherited model. A delegated
-    /// model change needs its own exactly resolved `AiClient`; silently
-    /// reusing this client's credentials and transport would be unsafe.
-    pub fn with_override_model(self, model: Option<String>) -> Self {
-        if model
-            .as_deref()
-            .is_some_and(|model| model != self.client.resolved_model().wire_model_id.as_str())
-        {
-            warn!(
-                requested_model = ?model,
-                inherited_model = %self.client.resolved_model().wire_model_id,
-                "Ignoring delegated model override without an exact resolved client"
+    pub fn set_completion_sender(&self, tx: mpsc::UnboundedSender<ChildCompletionEvent>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.completion_tx = Some(tx);
+        }
+    }
+
+    pub fn set_progress_sender(&self, tx: mpsc::UnboundedSender<ChildAgentSnapshot>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.progress_tx = Some(tx);
+        }
+    }
+
+    pub fn has_completion_sender(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| {
+                guard
+                    .completion_tx
+                    .as_ref()
+                    .is_some_and(|tx| !tx.is_closed())
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn register(
+        &self,
+        child_session_id: impl Into<String>,
+        parent_session_id: Option<String>,
+        cancellation: CancellationToken,
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.active.insert(
+                child_session_id.into(),
+                ActiveChildEntry {
+                    parent_session_id,
+                    cancellation,
+                },
             );
         }
-        self
     }
 
-    /// Set custom stagger delay between agent spawns
-    pub fn with_stagger_delay(mut self, delay: Duration) -> Self {
-        self.stagger_delay = delay;
-        self
-    }
-
-    pub fn with_delegation_coordinator(mut self, coordinator: DelegationCoordinator) -> Self {
-        self.delegation_coordinator = Some(coordinator);
-        self
-    }
-
-    /// Get the model to use for sub-agent tasks
-    ///
-    fn resolve_model(&self) -> String {
-        self.client.resolved_model().wire_model_id.clone()
-    }
-
-    fn scheduler(&self) -> AgentScheduler {
-        // The process-wide scheduler owns provider/host admission. The pool's
-        // optional ceiling is retained for API compatibility until group-level
-        // durable admission replaces the remaining legacy pool call-sites.
-        AgentScheduler::shared()
-    }
-
-    pub(crate) async fn acquire_integration_writer(
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_with_meta(
         &self,
-        session_id: impl Into<String>,
-        workspace_partition: impl Into<String>,
-    ) -> Option<SchedulerPermit> {
-        self.scheduler()
-            .acquire(
-                ScheduleRequest::new(
-                    session_id,
-                    workspace_partition,
-                    SchedulingClass::WriteShared,
-                )
-                .in_capacity_domain("local/integration"),
-                &self.cancellation.child_token(),
-            )
-            .await
-    }
-
-    /// Execute exploration tasks concurrently using the single-agent model
-    ///
-    /// Each task runs as an independent single explorer agent with read-only tools.
-    pub async fn execute_with_progress(
-        &self,
-        tasks: Vec<SubAgentTask>,
-        progress_tx: mpsc::UnboundedSender<AgentProgress>,
-    ) -> Vec<SubAgentResult> {
-        use crate::tools::registry::{DelegationPolicy, PermissionMode, ToolRegistry};
-
-        let registry = Arc::new(ToolRegistry::new());
-        let policy = DelegationPolicy::for_subagent_explore(PermissionMode::Autonomous, Some(20));
-        let task_count = tasks.len();
-        let stagger = self.stagger_delay;
-        let pool_admission = Arc::new(Semaphore::new(
-            self.concurrency_ceiling.unwrap_or(task_count.max(1)).max(1),
-        ));
-
-        let scheduler = self.scheduler();
-        info!(
-            count = task_count,
-            concurrency_ceiling = ?self.concurrency_ceiling,
-            stagger_ms = stagger.as_millis() as u64,
-            "SubAgentPool: Spawning explorer agents with stagger"
-        );
-
-        // JoinSet aborts every still-running child when this foreground pool
-        // future is dropped (for example by LoopInput::Cancel). Plain detached
-        // JoinHandles would allow delegated work to keep mutating afterward.
-        let mut task_set = JoinSet::new();
-
-        for (idx, mut task) in tasks.into_iter().enumerate() {
-            if idx > 0 && !stagger.is_zero() {
-                sleep(stagger).await;
+        child_session_id: impl Into<String>,
+        parent_session_id: Option<String>,
+        task: String,
+        mode: SpawnAgentMode,
+        model: SpawnAgentModel,
+        background: bool,
+        worktree: bool,
+        cancellation: CancellationToken,
+    ) {
+        let child_id = child_session_id.into();
+        let snapshot = ChildAgentSnapshot {
+            child_session_id: child_id.clone(),
+            parent_session_id: parent_session_id.clone(),
+            task,
+            mode,
+            model,
+            background,
+            worktree,
+            status: ChildAgentStatus::Running,
+            current_tool: None,
+            tool_calls: 0,
+            tokens_used: 0,
+            started_at_ms: now_unix_ms(),
+            finished_at_ms: None,
+            stop_reason: None,
+            summary: None,
+            recent_activity: Vec::new(),
+        };
+        let tx = if let Ok(mut guard) = self.inner.lock() {
+            guard.active.insert(
+                child_id.clone(),
+                ActiveChildEntry {
+                    parent_session_id,
+                    cancellation,
+                },
+            );
+            if !guard.snapshots.contains_key(&child_id) {
+                guard.snapshot_order.push_back(child_id.clone());
             }
-
-            task.ensure_identity("/root", "explorer", idx);
-            let scheduler = scheduler.clone();
-            let pool_admission = pool_admission.clone();
-            let client = self.client.clone();
-            let cancel = self.cancellation.child_token();
-            let resolved_model = self.resolve_model();
-            let registry = registry.clone();
-            let policy = policy.clone();
-            let task_id = task.id.clone();
-            let progress_tx = progress_tx.clone();
-            let coordinator = self.delegation_coordinator.clone();
-
-            task_set.spawn(async move {
-                emit_task_lifecycle(&progress_tx, &task, AgentProgressStatus::Queued);
-                let pool_permit = tokio::select! {
-                    permit = pool_admission.acquire_owned() => permit.ok(),
-                    _ = cancel.cancelled() => None,
-                };
-                let Some(_pool_permit) = pool_permit else {
-                    emit_task_lifecycle(&progress_tx, &task, AgentProgressStatus::Cancelled);
-                    return (idx, cancelled_result(&task));
-                };
-                if let (Some(coordinator), Some(delegation_task_id)) =
-                    (coordinator, task.delegation_task_id.clone())
-                {
-                    if let Err(error) = coordinator.validate_task_runtime(
-                        &delegation_task_id,
-                        task.delegation_policy.as_ref(),
-                        task.reasoning_effort,
-                        &task.working_dir,
-                    ) {
-                        emit_task_lifecycle(&progress_tx, &task, AgentProgressStatus::Failed);
-                        return (idx, coordinator_error_result(&task, error));
+            guard.snapshots.insert(child_id, snapshot.clone());
+            while guard.snapshot_order.len() > MAX_RETAINED_SNAPSHOTS {
+                if let Some(oldest) = guard.snapshot_order.pop_front() {
+                    if !guard.active.contains_key(&oldest) {
+                        guard.snapshots.remove(&oldest);
+                    } else {
+                        guard.snapshot_order.push_back(oldest);
+                        break;
                     }
-                    let lifecycle_tx = progress_tx.clone();
-                    let lifecycle_task = task.clone();
-                    let coordinated = coordinator
-                        .acquire_task_with_lifecycle(
-                            &delegation_task_id,
-                            &resolved_model,
-                            &cancel,
-                            move |state| {
-                                emit_task_lifecycle(&lifecycle_tx, &lifecycle_task, state.into());
-                            },
-                        )
-                        .await;
-                    let permit = match coordinated {
-                        Ok(Some(permit)) => permit,
-                        Ok(None) => {
-                            if cancel.is_cancelled() {
-                                emit_task_lifecycle(
-                                    &progress_tx,
-                                    &task,
-                                    AgentProgressStatus::Cancelled,
-                                );
-                            }
-                            return (idx, cancelled_result(&task));
-                        }
-                        Err(error) => {
-                            emit_task_lifecycle(&progress_tx, &task, AgentProgressStatus::Failed);
-                            return (idx, coordinator_error_result(&task, error));
-                        }
-                    };
-                    let execution_cancellation = permit.cancellation();
-                    let result = execute_single_explorer(
-                        client,
-                        task,
-                        registry,
-                        policy,
-                        String::new(),
-                        resolved_model,
-                        execution_cancellation,
-                        Some(progress_tx.clone()),
-                    )
-                    .await;
-                    return (idx, finish_coordinated_task(result, permit, &progress_tx));
-                }
-                let request = ScheduleRequest::new(
-                    task.parent_session_id
-                        .clone()
-                        .or_else(|| task.delegated_run_id.clone())
-                        .unwrap_or_else(|| task_id.clone()),
-                    resolved_model.clone(),
-                    SchedulingClass::ReadOnly,
-                )
-                .in_capacity_domain(resolved_model.clone());
-                let Some(permit) = scheduler.acquire(request, &cancel).await else {
-                    emit_task_lifecycle(&progress_tx, &task, AgentProgressStatus::Cancelled);
-                    return (idx, cancelled_result(&task));
-                };
-
-                if cancel.is_cancelled() {
-                    emit_task_lifecycle(&progress_tx, &task, AgentProgressStatus::Cancelled);
-                    return (idx, cancelled_result(&task));
-                }
-
-                let result = execute_single_explorer(
-                    client,
-                    task,
-                    registry,
-                    policy,
-                    String::new(),
-                    resolved_model,
-                    cancel,
-                    Some(progress_tx),
-                )
-                .await;
-                permit.complete(BackpressureSignal::from_error(result.error.as_deref()));
-                (idx, result)
-            });
-        }
-
-        let mut indexed_results = Vec::with_capacity(task_count);
-        let mut join_failures = Vec::new();
-        while let Some(joined) = task_set.join_next().await {
-            match joined {
-                Ok(result) => indexed_results.push(result),
-                Err(e) => {
-                    warn!("Explorer task panicked: {}", e);
-                    join_failures.push(SubAgentResult {
-                        task_id: "unknown".to_string(),
-                        agent_name: "unknown".to_string(),
-                        delegated_run_id: None,
-                        success: false,
-                        output: String::new(),
-                        files_examined: vec![],
-                        duration_ms: 0,
-                        turns_used: 0,
-                        error: Some(format!("Task panicked: {}", e)),
-                        termination: SubAgentTermination::Failed,
-                        policy_violations: vec![],
-                        evidence: Default::default(),
-                        background_processes: vec![],
-                    });
                 }
             }
-        }
-        indexed_results.sort_by_key(|(index, _)| *index);
-        let mut results = indexed_results
-            .into_iter()
-            .map(|(_, result)| result)
-            .collect::<Vec<_>>();
-        results.extend(join_failures);
-
-        info!(
-            "SubAgentPool: All explorers complete, {} results",
-            results.len()
-        );
-        results
-    }
-
-    /// Execute builder tasks with write access, shared context, and staggered spawning
-    pub async fn execute_builders(
-        &self,
-        tasks: Vec<SubAgentTask>,
-        context: Arc<SharedBuildContext>,
-        progress_tx: mpsc::UnboundedSender<AgentProgress>,
-    ) -> Vec<SubAgentResult> {
-        let scheduler = self.scheduler();
-        let client = self.client.clone();
-        let cancellation = self.cancellation.clone();
-        let task_count = tasks.len();
-        let stagger = self.stagger_delay;
-        let pool_admission = Arc::new(Semaphore::new(
-            self.concurrency_ceiling.unwrap_or(task_count.max(1)).max(1),
-        ));
-
-        info!(
-            count = task_count,
-            concurrency_ceiling = ?self.concurrency_ceiling,
-            stagger_ms = stagger.as_millis() as u64,
-            "SubAgentPool: Spawning builder agents with stagger"
-        );
-
-        // Per-invocation ownership is the cancellation boundary: dropping this
-        // foreground pool aborts its builders without touching another session's
-        // independently-owned JoinSet. Background pools keep owning their set.
-        let mut task_set = JoinSet::new();
-
-        for (idx, mut task) in tasks.into_iter().enumerate() {
-            // Stagger delay between spawns (skip first)
-            if idx > 0 && !stagger.is_zero() {
-                sleep(stagger).await;
-            }
-
-            task.ensure_identity("/root", "builder", idx);
-            let scheduler = scheduler.clone();
-            let pool_admission = pool_admission.clone();
-            let client = client.clone();
-            let cancel = cancellation.child_token();
-            let context = context.clone();
-            let task_id = task.id.clone();
-            let progress_tx = progress_tx.clone();
-            let resolved_model = self.resolve_model();
-            let coordinator = self.delegation_coordinator.clone();
-
-            task_set.spawn(async move {
-                emit_task_lifecycle(&progress_tx, &task, AgentProgressStatus::Queued);
-                let pool_permit = tokio::select! {
-                    permit = pool_admission.acquire_owned() => permit.ok(),
-                    _ = cancel.cancelled() => None,
-                };
-                let Some(_pool_permit) = pool_permit else {
-                    emit_task_lifecycle(&progress_tx, &task, AgentProgressStatus::Cancelled);
-                    return (idx, cancelled_result(&task));
-                };
-                if let (Some(coordinator), Some(delegation_task_id)) =
-                    (coordinator, task.delegation_task_id.clone())
-                {
-                    if let Err(error) = coordinator.validate_task_runtime(
-                        &delegation_task_id,
-                        task.delegation_policy.as_ref(),
-                        task.reasoning_effort,
-                        &task.working_dir,
-                    ) {
-                        emit_task_lifecycle(&progress_tx, &task, AgentProgressStatus::Failed);
-                        return (idx, coordinator_error_result(&task, error));
-                    }
-                    let lifecycle_tx = progress_tx.clone();
-                    let lifecycle_task = task.clone();
-                    let coordinated = coordinator
-                        .acquire_task_with_lifecycle(
-                            &delegation_task_id,
-                            &resolved_model,
-                            &cancel,
-                            move |state| {
-                                emit_task_lifecycle(&lifecycle_tx, &lifecycle_task, state.into());
-                            },
-                        )
-                        .await;
-                    let permit = match coordinated {
-                        Ok(Some(permit)) => permit,
-                        Ok(None) => {
-                            if cancel.is_cancelled() {
-                                emit_task_lifecycle(
-                                    &progress_tx,
-                                    &task,
-                                    AgentProgressStatus::Cancelled,
-                                );
-                            }
-                            return (idx, cancelled_result(&task));
-                        }
-                        Err(error) => {
-                            emit_task_lifecycle(&progress_tx, &task, AgentProgressStatus::Failed);
-                            return (idx, coordinator_error_result(&task, error));
-                        }
-                    };
-                    let execution_cancellation = permit.cancellation();
-                    let result = execute_builder_with_progress(
-                        &client,
-                        task,
-                        &resolved_model,
-                        execution_cancellation,
-                        context,
-                        progress_tx.clone(),
-                    )
-                    .await;
-                    return (idx, finish_coordinated_task(result, permit, &progress_tx));
-                }
-                let request = ScheduleRequest::new(
-                    task.parent_session_id
-                        .clone()
-                        .or_else(|| task.delegated_run_id.clone())
-                        .unwrap_or_else(|| task_id.clone()),
-                    task.sandbox_root
-                        .as_ref()
-                        .unwrap_or(&task.working_dir)
-                        .display()
-                        .to_string(),
-                    SchedulingClass::WriteShared,
-                )
-                .in_capacity_domain(resolved_model.clone());
-                let Some(permit) = scheduler.acquire(request, &cancel).await else {
-                    emit_task_lifecycle(&progress_tx, &task, AgentProgressStatus::Cancelled);
-                    return (idx, cancelled_result(&task));
-                };
-
-                if cancel.is_cancelled() {
-                    emit_task_lifecycle(&progress_tx, &task, AgentProgressStatus::Cancelled);
-                    return (idx, cancelled_result(&task));
-                }
-
-                let result = execute_builder_with_progress(
-                    &client,
-                    task,
-                    &resolved_model,
-                    cancel,
-                    context,
-                    progress_tx,
-                )
-                .await;
-                permit.complete(BackpressureSignal::from_error(result.error.as_deref()));
-                (idx, result)
-            });
-        }
-
-        // Collect results in input order even though JoinSet completes them in
-        // readiness order, preserving the existing public result contract.
-        let mut indexed_results = Vec::with_capacity(task_count);
-        let mut join_failures = Vec::new();
-        while let Some(joined) = task_set.join_next().await {
-            match joined {
-                Ok(result) => indexed_results.push(result),
-                Err(e) => {
-                    warn!("Builder task panicked: {}", e);
-                    join_failures.push(SubAgentResult {
-                        task_id: "unknown".to_string(),
-                        agent_name: "unknown".to_string(),
-                        delegated_run_id: None,
-                        success: false,
-                        output: String::new(),
-                        files_examined: vec![],
-                        duration_ms: 0,
-                        turns_used: 0,
-                        error: Some(format!("Task panicked: {}", e)),
-                        termination: SubAgentTermination::Failed,
-                        policy_violations: vec![],
-                        evidence: Default::default(),
-                        background_processes: vec![],
-                    });
-                }
-            }
-        }
-        indexed_results.sort_by_key(|(index, _)| *index);
-        let mut results = indexed_results
-            .into_iter()
-            .map(|(_, result)| result)
-            .collect::<Vec<_>>();
-        results.extend(join_failures);
-
-        let stats = context.stats();
-        info!("SubAgentPool: Builders complete | {}", stats);
-        results
-    }
-}
-
-fn cancelled_result(task: &SubAgentTask) -> SubAgentResult {
-    SubAgentResult {
-        task_id: task.id.clone(),
-        agent_name: task.name.clone(),
-        delegated_run_id: task.delegated_run_id.clone(),
-        success: false,
-        output: String::new(),
-        files_examined: vec![],
-        duration_ms: 0,
-        turns_used: 0,
-        error: Some("Cancelled".to_string()),
-        termination: SubAgentTermination::Cancelled,
-        policy_violations: vec![],
-        evidence: Default::default(),
-        background_processes: vec![],
-    }
-}
-
-fn coordinator_error_result(task: &SubAgentTask, error: anyhow::Error) -> SubAgentResult {
-    SubAgentResult {
-        task_id: task.id.clone(),
-        agent_name: task.name.clone(),
-        delegated_run_id: task.delegated_run_id.clone(),
-        success: false,
-        output: String::new(),
-        files_examined: vec![],
-        duration_ms: 0,
-        turns_used: 0,
-        error: Some(format!("Delegation coordinator error: {error}")),
-        termination: SubAgentTermination::Failed,
-        policy_violations: vec![],
-        evidence: Default::default(),
-        background_processes: vec![],
-    }
-}
-
-fn emit_task_lifecycle(
-    progress_tx: &mpsc::UnboundedSender<AgentProgress>,
-    task: &SubAgentTask,
-    status: AgentProgressStatus,
-) {
-    let current_action = match status {
-        AgentProgressStatus::Created => "created",
-        AgentProgressStatus::Queued => "queued",
-        AgentProgressStatus::Leased => "waiting for provider capacity",
-        AgentProgressStatus::Running => "starting",
-        AgentProgressStatus::Retrying => "retrying",
-        AgentProgressStatus::Complete => "done",
-        AgentProgressStatus::Degraded => "degraded",
-        AgentProgressStatus::Failed => "failed",
-        AgentProgressStatus::Cancelled => "cancelled",
-    };
-    let _ = progress_tx.send(AgentProgress {
-        delegated_run_id: task.delegated_run_id.clone(),
-        task_id: task.id.clone(),
-        name: task.name.clone(),
-        identity: task.identity.clone(),
-        status,
-        current_action: Some(current_action.to_string()),
-        ..AgentProgress::default()
-    });
-}
-
-fn finish_coordinated_task(
-    mut result: SubAgentResult,
-    permit: crate::agent::CoordinatedTaskPermit,
-    progress_tx: &mpsc::UnboundedSender<AgentProgress>,
-) -> SubAgentResult {
-    let artifact = serde_json::json!({
-        "task_id": result.task_id,
-        "agent_name": result.agent_name,
-        "success": result.success,
-        "termination": result.termination,
-        "objective_status": result.objective_status(),
-        "handoff": result.bounded_delegated_handoff(),
-        "summary": result.brief_summary(),
-        "files_examined": result.files_examined.iter().take(50).collect::<Vec<_>>(),
-        "duration_ms": result.duration_ms,
-        "turns_used": result.turns_used,
-        "evidence": result.evidence,
-        "integration_state": if permit.task().specification.writer_mode == crate::storage::DelegationWriterMode::Isolated {
-            "pending"
+            guard.progress_tx.clone()
         } else {
-            "ready"
-        },
-    });
-    let (outcome, mut terminal_status) = if result.termination == SubAgentTermination::Cancelled {
-        (
-            DelegationTaskOutcome::Cancelled,
-            AgentProgressStatus::Cancelled,
-        )
-    } else if result.success
-        && result.objective_status() == TaskObjectiveStatus::Complete
-        && !result.is_degraded_success()
-    {
-        (
-            DelegationTaskOutcome::Complete(artifact),
-            AgentProgressStatus::Complete,
-        )
-    } else if result.has_partial_evidence() || result.is_degraded_success() {
-        (
-            DelegationTaskOutcome::Degraded {
-                artifact,
-                reason: result
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| result.outcome_reason().to_string()),
-            },
-            AgentProgressStatus::Degraded,
-        )
-    } else {
-        (
-            DelegationTaskOutcome::Failed {
-                error: result
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| result.outcome_reason().to_string()),
-            },
-            AgentProgressStatus::Failed,
-        )
-    };
-    if let Err(error) = permit.complete(outcome) {
-        result.success = false;
-        result.termination = SubAgentTermination::Failed;
-        terminal_status = AgentProgressStatus::Failed;
-        let persistence_error = format!("Delegation coordinator completion failed: {error}");
-        result.error = Some(match result.error.take() {
-            Some(existing) => format!("{existing}; {persistence_error}"),
-            None => persistence_error,
-        });
+            None
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(snapshot);
+        }
     }
-    let current_action = result
-        .error
-        .clone()
-        .unwrap_or_else(|| result.outcome_reason().to_string());
-    let _ = progress_tx.send(AgentProgress {
-        delegated_run_id: result.delegated_run_id.clone(),
-        task_id: result.task_id.clone(),
-        name: result.agent_name.clone(),
-        status: terminal_status,
-        current_action: Some(current_action),
-        completion_summary: Some(result.brief_summary()),
-        ..AgentProgress::default()
-    });
-    result
+
+    pub fn record_activity(
+        &self,
+        child_session_id: &str,
+        current_tool: Option<Option<String>>,
+        tool_calls: Option<usize>,
+        tokens_used: Option<usize>,
+        activity_line: Option<String>,
+    ) {
+        let updated = if let Ok(mut guard) = self.inner.lock() {
+            let snapshot = if let Some(snapshot) = guard.snapshots.get_mut(child_session_id) {
+                if let Some(tool) = current_tool {
+                    snapshot.current_tool = tool;
+                }
+                if let Some(calls) = tool_calls {
+                    snapshot.tool_calls = calls;
+                }
+                if let Some(tokens) = tokens_used {
+                    snapshot.tokens_used = snapshot.tokens_used.max(tokens);
+                }
+                if let Some(line) = activity_line {
+                    let trimmed = line.trim_end();
+                    if !trimmed.is_empty() {
+                        if snapshot.recent_activity.len() >= MAX_RECENT_ACTIVITY_LINES {
+                            snapshot.recent_activity.remove(0);
+                        }
+                        snapshot.recent_activity.push(trimmed.to_string());
+                    }
+                }
+                Some(snapshot.clone())
+            } else {
+                None
+            };
+            snapshot.map(|snap| (snap, guard.progress_tx.clone()))
+        } else {
+            None
+        };
+        if let Some((snapshot, Some(tx))) = updated {
+            let _ = tx.send(snapshot);
+        }
+    }
+
+    pub fn finish(
+        &self,
+        child_session_id: &str,
+        status: ChildAgentStatus,
+        stop_reason: String,
+        summary: Option<String>,
+        tool_calls: usize,
+        tokens_used: usize,
+    ) {
+        let updated = if let Ok(mut guard) = self.inner.lock() {
+            guard.active.remove(child_session_id);
+            let snapshot = if let Some(snapshot) = guard.snapshots.get_mut(child_session_id) {
+                snapshot.status = status;
+                snapshot.current_tool = None;
+                snapshot.tool_calls = tool_calls;
+                snapshot.tokens_used = snapshot.tokens_used.max(tokens_used);
+                snapshot.finished_at_ms = Some(now_unix_ms());
+                snapshot.stop_reason = Some(stop_reason);
+                if let Some(text) = summary {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        snapshot.summary = Some(trimmed.to_string());
+                    }
+                }
+                Some(snapshot.clone())
+            } else {
+                None
+            };
+            snapshot.map(|snap| (snap, guard.progress_tx.clone()))
+        } else {
+            None
+        };
+        if let Some((snapshot, Some(tx))) = updated {
+            let _ = tx.send(snapshot);
+        }
+    }
+
+    pub fn unregister(&self, child_session_id: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.active.remove(child_session_id);
+        }
+    }
+
+    pub fn cancel_child(&self, child_session_id: &str) -> bool {
+        let token = self.inner.lock().ok().and_then(|guard| {
+            guard
+                .active
+                .get(child_session_id)
+                .map(|e| e.cancellation.clone())
+        });
+        if let Some(token) = token {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn snapshot(&self, child_session_id: &str) -> Option<ChildAgentSnapshot> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.snapshots.get(child_session_id).cloned())
+    }
+
+    /// Return snapshots for `parent_session_id`: running children first
+    /// (ordered by start time), followed by finished children (newest first).
+    pub fn snapshots_for_parent(&self, parent_session_id: &str) -> Vec<ChildAgentSnapshot> {
+        let mut items: Vec<ChildAgentSnapshot> = self
+            .inner
+            .lock()
+            .map(|guard| {
+                guard
+                    .snapshots
+                    .values()
+                    .filter(|snap| snap.parent_session_id.as_deref() == Some(parent_session_id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        items.sort_by(|left, right| {
+            right
+                .status
+                .is_active()
+                .cmp(&left.status.is_active())
+                .then_with(|| {
+                    if left.status.is_active() {
+                        left.started_at_ms.cmp(&right.started_at_ms)
+                    } else {
+                        right
+                            .finished_at_ms
+                            .unwrap_or(right.started_at_ms)
+                            .cmp(&left.finished_at_ms.unwrap_or(left.started_at_ms))
+                    }
+                })
+                .then_with(|| left.child_session_id.cmp(&right.child_session_id))
+        });
+        items
+    }
+
+    pub fn notify_completion(&self, event: ChildCompletionEvent) -> bool {
+        let sender = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.completion_tx.clone());
+        sender.is_some_and(|tx| tx.send(event).is_ok())
+    }
+
+    /// Cancel every active child spawned by `parent_session_id`.
+    pub fn cancel_for_parent(&self, parent_session_id: &str) -> usize {
+        let tokens: Vec<CancellationToken> = self
+            .inner
+            .lock()
+            .map(|guard| {
+                guard
+                    .active
+                    .values()
+                    .filter(|entry| entry.parent_session_id.as_deref() == Some(parent_session_id))
+                    .map(|entry| entry.cancellation.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = tokens.len();
+        for token in tokens {
+            token.cancel();
+        }
+        count
+    }
+
+    /// Cancel all active child agents (used during graceful shutdown).
+    pub fn cancel_all(&self) -> usize {
+        let tokens: Vec<CancellationToken> = self
+            .inner
+            .lock()
+            .map(|guard| {
+                guard
+                    .active
+                    .values()
+                    .map(|entry| entry.cancellation.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = tokens.len();
+        for token in tokens {
+            token.cancel();
+        }
+        count
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|guard| guard.active.len())
+            .unwrap_or(0)
+    }
 }
 
 #[cfg(test)]
-mod cancellation_tests {
-    use std::time::Duration;
+mod tests {
+    use super::*;
 
-    use tokio::task::JoinSet;
+    #[test]
+    fn registry_cancels_only_matching_parent_children() {
+        let registry = ChildAgentRegistry::new();
+        let token_a = CancellationToken::new();
+        let token_b = CancellationToken::new();
 
-    #[tokio::test]
-    async fn dropping_foreground_task_set_stops_delayed_write_without_affecting_other_run() {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let cancelled_write = temp_dir.path().join("cancelled-session.txt");
-        let unaffected_write = temp_dir.path().join("other-session.txt");
+        registry.register("child-a", Some("parent-1".into()), token_a.clone());
+        registry.register("child-b", Some("parent-2".into()), token_b.clone());
+        assert_eq!(registry.active_count(), 2);
 
-        let mut cancelled_session = JoinSet::new();
-        cancelled_session.spawn({
-            let path = cancelled_write.clone();
-            async move {
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                tokio::fs::write(path, "late mutation")
-                    .await
-                    .expect("delayed write");
-            }
-        });
+        assert_eq!(registry.cancel_for_parent("parent-1"), 1);
+        assert!(token_a.is_cancelled());
+        assert!(!token_b.is_cancelled());
 
-        let mut other_session = JoinSet::new();
-        other_session.spawn({
-            let path = unaffected_write.clone();
-            async move {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                tokio::fs::write(path, "completed")
-                    .await
-                    .expect("unaffected write");
-            }
-        });
+        registry.unregister("child-a");
+        assert_eq!(registry.active_count(), 1);
+    }
 
-        // This is the ownership transition performed when the foreground agent
-        // tool future is dropped after LoopInput::Cancel.
-        drop(cancelled_session);
+    #[test]
+    fn completion_steering_text_includes_worktree_and_summary() {
+        let event = ChildCompletionEvent {
+            child_session_id: "child-1".into(),
+            parent_session_id: "parent-1".into(),
+            user_id: None,
+            working_dir: PathBuf::from("/tmp/repo"),
+            project_dir: Some(PathBuf::from("/tmp/repo")),
+            mode: SpawnAgentMode::Write,
+            model: SpawnAgentModel::Oracle,
+            success: true,
+            stop_reason: "completed".into(),
+            summary: "Fixed the auth race condition.".into(),
+            tool_calls: 4,
+            tokens_used: 1200,
+            worktree: Some(WorktreeDiffSummary {
+                worktree_path: Some(PathBuf::from("/tmp/wt/child-1")),
+                retained: true,
+                changed_files: vec!["src/auth.rs".into()],
+                diff_stat: " src/auth.rs | 10 +++--".into(),
+                diff: String::new(),
+            }),
+        };
 
-        tokio::time::timeout(Duration::from_secs(1), other_session.join_next())
-            .await
-            .expect("other session should not be cancelled")
-            .expect("other session task should complete")
-            .expect("other session task should succeed");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let text = event.to_parent_steering_text();
+        assert!(text.contains("[BACKGROUND AGENT COMPLETE]"));
+        assert!(text.contains("child-1"));
+        assert!(text.contains("src/auth.rs"));
+        assert!(text.contains("Fixed the auth race condition."));
 
-        assert!(!cancelled_write.exists());
-        assert_eq!(
-            std::fs::read_to_string(unaffected_write).expect("other session output"),
-            "completed"
+        let parsed = parse_child_completion_text(&text).expect("parsed child completion");
+        assert_eq!(parsed.child_session_id, "child-1");
+        assert_eq!(parsed.mode, "write");
+        assert_eq!(parsed.model, "oracle");
+        assert!(parsed.success);
+        assert_eq!(parsed.tool_calls, 4);
+        assert_eq!(parsed.tokens_used, 1200);
+        assert_eq!(parsed.result, "Fixed the auth race condition.");
+    }
+
+    #[test]
+    fn registry_tracks_live_snapshots_and_emits_progress_updates() {
+        let registry = ChildAgentRegistry::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        registry.set_progress_sender(tx);
+
+        let token = CancellationToken::new();
+        registry.register_with_meta(
+            "child-live",
+            Some("parent-1".into()),
+            "Audit auth store".into(),
+            SpawnAgentMode::Read,
+            SpawnAgentModel::Fast,
+            true,
+            false,
+            token,
         );
+        let first = rx.try_recv().expect("initial snapshot");
+        assert_eq!(first.status, ChildAgentStatus::Running);
+        assert_eq!(first.task, "Audit auth store");
+
+        registry.record_activity(
+            "child-live",
+            Some(Some("read src/auth.rs".into())),
+            Some(1),
+            Some(500),
+            Some("▸ read src/auth.rs".into()),
+        );
+        let second = rx.try_recv().expect("activity snapshot");
+        assert_eq!(second.current_tool.as_deref(), Some("read src/auth.rs"));
+        assert_eq!(second.tool_calls, 1);
+        assert_eq!(second.tokens_used, 500);
+        assert_eq!(second.recent_activity, vec!["▸ read src/auth.rs"]);
+
+        registry.finish(
+            "child-live",
+            ChildAgentStatus::Completed,
+            "completed".into(),
+            Some("No issues found.".into()),
+            2,
+            900,
+        );
+        let done = rx.try_recv().expect("finished snapshot");
+        assert_eq!(done.status, ChildAgentStatus::Completed);
+        assert_eq!(done.summary.as_deref(), Some("No issues found."));
+        assert_eq!(registry.active_count(), 0);
+        assert_eq!(registry.snapshots_for_parent("parent-1").len(), 1);
     }
 }
