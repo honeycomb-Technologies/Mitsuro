@@ -1,5 +1,55 @@
 # mitsuro
 
+## 0.11.0 — 2026-11-28
+
+### Changed
+
+- [1e14d2f6](https://github.com/honeycomb-Technologies/Mitsuro/commit/1e14d2f629f41ffe3f3204d0d493faa2e8577213) Remove retired desktop implementations and unreachable runtime code, reduce
+  unused terminal dependencies, and retain legacy session recovery through the
+  shared child executor. Stop advertising an unavailable built-in terminal plugin.
+  Serialize the schedule schema update so simultaneous server and Hive startup
+  cannot race to add the same column. — Thanks @BurgessTG!
+- [1e14d2f6](https://github.com/honeycomb-Technologies/Mitsuro/commit/1e14d2f629f41ffe3f3204d0d493faa2e8577213) Consolidate Mitsuro onto the Rune native desktop workspace (`mitsuro-desktop`),
+  in-process server scheduling (`/api/schedules`), unified projects/threads/tasks
+  storage with FTS5 search and durable follow-up queuing, live multi-surface sync
+  (`/ws/sync` drafts, presence, and streams), local AI provider discovery, and
+  TUI/CLI ergonomics upgrades. — Thanks @BurgessTG!
+- [1e14d2f6](https://github.com/honeycomb-Technologies/Mitsuro/commit/1e14d2f629f41ffe3f3204d0d493faa2e8577213) Retire the earlier GPUI application and Tauri/Expo desktop shell from active
+  development and packaging in favor of the native Rune desktop workspace.
+  Keep Expo for mobile and web and the CLI/TUI for terminal use. Preserve
+  installed applications, existing user data, and published release artifacts
+  during transition. — Thanks @BurgessTG!
+
+### Fixed
+
+- [1e14d2f6](https://github.com/honeycomb-Technologies/Mitsuro/commit/1e14d2f629f41ffe3f3204d0d493faa2e8577213) Keep Code sessions usable when clients and servers upgrade separately. New
+  clients recognize the preceding server's absent control route and SPA fallback;
+  old clients share a bounded compatibility controller until a modern client
+  takes control. Preserve active-controller fencing and session ownership checks. — Thanks @BurgessTG!
+- [1e14d2f6](https://github.com/honeycomb-Technologies/Mitsuro/commit/1e14d2f629f41ffe3f3204d0d493faa2e8577213) Reduce repeated inspection with shared evidence-reuse feedback and ground agreed-decision recaps in user instructions. — Thanks @BurgessTG!
+- [1e14d2f6](https://github.com/honeycomb-Technologies/Mitsuro/commit/1e14d2f629f41ffe3f3204d0d493faa2e8577213) Keep repeated verification bounded, reserve a final response within finite interactive Code budgets, and distinguish Agent proposals from user decisions across conversation summaries. — Thanks @BurgessTG!
+- [1e14d2f6](https://github.com/honeycomb-Technologies/Mitsuro/commit/1e14d2f629f41ffe3f3204d0d493faa2e8577213) Keep Mitsuro account and control credentials out of local preview upstreams.
+  Retire the unused Rust client-state experiment and document the active modules.
+  Include all root client tests in CI and preserve the required desktop check name
+  after the Canvas transition. Increment Android preview builds for APK updates. — Thanks @BurgessTG!
+- [1e14d2f6](https://github.com/honeycomb-Technologies/Mitsuro/commit/1e14d2f629f41ffe3f3204d0d493faa2e8577213) Restore shared server dependencies on Windows, including HTTP, WebSocket, and
+  push notification clients. Update async-trait to 0.1.92 so generated trait
+  methods pass strict Clippy checks on the current stable Rust toolchain.
+  Make Canvas supervisor test fixtures portable to multicall utilities and safe
+  against concurrent executable-copy races. — Thanks @BurgessTG!
+- [1e14d2f6](https://github.com/honeycomb-Technologies/Mitsuro/commit/1e14d2f629f41ffe3f3204d0d493faa2e8577213) Keep queued prompts and scheduled work tied to their original session and
+  workspace. Prevent a local one-shot from taking over a running server's
+  recovery, and stop a turn if its tool result cannot be saved. Restore the
+  deprecated terminal command bridge and speed up rebuilding thread search on
+  upgrades without changing canonical message history. — Thanks @BurgessTG!
+- [1e14d2f6](https://github.com/honeycomb-Technologies/Mitsuro/commit/1e14d2f629f41ffe3f3204d0d493faa2e8577213) Improve Agent Goal continuation, cancellation recovery, source references, and
+  streaming responsiveness. Preserve owned results and usage across interrupted
+  work, and keep conversation text consistent through display, copy, and reload. — Thanks @BurgessTG!
+
+### Patch changes
+
+- Updated dependencies: mitsuro-core@0.11.0, mitsuro-protocol@0.11.0, mitsuro-server@0.11.0
+
 ## 0.10.1 — 2026-08-30
 
 ### Fixed

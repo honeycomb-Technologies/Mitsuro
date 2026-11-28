@@ -1,5 +1,15 @@
 # mitsuro-server
 
+## 0.11.0 — 2026-11-28
+
+### Minor changes
+
+- Bumped due to fixed dependency group policy
+
+### Patch changes
+
+- Updated dependencies: mitsuro-core@0.11.0, mitsuro-protocol@0.11.0
+
 ## 0.10.1 — 2026-08-30
 
 ### Patch changes
