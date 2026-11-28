@@ -2,9 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main, rework]
+    branches: [main]
   pull_request:
-    branches: [main, rework]
+    branches: [main]
+  workflow_dispatch: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -87,6 +92,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-check
       - run: cargo check --workspace
 
   windows-check:
@@ -99,6 +107,9 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-check
       - run: cargo check --locked --target x86_64-pc-windows-msvc -p mitsuro
 
   rust-test:
@@ -127,6 +138,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-test
       - run: cargo test --workspace
 
   rust-clippy:
@@ -149,6 +163,9 @@ jobs:
         with:
           toolchain: stable
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-clippy
       - run: cargo clippy --workspace -- -D warnings
 
   rust-format:
@@ -179,6 +196,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-release
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.2.18
