@@ -1,147 +1,125 @@
 <p align="center">
-  <img src="assets/branding/mitsuro/mitsuro-lockup-horizontal.svg" alt="Mitsuro" width="360">
+  <img src="assets/branding/mitsuro/mitsuro-lockup-horizontal.svg" alt="Mitsuro" width="340">
 </p>
 
 <p align="center">
-  An AI workspace for interactive coding, project research, and long-running agent work.
+  Local-first AI coding workspace across native desktop, terminal, web, mobile, and ACP editors.
 </p>
 
 <p align="center">
   <a href="#install">Install</a> ·
-  <a href="docs/README.md">Documentation</a> ·
+  <a href="#platforms">Platforms</a> ·
+  <a href="docs/README.md">Docs</a> ·
   <a href="https://github.com/honeycomb-Technologies/Mitsuro/releases">Releases</a> ·
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-## What is Mitsuro?
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/desktop-rune-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/desktop-rune-light.png">
+    <img src="assets/screenshots/desktop-rune-dark.png" alt="Mitsuro Rune Desktop workspace" width="100%">
+  </picture>
+</p>
 
-Mitsuro brings conversations, code sessions, and scheduled autonomous work into
-one connected workspace.
+Mitsuro runs one local-first Rust server (`mitsuro serve`) that owns sessions, tool approvals, Git/file access, provider credentials, and recurring background schedules. Every client attaches to the same live state.
 
-- **Agent** is the interactive experience for coding, questions, and project
-  work.
-- **Schedules** run durable background tasks inside the Mitsuro server with
-  workspace-scoped recovery across restarts.
-- **Your server** owns sessions, tools, drafts, and project access. Mobile, web,
-  desktop, terminal, and editor clients connect to the same source of truth.
+## Platforms
 
-Mitsuro works with multiple AI providers and local runtimes while keeping
-provider credentials under your control. Tool permissions remain explicit, and
-project data is stored by the Mitsuro server rather than split across
-client-only copies.
+| Surface | Entry point | Notes |
+| --- | --- | --- |
+| **Desktop (Rune)** | `mitsuro-desktop` ([`apps/desktop/rune/`](apps/desktop/rune/)) | Native GPU workspace with Git diff inspector, embedded `libghostty-vt` terminal, artifacts, and settings |
+| **Terminal & CLI** | `mitsuro` ([`crates/mitsuro-cli/`](crates/mitsuro-cli/)) | Ratatui TUI, one-shot prompt mode (`-p` / `--json`), plugin dock, and `schedules` / `projects` / `threads` / `skills` subcommands |
+| **Web & Mobile** | [`apps/mobile/`](apps/mobile/) | Shared Expo (React Native + Web) client for iOS, Android, and desktop/mobile browsers |
+| **Editor (ACP)** | `mitsuro acp` | Agent Client Protocol server for compatible editors |
 
-## Ways to use it
+### Terminal (TUI)
 
-| Surface | Best for |
-| --- | --- |
-| **Desktop (Rune)** | Native GPU desktop workspace (`apps/desktop/rune/`) |
-| **Mobile & Web** | Expo companion app and browser workspace (`apps/mobile/`) |
-| **Terminal** | Interactive coding via the Mitsuro TUI (`mitsuro` / `krusty` alias) |
-| **Editor** | Connecting compatible editors through ACP (`mitsuro acp`) |
+<p align="center">
+  <img src="assets/screenshots/terminal-tui.png" alt="Mitsuro Terminal UI" width="100%">
+</p>
 
-## Highlights
+### Web & Mobile
 
-- Stream conversations and tool activity as work happens.
-- Resume saved sessions and recover interrupted work.
-- Switch between supported providers and models without changing clients.
-- Review approvals, errors, reports, and background runs from the same
-  workspace.
-- Extend the agent with skills, plugins, MCP servers, and local extensions.
-- Keep the server self-hosted and connect privately from your other devices.
+<table>
+  <tr>
+    <td width="72%" valign="top">
+      <img src="assets/screenshots/web-workspace.png" alt="Mitsuro Web workspace" width="100%">
+    </td>
+    <td width="28%" valign="top">
+      <img src="assets/screenshots/mobile-app.png" alt="Mitsuro Mobile app" width="100%">
+    </td>
+  </tr>
+</table>
 
 ## Install
 
-Download the installer, inspect it if desired, and run it:
+Install the latest release binary (verifies published SHA-256 checksums):
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/honeycomb-Technologies/Mitsuro/main/install.sh
 sh install.sh
 ```
 
-The installer verifies the published SHA-256 checksum before installing a
-release.
-
-Start the terminal app:
+Or via Homebrew:
 
 ```bash
-mitsuro
+brew install BurgessTG/tap/mitsuro
 ```
 
-When a newer GitHub release exists, the TUI shows a notice. Press `Ctrl+U`
-(or run `/update`) to quit, install the release, and relaunch. `mitsuro update`
-checks without applying; `mitsuro update --apply` runs the same installer path
-from the shell.
+Prebuilt CLI archives (Linux, macOS, Windows) and the Linux Rune desktop bundle are attached to each [GitHub Release](https://github.com/honeycomb-Technologies/Mitsuro/releases).
 
-You can also rerun `install.sh` or `brew upgrade BurgessTG/tap/mitsuro`.
-
-Start the server and web workspace:
+## Quick start
 
 ```bash
-mitsuro serve
+mitsuro                    # Open the interactive TUI (krusty alias also supported)
+mitsuro "explain src/main.rs" -p   # Run a one-shot prompt
+mitsuro serve              # Start the API server and background scheduler
+mitsuro acp                # Run the ACP editor server
+mitsuro update --apply     # Update to the latest release (or Ctrl+U in the TUI)
 ```
 
-`mitsuro` is the primary command. The deprecated `krusty` command remains a
-tested compatibility alias during the announced migration window.
+## Build from source
 
-### Build from source
+Requires Rust (stable) and Bun for the Expo client.
 
 ```bash
 git clone https://github.com/honeycomb-Technologies/Mitsuro.git
 cd Mitsuro
-cargo build --release
+
+# CLI / server and Rune desktop
+cargo build --release --workspace
+cargo run -p mitsuro-desktop
+
+# Expo web & mobile client
+cd apps/mobile
+bun install --frozen-lockfile
+npx expo start
 ```
 
-See [Building and deployment](docs/operations/build-and-deploy.md) for platform
-requirements and client build instructions.
-
-## Repository guide
+## Workspace layout
 
 | Path | Contents |
 | --- | --- |
-| [`crates/`](crates/) | Shared Rust engine, command-line app, server, protocol, and UI |
-| [`apps/mobile/`](apps/mobile/) | Expo mobile and web companion client |
-| [`apps/desktop/rune/`](apps/desktop/rune/) | Native Rune desktop workspace |
-| [`packages/`](packages/) | Shared TypeScript API, state, and UI packages |
-| [`docs/`](docs/README.md) | Stable architecture and contributor documentation |
+| [`crates/mitsuro-core`](crates/mitsuro-core/) | Shared agent loop, providers, tools, storage, MCP, skills, extensions, and ACP |
+| [`crates/mitsuro-server`](crates/mitsuro-server/) | Axum HTTP/SSE/WebSocket API server and in-process scheduler |
+| [`crates/mitsuro-cli`](crates/mitsuro-cli/) | `mitsuro` CLI, TUI, and server control commands |
+| [`crates/mitsuro-protocol`](crates/mitsuro-protocol/) | Shared client/server wire contracts |
+| [`crates/mitsuro-ui`](crates/mitsuro-ui/) | Shared Rune GPU UI components |
+| [`apps/desktop/rune`](apps/desktop/rune/) | `mitsuro-desktop` native Rune desktop app |
+| [`apps/mobile`](apps/mobile/) | Expo mobile and web client |
+| [`packages/`](packages/) | Shared TypeScript API, state, and theme packages |
 
-## Development
-
-The repository uses Rust for the core runtime and Expo/React Native for the
-shared client.
+## Contributing & checks
 
 ```bash
-cargo check --workspace
-cargo test --workspace
+cargo test --workspace --locked
 cargo clippy --workspace -- -D warnings
-cargo fmt --all
+cargo fmt --all -- --check
 ```
 
-For the mobile and web client:
-
-```bash
-cd apps/mobile
-bun install --frozen-lockfile
-npx tsc --noEmit
-npx expo export --platform web
-```
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Detailed
-engineering guidance lives in [AGENTS.md](AGENTS.md).
-
-## Documentation
-
-- [Project overview](docs/architecture/overview.md)
-- [Architecture and data flow](docs/architecture/data-flow.md)
-- [Mobile app](docs/frontends/mobile-app.md)
-- [Hive](docs/interfaces/hive.md)
-- [Extensions and integrations](docs/extensions/mcp-and-plugins.md)
-- [Build and deployment](docs/operations/build-and-deploy.md)
-
-## Project status
-
-Mitsuro is under active development. Current source, release artifacts, and
-documentation use Mitsuro for the harness and Hive for durable autonomous work.
+See [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), and [docs/operations/release.md](docs/operations/release.md).
 
 ## License
 
-Mitsuro is available under the [MIT License](LICENSE).
+[MIT](LICENSE)
