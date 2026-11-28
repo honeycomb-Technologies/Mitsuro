@@ -56,6 +56,8 @@ frontend/node_modules
 frontend/build
 .expo/
 coverage/
+apps/mobile/modules/*/android/build/
+apps/mobile/modules/*/android/.gradle/
 
 # Lockfile policy: Bun only
 **/package-lock.json

@@ -1,6 +1,5 @@
 ---
 cargo/mitsuro: patch (Changed)
-cargo/mitsuro-hive: patch (Fixed)
 ---
 
 Remove retired desktop implementations and unreachable runtime code, reduce

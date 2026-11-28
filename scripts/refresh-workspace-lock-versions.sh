@@ -55,7 +55,7 @@ lock_path = root / "Cargo.lock"
 workspace_versions: dict[str, str] = {}
 manifests = [
     *sorted((root / "crates").glob("*/Cargo.toml")),
-    root / "apps" / "desktop" / "canvas" / "Cargo.toml",
+    root / "apps" / "desktop" / "rune" / "Cargo.toml",
 ]
 for manifest in manifests:
     data = tomllib.loads(manifest.read_text())

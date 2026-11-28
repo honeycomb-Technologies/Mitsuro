@@ -13,10 +13,9 @@ class InterfaceVersionTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.files = {
             "crates/mitsuro-cli/Cargo.toml": '[package]\nversion = "0.10.2"\n',
-            "apps/desktop/canvas/Cargo.toml": '[package]\nversion = "0.10.2"\n',
+            "apps/desktop/rune/Cargo.toml": '[package]\nversion = "0.10.2"\n',
             "apps/mobile/app.json": '{"expo":{"version":"0.10.1","name":"keep"}}',
             "apps/mobile/package.json": '{"version":"0.10.1","scripts":{"keep":"yes"}}',
-            "apps/desktop/canvas/packaging/io.mitsuro.canvas.metainfo.xml": '<component><releases><release version="0.10.1" date="2026-08-30"/></releases></component>\n',
         }
         for name, text in self.files.items():
             path = self.root / name
@@ -35,17 +34,14 @@ class InterfaceVersionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         result = self.run_script("check-product-version.sh")
         self.assertEqual(result.returncode, 0, result.stderr)
-        metadata = (self.root / "apps/desktop/canvas/packaging/io.mitsuro.canvas.metainfo.xml").read_text()
-        self.assertIn('version="0.10.1"', metadata)
-        self.assertIn('version="0.10.2"', metadata)
         self.assertIn('"keep"', (self.root / "apps/mobile/app.json").read_text())
         before = {name: (self.root / name).read_bytes() for name in self.files}
         self.assertEqual(self.run_script("sync-product-version.sh").returncode, 0)
         self.assertEqual(before, {name: (self.root / name).read_bytes() for name in self.files})
 
-    def test_canvas_crate_drift_requires_fixed_group_repair(self):
+    def test_rune_crate_drift_requires_fixed_group_repair(self):
         self.assertEqual(self.run_script("sync-product-version.sh").returncode, 0)
-        (self.root / "apps/desktop/canvas/Cargo.toml").write_text('[package]\nversion = "0.10.1"\n')
+        (self.root / "apps/desktop/rune/Cargo.toml").write_text('[package]\nversion = "0.10.1"\n')
         self.assertNotEqual(self.run_script("check-product-version.sh").returncode, 0)
 
 

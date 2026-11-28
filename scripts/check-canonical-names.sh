@@ -258,8 +258,9 @@ require_file deploy/systemd/mitsuro-serve.service
 require_file crates/mitsuro-cli/Cargo.toml
 require_file crates/mitsuro-core/Cargo.toml
 require_file crates/mitsuro-server/Cargo.toml
-require_file crates/mitsuro-hive/Cargo.toml
-require_file crates/mitsuro-hive-protocol/Cargo.toml
+require_file crates/mitsuro-ui/Cargo.toml
+require_file crates/mitsuro-protocol/Cargo.toml
+require_file apps/desktop/rune/Cargo.toml
 require_file scripts/identity-env.sh
 require_file aur/check-package-template.sh
 
@@ -292,9 +293,8 @@ for retired in \
 done
 
 require_text "installer publishes the Mitsuro binary" '^BINARY="mitsuro"$' install.sh
-require_text "installer publishes the Hive daemon" '^DAEMON_BINARY="mitsuro-hive"$' install.sh
+require_text "installer recognizes the historical Hive daemon" '^DAEMON_BINARY="mitsuro-hive"$' install.sh
 require_text "CLI compatibility shim remains explicit" '^name = "krusty"$' crates/mitsuro-cli/Cargo.toml
-require_text "Hive compatibility shim remains explicit" '^name = "krusty-mako"$' crates/mitsuro-hive/Cargo.toml
 require_text "installer uses explicit offline identity migration" 'migrate-identity --confirm-offline' install.sh
 require_text "release workflow emits Mitsuro archives" 'mitsuro-.*\.(tar\.gz|zip)' .github/workflows/release.yml
 require_text "release workflow verifies compatibility forwarding" 'Verify compatibility command forwarding' .github/workflows/release.yml
@@ -307,13 +307,9 @@ require_text "Expo display name is Mitsuro" '"name"[[:space:]]*:[[:space:]]*"Mit
 require_text "Expo registers multiple deep-link schemes" '"scheme"[[:space:]]*:[[:space:]]*\[' apps/mobile/app.json
 require_text "Mitsuro is a registered deep-link scheme" '"mitsuro"' apps/mobile/app.json
 require_text "Expo notification icon is Mitsuro" 'mitsuro-notification\.png' apps/mobile/app.json
-require_text "desktop product name is Mitsuro Canvas" '^Name=Mitsuro Canvas Alpha$' apps/desktop/canvas/packaging/io.mitsuro.canvas.desktop
-require_text "desktop launcher uses Canvas" '^Exec=mitsuro-canvas$' apps/desktop/canvas/packaging/io.mitsuro.canvas.desktop
-require_text "desktop identity is canonical" '<id>io\.mitsuro\.canvas</id>' apps/desktop/canvas/packaging/io.mitsuro.canvas.metainfo.xml
-require_text "desktop publisher is Honeycomb Technologies" '<name>Honeycomb Technologies</name>' apps/desktop/canvas/packaging/io.mitsuro.canvas.metainfo.xml
+require_text "Rune desktop target is canonical" '^name = "mitsuro-desktop"$' apps/desktop/rune/Cargo.toml
+require_text "installer preserves existing supervised releases" 'Refusing to replace a supervised Hive release' install.sh
 require_text "canonical GitHub repository is Mitsuro" 'github\.com/honeycomb-Technologies/Mitsuro' README.md
-require_text "preferred autonomous CLI is Hive" 'name[[:space:]]*=[[:space:]]*"hive"' crates/mitsuro-cli/src/main.rs
-require_text "legacy autonomous CLI alias is retained" '(visible_)?alias[[:space:]]*=[[:space:]]*"mako"' crates/mitsuro-cli/src/main.rs
 require_text "shared accent is mineral violet" '#75617e' packages/ui/src/tokens.ts
 require_text "shared foundation is graphite" '#0e0e11' packages/ui/src/tokens.ts
 require_text "shared foreground is wax" '#e8e5ea' packages/ui/src/tokens.ts

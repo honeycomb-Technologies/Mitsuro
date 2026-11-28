@@ -74,7 +74,8 @@ jobs:
             exit 1
           fi
 
-          if ! gh api "repos/${GITHUB_REPOSITORY}/contents/apps/desktop/canvas/Cargo.toml?ref=$tag_commit" --silent; then
+          if ! gh api "repos/${GITHUB_REPOSITORY}/contents/apps/desktop/rune/Cargo.toml?ref=$tag_commit" --silent &&
+             ! gh api "repos/${GITHUB_REPOSITORY}/contents/apps/desktop/canvas/Cargo.toml?ref=$tag_commit" --silent; then
             echo "This tag predates Native Canvas. Existing releases remain immutable; use the original release tooling under a separate recovery approval." >&2
             exit 1
           fi
@@ -168,7 +169,10 @@ jobs:
 
       - name: Build (Unix)
         if: matrix.os != 'windows-latest'
-        run: cargo build --release --locked --target ${{ matrix.target }} -p mitsuro -p mitsuro-hive
+        run: |
+          packages=(-p mitsuro)
+          if [[ ! -f apps/desktop/rune/Cargo.toml ]]; then packages+=(-p mitsuro-hive); fi
+          cargo build --release --locked --target ${{ matrix.target }} "${packages[@]}"
 
       - name: Build (Windows)
         if: matrix.os == 'windows-latest'
@@ -179,7 +183,9 @@ jobs:
         run: |
           release_dir="target/${{ matrix.target }}/release"
           test "$("$release_dir/mitsuro" --version)" = "$("$release_dir/krusty" --version)"
-          test "$("$release_dir/mitsuro-hive" --version)" = "$("$release_dir/krusty-mako" --version)"
+          if [[ ! -f apps/desktop/rune/Cargo.toml ]]; then
+            test "$("$release_dir/mitsuro-hive" --version)" = "$("$release_dir/krusty-mako" --version)"
+          fi
 
       - name: Verify compatibility command forwarding (Windows)
         if: matrix.os == 'windows-latest'
@@ -192,15 +198,16 @@ jobs:
         if: matrix.os != 'windows-latest'
         run: |
           package_dir="mitsuro-${{ matrix.target }}"
-          mkdir -p "$package_dir/systemd"
+          mkdir "$package_dir"
           cp "target/${{ matrix.target }}/release/mitsuro" "$package_dir/"
-          cp "target/${{ matrix.target }}/release/mitsuro-hive" "$package_dir/"
           cp "target/${{ matrix.target }}/release/krusty" "$package_dir/"
-          cp "target/${{ matrix.target }}/release/krusty-mako" "$package_dir/"
           cp target/atlas/agent-browser "$package_dir/"
-          cp deploy/systemd/mitsuro-hive.service "$package_dir/systemd/"
-          cp deploy/systemd/mitsuro-hive.socket "$package_dir/systemd/"
-          cp deploy/systemd/mitsuro-serve.service "$package_dir/systemd/"
+          if [[ ! -f apps/desktop/rune/Cargo.toml ]]; then
+            mkdir "$package_dir/systemd"
+            cp "target/${{ matrix.target }}/release/mitsuro-hive" "$package_dir/"
+            cp "target/${{ matrix.target }}/release/krusty-mako" "$package_dir/"
+            cp deploy/systemd/mitsuro-{hive.service,hive.socket,serve.service} "$package_dir/systemd/"
+          fi
           tar czf "mitsuro-${{ matrix.target }}.tar.gz" -C "$package_dir" .
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum mitsuro-${{ matrix.target }}.tar.gz > mitsuro-${{ matrix.target }}.tar.gz.sha256
@@ -239,7 +246,7 @@ jobs:
             krusty-${{ matrix.target }}.*
 
   desktop-linux:
-    name: Build Native Canvas Linux Archive
+    name: Build Desktop Linux Archive
     needs: [release-authority, client-quality]
     runs-on: ubuntu-latest
     steps:
@@ -265,7 +272,16 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bunx expo export --platform web
+      - name: Test, build and package Rune and sibling server
+        if: hashFiles('apps/desktop/rune/Cargo.toml') != ''
+        run: |
+          sh scripts/check-product-version.sh
+          python3 -m unittest scripts/test_interface_versions.py scripts/test_rune_package.py
+          cargo test --locked -p mitsuro-desktop
+          cargo build --release --locked -p mitsuro-desktop -p mitsuro
+          bash scripts/package-rune-linux.sh target/release artifacts/desktop
       - name: Test Canvas contracts and packaging
+        if: hashFiles('apps/desktop/rune/Cargo.toml') == ''
         run: |
           cargo test --locked -p mitsuro-canvas
           apps/desktop/canvas/packaging/test-package-linux-alpha.sh
@@ -273,22 +289,24 @@ jobs:
       - name: Build Native Canvas and server companion
         env:
           MITSURO_CANVAS_SOURCE_COMMIT: ${{ needs.release-authority.outputs.tag_commit }}
+        if: hashFiles('apps/desktop/rune/Cargo.toml') == ''
         run: cargo build --release --locked -p mitsuro-canvas -p mitsuro
       - name: Package the exact Canvas source
+        if: hashFiles('apps/desktop/rune/Cargo.toml') == ''
         run: |
           apps/desktop/canvas/packaging/package-linux-alpha.sh \
             --canvas-bin "$PWD/target/release/mitsuro-canvas" \
             --server-bin "$PWD/target/release/mitsuro" \
-            --output-dir "$PWD/artifacts/canvas"
-          python3 scripts/check-canvas-release.py artifacts/canvas "${RELEASE_TAG#v}" "$(git rev-parse HEAD)"
-      - name: Upload Canvas Linux archive and checksum
+            --output-dir "$PWD/artifacts/desktop"
+          python3 scripts/check-canvas-release.py artifacts/desktop "${RELEASE_TAG#v}" "$(git rev-parse HEAD)"
+      - name: Upload desktop Linux archive and checksum
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mitsuro-canvas-linux
+          name: mitsuro-desktop-linux
           if-no-files-found: error
           path: |
-            artifacts/canvas/*.tar.gz
-            artifacts/canvas/*.tar.gz.sha256
+            artifacts/desktop/*.tar.gz
+            artifacts/desktop/*.tar.gz.sha256
 
   release:
     name: Create Release
@@ -420,7 +438,9 @@ jobs:
           fi
 
           declare -A expected_by_name=()
-          canvas_archive=$(python3 scripts/check-canvas-release.py artifacts "${TAG_NAME#v}" "$(git rev-parse HEAD)")
+          validator=scripts/check-canvas-release.py
+          if [[ -f apps/desktop/rune/Cargo.toml ]]; then validator=scripts/check-rune-release.py; fi
+          desktop_archive=$(python3 "$validator" artifacts "${TAG_NAME#v}" "$(git rev-parse HEAD)")
           for asset in "${release_assets[@]}"; do
             asset_name=${asset##*/}
             if [[ -n "${expected_by_name[$asset_name]+present}" ]]; then
@@ -443,7 +463,7 @@ jobs:
               krusty-x86_64-pc-windows-msvc.zip.sha256 | \
               mitsuro.rb)
                 ;;
-              "$canvas_archive" | "$canvas_archive.sha256")
+              "$desktop_archive" | "$desktop_archive.sha256")
                 ;;
               *)
                 echo "Unexpected release asset: $asset_name" >&2
@@ -466,8 +486,8 @@ jobs:
             krusty-x86_64-pc-windows-msvc.zip
             krusty-x86_64-pc-windows-msvc.zip.sha256
             mitsuro.rb
-            "$canvas_archive"
-            "$canvas_archive.sha256"
+            "$desktop_archive"
+            "$desktop_archive.sha256"
           )
           for asset_name in "${required_assets[@]}"; do
             if [[ -z "${expected_by_name[$asset_name]+present}" ]]; then

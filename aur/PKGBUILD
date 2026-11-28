@@ -69,8 +69,8 @@ package() {
             "$pkgdir/usr/lib/systemd/user/mitsuro-hive.socket"
         render_systemd_unit deploy/systemd/mitsuro-hive.service \
             "$pkgdir/usr/lib/systemd/user/mitsuro-hive.service"
-        render_systemd_unit deploy/systemd/mitsuro-serve.service \
-            "$pkgdir/usr/lib/systemd/user/mitsuro-serve.service"
     fi
+    render_systemd_unit deploy/systemd/mitsuro-serve.service \
+        "$pkgdir/usr/lib/systemd/user/mitsuro-serve.service"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

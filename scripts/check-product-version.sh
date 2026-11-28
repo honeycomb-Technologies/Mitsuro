@@ -26,13 +26,9 @@ if [ "$pkg_version" != "$cli_version" ]; then
   echo "Run: sh scripts/sync-product-version.sh" >&2
   status=1
 fi
-canvas_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/apps/desktop/canvas/Cargo.toml" | head -n 1)
-if [ "$canvas_version" != "$cli_version" ]; then
-  echo "Canvas version ($canvas_version) != cargo/mitsuro ($cli_version); check the Sampo fixed group" >&2
-  status=1
-fi
-if ! grep -Fq "<release version=\"$cli_version\"" "$root/apps/desktop/canvas/packaging/io.mitsuro.canvas.metainfo.xml"; then
-  echo "Canvas AppStream version is missing; run sh scripts/sync-product-version.sh" >&2
+rune_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/apps/desktop/rune/Cargo.toml" | head -n 1)
+if [ "$rune_version" != "$cli_version" ]; then
+  echo "Rune version ($rune_version) != cargo/mitsuro ($cli_version); check the Sampo fixed group" >&2
   status=1
 fi
 if [ "$status" -eq 0 ]; then

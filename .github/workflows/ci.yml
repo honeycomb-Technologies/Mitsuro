@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, rework]
   pull_request:
-    branches: [main]
+    branches: [main, rework]
 
 env:
   CARGO_TERM_COLOR: always
@@ -163,15 +163,13 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
-  desktop-canvas-packaging:
+  desktop-rune-packaging:
     name: Desktop Linux Bundle
     needs: [canonical-identity, client-quality]
     runs-on: ubuntu-latest
-    env:
-      MITSURO_CANVAS_SOURCE_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v5
-      - name: Install Canvas build and metadata dependencies
+      - name: Install desktop build and metadata dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -189,17 +187,9 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bunx expo export --platform web
-      - name: Validate Canvas package metadata and deterministic staging
-        run: apps/desktop/canvas/packaging/test-package-linux-alpha.sh
-      - name: Test Canvas release asset validation
-        run: python3 -m unittest scripts/test_check_canvas_release.py scripts/test_interface_versions.py
-      - name: Build Native Canvas and server companion
-        run: cargo build --release --locked -p mitsuro-canvas -p mitsuro
-      - name: Package and validate the exact Canvas source
+      - name: Test Rune packaging and product versions
+        run: python3 -m unittest scripts/test_rune_package.py scripts/test_interface_versions.py
+      - name: Build and package Rune with its sibling server
         run: |
-          apps/desktop/canvas/packaging/package-linux-alpha.sh \
-            --canvas-bin "$PWD/target/release/mitsuro-canvas" \
-            --server-bin "$PWD/target/release/mitsuro" \
-            --output-dir "$PWD/target/canvas-ci-package"
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("apps/desktop/canvas/Cargo.toml", "rb"))["package"]["version"])')
-          python3 scripts/check-canvas-release.py target/canvas-ci-package "$version" "$(git rev-parse HEAD)"
+          cargo build --release --locked -p mitsuro-desktop -p mitsuro
+          bash scripts/package-rune-linux.sh target/release target/rune-ci-package

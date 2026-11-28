@@ -50,8 +50,8 @@ jobs:
           sh scripts/sync-product-version.sh
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet -- Cargo.lock apps/mobile/app.json apps/mobile/package.json apps/desktop/canvas/packaging/io.mitsuro.canvas.metainfo.xml; then
-            git add Cargo.lock apps/mobile/app.json apps/mobile/package.json apps/desktop/canvas/packaging/io.mitsuro.canvas.metainfo.xml
+          if ! git diff --quiet -- Cargo.lock apps/mobile/app.json apps/mobile/package.json; then
+            git add Cargo.lock apps/mobile/app.json apps/mobile/package.json
             git commit -m "chore(release): keep Cargo.lock pins and sync interface versions"
             git push origin release/sampo
           fi

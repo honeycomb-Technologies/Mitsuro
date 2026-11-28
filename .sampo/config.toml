@@ -38,11 +38,8 @@ fixed = [
     "cargo/mitsuro",
     "cargo/mitsuro-core",
     "cargo/mitsuro-server",
-    "cargo/mitsuro-client",
-    "cargo/mitsuro-canvas",
-  ],
-  [
-    "cargo/mitsuro-hive",
-    "cargo/mitsuro-hive-protocol",
+    "cargo/mitsuro-protocol",
+    "cargo/mitsuro-ui",
+    "cargo/mitsuro-desktop",
   ],
 ]

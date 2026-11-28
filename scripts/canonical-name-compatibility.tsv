@@ -1,42 +1,37 @@
 # Exact prior-identity compatibility and historical-evidence exceptions.
-# Regenerated for 0.9.21 CI fix (migration 55 + TUI archive + Apple freeze).
+# Reconciled for 0.11.0 Rune rework (in-process scheduler, Rune desktop, retired Hive/Canvas/iOS).
 # Format: path\tpath OR content\tpath\tline\texact source line
 # Content matching uses path + exact source text; line numbers are advisory only
 # (so ordinary edits that shift lines do not fail Canonical Identity CI).
 # Legacy-named paths.
-path	apps/mobile/modules/mitsuro-diagnostics/ios/KrustyDiagnosticsCompatibilityModule.swift
-path	apps/mobile/widgets/MakoWidget.tsx
 path	crates/mitsuro-cli/src/bin/krusty.rs
-path	crates/mitsuro-hive/src/bin/krusty-mako.rs
 # Exact source-line exceptions.
 content	.github/homebrew/mitsuro.rb	13	  conflicts_with "krusty", because: "both install the same compatibility commands"
-content	.github/homebrew/mitsuro.rb	38	    bin.install "krusty"
-content	.github/homebrew/mitsuro.rb	39	    bin.install "krusty-mako"
-content	.github/homebrew/mitsuro.rb	45	    assert_equal canonical_cli, shell_output("#{bin}/krusty --version").strip
-content	.github/homebrew/mitsuro.rb	46	    assert_equal canonical_hive, shell_output("#{bin}/krusty-mako --version").strip
-content	.github/workflows/release.yml	81	          test "$("$release_dir/mitsuro" --version)" = "$("$release_dir/krusty" --version)"
-content	.github/workflows/release.yml	82	          test "$("$release_dir/mitsuro-hive" --version)" = "$("$release_dir/krusty-mako" --version)"
-content	.github/workflows/release.yml	89	          test "$("$release_dir/mitsuro.exe" --version)" = "$("$release_dir/krusty.exe" --version)"
-content	.github/workflows/release.yml	98	          cp "target/${{ matrix.target }}/release/krusty" "$package_dir/"
-content	.github/workflows/release.yml	99	          cp "target/${{ matrix.target }}/release/krusty-mako" "$package_dir/"
-content	.github/workflows/release.yml	116	          # The old Windows updater extracts only krusty.exe. Give it the full
-content	.github/workflows/release.yml	118	          cp mitsuro.exe krusty.exe
-content	.github/workflows/release.yml	119	          cmp -s mitsuro.exe krusty.exe
-content	.github/workflows/release.yml	120	          7z a ../../../krusty-${{ matrix.target }}.zip krusty.exe
-content	.github/workflows/release.yml	127	            "krusty-${{ matrix.target }}.zip"; do
-content	.github/workflows/release.yml	138	            krusty-${{ matrix.target }}.*
-content	.github/workflows/release.yml	203	            find artifacts -type f -name 'krusty-*.tar.gz*' -print
-content	.github/workflows/release.yml	212	          compatibility_name=krusty-x86_64-pc-windows-msvc.zip
-content	.github/workflows/release.yml	235	            "${compatibility_matches[0]}" krusty.exe <<'PY'
-content	.github/workflows/release.yml	318	              krusty-x86_64-pc-windows-msvc.zip | \
-content	.github/workflows/release.yml	319	              krusty-x86_64-pc-windows-msvc.zip.sha256 | \
-content	.github/workflows/release.yml	346	            krusty-x86_64-pc-windows-msvc.zip
-content	.github/workflows/release.yml	347	            krusty-x86_64-pc-windows-msvc.zip.sha256
-content	.gitignore	28	**/.krusty-shadow/
-content	.gitignore	91	.krusty/
-content	AGENTS.md	20	- The supported terminal command is `mitsuro`. The deprecated `krusty` command remains a tested compatibility alias for the announced transition window; removing it requires the migration cutover criteria to pass.
-content	README.md	39	| **Terminal** | Interactive coding via the modern Mitsuro TUI (`mitsuro` / `krusty` alias) |
-content	README.md	90	`mitsuro` is the primary command. The deprecated `krusty` command remains a
+content	.github/homebrew/mitsuro.rb	37	    bin.install "krusty"
+content	.github/homebrew/mitsuro.rb	42	    assert_equal canonical_cli, shell_output("#{bin}/krusty --version").strip
+content	.github/workflows/release.yml	185	          test "$("$release_dir/mitsuro" --version)" = "$("$release_dir/krusty" --version)"
+content	.github/workflows/release.yml	187	            test "$("$release_dir/mitsuro-hive" --version)" = "$("$release_dir/krusty-mako" --version)"
+content	.github/workflows/release.yml	195	          test "$("$release_dir/mitsuro.exe" --version)" = "$("$release_dir/krusty.exe" --version)"
+content	.github/workflows/release.yml	203	          cp "target/${{ matrix.target }}/release/krusty" "$package_dir/"
+content	.github/workflows/release.yml	208	            cp "target/${{ matrix.target }}/release/krusty-mako" "$package_dir/"
+content	.github/workflows/release.yml	224	          # The old Windows updater extracts only krusty.exe. Give it the full
+content	.github/workflows/release.yml	226	          cp mitsuro.exe krusty.exe
+content	.github/workflows/release.yml	227	          cmp -s mitsuro.exe krusty.exe
+content	.github/workflows/release.yml	228	          7z a ../../../krusty-${{ matrix.target }}.zip krusty.exe
+content	.github/workflows/release.yml	235	            "krusty-${{ matrix.target }}.zip"; do
+content	.github/workflows/release.yml	246	            krusty-${{ matrix.target }}.*
+content	.github/workflows/release.yml	346	            find artifacts -type f -name 'krusty-*.tar.gz*' -print
+content	.github/workflows/release.yml	355	          compatibility_name=krusty-x86_64-pc-windows-msvc.zip
+content	.github/workflows/release.yml	378	            "${compatibility_matches[0]}" krusty.exe <<'PY'
+content	.github/workflows/release.yml	462	              krusty-x86_64-pc-windows-msvc.zip | \
+content	.github/workflows/release.yml	463	              krusty-x86_64-pc-windows-msvc.zip.sha256 | \
+content	.github/workflows/release.yml	486	            krusty-x86_64-pc-windows-msvc.zip
+content	.github/workflows/release.yml	487	            krusty-x86_64-pc-windows-msvc.zip.sha256
+content	.gitignore	32	**/.krusty-shadow/
+content	.gitignore	97	.krusty/
+content	AGENTS.md	21	- The supported terminal command is `mitsuro`. The deprecated `krusty` command remains a tested compatibility alias for the announced transition window; removing it requires the migration cutover criteria to pass.
+content	README.md	39	| **Terminal** | Interactive coding via the Mitsuro TUI (`mitsuro` / `krusty` alias) |
+content	README.md	83	`mitsuro` is the primary command. The deprecated `krusty` command remains a
 content	apps/mobile/EAS-PROJECT.md	4	- App `slug` is currently **`krusty`** so it matches the existing Expo project
 content	apps/mobile/EAS-PROJECT.md	6	- Apple bundle id remains **io.krusty.mobile** (TestFlight / App Store freeze).
 content	apps/mobile/EAS-PROJECT.md	14	Slug for project identified by "extra.eas.projectId" (krusty)
@@ -44,18 +39,8 @@ content	apps/mobile/EAS-PROJECT.md	20	1. Rename the Expo project slug `krusty` â
 content	apps/mobile/EAS-PROJECT.md	26	Until that rename is done, keep `slug: "krusty"` so TestFlight CI can build.
 content	apps/mobile/app.json	4	    "slug": "krusty",
 content	apps/mobile/app.json	11	      "krusty"
-content	apps/mobile/app.json	18	      "bundleIdentifier": "io.krusty.mobile",
-content	apps/mobile/app.json	40	      "package": "io.krusty.mobile",
-content	apps/mobile/app.json	85	          "groupIdentifier": "group.io.krusty.mobile",
-content	apps/mobile/app.json	104	              "name": "MakoWidget",
-content	apps/mobile/app/_layout.tsx	24	    process.env.EXPO_PUBLIC_KRUSTY_PERFORMANCE === '1',
-content	apps/mobile/diagnostics/jsHotPathProbe.ts	44	    process.env.EXPO_PUBLIC_KRUSTY_JS_HOTPATH_PROBE === '1';
-content	apps/mobile/hooks/useWidgetSync.ts	20	    HiveWidgetInstances.push(require("../widgets/MakoWidget").default);
-content	apps/mobile/modules/mitsuro-diagnostics/expo-module.config.json	6	      "KrustyDiagnosticsCompatibilityModule"
-content	apps/mobile/modules/mitsuro-diagnostics/ios/KrustyDiagnosticsCompatibilityModule.swift	8	public class KrustyDiagnosticsCompatibilityModule: Module {
-content	apps/mobile/modules/mitsuro-diagnostics/ios/KrustyDiagnosticsCompatibilityModule.swift	10	    mitsuroDiagnosticsDefinition(moduleName: "KrustyDiagnostics")
-content	apps/mobile/modules/mitsuro-diagnostics/ios/KrustyDiagnosticsCompatibilityModule.swift	19	  return base.appendingPathComponent("KrustyDiagnostics/MetricKit", isDirectory: true)
-content	apps/mobile/modules/mitsuro-diagnostics/src/compatibility.ts	2	export const LEGACY_DIAGNOSTICS_MODULE_NAME = 'KrustyDiagnostics';
+content	apps/mobile/app.json	17	      "package": "io.krusty.mobile",
+content	apps/mobile/app/_layout.tsx	21	    process.env.EXPO_PUBLIC_KRUSTY_PERFORMANCE === '1',
 content	apps/mobile/platform/identity-compatibility.ts	3	const LEGACY_DEEP_LINK_SCHEME = "krusty";
 content	apps/mobile/platform/identity-compatibility.ts	4	const LEGACY_REMOTE_TOKEN_HASH_KEY = "krusty-remote-token";
 content	apps/mobile/platform/identity-compatibility.ts	8	export const LEGACY_HIVE_NOTIFICATION_CATEGORY = "MAKO_SESSION";
@@ -66,46 +51,40 @@ content	apps/mobile/platform/identity-compatibility.ts	34	    stringValue(global
 content	apps/mobile/platform/identity-compatibility.ts	35	    stringValue(globals.__KRUSTY_SERVER_TOKEN),
 content	apps/mobile/platform/identity-compatibility.ts	77	  if (data.type === "mako_update") {
 content	apps/mobile/platform/identity-compatibility.ts	80	  if (data.focus === "mako") {
-content	apps/mobile/platform/identity-storage.ts	19	    legacy: ["krusty_server_url"],
-content	apps/mobile/platform/identity-storage.ts	23	    legacy: ["krusty_server_token"],
-content	apps/mobile/platform/identity-storage.ts	27	    legacy: ["krusty:workspace"],
-content	apps/mobile/platform/identity-storage.ts	31	    legacy: ["krusty:workspace:chat"],
-content	apps/mobile/platform/identity-storage.ts	36	      "krusty:workspace:mako",
-content	apps/mobile/platform/identity-storage.ts	37	      "krusty:workspace:hive",
-content	apps/mobile/platform/identity-storage.ts	38	      "mitsuro:workspace:mako",
-content	apps/mobile/platform/identity-storage.ts	43	    legacy: ["krusty-permission-mode"],
-content	apps/mobile/platform/identity-storage.ts	47	    legacy: ["krusty:presence-client-id"],
-content	apps/mobile/platform/identity-storage.ts	51	    legacy: ["krusty_selected_model"],
-content	apps/mobile/platform/identity-storage.ts	55	    legacy: ["krusty-provider-filter-order-v1"],
-content	apps/mobile/platform/identity-storage.ts	59	    legacy: ["krusty_push_token"],
-content	apps/mobile/platform/identity-storage.ts	63	    legacy: ["krusty_notification_level"],
-content	apps/mobile/platform/identity-storage.ts	67	    legacy: ["krusty_pending_notification_actions_v1"],
-content	apps/mobile/platform/identity-storage.ts	71	    legacy: ["krusty_handled_notification_actions_v1"],
-content	apps/mobile/platform/identity-storage.ts	75	    legacy: ["krusty_preview_tabs_v1"],
-content	apps/mobile/platform/identity-storage.ts	79	    legacy: ["krusty:diagnostics:installation-v1"],
-content	apps/mobile/platform/identity-storage.ts	83	    legacy: ["krusty:diagnostics:pending-v1"],
-content	apps/mobile/test/identityMigration.test.ts	179	    "krusty://connect?url=https%3A%2F%2Fdevice.example&token=secret",
-content	apps/mobile/test/identityMigration.test.ts	182	    "https://device.example/#krusty-remote-token=secret",
-content	apps/mobile/test/identityMigration.test.ts	193	    __KRUSTY_SERVER_URL: "http://legacy.example",
-content	apps/mobile/test/identityMigration.test.ts	194	    __KRUSTY_SERVER_TOKEN: "legacy-token",
-content	apps/mobile/test/identityMigration.test.ts	210	  const action = canonicalNotificationAction("OPEN_MAKO");
-content	apps/mobile/test/identityMigration.test.ts	212	    type: "mako_update",
-content	apps/mobile/test/identityMigration.test.ts	213	    focus: "mako",
-content	apps/mobile/test/identityMigration.test.ts	243	      configSource.includes("KrustyDiagnosticsCompatibilityModule"),
-content	apps/mobile/test/identityMigration.test.ts	291	      layout.includes("EXPO_PUBLIC_KRUSTY_PERFORMANCE") &&
-content	apps/mobile/test/identityMigration.test.ts	293	      probe.includes("EXPO_PUBLIC_KRUSTY_JS_HOTPATH_PROBE"),
-content	apps/mobile/test/identityMigration.test.ts	303	    new URL("../widgets/MakoWidget.tsx", import.meta.url).pathname,
-content	apps/mobile/test/identityMigration.test.ts	312	    names.includes("HiveWidget") && names.includes("MakoWidget"),
-content	apps/mobile/test/identityMigration.test.ts	480	      'createWidget("MakoWidget", HiveWidgetView)',
-content	apps/mobile/test/identityMigration.test.ts	318	      sync.includes('require("../widgets/MakoWidget")'),
+content	apps/mobile/platform/identity-storage.ts	23	    legacy: ["krusty_server_url"],
+content	apps/mobile/platform/identity-storage.ts	27	    legacy: ["krusty_server_token"],
+content	apps/mobile/platform/identity-storage.ts	31	    legacy: ["krusty:workspace"],
+content	apps/mobile/platform/identity-storage.ts	35	    legacy: ["krusty:workspace:chat"],
+content	apps/mobile/platform/identity-storage.ts	40	      "krusty:workspace:mako",
+content	apps/mobile/platform/identity-storage.ts	41	      "krusty:workspace:hive",
+content	apps/mobile/platform/identity-storage.ts	42	      "mitsuro:workspace:mako",
+content	apps/mobile/platform/identity-storage.ts	47	    legacy: ["krusty-permission-mode"],
+content	apps/mobile/platform/identity-storage.ts	51	    legacy: ["krusty:presence-client-id"],
+content	apps/mobile/platform/identity-storage.ts	55	    legacy: ["krusty_selected_model"],
+content	apps/mobile/platform/identity-storage.ts	59	    legacy: ["krusty-provider-filter-order-v1"],
+content	apps/mobile/platform/identity-storage.ts	63	    legacy: ["krusty_push_token"],
+content	apps/mobile/platform/identity-storage.ts	67	    legacy: ["krusty_notification_level"],
+content	apps/mobile/platform/identity-storage.ts	71	    legacy: ["krusty_pending_notification_actions_v1"],
+content	apps/mobile/platform/identity-storage.ts	75	    legacy: ["krusty_handled_notification_actions_v1"],
+content	apps/mobile/platform/identity-storage.ts	79	    legacy: ["krusty_preview_tabs_v1"],
+content	apps/mobile/platform/identity-storage.ts	83	    legacy: ["krusty:diagnostics:installation-v1"],
+content	apps/mobile/platform/identity-storage.ts	87	    legacy: ["krusty:diagnostics:pending-v1"],
+content	apps/mobile/test/identityMigration.test.ts	319	    "krusty://connect?url=https%3A%2F%2Fdevice.example&token=secret",
+content	apps/mobile/test/identityMigration.test.ts	322	    "https://device.example/#krusty-remote-token=secret",
+content	apps/mobile/test/identityMigration.test.ts	342	    __KRUSTY_SERVER_URL: "http://legacy.example",
+content	apps/mobile/test/identityMigration.test.ts	343	    __KRUSTY_SERVER_TOKEN: "legacy-token",
+content	apps/mobile/test/identityMigration.test.ts	352	    __KRUSTY_SERVER_URL: "http://legacy.example",
+content	apps/mobile/test/identityMigration.test.ts	353	    __KRUSTY_SERVER_TOKEN: "legacy-token",
+content	apps/mobile/test/identityMigration.test.ts	363	  const action = canonicalNotificationAction("OPEN_MAKO");
+content	apps/mobile/test/identityMigration.test.ts	365	    type: "mako_update",
+content	apps/mobile/test/identityMigration.test.ts	366	    focus: "mako",
 content	apps/mobile/test/mitsuroBrandGuardrails.test.ts	57	  // Expo project 6e327449-... is still named "krusty" on expo.dev. EAS requires
 content	apps/mobile/test/mitsuroBrandGuardrails.test.ts	60	  const allowedSlugs = new Set(["mitsuro", "krusty"]);
 content	apps/mobile/test/mitsuroBrandGuardrails.test.ts	63	    "the Expo slug must be mitsuro (canonical) or krusty (EAS project transition)",
 content	apps/mobile/test/mitsuroBrandGuardrails.test.ts	68	    "krusty slug is only allowed for the frozen EAS projectId during transition",
 content	apps/mobile/test/mitsuroBrandGuardrails.test.ts	73	      expo.scheme.includes("krusty"),
-content	apps/mobile/test/mitsuroBrandGuardrails.test.ts	133	  assert(!joined.includes("MakoSharkIcon"), "Hive must not expose the old shark mascot");
-content	apps/mobile/test/mitsuroBrandGuardrails.test.ts	134	  assert(!joined.includes("KrustyLogo"), "empty states must use the Mitsuro logo");
-content	apps/mobile/widgets/MakoWidget.tsx	5	export default createWidget("MakoWidget", HiveWidgetView);
+content	apps/mobile/test/mitsuroBrandGuardrails.test.ts	140	  assert(!joined.includes("MakoSharkIcon"), "Hive must not expose the old shark mascot");
+content	apps/mobile/test/mitsuroBrandGuardrails.test.ts	141	  assert(!joined.includes("KrustyLogo"), "empty states must use the Mitsuro logo");
 content	aur/.SRCINFO	12		provides = krusty
 content	aur/.SRCINFO	13		conflicts = krusty
 content	aur/PKGBUILD	13	provides=('krusty')
@@ -119,383 +98,268 @@ content	aur/check-package-template.sh	21	[[ " ${conflicts[*]} " == *" krusty "* 
 content	aur/check-package-template.sh	47	if grep -Eq 'crates/(krusty|krusty-mako)' "$pkgbuild"; then
 content	aur/check-package-template.sh	72	  grep -Fqx $'\tprovides = krusty' "$srcinfo"
 content	aur/check-package-template.sh	73	  grep -Fqx $'\tconflicts = krusty' "$srcinfo"
-content	aur/update-release.sh	191	    "${expected_prefix}crates/mitsuro-cli/src/bin/krusty.rs" \
-content	aur/update-release.sh	193	    "${expected_prefix}crates/mitsuro-hive/src/bin/krusty-mako.rs" \
-content	crates/mitsuro-cli/Cargo.toml	145	name = "krusty"
-content	crates/mitsuro-cli/Cargo.toml	146	path = "src/bin/krusty.rs"
+content	aur/update-release.sh	188	required_paths=(Cargo.toml crates/mitsuro-cli/Cargo.toml crates/mitsuro-cli/src/bin/krusty.rs deploy/systemd/mitsuro-serve.service)
+content	aur/update-release.sh	190	    required_paths+=(crates/mitsuro-hive/src/bin/krusty-mako.rs deploy/systemd/mitsuro-hive.service deploy/systemd/mitsuro-hive.socket)
+content	crates/mitsuro-cli/Cargo.toml	91	name = "krusty"
+content	crates/mitsuro-cli/Cargo.toml	92	path = "src/bin/krusty.rs"
 content	crates/mitsuro-cli/src/bin/krusty.rs	6	    eprintln!("`krusty` is deprecated; use `mitsuro` (arguments are forwarded unchanged)");
-content	crates/mitsuro-cli/src/main.rs	72	    #[command(name = "hive", alias = "mako", args_conflicts_with_subcommands = true)]
-content	crates/mitsuro-cli/src/tui_v2/projection/tests.rs	190	    assert_eq!(agent_text.join(""), "Checking Hive/Mako next.");
-content	crates/mitsuro-cli/src/tui_v2/services.rs	2031	        assert_eq!(parse_theme_kind("krusty"), None);
-content	crates/mitsuro-client/src/types.rs	274	    #[serde(alias = "mako")]
-content	crates/mitsuro-client/src/types.rs	1126	            serde_json::from_str::<SessionType>(r#""mako""#).expect("deprecated session type"),
-content	crates/mitsuro-core/src/acp/agent/tests.rs	206	    let legacy = canonical.replacen("mitsuro:model-key:", "krusty:model-key:", 1);
-content	crates/mitsuro-core/src/agent/history_policy/mod.rs	510	                        "path": "crates/krusty-core/src/storage",
-content	crates/mitsuro-core/src/agent/orchestrator.rs	552	    /// Database-owned Mako identity frozen once at run start.
-content	crates/mitsuro-core/src/agent/orchestrator.rs	783	        // Load per-project settings from .krusty/settings.json
-content	crates/mitsuro-core/src/agent/orchestrator.rs	3019	        let db_path = temp.path().join("krusty.db");
-content	crates/mitsuro-core/src/agent/orchestrator.rs	3546	        let db_path = repo.join("krusty.db");
-content	crates/mitsuro-core/src/agent/run_spec.rs	33	    #[serde(alias = "mako")]
-content	crates/mitsuro-core/src/agent/user_hooks/executor.rs	560	test "$MITSURO_PLUGIN_ID" = "$KRUSTY_PLUGIN_ID" &&
-content	crates/mitsuro-core/src/agent/user_hooks/executor.rs	561	test "$MITSURO_HOOK_CONFIG" = "$KRUSTY_HOOK_CONFIG" &&
-content	crates/mitsuro-core/src/agent/user_hooks/executor.rs	562	test "$MITSURO_PLUGIN_ROOT" = "$KRUSTY_PLUGIN_ROOT" &&
-content	crates/mitsuro-core/src/extensions/agent/process.rs	884	                r#"test "$MITSURO_EXTENSION_ID" = "$KRUSTY_EXTENSION_ID" &&
-content	crates/mitsuro-core/src/extensions/agent/process.rs	885	test "$MITSURO_EXTENSION_DIR" = "$KRUSTY_EXTENSION_DIR" &&
-content	crates/mitsuro-core/src/extensions/agent/process.rs	886	test "$MITSURO_EXTENSION_STATE_DIR" = "$KRUSTY_EXTENSION_STATE_DIR" &&
-content	crates/mitsuro-core/src/extensions/agent/process.rs	887	test "$MITSURO_WORKING_DIR" = "$KRUSTY_WORKING_DIR""#,
-content	crates/mitsuro-core/src/identity.rs	29	const LEGACY_ONLY_MIGRATION_GUIDANCE: &str = "legacy Mitsuro state requires an offline migration: run `mitsuro migrate-identity --confirm-offline`; compatibility updater payloads without the canonical executable may run `krusty migrate-identity --confirm-offline`, then install the canonical `mitsuro` command";
-content	crates/mitsuro-core/src/identity.rs	33	    pub const CONFIG_DIR_NAME: &str = ".krusty";
-content	crates/mitsuro-core/src/identity.rs	34	    pub const DATABASE_FILE_NAME: &str = "krusty.db";
-content	crates/mitsuro-core/src/identity.rs	35	    pub const HIVE_DIR_NAME: &str = "mako";
-content	crates/mitsuro-core/src/identity.rs	36	    pub const HIVE_SOCKET_FILE_NAME: &str = "mako.sock";
-content	crates/mitsuro-core/src/identity.rs	37	    pub const HIVE_KEY_FILE_NAME: &str = "mako-ipc.key";
-content	crates/mitsuro-core/src/identity.rs	38	    pub const HIVE_SOUL_FILE_NAME: &str = "MAKO_SOUL.md";
-content	crates/mitsuro-core/src/identity.rs	39	    pub const HIVE_IDENTITY_FILE_NAME: &str = "MAKO_IDENTITY.md";
-content	crates/mitsuro-core/src/identity.rs	40	    pub const HIVE_HEARTBEAT_FILE_NAME: &str = "MAKO_HEARTBEAT.md";
-content	crates/mitsuro-core/src/identity.rs	41	    pub const HIVE_MEMORY_FILE_NAME: &str = "MAKO_MEMORY.md";
-content	crates/mitsuro-core/src/identity.rs	42	    pub const HIVE_CHANNELS_FILE_NAME: &str = "MAKO_CHANNELS.md";
-content	crates/mitsuro-core/src/identity.rs	45	    pub const AGENT_EXTENSION_MANIFEST_FILE_NAME: &str = "krusty-extension.json";
-content	crates/mitsuro-core/src/identity.rs	46	    pub const ENV_PREFIX: &str = "KRUSTY_";
-content	crates/mitsuro-core/src/identity.rs	47	    pub const HIVE_ENV_PREFIX: &str = "KRUSTY_MAKO_";
-content	crates/mitsuro-core/src/identity.rs	48	    pub const EXTENSION_ID_ENV: &str = "KRUSTY_EXTENSION_ID";
-content	crates/mitsuro-core/src/identity.rs	49	    pub const EXTENSION_DIR_ENV: &str = "KRUSTY_EXTENSION_DIR";
-content	crates/mitsuro-core/src/identity.rs	50	    pub const EXTENSION_STATE_DIR_ENV: &str = "KRUSTY_EXTENSION_STATE_DIR";
-content	crates/mitsuro-core/src/identity.rs	51	    pub const WORKING_DIR_ENV: &str = "KRUSTY_WORKING_DIR";
-content	crates/mitsuro-core/src/identity.rs	52	    pub const PACKAGE_PLUGIN_ID_ENV: &str = "KRUSTY_PLUGIN_ID";
-content	crates/mitsuro-core/src/identity.rs	53	    pub const PACKAGE_HOOK_CONFIG_ENV: &str = "KRUSTY_HOOK_CONFIG";
-content	crates/mitsuro-core/src/identity.rs	54	    pub const PACKAGE_PLUGIN_ROOT_ENV: &str = "KRUSTY_PLUGIN_ROOT";
-content	crates/mitsuro-core/src/identity.rs	55	    pub const SESSION_TYPE: &str = "mako";
-content	crates/mitsuro-core/src/identity.rs	56	    pub const MEMORY_NAMESPACE: &str = "mako";
-content	crates/mitsuro-core/src/identity.rs	57	    pub const PROJECT_SETTINGS_FIELD: &str = "mako";
-content	crates/mitsuro-core/src/identity.rs	58	    pub const API_PREFIX: &str = "/mako";
-content	crates/mitsuro-core/src/identity.rs	59	    pub const CLI_NAME: &str = "krusty";
-content	crates/mitsuro-core/src/identity.rs	60	    pub const HIVE_CLI_NAME: &str = "mako";
-content	crates/mitsuro-core/src/identity.rs	61	    pub const ACP_MODEL_KEY_PREFIX: &str = "krusty:model-key:";
-content	crates/mitsuro-core/src/identity.rs	62	    pub const COMPACTION_SEGMENT_SCHEMA: &str = "krusty.compaction_segment.v1";
-content	crates/mitsuro-core/src/identity.rs	715	        || relative_path == Path::new("krusty.log")
-content	crates/mitsuro-core/src/identity.rs	716	        || relative_path == Path::new("krusty-desktop-server.log")
-content	crates/mitsuro-core/src/identity.rs	1717	        .any(|component| component.as_os_str() == std::ffi::OsStr::new(".krusty-releases"))
-content	crates/mitsuro-core/src/identity.rs	1724	            "krusty"
-content	crates/mitsuro-core/src/identity.rs	1725	                | "krusty.exe"
-content	crates/mitsuro-core/src/identity.rs	1726	                | "krusty-mako"
-content	crates/mitsuro-core/src/identity.rs	1727	                | "krusty-mako.exe"
-content	crates/mitsuro-core/src/identity.rs	1728	                | "krusty-desktop"
-content	crates/mitsuro-core/src/identity.rs	1729	                | "krusty-desktop.exe"
-content	crates/mitsuro-core/src/identity.rs	1730	                | "Krusty"
-content	crates/mitsuro-core/src/identity.rs	1731	                | "Krusty.exe"
-content	crates/mitsuro-core/src/identity.rs	1995	            Some("KRUSTY_MAKO_SOCKET")
-content	crates/mitsuro-core/src/identity.rs	1999	            Some("KRUSTY_PROVIDER")
-content	crates/mitsuro-core/src/identity.rs	2021	        for name in [legacy::DATABASE_FILE_NAME, "krusty.db-wal", "krusty.db-shm"] {
-content	crates/mitsuro-core/src/identity.rs	2466	        std::fs::write(old.join("krusty.log"), "terminal runtime").expect("root terminal log");
-content	crates/mitsuro-core/src/identity.rs	2467	        std::fs::write(old.join("krusty-desktop-server.log"), "desktop runtime")
-content	crates/mitsuro-core/src/identity.rs	2482	        assert!(!receipt.canonical_root.join("krusty.log").exists());
-content	crates/mitsuro-core/src/identity.rs	2485	            .join("krusty-desktop-server.log")
-content	crates/mitsuro-core/src/identity.rs	2518	        assert!(old.join("krusty.log").is_file());
-content	crates/mitsuro-core/src/identity.rs	2519	        assert!(old.join("krusty-desktop-server.log").is_file());
-content	crates/mitsuro-core/src/identity.rs	2571	        std::fs::write(backups.join("krusty-before.db"), "before").expect("old recovery snapshot");
-content	crates/mitsuro-core/src/identity.rs	2572	        std::fs::write(old.join("krusty.log"), "before").expect("root terminal log");
-content	crates/mitsuro-core/src/identity.rs	2573	        std::fs::write(old.join("krusty-desktop-server.log"), "before").expect("root desktop log");
-content	crates/mitsuro-core/src/identity.rs	2578	        std::fs::write(backups.join("krusty-after.db"), "after").expect("new recovery snapshot");
-content	crates/mitsuro-core/src/identity.rs	2579	        std::fs::write(old.join("krusty.log"), "after").expect("changed root terminal log");
-content	crates/mitsuro-core/src/identity.rs	2580	        std::fs::write(old.join("krusty-desktop-server.log"), "after")
-content	crates/mitsuro-core/src/identity.rs	2687	        assert!(guidance.contains("`krusty migrate-identity --confirm-offline`"));
-content	crates/mitsuro-core/src/identity.rs	2774	        for executable in ["/opt/archive/krusty", "/opt/current/mitsuro-hive"] {
-content	crates/mitsuro-core/src/identity.rs	2816	        seed_fake_linux_process(&legacy_proc, 101, 4242, Path::new("/opt/archive/krusty"));
-content	crates/mitsuro-core/src/identity.rs	2835	            Path::new("/opt/tools/mako-analysis-helper"),
-content	crates/mitsuro-core/src/identity.rs	2881	            "/opt/krusty",
-content	crates/mitsuro-core/src/identity.rs	2882	            "/opt/krusty-mako",
-content	crates/mitsuro-core/src/identity.rs	2885	            "/srv/.krusty-releases/0.9.20/random-name",
-content	crates/mitsuro-core/src/identity.rs	2891	            "/opt/mako-analysis-helper",
-content	crates/mitsuro-core/src/identity.rs	2892	            "/opt/krusty-helper",
-content	crates/mitsuro-core/src/identity.rs	2893	            "/srv/not-.krusty-releases/random-name",
-content	crates/mitsuro-core/src/identity.rs	2903	            Path::new("/opt/krusty"),
-content	crates/mitsuro-core/src/plugins/manager/package.rs	385	    #[serde(default, alias = "krusty")]
-content	crates/mitsuro-core/src/plugins/signing.rs	10	const LEGACY_RELEASE_ENVELOPE_V1_DOMAIN: &[u8] = b"krusty-plugin-release-envelope-v1\0";
-content	crates/mitsuro-core/src/plugins/signing.rs	148	            r#"{{"manifest_version":1,"id":"signed.plugin","name":"Signed Plugin","version":"1.0.0","publisher":"signed.publisher","description":null,"runtime":"wasm","entry_component":"plugin.wasm","render_capabilities":[],"requested_permissions":{{"fs_read":false,"fs_write":false,"network":false,"process":false}},"release":{{"url":"https://plugins.example/plugin.wasm","sha256":"{}","signature":"","signing_key_id":"release-key","signature_scheme":"manifest-envelope-v1"}},"compat":{{"krusty_min":"0.7.0","krusty_max":null}}}}"#,
-content	crates/mitsuro-core/src/plugins/types.rs	102	    #[serde(default, rename = "krusty_min", alias = "mitsuro_min")]
-content	crates/mitsuro-core/src/plugins/types.rs	104	    #[serde(default, rename = "krusty_max", alias = "mitsuro_max")]
-content	crates/mitsuro-core/src/updater/managed.rs	33	const REQUIRED_BINARIES: &[&str] = &["mitsuro", "krusty"];
-content	crates/mitsuro-core/src/updater/managed.rs	34	const OPTIONAL_BINARIES: &[&str] = &["mitsuro-hive", "krusty-mako", "agent-browser"];
-content	crates/mitsuro-core/src/updater/managed.rs	143	    krusty: Vec<u8>,
-content	crates/mitsuro-core/src/updater/managed.rs	145	    krusty_mako: Option<Vec<u8>>,
-content	crates/mitsuro-core/src/updater/managed.rs	154	    let mut krusty = None;
-content	crates/mitsuro-core/src/updater/managed.rs	156	    let mut krusty_mako = None;
-content	crates/mitsuro-core/src/updater/managed.rs	185	            "krusty" => krusty = Some(contents),
-content	crates/mitsuro-core/src/updater/managed.rs	187	            "krusty-mako" => krusty_mako = Some(contents),
-content	crates/mitsuro-core/src/updater/managed.rs	201	    let krusty = krusty.ok_or_else(|| anyhow!("Release archive is missing krusty"))?;
-content	crates/mitsuro-core/src/updater/managed.rs	216	        krusty,
-content	crates/mitsuro-core/src/updater/managed.rs	218	        krusty_mako,
-content	crates/mitsuro-core/src/updater/managed.rs	268	    write_mode(&stage.join("krusty"), &extracted.krusty, 0o555)?;
-content	crates/mitsuro-core/src/updater/managed.rs	272	    if let Some(compat) = &extracted.krusty_mako {
-content	crates/mitsuro-core/src/updater/managed.rs	273	        write_mode(&stage.join("krusty-mako"), compat, 0o555)?;
-content	crates/mitsuro-core/src/updater/managed.rs	340	    for name in ["mitsuro", "krusty", "mitsuro-hive", "krusty-mako"] {
-content	crates/mitsuro-core/src/updater/managed.rs	351	        } else if name == "mitsuro" || name == "krusty" {
-content	crates/mitsuro-core/src/updater/managed.rs	600	            krusty: b"krusty-bin".to_vec(),
-content	crates/mitsuro-core/src/updater/managed.rs	602	            krusty_mako: Some(b"mako-bin".to_vec()),
-content	crates/mitsuro-core/src/updater/managed.rs	667	            krusty_mako: None,
-content	docs/frontends/mobile-app.md	172	The existing App Store and Play identities remain on their compatibility bundle/package identifier, `io.krusty.mobile`, while product copy and deep links are Mitsuro-first. The EAS project ID ties builds to the Expo dashboard.
-content	crates/mitsuro-core/src/server_instance.rs	286	                identity: "krusty-server".to_string(),
-content	crates/mitsuro-core/src/server_instance.rs	312	            "/opt/krusty",
-content	crates/mitsuro-core/src/server_instance.rs	313	            "/opt/krusty-mako",
+content	crates/mitsuro-cli/src/tui_v2/plugin_dock/emulator.rs	508	        dirs.push(home.join(".config/krusty/gameboy-color/cores"));
+content	crates/mitsuro-cli/src/tui_v2/plugin_dock/emulator.rs	509	        dirs.push(home.join(".krusty/retroarch/cores"));
+content	crates/mitsuro-cli/src/tui_v2/plugin_dock/emulator.rs	539	        dirs.push(home.join(".config/krusty/gameboy-color/roms"));
+content	crates/mitsuro-cli/src/tui_v2/plugin_dock/emulator.rs	540	        dirs.push(home.join(".krusty/retroarch/roms"));
+content	crates/mitsuro-cli/src/tui_v2/plugin_dock/retroarch_worker.rs	681	                h.join(".config/krusty/gameboy-color/saves")
+content	crates/mitsuro-cli/src/tui_v2/projection/tests.rs	188	    assert_eq!(agent_text.join(""), "Checking Hive/Mako next.");
+content	crates/mitsuro-cli/src/tui_v2/services.rs	2669	        assert_eq!(parse_theme_kind("krusty"), None);
+content	crates/mitsuro-cli/tests/compat_command.rs	14	        let compat = Command::new(env!("CARGO_BIN_EXE_krusty"))
+content	crates/mitsuro-core/src/agent/history_policy/mod.rs	546	                        "path": "crates/krusty-core/src/storage",
+content	crates/mitsuro-core/src/agent/orchestrator.rs	3418	        let db_path = temp.path().join("krusty.db");
+content	crates/mitsuro-core/src/agent/orchestrator.rs	3498	        let db_path = temp.path().join("krusty.db");
+content	crates/mitsuro-core/src/agent/orchestrator.rs	3583	        let db_path = temp.path().join("krusty.db");
+content	crates/mitsuro-core/src/agent/run_spec.rs	31	    #[serde(alias = "hive", alias = "mako")]
+content	crates/mitsuro-core/src/agent/user_hooks/executor.rs	555	test -z "$KRUSTY_PLUGIN_ID""#
+content	crates/mitsuro-core/src/server_instance.rs	592	                identity: "krusty-server".to_string(),
+content	crates/mitsuro-core/src/server_instance.rs	627	            "/opt/krusty",
+content	crates/mitsuro-core/src/server_instance.rs	628	            "/opt/krusty-mako",
 content	crates/mitsuro-core/src/storage/database/migrations.rs	62	    /// only exists under the old CHECK enum (e.g. session_type='mako') can land
-content	crates/mitsuro-core/src/storage/database/migrations.rs	169	            .with_context(|| format!("{phase} Mako privacy WAL checkpoint"))?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	172	            "{phase} Mako privacy WAL checkpoint was busy (log_frames={log_frames}, checkpointed_frames={checkpointed_frames})"
-content	crates/mitsuro-core/src/storage/database/migrations.rs	184	            .context("restoring normal SQLite locking after Mako privacy migration")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	191	            .context("releasing exclusive SQLite lock after Mako privacy migration")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	221	                .context("enabling secure deletion for Mako privacy migration")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	224	                .context("reserving exclusive access for Mako privacy migration")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	227	        // The HTTP process and the independently supervised Mako daemon can
-content	crates/mitsuro-core/src/storage/database/migrations.rs	843	        // Migration 20: Autonomous tasks for Mako agent coordination
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1035	                    bundle_id TEXT NOT NULL DEFAULT 'io.krusty.mobile',
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1049	        // Migration 27: Persisted Mako runtime state
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1051	            info!("Running migration 27: Mako runtime state");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1053	                "CREATE TABLE IF NOT EXISTS mako_runtime_state (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1065	                CREATE INDEX IF NOT EXISTS idx_mako_runtime_state_status
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1066	                    ON mako_runtime_state(status);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1067	                CREATE INDEX IF NOT EXISTS idx_mako_runtime_state_next_wake
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1068	                    ON mako_runtime_state(next_wake_at);",
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1070	            .context("Migration 27: Mako runtime state")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1074	        // Migration 28: Persisted Mako run priority
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1076	            info!("Running migration 28: Mako run priority");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1077	            if !Self::column_exists(&tx, "mako_runtime_state", "priority") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1079	                    "ALTER TABLE mako_runtime_state
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1086	        // Migration 29: Persisted Mako crew assignment
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1088	            info!("Running migration 29: Mako crew assignment");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1089	            if !Self::column_exists(&tx, "mako_runtime_state", "crew_slug") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1098	        // Migration 30: Persisted Mako attention item state
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1100	            info!("Running migration 30: Mako attention state");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1102	                "CREATE TABLE IF NOT EXISTS mako_attention_state (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1110	                CREATE INDEX IF NOT EXISTS idx_mako_attention_state_user_scope
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1111	                    ON mako_attention_state(user_scope);",
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1113	            .context("Migration 30: Mako attention state")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1218	        // Migration 35: Database-owned, revisioned Mako identity profiles.
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1220	            info!("Running migration 35: Mako identity profiles");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1223	                CREATE TABLE mako_profiles (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1230	                CREATE UNIQUE INDEX idx_mako_profiles_user
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1231	                    ON mako_profiles(user_id) WHERE user_id IS NOT NULL;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1233	                CREATE TABLE mako_profile_documents (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1240	                    FOREIGN KEY (profile_id) REFERENCES mako_profiles(id) ON DELETE CASCADE
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1243	                CREATE TABLE mako_crew_profiles (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1253	                CREATE TABLE mako_crew_documents (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1261	                        REFERENCES mako_crew_profiles(profile_id, slug) ON DELETE CASCADE
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1265	            .context("Migration 35: Mako identity profiles")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1269	        // Migration 36: Durable Mako controllers, schedules, runs, leases, and event journal.
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1271	            info!("Running migration 36: Durable Mako scheduler");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1274	                CREATE TABLE mako_controllers (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1286	                CREATE INDEX idx_mako_controllers_user ON mako_controllers(user_id);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1287	                CREATE INDEX idx_mako_controllers_status ON mako_controllers(status);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1289	                CREATE TABLE mako_schedules (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1323	                    FOREIGN KEY (controller_id) REFERENCES mako_controllers(id) ON DELETE CASCADE
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1325	                CREATE INDEX idx_mako_schedules_due
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1326	                    ON mako_schedules(status, next_fire_at);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1327	                CREATE INDEX idx_mako_schedules_controller
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1328	                    ON mako_schedules(controller_id, status);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1330	                CREATE TABLE mako_schedule_occurrences (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1342	                    FOREIGN KEY (schedule_id) REFERENCES mako_schedules(id) ON DELETE CASCADE
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1345	                CREATE TABLE mako_runs (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1376	                    FOREIGN KEY (controller_id) REFERENCES mako_controllers(id) ON DELETE CASCADE,
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1378	                    FOREIGN KEY (schedule_id) REFERENCES mako_schedules(id) ON DELETE SET NULL,
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1379	                    FOREIGN KEY (occurrence_id) REFERENCES mako_schedule_occurrences(id) ON DELETE SET NULL
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1381	                CREATE INDEX idx_mako_runs_claim
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1382	                    ON mako_runs(status, available_at, priority DESC, created_at);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1383	                CREATE INDEX idx_mako_runs_controller_status
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1384	                    ON mako_runs(controller_id, status);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1385	                CREATE INDEX idx_mako_runs_concurrency
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1386	                    ON mako_runs(concurrency_key, status) WHERE concurrency_key IS NOT NULL;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1387	                CREATE INDEX idx_mako_runs_lease_expiry
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1388	                    ON mako_runs(lease_expires_at) WHERE lease_expires_at IS NOT NULL;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1389	                CREATE INDEX idx_mako_runs_session ON mako_runs(session_id);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1391	                CREATE TABLE mako_run_attempts (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1408	                    FOREIGN KEY (run_id) REFERENCES mako_runs(id) ON DELETE CASCADE
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1410	                CREATE INDEX idx_mako_run_attempts_run
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1411	                    ON mako_run_attempts(run_id, attempt_no);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1413	                CREATE TABLE mako_daemon_leases (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1422	                CREATE TABLE mako_idempotency_keys (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1433	                CREATE INDEX idx_mako_idempotency_expiry ON mako_idempotency_keys(expires_at);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1435	                CREATE TABLE mako_controller_events (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1447	                    FOREIGN KEY (run_id) REFERENCES mako_runs(id) ON DELETE SET NULL,
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1448	                    FOREIGN KEY (schedule_id) REFERENCES mako_schedules(id) ON DELETE SET NULL
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1450	                CREATE UNIQUE INDEX idx_mako_controller_events_dedupe
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1451	                    ON mako_controller_events(controller_id, dedupe_key)
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1453	                CREATE INDEX idx_mako_controller_events_replay
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1454	                    ON mako_controller_events(controller_id, sequence);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1457	            .context("Migration 36: Durable Mako scheduler")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1463	            info!("Running migration 37: Mako episodic recall");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1503	            .context("Migration 37: Mako episodic recall")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1509	            info!("Running migration 38: Governed Mako learning");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1512	                CREATE TABLE mako_learning_runs (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1524	                CREATE TABLE mako_learning_candidates (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1547	                CREATE INDEX idx_mako_learning_candidates_owner_status
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1548	                    ON mako_learning_candidates(user_id, status, created_at DESC);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1549	                CREATE INDEX idx_mako_learning_candidates_project
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1550	                    ON mako_learning_candidates(project_dir, status);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1553	            .context("Migration 38: Governed Mako learning")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1559	            info!("Running migration 39: Canonical Mako memory");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1747	        // Migration 40: Make every durable Mako run transition produce an
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1752	            info!("Running migration 40: Atomic Mako run transition journal");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1754	            // version without materializing the optional Mako tables. Keep
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1755	            // their upgrade valid; any database with the Mako contract gets
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1757	            if Self::table_exists(&tx, "mako_runs")
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1758	                && Self::table_exists(&tx, "mako_controller_events")
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1762	                CREATE TRIGGER mako_runs_transition_event
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1763	                AFTER UPDATE OF status ON mako_runs
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1766	                    INSERT OR IGNORE INTO mako_controller_events (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1801	                    FROM mako_controller_events
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1806	                .context("Migration 40: atomic Mako run transition journal")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1816	            info!("Running migration 41: Durable Mako control outbox");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1817	            if Self::table_exists(&tx, "mako_controllers")
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1819	                && Self::table_exists(&tx, "mako_runs")
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1823	                ALTER TABLE mako_runs
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1827	                CREATE TABLE mako_control_outbox (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1850	                CREATE INDEX idx_mako_control_outbox_pending
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1851	                    ON mako_control_outbox(status, available_at, created_at);
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1854	                .context("Migration 41: durable Mako control outbox")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1859	        // Migration 42: Repair the atomic Mako transition journal for
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1866	            info!("Running migration 42: Complete atomic Mako transition journal");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1872	                DROP TRIGGER IF EXISTS mako_runs_transition_event;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1883	                         FROM mako_controller_events
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1917	                .context("Migration 42: complete atomic Mako transition journal")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1922	        // Migration 43: Replace legacy Mako execution payloads with a
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1927	            info!("Running migration 43: Redact legacy Mako execution journal");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1928	            if Self::table_exists(&tx, "mako_controller_events")
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1929	                && Self::column_exists(&tx, "mako_controller_events", "payload_json")
-content	crates/mitsuro-core/src/storage/database/migrations.rs	1933	                    UPDATE mako_controller_events
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2052	                .context("Migration 43: redact legacy Mako controller events")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2055	            if Self::table_exists(&tx, "mako_runs") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2056	                if Self::column_exists(&tx, "mako_runs", "last_error") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2058	                        "UPDATE mako_runs
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2064	                if Self::column_exists(&tx, "mako_runs", "last_stop_reason") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2080	                if Self::column_exists(&tx, "mako_runs", "outcome_json") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2083	                        UPDATE mako_runs
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2101	            if Self::table_exists(&tx, "mako_run_attempts") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2102	                if Self::column_exists(&tx, "mako_run_attempts", "error") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2104	                        "UPDATE mako_run_attempts
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2110	                if Self::column_exists(&tx, "mako_run_attempts", "stop_reason") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2127	            if Self::table_exists(&tx, "mako_runtime_state")
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2128	                && Self::column_exists(&tx, "mako_runtime_state", "last_error")
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2131	                    "UPDATE mako_runtime_state
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2137	            if Self::table_exists(&tx, "mako_control_outbox") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2138	                if Self::column_exists(&tx, "mako_control_outbox", "last_error") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2140	                        "UPDATE mako_control_outbox
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2146	                if Self::column_exists(&tx, "mako_control_outbox", "payload_json") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2149	                        UPDATE mako_control_outbox
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2179	                    DROP TRIGGER IF EXISTS mako_runs_transition_event;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2180	                    CREATE TRIGGER mako_runs_transition_event
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2181	                    AFTER UPDATE OF status ON mako_runs
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2184	                        INSERT OR IGNORE INTO mako_controller_events (
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2190	                             FROM mako_controller_events
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2225	                .context("Migration 43: install privacy-safe Mako transition journal")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2239	                .context("physically erasing legacy Mako journal payloads")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2248	            .context("acquiring Mako privacy-cleanup checkpoint lock")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2254	            .context("recording completed Mako privacy cleanup")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2288	        // Migration 46: provider-aware model identity on durable Mako schedules.
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2294	            info!("Running migration 46: provider-aware Mako schedule model identity");
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2295	            let mako_model_tx =
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2297	                    .context("acquiring Mako model identity migration lock")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2298	            if Self::table_exists(&mako_model_tx, "mako_schedules") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2299	                if !Self::column_exists(&mako_model_tx, "mako_schedules", "model_key_json") {
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2300	                    mako_model_tx
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2301	                        .execute_batch("ALTER TABLE mako_schedules ADD COLUMN model_key_json TEXT;")
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2302	                        .context("Migration 46: add Mako schedule model key")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2304	                if !Self::column_exists(&mako_model_tx, "mako_schedules", "model_catalog_revision")
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2308	                            "ALTER TABLE mako_schedules ADD COLUMN model_catalog_revision TEXT;",
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2310	                        .context("Migration 46: add Mako schedule model catalog revision")?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2313	            mako_model_tx.execute(
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2317	            mako_model_tx.commit()?;
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2611	                        bundle_id TEXT NOT NULL DEFAULT 'io.krusty.mobile',
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2894	        // - Backend tables created as mako_* are renamed to hive_*
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2911	                ("mako_runtime_state", "hive_runtime_state"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2912	                ("mako_attention_state", "hive_attention_state"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2913	                ("mako_profiles", "hive_profiles"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2914	                ("mako_profile_documents", "hive_profile_documents"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2915	                ("mako_crew_profiles", "hive_crew_profiles"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2916	                ("mako_crew_documents", "hive_crew_documents"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2917	                ("mako_controllers", "hive_controllers"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2918	                ("mako_schedules", "hive_schedules"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2919	                ("mako_schedule_occurrences", "hive_schedule_occurrences"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2920	                ("mako_runs", "hive_runs"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2921	                ("mako_run_attempts", "hive_run_attempts"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2922	                ("mako_daemon_leases", "hive_daemon_leases"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2923	                ("mako_idempotency_keys", "hive_idempotency_keys"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2924	                ("mako_controller_events", "hive_controller_events"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2925	                ("mako_learning_runs", "hive_learning_runs"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2926	                ("mako_learning_candidates", "hive_learning_candidates"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2927	                ("mako_control_outbox", "hive_control_outbox"),
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2943	                &["'mako'"],
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2945	                &[("session_type", "mako", "hive")],
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2952	                    &["'mako'"],
-content	crates/mitsuro-core/src/storage/database/migrations.rs	2954	                    &[("namespace", "mako", "hive")],
-content	crates/mitsuro-core/src/storage/database/mod.rs	36	        // lock. The server and Mako daemon commonly initialize together.
-content	crates/mitsuro-core/src/storage/database/mod.rs	37	        // Startup can legitimately overlap between the HTTP server, the Mako
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	312	fn migrations_35_through_44_create_mako_backend_contracts() {
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	421	fn migration_43_redacts_legacy_mako_payloads_and_physically_erases_secrets() {
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	422	    const SENTINEL: &str = "MAKO_LEGACY_SECRET_SENTINEL_43";
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	424	    let db_path = temp_dir.path().join("legacy-mako-privacy.db");
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	431	                 'session-privacy', 'Mako', '2026-07-17T00:00:00.000000Z',
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	536	    // Privacy migration 43 still targets legacy mako_* table names. Put the
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	542	            ALTER TABLE hive_controllers RENAME TO mako_controllers;
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	543	            ALTER TABLE hive_runs RENAME TO mako_runs;
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	544	            ALTER TABLE hive_run_attempts RENAME TO mako_run_attempts;
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	545	            ALTER TABLE hive_controller_events RENAME TO mako_controller_events;
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	546	            ALTER TABLE hive_runtime_state RENAME TO mako_runtime_state;
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	547	            ALTER TABLE hive_control_outbox RENAME TO mako_control_outbox;
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	634	    const SENTINEL: &str = "MAKO_CRASH_WINDOW_SECRET_SENTINEL_44";
-content	crates/mitsuro-core/src/storage/database_tests/core.rs	636	    let db_path = temp_dir.path().join("mako-privacy-crash-window.db");
-content	crates/mitsuro-core/src/storage/database_tests/migrations.rs	200	         CREATE TABLE mako_schedules (
-content	crates/mitsuro-core/src/storage/database_tests/migrations.rs	204	         INSERT INTO mako_schedules (id, model) VALUES ('legacy', 'shared-model');",
+content	crates/mitsuro-core/src/storage/database/migrations.rs	228	            .with_context(|| format!("{phase} Mako privacy WAL checkpoint"))?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	231	            "{phase} Mako privacy WAL checkpoint was busy (log_frames={log_frames}, checkpointed_frames={checkpointed_frames})"
+content	crates/mitsuro-core/src/storage/database/migrations.rs	243	            .context("restoring normal SQLite locking after Mako privacy migration")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	250	            .context("releasing exclusive SQLite lock after Mako privacy migration")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	280	                .context("enabling secure deletion for Mako privacy migration")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	283	                .context("reserving exclusive access for Mako privacy migration")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	286	        // The HTTP process and the independently supervised Mako daemon can
+content	crates/mitsuro-core/src/storage/database/migrations.rs	323	                .context("enabling secure deletion for Mako privacy migration")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	326	                .context("reserving exclusive access for Mako privacy migration")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	902	        // Migration 20: Autonomous tasks for Mako agent coordination
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1094	                    bundle_id TEXT NOT NULL DEFAULT 'io.krusty.mobile',
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1108	        // Migration 27: Persisted Mako runtime state
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1110	            info!("Running migration 27: Mako runtime state");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1112	                "CREATE TABLE IF NOT EXISTS mako_runtime_state (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1124	                CREATE INDEX IF NOT EXISTS idx_mako_runtime_state_status
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1125	                    ON mako_runtime_state(status);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1126	                CREATE INDEX IF NOT EXISTS idx_mako_runtime_state_next_wake
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1127	                    ON mako_runtime_state(next_wake_at);",
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1129	            .context("Migration 27: Mako runtime state")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1133	        // Migration 28: Persisted Mako run priority
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1135	            info!("Running migration 28: Mako run priority");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1136	            if !Self::column_exists(&tx, "mako_runtime_state", "priority") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1138	                    "ALTER TABLE mako_runtime_state
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1145	        // Migration 29: Persisted Mako crew assignment
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1147	            info!("Running migration 29: Mako crew assignment");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1148	            if !Self::column_exists(&tx, "mako_runtime_state", "crew_slug") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1150	                    "ALTER TABLE mako_runtime_state
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1157	        // Migration 30: Persisted Mako attention item state
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1159	            info!("Running migration 30: Mako attention state");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1161	                "CREATE TABLE IF NOT EXISTS mako_attention_state (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1169	                CREATE INDEX IF NOT EXISTS idx_mako_attention_state_user_scope
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1170	                    ON mako_attention_state(user_scope);",
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1172	            .context("Migration 30: Mako attention state")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1277	        // Migration 35: Database-owned, revisioned Mako identity profiles.
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1279	            info!("Running migration 35: Mako identity profiles");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1282	                CREATE TABLE mako_profiles (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1289	                CREATE UNIQUE INDEX idx_mako_profiles_user
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1290	                    ON mako_profiles(user_id) WHERE user_id IS NOT NULL;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1292	                CREATE TABLE mako_profile_documents (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1299	                    FOREIGN KEY (profile_id) REFERENCES mako_profiles(id) ON DELETE CASCADE
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1302	                CREATE TABLE mako_crew_profiles (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1309	                    FOREIGN KEY (profile_id) REFERENCES mako_profiles(id) ON DELETE CASCADE
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1312	                CREATE TABLE mako_crew_documents (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1320	                        REFERENCES mako_crew_profiles(profile_id, slug) ON DELETE CASCADE
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1324	            .context("Migration 35: Mako identity profiles")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1328	        // Migration 36: Durable Mako controllers, schedules, runs, leases, and event journal.
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1330	            info!("Running migration 36: Durable Mako scheduler");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1333	                CREATE TABLE mako_controllers (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1345	                CREATE INDEX idx_mako_controllers_user ON mako_controllers(user_id);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1346	                CREATE INDEX idx_mako_controllers_status ON mako_controllers(status);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1348	                CREATE TABLE mako_schedules (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1382	                    FOREIGN KEY (controller_id) REFERENCES mako_controllers(id) ON DELETE CASCADE
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1384	                CREATE INDEX idx_mako_schedules_due
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1385	                    ON mako_schedules(status, next_fire_at);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1386	                CREATE INDEX idx_mako_schedules_controller
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1387	                    ON mako_schedules(controller_id, status);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1389	                CREATE TABLE mako_schedule_occurrences (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1401	                    FOREIGN KEY (schedule_id) REFERENCES mako_schedules(id) ON DELETE CASCADE
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1404	                CREATE TABLE mako_runs (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1435	                    FOREIGN KEY (controller_id) REFERENCES mako_controllers(id) ON DELETE CASCADE,
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1437	                    FOREIGN KEY (schedule_id) REFERENCES mako_schedules(id) ON DELETE SET NULL,
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1438	                    FOREIGN KEY (occurrence_id) REFERENCES mako_schedule_occurrences(id) ON DELETE SET NULL
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1440	                CREATE INDEX idx_mako_runs_claim
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1441	                    ON mako_runs(status, available_at, priority DESC, created_at);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1442	                CREATE INDEX idx_mako_runs_controller_status
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1443	                    ON mako_runs(controller_id, status);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1444	                CREATE INDEX idx_mako_runs_concurrency
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1445	                    ON mako_runs(concurrency_key, status) WHERE concurrency_key IS NOT NULL;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1446	                CREATE INDEX idx_mako_runs_lease_expiry
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1447	                    ON mako_runs(lease_expires_at) WHERE lease_expires_at IS NOT NULL;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1448	                CREATE INDEX idx_mako_runs_session ON mako_runs(session_id);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1450	                CREATE TABLE mako_run_attempts (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1467	                    FOREIGN KEY (run_id) REFERENCES mako_runs(id) ON DELETE CASCADE
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1469	                CREATE INDEX idx_mako_run_attempts_run
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1470	                    ON mako_run_attempts(run_id, attempt_no);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1472	                CREATE TABLE mako_daemon_leases (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1481	                CREATE TABLE mako_idempotency_keys (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1492	                CREATE INDEX idx_mako_idempotency_expiry ON mako_idempotency_keys(expires_at);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1494	                CREATE TABLE mako_controller_events (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1505	                    FOREIGN KEY (controller_id) REFERENCES mako_controllers(id) ON DELETE CASCADE,
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1506	                    FOREIGN KEY (run_id) REFERENCES mako_runs(id) ON DELETE SET NULL,
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1507	                    FOREIGN KEY (schedule_id) REFERENCES mako_schedules(id) ON DELETE SET NULL
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1509	                CREATE UNIQUE INDEX idx_mako_controller_events_dedupe
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1510	                    ON mako_controller_events(controller_id, dedupe_key)
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1512	                CREATE INDEX idx_mako_controller_events_replay
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1513	                    ON mako_controller_events(controller_id, sequence);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1516	            .context("Migration 36: Durable Mako scheduler")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1522	            info!("Running migration 37: Mako episodic recall");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1562	            .context("Migration 37: Mako episodic recall")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1568	            info!("Running migration 38: Governed Mako learning");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1571	                CREATE TABLE mako_learning_runs (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1583	                CREATE TABLE mako_learning_candidates (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1606	                CREATE INDEX idx_mako_learning_candidates_owner_status
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1607	                    ON mako_learning_candidates(user_id, status, created_at DESC);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1608	                CREATE INDEX idx_mako_learning_candidates_project
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1609	                    ON mako_learning_candidates(project_dir, status);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1612	            .context("Migration 38: Governed Mako learning")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1618	            info!("Running migration 39: Canonical Mako memory");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1806	        // Migration 40: Make every durable Mako run transition produce an
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1811	            info!("Running migration 40: Atomic Mako run transition journal");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1813	            // version without materializing the optional Mako tables. Keep
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1814	            // their upgrade valid; any database with the Mako contract gets
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1816	            if Self::table_exists(&tx, "mako_runs")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1817	                && Self::table_exists(&tx, "mako_controller_events")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1821	                CREATE TRIGGER mako_runs_transition_event
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1822	                AFTER UPDATE OF status ON mako_runs
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1825	                    INSERT OR IGNORE INTO mako_controller_events (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1860	                    FROM mako_controller_events
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1865	                .context("Migration 40: atomic Mako run transition journal")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1875	            info!("Running migration 41: Durable Mako control outbox");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1876	            if Self::table_exists(&tx, "mako_controllers")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1878	                && Self::table_exists(&tx, "mako_runs")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1882	                ALTER TABLE mako_runs
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1886	                CREATE TABLE mako_control_outbox (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1905	                    FOREIGN KEY (controller_id) REFERENCES mako_controllers(id) ON DELETE CASCADE,
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1907	                    FOREIGN KEY (run_id) REFERENCES mako_runs(id) ON DELETE CASCADE
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1909	                CREATE INDEX idx_mako_control_outbox_pending
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1910	                    ON mako_control_outbox(status, available_at, created_at);
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1913	                .context("Migration 41: durable Mako control outbox")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1918	        // Migration 42: Repair the atomic Mako transition journal for
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1925	            info!("Running migration 42: Complete atomic Mako transition journal");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1926	            if Self::table_exists(&tx, "mako_runs")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1927	                && Self::table_exists(&tx, "mako_controller_events")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1931	                DROP TRIGGER IF EXISTS mako_runs_transition_event;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1932	                CREATE TRIGGER mako_runs_transition_event
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1933	                AFTER UPDATE OF status ON mako_runs
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1936	                    INSERT OR IGNORE INTO mako_controller_events (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1942	                         FROM mako_controller_events
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1976	                .context("Migration 42: complete atomic Mako transition journal")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1981	        // Migration 43: Replace legacy Mako execution payloads with a
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1986	            info!("Running migration 43: Redact legacy Mako execution journal");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1987	            if Self::table_exists(&tx, "mako_controller_events")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1988	                && Self::column_exists(&tx, "mako_controller_events", "payload_json")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	1992	                    UPDATE mako_controller_events
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2111	                .context("Migration 43: redact legacy Mako controller events")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2114	            if Self::table_exists(&tx, "mako_runs") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2115	                if Self::column_exists(&tx, "mako_runs", "last_error") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2117	                        "UPDATE mako_runs
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2123	                if Self::column_exists(&tx, "mako_runs", "last_stop_reason") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2125	                        "UPDATE mako_runs
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2139	                if Self::column_exists(&tx, "mako_runs", "outcome_json") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2142	                        UPDATE mako_runs
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2160	            if Self::table_exists(&tx, "mako_run_attempts") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2161	                if Self::column_exists(&tx, "mako_run_attempts", "error") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2163	                        "UPDATE mako_run_attempts
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2169	                if Self::column_exists(&tx, "mako_run_attempts", "stop_reason") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2171	                        "UPDATE mako_run_attempts
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2186	            if Self::table_exists(&tx, "mako_runtime_state")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2187	                && Self::column_exists(&tx, "mako_runtime_state", "last_error")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2190	                    "UPDATE mako_runtime_state
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2196	            if Self::table_exists(&tx, "mako_control_outbox") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2197	                if Self::column_exists(&tx, "mako_control_outbox", "last_error") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2199	                        "UPDATE mako_control_outbox
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2205	                if Self::column_exists(&tx, "mako_control_outbox", "payload_json") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2208	                        UPDATE mako_control_outbox
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2233	            if Self::table_exists(&tx, "mako_runs")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2234	                && Self::table_exists(&tx, "mako_controller_events")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2238	                    DROP TRIGGER IF EXISTS mako_runs_transition_event;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2239	                    CREATE TRIGGER mako_runs_transition_event
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2240	                    AFTER UPDATE OF status ON mako_runs
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2243	                        INSERT OR IGNORE INTO mako_controller_events (
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2249	                             FROM mako_controller_events
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2284	                .context("Migration 43: install privacy-safe Mako transition journal")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2298	                .context("physically erasing legacy Mako journal payloads")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2307	            .context("acquiring Mako privacy-cleanup checkpoint lock")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2313	            .context("recording completed Mako privacy cleanup")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2347	        // Migration 46: provider-aware model identity on durable Mako schedules.
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2353	            info!("Running migration 46: provider-aware Mako schedule model identity");
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2354	            let mako_model_tx =
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2356	                    .context("acquiring Mako model identity migration lock")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2357	            if Self::table_exists(&mako_model_tx, "mako_schedules") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2358	                if !Self::column_exists(&mako_model_tx, "mako_schedules", "model_key_json") {
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2359	                    mako_model_tx
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2360	                        .execute_batch("ALTER TABLE mako_schedules ADD COLUMN model_key_json TEXT;")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2361	                        .context("Migration 46: add Mako schedule model key")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2363	                if !Self::column_exists(&mako_model_tx, "mako_schedules", "model_catalog_revision")
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2365	                    mako_model_tx
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2367	                            "ALTER TABLE mako_schedules ADD COLUMN model_catalog_revision TEXT;",
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2369	                        .context("Migration 46: add Mako schedule model catalog revision")?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2372	            mako_model_tx.execute(
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2376	            mako_model_tx.commit()?;
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2670	                        bundle_id TEXT NOT NULL DEFAULT 'io.krusty.mobile',
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2953	        // - Backend tables created as mako_* are renamed to hive_*
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2970	                ("mako_runtime_state", "hive_runtime_state"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2971	                ("mako_attention_state", "hive_attention_state"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2972	                ("mako_profiles", "hive_profiles"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2973	                ("mako_profile_documents", "hive_profile_documents"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2974	                ("mako_crew_profiles", "hive_crew_profiles"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2975	                ("mako_crew_documents", "hive_crew_documents"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2976	                ("mako_controllers", "hive_controllers"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2977	                ("mako_schedules", "hive_schedules"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2978	                ("mako_schedule_occurrences", "hive_schedule_occurrences"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2979	                ("mako_runs", "hive_runs"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2980	                ("mako_run_attempts", "hive_run_attempts"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2981	                ("mako_daemon_leases", "hive_daemon_leases"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2982	                ("mako_idempotency_keys", "hive_idempotency_keys"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2983	                ("mako_controller_events", "hive_controller_events"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2984	                ("mako_learning_runs", "hive_learning_runs"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2985	                ("mako_learning_candidates", "hive_learning_candidates"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	2986	                ("mako_control_outbox", "hive_control_outbox"),
+content	crates/mitsuro-core/src/storage/database/migrations.rs	3002	                &["'mako'"],
+content	crates/mitsuro-core/src/storage/database/migrations.rs	3004	                &[("session_type", "mako", "hive")],
+content	crates/mitsuro-core/src/storage/database/migrations.rs	3011	                    &["'mako'"],
+content	crates/mitsuro-core/src/storage/database/migrations.rs	3013	                    &[("namespace", "mako", "hive")],
+content	crates/mitsuro-core/src/storage/database/mod.rs	39	        // lock. The server and Mako daemon commonly initialize together.
+content	crates/mitsuro-core/src/storage/database/mod.rs	40	        // Startup can legitimately overlap between the HTTP server, the Mako
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	500	fn migrations_35_through_44_create_mako_backend_contracts() {
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	609	fn migration_43_redacts_legacy_mako_payloads_and_physically_erases_secrets() {
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	610	    const SENTINEL: &str = "MAKO_LEGACY_SECRET_SENTINEL_43";
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	612	    let db_path = temp_dir.path().join("legacy-mako-privacy.db");
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	619	                 'session-privacy', 'Mako', '2026-07-17T00:00:00.000000Z',
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	724	    // Privacy migration 43 still targets legacy mako_* table names. Put the
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	730	            ALTER TABLE hive_controllers RENAME TO mako_controllers;
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	731	            ALTER TABLE hive_runs RENAME TO mako_runs;
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	732	            ALTER TABLE hive_run_attempts RENAME TO mako_run_attempts;
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	733	            ALTER TABLE hive_controller_events RENAME TO mako_controller_events;
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	734	            ALTER TABLE hive_runtime_state RENAME TO mako_runtime_state;
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	735	            ALTER TABLE hive_control_outbox RENAME TO mako_control_outbox;
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	822	    const SENTINEL: &str = "MAKO_CRASH_WINDOW_SECRET_SENTINEL_44";
+content	crates/mitsuro-core/src/storage/database_tests/core.rs	824	    let db_path = temp_dir.path().join("mako-privacy-crash-window.db");
+content	crates/mitsuro-core/src/storage/database_tests/migrations.rs	51	         CREATE TABLE mako_schedules (
+content	crates/mitsuro-core/src/storage/database_tests/migrations.rs	55	         INSERT INTO mako_schedules (id, model) VALUES ('legacy', 'shared-model');",
 content	crates/mitsuro-core/src/storage/memories/model.rs	55	    #[serde(alias = "mako")]
-content	crates/mitsuro-core/src/storage/project_settings.rs	201	    #[serde(alias = "mako")]
-content	crates/mitsuro-core/src/storage/sessions/types.rs	51	    #[serde(alias = "mako")]
-content	crates/mitsuro-core/src/storage/sessions/types.rs	86	            serde_json::from_str::<SessionType>(r#""mako""#).unwrap(),
-content	crates/mitsuro-core/src/storage/sessions/types.rs	89	        assert_eq!(SessionType::from_str("mako").unwrap(), SessionType::Hive);
-content	crates/mitsuro-core/src/tools/implementations/agent/single.rs	1341	            db_path: Some(temp.path().join("krusty.db")),
-content	crates/mitsuro-hive-protocol/src/auth.rs	22	const LEGACY_V1_HELLO_DOMAIN: &str = "mako-ipc-hello-v1";
-content	crates/mitsuro-hive-protocol/src/auth.rs	23	const LEGACY_V1_ACK_DOMAIN: &str = "mako-ipc-ack-v1";
-content	crates/mitsuro-hive-protocol/src/auth.rs	498	            b"mako-ipc-hello-v1\n1.2\nclient\nnonce\n7"
-content	crates/mitsuro-hive-protocol/src/auth.rs	509	            b"mako-ipc-ack-v1\n1.2\ninstance\ndaemon\nclient-nonce\nserver-nonce\n9"
-content	crates/mitsuro-hive/Cargo.toml	33	name = "krusty-mako"
-content	crates/mitsuro-hive/Cargo.toml	34	path = "src/bin/krusty-mako.rs"
-content	crates/mitsuro-hive/src/bin/krusty-mako.rs	6	    eprintln!("`krusty-mako` is deprecated; use `mitsuro-hive`");
-content	crates/mitsuro-hive/src/legacy_identity.rs	9	        format!("krusty:mako:controller:{session_id}").as_bytes(),
-content	crates/mitsuro-hive/src/legacy_identity.rs	17	        format!("krusty:mako:tool-approval:{controller_id}:{run_id}:{tool_call_id}").as_bytes(),
-content	crates/mitsuro-hive/src/legacy_identity.rs	31	            "krusty:mako:pending-message:{user_id}:{client_kind}:{session_id}:{idempotency_key}"
-content	crates/mitsuro-hive/src/legacy_identity.rs	41	        format!("mako:{kind}:{schedule_id}:{timestamp_micros}").as_bytes(),
-content	crates/mitsuro-server/src/apns.rs	1255	        assert_eq!(json["aps"]["category"], "MAKO_SESSION");
-content	crates/mitsuro-server/src/apns.rs	1256	        assert_eq!(json["type"], "mako_update");
-content	crates/mitsuro-server/src/apns.rs	1257	        assert_eq!(json["focus"], "mako");
-content	crates/mitsuro-server/src/apns.rs	1258	        assert_eq!(json["eventType"], "mako_update");
-content	crates/mitsuro-server/src/child_wake.rs	742	        let db_path = temp.path().join("krusty.db");
-content	crates/mitsuro-server/src/legacy_identity.rs	6	pub(crate) const HIVE_API_PREFIX: &str = "/mako";
-content	crates/mitsuro-server/src/legacy_identity.rs	7	pub(crate) const HIVE_SESSION_TYPE: &str = "mako";
-content	crates/mitsuro-server/src/legacy_identity.rs	8	pub(crate) const HIVE_PUSH_EVENT: &str = "mako_update";
-content	crates/mitsuro-server/src/legacy_identity.rs	9	pub(crate) const HIVE_NOTIFICATION_FOCUS: &str = "mako";
-content	crates/mitsuro-server/src/legacy_identity.rs	10	pub(crate) const HIVE_APNS_CATEGORY: &str = "MAKO_SESSION";
-content	crates/mitsuro-server/src/legacy_identity.rs	11	pub(crate) const APNS_BUNDLE_ID: &str = "io.krusty.mobile";
-content	crates/mitsuro-server/src/legacy_identity.rs	12	pub(crate) const OAUTH_RESULT_STORAGE_KEY: &str = "krusty:oauth-result";
-content	crates/mitsuro-server/src/legacy_identity.rs	13	pub(crate) const OAUTH_RESULT_CHANNEL: &str = "krusty:oauth";
-content	crates/mitsuro-server/src/legacy_identity.rs	14	pub(crate) const OAUTH_COMPLETE_EVENT_TYPE: &str = "krusty-oauth-complete";
-content	crates/mitsuro-server/src/legacy_identity.rs	20	/// Canonical `/hive` and deprecated `/mako` routes have their own fixed DTOs.
-content	crates/mitsuro-server/src/push.rs	895	        assert_eq!(delivery.category.as_deref(), Some("MAKO_SESSION"));
-content	crates/mitsuro-server/src/push.rs	898	            "mako_update"
-content	crates/mitsuro-server/src/push.rs	902	            "mako"
-content	crates/mitsuro-server/src/routes/chat/session.rs	463	        // Preserve the legacy KRUSTY_PROVIDER + custom-slug bootstrap path.
-content	crates/mitsuro-server/src/routes/chat/session.rs	821	            SessionType::Code => None, // uses default Krusty coding assistant prompt
-content	crates/mitsuro-server/src/routes/chat/tests.rs	50	    let db_path = temp_dir.join("krusty.db");
-content	crates/mitsuro-server/src/routes/chat/tests.rs	263	async fn chat_rejects_mako_creation_and_daemon_owned_metadata_overrides() {
-content	crates/mitsuro-server/src/routes/chat/tests.rs	269	            "Daemon Mako",
-content	crates/mitsuro-server/src/routes/chat/tests.rs	280	    let new_mako = chat(
-content	crates/mitsuro-server/src/routes/chat/tests.rs	304	    assert!(matches!(new_mako, Err(AppError::Conflict(_))));
-content	crates/mitsuro-server/src/routes/chat/tests.rs	721	    std::fs::create_dir_all(project_dir.join(".krusty"))
-content	crates/mitsuro-server/src/routes/chat/tests.rs	756	        project_dir.join(".krusty/settings.json"),
-content	crates/mitsuro-server/src/routes/hive/tests.rs	176	    assert_eq!(legacy.session_type, "mako");
-content	crates/mitsuro-server/src/routes/sessions/tests.rs	50	    let db_path = temp_dir.join("krusty.db");
-content	crates/mitsuro-server/src/routes/sessions/tests.rs	272	            title: Some("Orphan Mako".into()),
-content	crates/mitsuro-server/src/routes/sessions/tests.rs	293	            "Daemon Mako",
-content	crates/mitsuro-server/src/routes/sessions/tests.rs	302	        .expect("test Mako session should create");
-content	crates/mitsuro-server/src/routes/sessions/tests.rs	342	        "Daemon Mako"
-content	crates/mitsuro-server/src/routes/sessions/tests.rs	1196	                    "question": "Which environment should Krusty continue against?",
-content	crates/mitsuro-server/src/types/sessions.rs	100	        assert_eq!(serde_json::to_value(legacy).expect("legacy wire"), "mako");
+content	crates/mitsuro-core/src/storage/memories/model.rs	117	            "hive" | "mako" => Ok(Self::Hive),
+content	crates/mitsuro-core/src/storage/project_settings.rs	156	    #[serde(alias = "mako")]
+content	crates/mitsuro-core/src/storage/sessions/types.rs	64	    #[serde(alias = "mako")]
+content	crates/mitsuro-core/src/storage/sessions/types.rs	85	            "hive" | "mako" => Ok(SessionType::Hive),
+content	crates/mitsuro-core/src/storage/sessions/types.rs	99	            serde_json::from_str::<SessionType>(r#""mako""#).unwrap(),
+content	crates/mitsuro-core/src/storage/sessions/types.rs	102	        assert_eq!(SessionType::from_str("mako").unwrap(), SessionType::Hive);
+content	crates/mitsuro-server/src/routes/chat/session.rs	457	        // Preserve the legacy KRUSTY_PROVIDER + custom-slug bootstrap path.
+content	crates/mitsuro-server/src/routes/chat/tests.rs	44	    let db_path = temp_dir.join("krusty.db");
+content	crates/mitsuro-server/src/routes/sessions/tests.rs	47	    let db_path = temp_dir.join("krusty.db");
+content	crates/mitsuro-server/src/routes/sessions/tests.rs	571	            title: Some("Orphan Mako".into()),
+content	crates/mitsuro-server/src/routes/sessions/tests.rs	592	            "Daemon Mako",
+content	crates/mitsuro-server/src/routes/sessions/tests.rs	601	        .expect("test Mako session should create");
+content	crates/mitsuro-server/src/routes/sessions/tests.rs	652	        "Daemon Mako"
+content	crates/mitsuro-server/src/routes/sessions/tests.rs	1529	                    "question": "Which environment should Krusty continue against?",
 content	deploy/systemd/mitsuro-hive.service	33	ReadWritePaths=-%t/mitsuro -%h/.mitsuro -%h/.krusty -%h/Work -%h/.cargo -%h/.bun -%h/.cache -%h/.npm -%h/.local/share
+content	docs/frontends/mobile-app.md	170	The existing App Store and Play identities remain on their compatibility bundle/package identifier, `io.krusty.mobile`, while product copy and deep links are Mitsuro-first. The EAS project ID ties builds to the Expo dashboard.
 content	docs/interfaces/hive.md	53	The deprecated `krusty hive` spelling remains a tested alias for existing
 content	docs/interfaces/server-api.md	115	`/api/hive` is the canonical autonomous API namespace. `/api/mako` remains the
 content	docs/migration/RELEASE-0.9.21-TONIGHT.md	9	1. **Apple pipeline stays `io.krusty.mobile`** (APNS, TestFlight continuity).
@@ -521,8 +385,8 @@ content	docs/migration/UNIFY-STAGING-PLAN-20260802.md	262	- [x] No product Krust
 content	docs/migration/UNIFY-STAGING-PLAN-20260802.md	314	- Renamed product plane `MakoPlane` â†’ `HivePlane` and aligned package aliases to `@mitsuro/*`.
 content	docs/migration/UNIFY-STAGING-PLAN-20260802.md	318	- Audit: no non-mako unique files missing on staging.
 content	docs/migration/UNIFY-STAGING-PLAN-20260802.md	320	- Mobile branch remaining tip deltas are **behind** identity rename (legacy `mako/` paths) and are intentionally **not** reintroduced.
-content	docs/operations/build-and-deploy.md	93	`krusty-x86_64-pc-windows-msvc.zip` with an independently named checksum
-content	docs/operations/build-and-deploy.md	96	contains only `mitsuro.exe`; the old archive contains only `krusty.exe`, whose
+content	docs/operations/build-and-deploy.md	129	`krusty-x86_64-pc-windows-msvc.zip` with an independently named checksum
+content	docs/operations/build-and-deploy.md	132	contains only `mitsuro.exe`; the old archive contains only `krusty.exe`, whose
 content	docs/plans/2026-07-31-agent-orchestration-completion.md	9	**Runtime authority at plan time:** `krusty serve` PID 216212, binary
 content	docs/plans/2026-07-31-agent-orchestration-completion.md	10	`~/.local/bin/.krusty-releases/death-loop-remediation-20260731-074236/krusty`
 content	docs/plans/2026-07-31-agent-orchestration-completion.md	11	(v0.9.20, matches `target/release/krusty`)
@@ -545,145 +409,25 @@ content	install.sh	32	LEGACY_MARKER_BASENAME=".krusty-systemd-managed"
 content	install.sh	33	LEGACY_HIVE_SOCKET_UNIT="krusty-mako.socket"
 content	install.sh	34	LEGACY_HIVE_SERVICE_UNIT="krusty-mako.service"
 content	install.sh	35	LEGACY_SERVE_UNIT="krusty-serve.service"
-content	install.sh	973	        krusty-desktop|krusty-desktop.exe|Krusty|Krusty.exe)
-content	packages/api/src/client.ts	364					`${this.baseUrl}/api/mako/capabilities`,
-content	packages/api/src/client.ts	381					`${this.baseUrl}/api/mako/sessions`,
-content	packages/api/src/compatibility.ts	9	export { MitsuroApiError as KrustyApiError } from './client';
-content	packages/api/src/compatibility.ts	12		MitsuroClientConfig as KrustyClientConfig,
-content	packages/api/src/compatibility.ts	13		MitsuroRequestDiagnostic as KrustyRequestDiagnostic,
-content	packages/api/src/compatibility.ts	14		MitsuroRequestDiagnosticOutcome as KrustyRequestDiagnosticOutcome,
-content	packages/api/src/compatibility.ts	19		HiveAttentionItem as MakoAttentionItem,
-content	packages/api/src/compatibility.ts	20		HiveAttentionItemKind as MakoAttentionItemKind,
-content	packages/api/src/compatibility.ts	21		HiveAttentionResponse as MakoAttentionResponse,
-content	packages/api/src/compatibility.ts	22		HiveAttentionSection as MakoAttentionSection,
-content	packages/api/src/compatibility.ts	23		HiveBootstrapResponse as MakoBootstrapResponse,
-content	packages/api/src/compatibility.ts	24		HiveCadenceSummary as MakoCadenceSummary,
-content	packages/api/src/compatibility.ts	25		HiveChannelItem as MakoChannelItem,
-content	packages/api/src/compatibility.ts	26		HiveChannelKind as MakoChannelKind,
-content	packages/api/src/compatibility.ts	27		HiveChannelStatus as MakoChannelStatus,
-content	packages/api/src/compatibility.ts	28		HiveChannelsResponse as MakoChannelsResponse,
-content	packages/api/src/compatibility.ts	29		HiveCrewDocumentKind as MakoCrewDocumentKind,
-content	packages/api/src/compatibility.ts	30		HiveCrewMember as MakoCrewMember,
-content	packages/api/src/compatibility.ts	31		HiveCrewResponse as MakoCrewResponse,
-content	packages/api/src/compatibility.ts	32		HiveCrewRuntimeMember as MakoCrewRuntimeMember,
-content	packages/api/src/compatibility.ts	33		HiveCrewRuntimeStatus as MakoCrewRuntimeStatus,
-content	packages/api/src/compatibility.ts	34		HiveCurrentResponse as MakoCurrentResponse,
-content	packages/api/src/compatibility.ts	35		HiveCurrentRunSummary as MakoCurrentRunSummary,
-content	packages/api/src/compatibility.ts	36		HiveDaemonSummary as MakoDaemonSummary,
-content	packages/api/src/compatibility.ts	37		HiveDiagnosticSeverity as MakoDiagnosticSeverity,
-content	packages/api/src/compatibility.ts	38		HiveDiagnosticsSummary as MakoDiagnosticsSummary,
-content	packages/api/src/compatibility.ts	39		HiveDispatchOptions as MakoDispatchOptions,
-content	packages/api/src/compatibility.ts	40		HiveDispatchResponse as MakoDispatchResponse,
-content	packages/api/src/compatibility.ts	41		HiveDstPolicy as MakoDstPolicy,
-content	packages/api/src/compatibility.ts	42		HiveGlobalSchedule as MakoGlobalSchedule,
-content	packages/api/src/compatibility.ts	43		HiveHealthState as MakoHealthState,
-content	packages/api/src/compatibility.ts	44		HiveHomeDocument as MakoHomeDocument,
-content	packages/api/src/compatibility.ts	45		HiveHomeDocumentKind as MakoHomeDocumentKind,
-content	packages/api/src/compatibility.ts	46		HiveHomeResponse as MakoHomeResponse,
-content	packages/api/src/compatibility.ts	47		HiveHomeStatus as MakoHomeStatus,
-content	packages/api/src/compatibility.ts	48		HiveKnowledgeHealthSummary as MakoKnowledgeHealthSummary,
-content	packages/api/src/compatibility.ts	49		HiveMainResponse as MakoMainResponse,
-content	packages/api/src/compatibility.ts	50		HiveMisfireConfig as MakoMisfireConfig,
-content	packages/api/src/compatibility.ts	51		HiveMonthlyDayPolicy as MakoMonthlyDayPolicy,
-content	packages/api/src/compatibility.ts	52		HivePendingApproval as MakoPendingApproval,
-content	packages/api/src/compatibility.ts	53		HiveQueuePressure as MakoQueuePressure,
-content	packages/api/src/compatibility.ts	54		HiveRecoverDaemonResponse as MakoRecoverDaemonResponse,
-content	packages/api/src/compatibility.ts	55		HiveRecurrenceV1 as MakoRecurrenceV1,
-content	packages/api/src/compatibility.ts	56		HiveRetryPolicy as MakoRetryPolicy,
-content	packages/api/src/compatibility.ts	57		HiveRunDiagnostic as MakoRunDiagnostic,
-content	packages/api/src/compatibility.ts	58		HiveRunDiagnosticKind as MakoRunDiagnosticKind,
-content	packages/api/src/compatibility.ts	59		HiveRunPriority as MakoRunPriority,
-content	packages/api/src/compatibility.ts	60		HiveRunWakeEvent as MakoRunWakeEvent,
-content	packages/api/src/compatibility.ts	61		HiveRuntimeState as MakoRuntimeState,
-content	packages/api/src/compatibility.ts	62		HiveRuntimeStatus as MakoRuntimeStatus,
-content	packages/api/src/compatibility.ts	63		HiveSchedule as MakoSchedule,
-content	packages/api/src/compatibility.ts	64		HiveScheduleMutationResponse as MakoScheduleMutationResponse,
-content	packages/api/src/compatibility.ts	65		HiveScheduleOverlapPolicy as MakoScheduleOverlapPolicy,
-content	packages/api/src/compatibility.ts	66		HiveScheduleStatus as MakoScheduleStatus,
-content	packages/api/src/compatibility.ts	67		HiveScheduleWeekday as MakoScheduleWeekday,
-content	packages/api/src/compatibility.ts	68		HiveScheduleWriteRequest as MakoScheduleWriteRequest,
-content	packages/api/src/compatibility.ts	69		HiveSessionStatus as MakoSessionStatus,
-content	packages/api/src/compatibility.ts	70		HiveSessionSummary as MakoSessionSummary,
-content	packages/api/src/compatibility.ts	71		HiveStatusSummary as MakoStatusSummary,
-content	packages/api/src/compatibility.ts	75		dispatchMako: 'dispatchHive',
-content	packages/api/src/compatibility.ts	76		getMakoMain: 'getHiveMain',
-content	packages/api/src/compatibility.ts	77		ensureMakoMain: 'ensureHiveMain',
-content	packages/api/src/compatibility.ts	78		listMakoSchedules: 'listHiveSchedules',
-content	packages/api/src/compatibility.ts	79		listMakoSessionSchedules: 'listHiveSessionSchedules',
-content	packages/api/src/compatibility.ts	80		createMakoSchedule: 'createHiveSchedule',
-content	packages/api/src/compatibility.ts	81		pauseMakoSchedule: 'pauseHiveSchedule',
-content	packages/api/src/compatibility.ts	82		resumeMakoSchedule: 'resumeHiveSchedule',
-content	packages/api/src/compatibility.ts	83		getMakoCurrent: 'getHiveCurrent',
-content	packages/api/src/compatibility.ts	84		getMakoAttention: 'getHiveAttention',
-content	packages/api/src/compatibility.ts	85		setMakoAttentionRead: 'setHiveAttentionRead',
-content	packages/api/src/compatibility.ts	86		setMakoAttentionCleared: 'setHiveAttentionCleared',
-content	packages/api/src/compatibility.ts	87		getMakoHome: 'getHiveHome',
-content	packages/api/src/compatibility.ts	88		bootstrapMakoHome: 'bootstrapHiveHome',
-content	packages/api/src/compatibility.ts	89		updateMakoHomeDocument: 'updateHiveHomeDocument',
-content	packages/api/src/compatibility.ts	90		updateMakoCrewDocument: 'updateHiveCrewDocument',
-content	packages/api/src/compatibility.ts	91		getMakoCrew: 'getHiveCrew',
-content	packages/api/src/compatibility.ts	92		getMakoChannels: 'getHiveChannels',
-content	packages/api/src/compatibility.ts	93		recoverMakoDaemon: 'recoverHiveDaemon',
-content	packages/api/src/compatibility.ts	94		listMakoSessions: 'listHiveSessions',
-content	packages/api/src/compatibility.ts	95		getMakoSessionStatus: 'getHiveSessionStatus',
-content	packages/api/src/compatibility.ts	96		sendMakoMessage: 'sendHiveMessage',
-content	packages/api/src/compatibility.ts	97		scheduleMakoSession: 'scheduleHiveSession',
-content	packages/api/src/compatibility.ts	98		setMakoSessionPriority: 'setHiveSessionPriority',
-content	packages/api/src/compatibility.ts	99		setMakoSessionCrew: 'setHiveSessionCrew',
-content	packages/api/src/compatibility.ts	100		pauseMakoSession: 'pauseHiveSession',
-content	packages/api/src/compatibility.ts	101		resumeMakoSession: 'resumeHiveSession',
-content	packages/api/src/compatibility.ts	102		cancelMakoSession: 'cancelHiveSession',
-content	packages/api/src/compatibility.ts	103		observeMakoSession: 'observeHiveSession',
-content	packages/api/src/compatibility.ts	112	export interface KrustyClient extends LegacyHiveClientMethods {}
-content	packages/api/src/compatibility.ts	114	export class KrustyClient extends MitsuroClient {}
-content	packages/api/src/compatibility.ts	122		Object.defineProperty(KrustyClient.prototype, legacyMethod, {
-content	packages/api/src/legacy-wire.ts	2	const LEGACY_HIVE_ROUTE_PREFIX = '/mako';
-content	packages/api/src/legacy-wire.ts	30		return { ...value, session_type: 'mako' } as T;
-content	packages/api/src/legacy-wire.ts	36		return session.session_type === 'mako'
-content	packages/api/src/legacy-wire.ts	63	 * opaque. A user payload that happens to contain `session_type: "mako"` must
-content	packages/api/test/client.test.ts	4		KrustyApiError,
-content	packages/api/test/client.test.ts	5		KrustyClient,
-content	packages/api/test/client.test.ts	18	describe("KrustyClient request errors", () => {
-content	packages/api/test/client.test.ts	20			const client = new KrustyClient({
+content	install.sh	1181	        krusty-desktop|krusty-desktop.exe|Krusty|Krusty.exe)
 content	packages/api/test/client.test.ts	21				baseUrl: "http://krusty.test",
-content	packages/api/test/client.test.ts	33				expect(error).toBeInstanceOf(KrustyApiError);
-content	packages/api/test/client.test.ts	34				const apiError = error as KrustyApiError;
-content	packages/api/test/client.test.ts	61	describe("KrustyClient content-free request diagnostics", () => {
-content	packages/api/test/client.test.ts	144			const httpClient = new KrustyClient({
-content	packages/api/test/client.test.ts	149			await expect(httpClient.getModels()).rejects.toBeInstanceOf(KrustyApiError);
-content	packages/api/test/client.test.ts	152			const networkClient = new KrustyClient({
-content	packages/api/test/client.test.ts	187			expect(requestUrl).toBe("http://krusty.test/health");
-content	packages/api/test/client.test.ts	210	describe("KrustyClient provider-aware model identity", () => {
-content	packages/api/test/client.test.ts	211		it("sends the exact key and legacy model mirror when dispatching Mako", async () => {
-content	packages/api/test/client.test.ts	223					return Response.json({ session_id: "mako-1", status: "started" });
-content	packages/api/test/client.test.ts	227			await client.dispatchMako("Audit this project", {
-content	packages/api/test/client.test.ts	233			expect(requestUrl).toBe("http://krusty.test/api/hive/dispatch");
-content	packages/api/test/client.test.ts	243		it("keeps legacy Mako dispatches compatible by omitting model_key", async () => {
-content	packages/api/test/client.test.ts	253					return Response.json({ session_id: "mako-legacy", status: "started" });
-content	packages/api/test/client.test.ts	257			await client.dispatchMako("Continue", { model: "grok-4.5" });
-content	packages/api/test/client.test.ts	286				url: "http://krusty.test/api/models/current",
-content	packages/api/test/client.test.ts	305	describe("KrustyClient Mako schedules", () => {
-content	packages/api/test/client.test.ts	320			await client.pauseMakoSchedule("session-1", "schedule-1", 7);
-content	packages/api/test/identity-compatibility.test.ts	4	import { KrustyClient } from "../src/compatibility.ts";
-content	packages/api/test/identity-compatibility.test.ts	25	    if (path === "/api/mako/main") return json({ session_id: "main", created: false });
-content	packages/api/test/identity-compatibility.test.ts	27	      return json([{ id: "old", session_type: "mako" }]);
-content	packages/api/test/identity-compatibility.test.ts	35	    calls[0] === "/api/hive/main" && calls[1] === "/api/mako/main",
-content	packages/api/test/identity-compatibility.test.ts	54	    if (path === "/api/mako/sessions") return json([]);
-content	packages/api/test/identity-compatibility.test.ts	55	    if (path === "/api/mako/dispatch" && method === "POST") {
-content	packages/api/test/identity-compatibility.test.ts	66	    mutations[0]?.path === "/api/mako/dispatch",
-content	packages/api/test/identity-compatibility.test.ts	84	      assert(payload.session_type === "mako", "a proven old server must receive its stored enum");
-content	packages/api/test/identity-compatibility.test.ts	85	      return json({ id: "created", session_type: "mako" });
-content	packages/api/test/identity-compatibility.test.ts	98	      "/api/hive/capabilities,/api/mako/capabilities,/api/hive/sessions,/api/mako/sessions",
-content	packages/api/test/identity-compatibility.test.ts	116	      assert(payload.session_type === "mako", "old chat transport must receive its session enum");
-content	packages/api/test/identity-compatibility.test.ts	154	        session: { id: "session-1", session_type: "mako" },
-content	packages/api/test/identity-compatibility.test.ts	161	                input: { session_type: "mako", note: "user-owned data" },
-content	packages/api/test/identity-compatibility.test.ts	178	    opaqueInput?.session_type === "mako",
-content	packages/api/test/identity-compatibility.test.ts	190	  const client = new KrustyClient({ baseUrl: "https://example.test", fetchImpl });
-content	packages/api/test/identity-compatibility.test.ts	191	  assert((await client.getMakoMain()).session_id === "main", "old method should forward through the safe transport bridge");
+content	packages/api/test/client.test.ts	43				baseUrl: "http://krusty.test",
+content	packages/api/test/client.test.ts	178				baseUrl: "http://krusty.test",
+content	packages/api/test/client.test.ts	206				baseUrl: "http://krusty.test",
+content	packages/api/test/client.test.ts	228				baseUrl: "http://krusty.test",
+content	packages/api/test/client.test.ts	261				baseUrl: "http://krusty.test",
+content	packages/api/test/client.test.ts	269				baseUrl: "http://krusty.test",
+content	packages/api/test/client.test.ts	293				baseUrl: "http://krusty.test",
+content	packages/api/test/client.test.ts	303			expect(requestUrl).toBe("http://krusty.test/health");
+content	packages/api/test/client.test.ts	312				baseUrl: "http://krusty.test",
+content	packages/api/test/client.test.ts	335				baseUrl: "http://krusty.test",
+content	packages/api/test/client.test.ts	351				url: "http://krusty.test/api/models/current",
 content	scripts/identity-env.sh	11	      KRUSTY_MAKO_*)
 content	scripts/identity-env.sh	12	        suffix=${legacy_name#KRUSTY_MAKO_}
 content	scripts/identity-env.sh	15	      KRUSTY_*)
 content	scripts/identity-env.sh	16	        suffix=${legacy_name#KRUSTY_}
 content	scripts/identity-env.sh	28	  done < <(compgen -A variable 'KRUSTY_')
 content	scripts/identity-env.sh	34	    KRUSTY_TEST_VALUE=previous
+content	scripts/identity-env.sh	40	    KRUSTY_TEST_VALUE=previous
+content	scripts/identity-env.sh	46	    KRUSTY_TEST_VALUE=previous
 content	scripts/identity-env.sh	52	    KRUSTY_MAKO_TEST_SOCKET=previous-hive

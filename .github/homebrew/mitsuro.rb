@@ -6,7 +6,7 @@
 # step unless an explicitly configured, repository-scoped token enables it.
 
 class Mitsuro < Formula
-  desc "Mitsuro multi-platform AI coding product with Agent and Hive"
+  desc "Mitsuro coding assistant CLI and server"
   homepage "https://github.com/honeycomb-Technologies/Mitsuro"
   version "VERSION_PLACEHOLDER"
   license "MIT"
@@ -34,27 +34,11 @@ class Mitsuro < Formula
 
   def install
     bin.install "mitsuro"
-    bin.install "mitsuro-hive"
     bin.install "krusty"
-    bin.install "krusty-mako"
   end
 
   test do
     canonical_cli = shell_output("#{bin}/mitsuro --version").strip
-    canonical_hive = shell_output("#{bin}/mitsuro-hive --version").strip
     assert_equal canonical_cli, shell_output("#{bin}/krusty --version").strip
-    assert_equal canonical_hive, shell_output("#{bin}/krusty-mako --version").strip
-  end
-
-  service do
-    run [opt_bin/"mitsuro-hive", "daemon"]
-    keep_alive true
-    working_dir var
-    log_path var/"log/mitsuro-hive.log"
-    error_log_path var/"log/mitsuro-hive.log"
-    # launchd does not inherit the interactive shell PATH. Preserve Homebrew's
-    # standard service path so daemon-owned coding tools remain discoverable.
-    environment_variables PATH: std_service_path_env,
-                          RUST_LOG: "mitsuro_hive=info"
   end
 end
