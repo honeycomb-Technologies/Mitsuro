@@ -3,14 +3,12 @@
 //! - Airy centered content column (`max_w(720.0)`) with grouped key-value setting containers
 //!   separated by hairline `1px` dividers and right-aligned segmented controls.
 
-use rune::{Color, El, ScrollSpec, TextEdit, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, TextInput,
-};
+use rune::{col, el, icon, row, spacer, text, Color, El, ScrollSpec, TextEdit, TextStyle};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, TextInput};
 
 use crate::brand::{
-    ICON_BACK, ICON_CHAT, ICON_MEMORY, ICON_MODEL, ICON_PLUG, ICON_REFRESH, ICON_SETTINGS,
-    ICON_SHIELD, ICON_SKILLS, ICON_THEME, MITSURO_HEX_MARK,
+    provider_icon, ICON_BACK, ICON_CHAT, ICON_MEMORY, ICON_MODEL, ICON_PLUG, ICON_REFRESH,
+    ICON_SETTINGS, ICON_SHIELD, ICON_SKILLS, ICON_THEME, MITSURO_HEX_MARK,
 };
 use crate::state::{
     ActiveSurface, ConnectionStatus, FollowUpMode, MitsuroUiState, PermissionModeUi,
@@ -46,7 +44,12 @@ pub(super) fn build_settings_surface(
                 .border(1.0, m.pulse.alpha(0.35))
                 .gap(10.0)
                 .center_y()
-                .child(text(notice.clone()).font(k.ty.ui).color(m.foreground).grow(1.0))
+                .child(
+                    text(notice.clone())
+                        .font(k.ty.ui)
+                        .color(m.foreground)
+                        .grow(1.0),
+                )
                 .child(
                     Button::new("Dismiss")
                         .variant(ButtonVariant::GhostMuted)
@@ -65,7 +68,9 @@ pub(super) fn build_settings_surface(
         .h_full()
         .min_w(0.0)
         .items_center()
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(detail_col);
 
     if compact {
@@ -79,11 +84,7 @@ pub(super) fn build_settings_surface(
             .fill(m.surface)
             .child(build_back_button(k, m, false))
             .child(spacer())
-            .child(
-                text("Settings")
-                    .font(k.ty.body_medium)
-                    .color(m.foreground),
-            );
+            .child(text("Settings").font(k.ty.body_medium).color(m.foreground));
 
         let mut tabs = row()
             .key("settings-nav-compact")
@@ -94,7 +95,13 @@ pub(super) fn build_settings_surface(
             .flex_wrap()
             .fill(m.surface);
         for section in SettingsSection::ALL {
-            tabs = tabs.child(build_nav_item(section, s.settings_section == section, k, m, false));
+            tabs = tabs.child(build_nav_item(
+                section,
+                s.settings_section == section,
+                k,
+                m,
+                false,
+            ));
         }
 
         col()
@@ -142,7 +149,11 @@ fn build_back_button(k: &Kit, m: MitsuroTokens, full_width: bool) -> El {
                 .font(k.ty.ui_medium)
                 .color(m.foreground),
         );
-    if full_width { btn.w_full() } else { btn }
+    if full_width {
+        btn.w_full()
+    } else {
+        btn
+    }
 }
 
 fn build_desktop_nav_rail(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
@@ -194,11 +205,7 @@ fn build_desktop_nav_rail(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(icon(&MITSURO_HEX_MARK, 14.0).color(m.brass))
-                .child(
-                    text("Mitsuro")
-                        .font(k.ty.small_medium)
-                        .color(m.foreground),
-                )
+                .child(text("Mitsuro").font(k.ty.small_medium).color(m.foreground))
                 .child(spacer())
                 .child(el().size(7.0, 7.0).radius(4.0).fill(status_color))
                 .child(
@@ -231,24 +238,13 @@ fn build_nav_item(
         } else {
             Color::TRANSPARENT
         })
-        .border(
-            1.0,
-            if active {
-                m.border
-            } else {
-                Color::TRANSPARENT
-            },
-        )
+        .border(1.0, if active { m.border } else { Color::TRANSPARENT })
         .hover(k.c.hover)
         .hit()
         .on_press(move |s: &mut MitsuroUiState| {
             s.settings_section = section;
         })
-        .child(icon(glyph, 15.0).color(if active {
-            m.pulse
-        } else {
-            m.muted_foreground
-        }))
+        .child(icon(glyph, 15.0).color(if active { m.pulse } else { m.muted_foreground }))
         .child(
             text(section.label())
                 .font(if active { k.ty.ui_medium } else { k.ty.ui })
@@ -258,7 +254,11 @@ fn build_nav_item(
                     m.muted_foreground
                 }),
         );
-    if full_width { item.w_full() } else { item }
+    if full_width {
+        item.w_full()
+    } else {
+        item
+    }
 }
 
 fn section_icon(section: SettingsSection) -> &'static rune::Icon {
@@ -298,27 +298,23 @@ fn section_header(
     k: &Kit,
     m: MitsuroTokens,
 ) -> El {
-    let mut top = row()
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .child(
-                    text(title)
-                        .font(TextStyle::new(22.0, 620.0))
-                        .color(m.foreground),
-                )
-                .child(
-                    text(subtitle)
-                        .font(k.ty.ui)
-                        .color(m.muted_foreground)
-                        .wrap(),
-                ),
-        );
+    let mut top = row().w_full().gap(12.0).center_y().child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0)
+            .child(
+                text(title)
+                    .font(TextStyle::new(22.0, 620.0))
+                    .color(m.foreground),
+            )
+            .child(
+                text(subtitle)
+                    .font(k.ty.ui)
+                    .color(m.muted_foreground)
+                    .wrap(),
+            ),
+    );
     if let Some(act) = action {
         top = top.child(act);
     }
@@ -508,20 +504,20 @@ fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
     let glass_seg = segmented_track(
         vec![
             segment_btn(
+                "settings-glass-off",
+                "Matte Solid",
+                !s.liquid_glass_enabled,
+                k,
+                m,
+                |s| s.liquid_glass_enabled = false,
+            ),
+            segment_btn(
                 "settings-glass-on",
                 "Liquid Glass",
                 s.liquid_glass_enabled,
                 k,
                 m,
                 |s| s.liquid_glass_enabled = true,
-            ),
-            segment_btn(
-                "settings-glass-off",
-                "Solid",
-                !s.liquid_glass_enabled,
-                k,
-                m,
-                |s| s.liquid_glass_enabled = false,
             ),
         ],
         m,
@@ -753,9 +749,11 @@ fn build_chat_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
 fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
     let (status_color, status_badge, status_detail) = match &s.connection {
         ConnectionStatus::Connected { server_url } => (m.success, "Connected", server_url.clone()),
-        ConnectionStatus::Connecting => {
-            (m.brass, "Connecting", "Probing local mitsuro serve…".to_string())
-        }
+        ConnectionStatus::Connecting => (
+            m.brass,
+            "Connecting",
+            "Probing local mitsuro serve…".to_string(),
+        ),
         ConnectionStatus::Disconnected { reason } => (m.error, "Disconnected", reason.clone()),
     };
 
@@ -771,7 +769,11 @@ fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text("Active authority").font(k.ty.ui_medium).color(m.foreground))
+                .child(
+                    text("Active authority")
+                        .font(k.ty.ui_medium)
+                        .color(m.foreground),
+                )
                 .child(
                     text(status_detail)
                         .font(k.ty.mono)
@@ -781,11 +783,13 @@ fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
         )
         .child(
             Badge::new(status_badge)
-                .variant(if matches!(s.connection, ConnectionStatus::Connected { .. }) {
-                    BadgeVariant::Accent
-                } else {
-                    BadgeVariant::Neutral
-                })
+                .variant(
+                    if matches!(s.connection, ConnectionStatus::Connected { .. }) {
+                        BadgeVariant::Accent
+                    } else {
+                        BadgeVariant::Neutral
+                    },
+                )
                 .build(k),
         );
 
@@ -903,7 +907,11 @@ fn build_provider_row(
             .color(m.foreground),
     );
     if is_local {
-        if let Some(url_label) = prov.base_url.as_deref().or(prov.default_base_url.as_deref()) {
+        if let Some(url_label) = prov
+            .base_url
+            .as_deref()
+            .or(prov.default_base_url.as_deref())
+        {
             let subtitle = match prov.context_window {
                 Some(limit) => format!("{url_label} · {limit} ctx"),
                 None => url_label.to_string(),
@@ -917,18 +925,31 @@ fn build_provider_row(
         }
     }
 
+    let provider_glyph = provider_icon(&prov.id)
+        .or_else(|| provider_icon(&prov.name))
+        .unwrap_or(&ICON_MODEL);
+
     let mut header_row = row()
         .w_full()
         .gap(10.0)
         .center_y()
+        .child(el().size(8.0, 8.0).radius(4.0).fill(if prov.configured {
+            m.success
+        } else {
+            m.muted_foreground.alpha(0.45)
+        }))
         .child(
-            el().size(8.0, 8.0)
-                .radius(4.0)
-                .fill(if prov.configured {
-                    m.success
+            row()
+                .size(28.0, 28.0)
+                .radius(8.0)
+                .center()
+                .fill(m.surface_elevated)
+                .border(1.0, m.border)
+                .child(icon(provider_glyph, 15.0).color(if prov.configured {
+                    m.foreground
                 } else {
-                    m.muted_foreground.alpha(0.45)
-                }),
+                    m.muted_foreground
+                })),
         )
         .child(title_col)
         .child(
@@ -1031,10 +1052,8 @@ fn build_provider_row(
                         let code = s.oauth_code_input.text.trim().to_string();
                         if !code.is_empty() {
                             s.oauth_code_input = TextEdit::new("");
-                            s.settings_notice = Some(format!(
-                                "Exchanging authorization code for {}…",
-                                pid_submit
-                            ));
+                            s.settings_notice =
+                                Some(format!("Exchanging authorization code for {}…", pid_submit));
                             s.emit(UiCommand::SubmitOAuthCode {
                                 provider_id: pid_submit.clone(),
                                 code,
@@ -1197,10 +1216,15 @@ fn build_provider_row(
                 .get(&prov.id)
                 .cloned()
                 .unwrap_or_else(|| TextEdit::new(""));
+            let key_placeholder = if prov.id == "opencode_go" || prov.id == "opencode" {
+                "Paste OpenCode Console API key (oc_sk_...)…"
+            } else {
+                "Paste provider API key…"
+            };
             let mut actions = row().w_full().gap(8.0).child(
                 el().grow(1.0).min_w(0.0).child(
                     TextInput::new(&draft)
-                        .placeholder("Paste provider API key…")
+                        .placeholder(key_placeholder)
                         .width(None)
                         .secure()
                         .large()
@@ -1324,15 +1348,11 @@ fn build_skills_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
     let mut rows: Vec<El> = Vec::new();
     if s.skills.is_empty() {
         rows.push(
-            row()
-                .w_full()
-                .px(18.0)
-                .py(18.0)
-                .child(
-                    text("No skills found in ~/.mitsuro/skills or project .mitsuro/skills.")
-                        .font(k.ty.ui)
-                        .color(m.muted_foreground),
-                ),
+            row().w_full().px(18.0).py(18.0).child(
+                text("No skills found in ~/.mitsuro/skills or project .mitsuro/skills.")
+                    .font(k.ty.ui)
+                    .color(m.muted_foreground),
+            ),
         );
     } else {
         for skill in &s.skills {
@@ -1479,15 +1499,11 @@ fn build_mcp_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
     let mut rows: Vec<El> = Vec::new();
     if s.mcp_servers.is_empty() {
         rows.push(
-            row()
-                .w_full()
-                .px(18.0)
-                .py(18.0)
-                .child(
-                    text("No MCP servers configured on mitsuro-server.")
-                        .font(k.ty.ui)
-                        .color(m.muted_foreground),
-                ),
+            row().w_full().px(18.0).py(18.0).child(
+                text("No MCP servers configured on mitsuro-server.")
+                    .font(k.ty.ui)
+                    .color(m.muted_foreground),
+            ),
         );
     } else {
         for srv in &s.mcp_servers {
@@ -1502,11 +1518,11 @@ fn build_mcp_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                         .w_full()
                         .gap(10.0)
                         .center_y()
-                        .child(
-                            el().size(8.0, 8.0)
-                                .radius(4.0)
-                                .fill(if srv.connected { m.success } else { m.error }),
-                        )
+                        .child(el().size(8.0, 8.0).radius(4.0).fill(if srv.connected {
+                            m.success
+                        } else {
+                            m.error
+                        }))
                         .child(
                             text(srv.name.clone())
                                 .font(k.ty.ui_medium)

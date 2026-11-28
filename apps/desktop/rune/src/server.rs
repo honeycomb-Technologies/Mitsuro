@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 
 const HEALTH_IDENTITY: &str = "mitsuro-server";
@@ -106,7 +106,11 @@ async fn check_health(client: &reqwest::Client, base_url: &str) -> bool {
     let Ok(body) = resp.json::<HealthResponse>().await else {
         return false;
     };
-    body.status == "ok" && body.identity.as_deref().is_none_or(|id| id == HEALTH_IDENTITY)
+    body.status == "ok"
+        && body
+            .identity
+            .as_deref()
+            .is_none_or(|id| id == HEALTH_IDENTITY)
 }
 
 fn spawn_managed_server() -> Result<()> {
@@ -116,10 +120,38 @@ fn spawn_managed_server() -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    detach_daemon_command(&mut cmd);
     cmd.spawn()
         .with_context(|| format!("spawning `{}` serve --desktop-managed", bin.display()))?;
     Ok(())
 }
+
+#[cfg(unix)]
+fn detach_daemon_command(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `setsid()` is async-signal-safe and places the spawned server
+    // in its own session so closing the desktop app or parent terminal cannot
+    // tear down the shared server via SIGHUP.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(windows)]
+fn detach_daemon_command(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn detach_daemon_command(_cmd: &mut std::process::Command) {}
 
 fn find_mitsuro_binary() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {

@@ -1,19 +1,33 @@
 //! Platform-agnostic Rune UI library for Mitsuro.
 
+pub mod artifacts;
 pub mod brand;
+pub mod line_beam;
 pub mod liquid_glass;
 pub mod state;
+pub mod terminal;
 pub mod tokens;
 pub mod view;
 
-pub use liquid_glass::{LiquidGlassKind, MitsuroCompositor, mitsuro_lens_params};
-pub use state::{
-    ActiveSurface, BrowseDirEntry, ChatTurn, CommandSink, ConnectionStatus, FolderGroup,
-    FollowUpMode, GitChangedFileView, GitStatusView, InspectorTab, McpServerView,
-    MemorySummaryView, MitsuroUiState, ModelOption, PendingApprovalView, PermissionModeUi,
-    ProviderStatusView, ScheduleSummary, SettingsSection, SkillSummaryView, ThinkingLevelUi,
-    ThreadSummary, ToolCallStatus, ToolCallView, ToolVisibilityMode, TurnRole, UiCommand,
-    WorkModeUi,
+pub use artifacts::{
+    build_artifact_html_document, collect_transcript_artifacts, extract_turn_artifacts,
+    ArtifactKind, ArtifactOrigin, ArtifactRecord, ArtifactViewMode,
 };
-pub use tokens::{MitsuroTokens, UiScale, kit, kit_scaled};
+pub use liquid_glass::{mitsuro_lens_params, LiquidGlassKind, MitsuroCompositor};
+pub use state::{
+    draft_key_for_context, friendly_surface_label, ActiveSurface, ArtifactDetailView,
+    ArtifactSummaryView, BrowseDirEntry, BrowserTabView, ChatTurn, CitationView, CommandSink,
+    ConnectionStatus, FolderGroup, FollowUpMode, GitChangedFileView, GitFileDiffView,
+    GitStatusView, InspectorTab, McpServerView, MemorySummaryView, MitsuroUiState, ModelOption,
+    NoticeTone, PendingApprovalView, PendingInteractionUi, PermissionModeUi, PlanTaskPreviewUi,
+    PreviewPortView, ProcessSummaryView, ProviderStatusView, QuestionItemUi, QuestionOptionUi,
+    RecoveryNoticeView, ScheduleSummary, SettingsSection, SkillSummaryView, TerminalEntryView,
+    TerminalTabView, ThinkingLevelUi, ThreadSummary, ToolCallStatus, ToolCallView, ToolFamily,
+    ToolVisibilityMode, TurnRole, UiCommand, WorkModeUi,
+};
+pub use terminal::{
+    ghostty_palette_rgb, key_event_to_pty_bytes, paste_to_pty_bytes, render_ghostty_row_spans,
+    GhosttyCell, RenderedCursor, RenderedTerminalRow, TerminalEmulator, TerminalViewportSnapshot,
+};
+pub use tokens::{kit, kit_scaled, MitsuroTokens, UiScale};
 pub use view::view;

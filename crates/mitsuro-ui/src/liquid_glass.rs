@@ -12,20 +12,22 @@
 
 use rune::compose::{Compositor, Frame};
 use rune::render::{EffectPhase, EffectSite, KIND_EFFECT};
-use rune::{El, el};
+use rune::{el, El};
 use rune_fx::{
-    Fx, FxFrame, FxLayer, FxOptions, FxRenderer, FxSlot, GlowParams, GlowStyle, LensParams, Shape,
-    rgb,
+    rgb, Fx, FxFrame, FxLayer, FxOptions, FxRenderer, FxSlot, GlowParams, GlowStyle, LensParams,
+    Shape,
 };
 
-use crate::tokens::{MitsuroTokens, hex};
+use crate::line_beam::{LineBeamRenderer, PreparedLineBeam};
+use crate::tokens::{hex, MitsuroTokens};
 
 /// Floating composer / primary action bar Liquid Glass slot.
 pub const EFFECT_LIQUID_GLASS_BAR: u32 = 1;
 /// Elevated floating card / approval / popover Liquid Glass slot.
 pub const EFFECT_LIQUID_GLASS_CARD: u32 = 2;
-/// Active streaming Violet Pulse aura border around the Liquid Glass composer.
-pub const EFFECT_PULSE_BEAM: u32 = 3;
+/// Active streaming violet running line along the bottom edge of the window
+/// (native WGSL port of Mitsuro mobile's Skia `MitsuroLineBeam`).
+pub const EFFECT_RUNNING_LINE: u32 = 3;
 /// Subtle ambient mineral-violet glow behind the empty-state brand hero.
 pub const EFFECT_AMBIENT_GLOW: u32 = 4;
 
@@ -58,20 +60,20 @@ pub fn mitsuro_lens_params(
                 18.0,
                 0.15,
                 1.045,
-                if dark { 0.42 } else { 0.34 },
-                if dark { 0.46 } else { 0.22 },
-                if dark { 1.35 } else { 1.10 },
-                if dark { 0.45 } else { 0.18 },
+                if dark { 0.42 } else { 0.28 },
+                if dark { 0.46 } else { 0.38 },
+                if dark { 1.35 } else { 1.30 },
+                if dark { 0.45 } else { 0.07 },
             ),
             LiquidGlassKind::Card => (
                 12.0,
                 13.0,
                 0.10,
                 1.025,
-                if dark { 0.50 } else { 0.42 },
-                if dark { 0.54 } else { 0.26 },
-                if dark { 1.15 } else { 0.95 },
-                if dark { 0.38 } else { 0.15 },
+                if dark { 0.50 } else { 0.34 },
+                if dark { 0.54 } else { 0.44 },
+                if dark { 1.15 } else { 1.18 },
+                if dark { 0.38 } else { 0.06 },
             ),
         };
 
@@ -123,8 +125,20 @@ pub fn liquid_glass_backdrop(
         LiquidGlassKind::Card => EFFECT_LIQUID_GLASS_CARD,
     };
     let frost = match kind {
-        LiquidGlassKind::Bar => 0.42,
-        LiquidGlassKind::Card => 0.50,
+        LiquidGlassKind::Bar => {
+            if dark {
+                0.42
+            } else {
+                0.28
+            }
+        }
+        LiquidGlassKind::Card => {
+            if dark {
+                0.50
+            } else {
+                0.34
+            }
+        }
     };
     let dark_flag = if dark { 1.0 } else { 0.0 };
 
@@ -138,9 +152,9 @@ pub fn liquid_glass_backdrop(
         })
         .border(1.0, tokens.glass_border_light)
         .shadow(
-            10.0,
-            28.0,
-            rune::Color::BLACK.alpha(if dark { 0.48 } else { 0.16 }),
+            if dark { 10.0 } else { 6.0 },
+            if dark { 28.0 } else { 20.0 },
+            rune::Color::BLACK.alpha(if dark { 0.48 } else { 0.09 }),
         )
         .effect(mark)
         .effect_backdrop(true)
@@ -149,15 +163,17 @@ pub fn liquid_glass_backdrop(
         .a11y_hidden()
 }
 
-/// Build the animated Violet Pulse aura ring layered around the floating composer pill
-/// while an agent response is actively streaming.
-pub fn pulse_beam_ring(key: &'static str, radius: f32, intensity: f32) -> El {
+/// Build the bottom-edge violet running line element (native WGSL port of mobile's
+/// Skia `ChatBarRunningLine` / `MitsuroLineBeam`). Pin flush to the bottom edge of
+/// the window while an agent run is active.
+pub fn running_line_beam(key: &'static str, dark: bool) -> El {
+    let dark_flag = if dark { 1.0 } else { 0.0 };
     el().key(key)
-        .pin(Some(-1.0), Some(-1.0), Some(-1.0), Some(-1.0))
-        .radius(radius + 1.0)
-        .effect(EFFECT_PULSE_BEAM)
-        .effect_bleed(20.0)
-        .effect_data([intensity.clamp(0.0, 2.0), 0.0, 0.0, 0.0])
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .h(36.0)
+        .radius(12.0)
+        .effect(EFFECT_RUNNING_LINE)
+        .effect_data([dark_flag, 0.0, 0.0, 0.0])
         .a11y_hidden()
 }
 
@@ -186,26 +202,6 @@ fn build_fx_layer(mark: u32, data: [f32; 4], shape: Shape, time: f32) -> Option<
             let lens = mitsuro_lens_params(dark, LiquidGlassKind::Card, data[1], None);
             Some((Fx::lens(lens).on(shape).at(time), false))
         }
-        EFFECT_PULSE_BEAM => {
-            let intensity = if data[0] > 0.0 { data[0] } else { 1.05 };
-            let glow = GlowParams {
-                style: GlowStyle::Aura,
-                color: rgb(hex::PULSE),
-                core: rgb(hex::PULSE_BEAM_LEAD),
-                third: rgb(hex::BRASS_WARNING),
-                radius: 14.0,
-                intensity,
-                inner: 0.25,
-                occlusion: 0.22,
-                breathe: 0.18,
-                breathe_period: 2.2,
-                aura_speed: 0.36,
-                rim_width: 1.35,
-                reach: 4.0,
-                ..GlowParams::default()
-            };
-            Some((Fx::glow(glow).on(shape).at(time), true))
-        }
         EFFECT_AMBIENT_GLOW => {
             let intensity = if data[0] > 0.0 { data[0] } else { 0.45 };
             let glow = GlowParams {
@@ -223,16 +219,18 @@ fn build_fx_layer(mark: u32, data: [f32; 4], shape: Shape, time: f32) -> Option<
     }
 }
 
-/// Custom Rune compositor driving Mitsuro's WGSL Liquid Glass lenses and Violet Pulse beam.
+/// Custom Rune compositor driving Mitsuro's WGSL Liquid Glass lenses and bottom-edge
+/// violet running line (ported from mobile's Skia `MitsuroLineBeam`).
 #[derive(Default)]
 pub struct MitsuroCompositor {
     fx: Option<FxRenderer>,
+    line_beam: Option<LineBeamRenderer>,
     has_animated_fx: bool,
 }
 
 impl<S: 'static> Compositor<S> for MitsuroCompositor {
     fn animating(&self) -> bool {
-        // Stay completely idle at 0% GPU when no streaming Pulse aura is mounted.
+        // Stay completely idle at 0% GPU when no active agent running line is mounted.
         self.has_animated_fx
     }
 
@@ -244,6 +242,7 @@ impl<S: 'static> Compositor<S> for MitsuroCompositor {
         let mut slots_at: Vec<u32> = Vec::new();
         let mut layers: Vec<FxLayer> = Vec::new();
         let mut placements: Vec<FxSlot> = Vec::new();
+        let mut beams: Vec<PreparedLineBeam> = Vec::new();
         let mut animated = false;
 
         for (index, inst) in f.rt.instances.iter().enumerate() {
@@ -254,6 +253,20 @@ impl<S: 'static> Compositor<S> for MitsuroCompositor {
             let k = inst.params[3].max(1e-3);
             let [x, y, w, h] = inst.rect.map(|v| v / k);
             let radius = inst.radii.iter().fold(0.0f32, |acc, v| acc.max(v.abs())) / k;
+
+            if mark == EFFECT_RUNNING_LINE {
+                animated = true;
+                beams.push(PreparedLineBeam {
+                    site_index: index as u32,
+                    rect_px: inst.rect,
+                    logical_size: [w, h],
+                    border_radius: radius,
+                    dark: inst.uv[0] > 0.5,
+                    time: t,
+                });
+                continue;
+            }
+
             let Some((layer, is_anim)) =
                 build_fx_layer(mark, inst.uv, Shape::rounded(x, y, w, h, radius), t)
             else {
@@ -266,10 +279,11 @@ impl<S: 'static> Compositor<S> for MitsuroCompositor {
         }
         self.has_animated_fx = animated;
 
+        let srgb_blend = f.srgb_blend();
         let fx = self
             .fx
             .get_or_insert_with(|| FxRenderer::new(device, f.format, FxOptions { dither: true }));
-        fx.set_srgb_blend(f.srgb_blend());
+        fx.set_srgb_blend(srgb_blend);
         fx.add_format(device, wgpu::TextureFormat::Rgba16Float);
         fx.prepare_with_slots(
             device,
@@ -284,6 +298,17 @@ impl<S: 'static> Compositor<S> for MitsuroCompositor {
             &placements,
         );
 
+        let line_beam = if !beams.is_empty() {
+            let lb = self
+                .line_beam
+                .get_or_insert_with(|| LineBeamRenderer::new(device));
+            lb.ensure_pipeline(device, f.format);
+            lb.ensure_pipeline(device, wgpu::TextureFormat::Rgba16Float);
+            Some(&*lb)
+        } else {
+            None
+        };
+
         let clear = f.rt.clear_color();
         f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, size);
         f.ui.draw_with_backdrop(
@@ -291,6 +316,20 @@ impl<S: 'static> Compositor<S> for MitsuroCompositor {
             f.target,
             clear,
             &mut |phase, site: &EffectSite<'_>| {
+                if let Some(beam) = beams.iter().find(|b| b.site_index == site.index) {
+                    if let (EffectPhase::Draw(pass), Some(lb)) = (phase, line_beam) {
+                        lb.draw(
+                            queue,
+                            pass,
+                            site.format,
+                            [size.0, size.1],
+                            site.origin,
+                            srgb_blend,
+                            beam,
+                        );
+                    }
+                    return;
+                }
                 let Some(layer_idx) = slots_at.iter().position(|n| *n == site.index) else {
                     return;
                 };
@@ -327,13 +366,11 @@ mod tests {
         assert_eq!(light_bar.tint, rgb(hex::LIGHT_SURFACE_ELEVATED));
         assert!(dark_bar.tint_amount > light_bar.tint_amount);
 
-        // Pulse beam marks itself as animated; static Liquid Glass lenses do not.
+        // Static Liquid Glass lenses are not animated.
         let shape = Shape::rounded(0.0, 0.0, 480.0, 64.0, COMPOSER_CORNER_RADIUS);
-        let (_, bar_anim) = build_fx_layer(EFFECT_LIQUID_GLASS_BAR, [1.0, 0.42, 0.0, 0.0], shape, 0.0)
-            .expect("bar layer");
-        let (_, pulse_anim) =
-            build_fx_layer(EFFECT_PULSE_BEAM, [1.0, 0.0, 0.0, 0.0], shape, 0.5).expect("pulse");
+        let (_, bar_anim) =
+            build_fx_layer(EFFECT_LIQUID_GLASS_BAR, [1.0, 0.42, 0.0, 0.0], shape, 0.0)
+                .expect("bar layer");
         assert!(!bar_anim);
-        assert!(pulse_anim);
     }
 }

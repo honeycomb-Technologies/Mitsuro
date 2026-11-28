@@ -10,7 +10,7 @@ use rune::{Color, Shadow, Spring, TextStyle};
 use rune_kit::{Elevation, Kit, Motion, Palette, Radius, StateColors, Type};
 
 /// User-selectable UI density/scale preset (defaults to Comfortable for crisp desktop readability).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum UiScale {
     Standard,
     #[default]
@@ -186,9 +186,9 @@ impl MitsuroTokens {
                 user_bubble_bg: rgba_hex(hex::ACCENT, 0.16),
                 assistant_card_bg: rgba_hex(hex::LIGHT_FOREGROUND, 0.04),
                 glass_bg: rgba_hex(hex::LIGHT_SURFACE_ELEVATED, 0.62),
-                glass_bg_elevated: rgba_hex(hex::LIGHT_SURFACE_ELEVATED, 0.82),
-                glass_border: rgba_hex(hex::LIGHT_FOREGROUND, 0.10),
-                glass_border_light: rgba_hex(hex::LIGHT_FOREGROUND, 0.15),
+                glass_bg_elevated: rgba_hex(hex::LIGHT_SURFACE_ELEVATED, 0.86),
+                glass_border: rgba_hex(hex::LIGHT_FOREGROUND, 0.09),
+                glass_border_light: rgba_hex(0xffffff, 0.72),
                 glass_blur_sigma: 20.0,
             }
         }
@@ -203,8 +203,16 @@ pub fn kit(dark: bool) -> &'static Kit {
 /// Build the cached Graphite Brass `rune_kit::Kit` for a given appearance and UI scale.
 pub fn kit_scaled(dark: bool, scale: UiScale) -> &'static Kit {
     static KITS: [[OnceLock<Kit>; 3]; 2] = [
-        [const { OnceLock::new() }, const { OnceLock::new() }, const { OnceLock::new() }],
-        [const { OnceLock::new() }, const { OnceLock::new() }, const { OnceLock::new() }],
+        [
+            const { OnceLock::new() },
+            const { OnceLock::new() },
+            const { OnceLock::new() },
+        ],
+        [
+            const { OnceLock::new() },
+            const { OnceLock::new() },
+            const { OnceLock::new() },
+        ],
     ];
     KITS[dark as usize][scale.index()].get_or_init(|| build_kit(dark, scale))
 }
@@ -365,7 +373,10 @@ fn build_kit(dark: bool, scale: UiScale) -> Kit {
         glyph: rune_kit::glyphs::DEFAULT,
         ty: Type {
             ui,
-            ui_medium: TextStyle { weight: 580.0, ..ui },
+            ui_medium: TextStyle {
+                weight: 580.0,
+                ..ui
+            },
             ui_compact: ui.lh((18.0 * s).round()),
             small,
             small_medium: TextStyle {
