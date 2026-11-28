@@ -293,9 +293,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: Option<CurrentU
                             if let Ok(session) =
                                 load_owned_session(&mgr, &session_id, user.as_ref())
                             {
-                                let effective_dir = working_dir
-                                    .or(session.working_dir.clone())
-                                    .or(session.project_dir.clone());
+                                let effective_dir =
+                                    working_dir.or(session.working_dir).or(session.project_dir);
                                 let _ = SessionDraftStore::new(mgr.db()).record_active_session(
                                     owner_user_id.as_deref(),
                                     &session_id,

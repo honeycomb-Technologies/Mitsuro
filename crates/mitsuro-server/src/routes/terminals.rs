@@ -1303,10 +1303,14 @@ fn is_expected_pty_eof(error: &std::io::Error) -> bool {
     // Unix PTY masters conventionally return EIO after the slave side closes.
     // It is the terminal equivalent of EOF, not a transport failure.
     #[cfg(unix)]
-    if error.raw_os_error() == Some(5) {
-        return true;
+    {
+        error.raw_os_error() == Some(5)
     }
-    false
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 #[cfg(test)]

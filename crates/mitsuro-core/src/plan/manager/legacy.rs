@@ -33,12 +33,12 @@ impl PlanManager {
                         let progress = plan.progress();
                         plans.push(LegacyPlanSummary {
                             path,
-                            title: plan.title.clone(),
+                            title: plan.title,
                             status: plan.status,
                             progress,
                             created_at: plan.created_at,
-                            session_id: plan.session_id.clone(),
-                            working_dir: plan.working_dir.clone(),
+                            session_id: plan.session_id,
+                            working_dir: plan.working_dir,
                         });
                     }
                     Err(e) => {

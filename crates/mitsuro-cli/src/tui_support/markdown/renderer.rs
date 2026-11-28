@@ -475,7 +475,7 @@ fn render_list_with_links(
 
         // If no content, still render the bullet
         if inner_lines.is_empty() {
-            lines.push(Line::from(Span::styled(marker.clone(), bullet_style)));
+            lines.push(Line::from(Span::styled(marker, bullet_style)));
             continue;
         }
 

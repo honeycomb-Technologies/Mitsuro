@@ -748,7 +748,7 @@ fn load_indexed_messages(
             id: persisted.id,
             // Use the microcompacted copy. Reloading the raw DB value here
             // would silently restore oversized thinking/tool-result tails.
-            message: working_message.clone(),
+            message: working_message,
         });
     }
 

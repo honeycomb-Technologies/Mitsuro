@@ -1916,7 +1916,7 @@ impl AgenticOrchestrator {
                     ) {
                         return;
                     }
-                    conversation.push(tool_msg.clone());
+                    conversation.push(tool_msg);
                     context_ledger.update_from_conversation(&conversation);
                     persist_context_state(&db_path, &session_id, &context_ledger);
                 }
