@@ -1,30 +1,20 @@
-# Mitsuro Desktop — Native Canvas
+# Mitsuro Desktop (Rune)
 
-Native Canvas (`canvas/`, package `mitsuro-canvas`) is the canonical desktop GUI
-and the sole desktop development target. Expo in `apps/mobile` owns mobile and web;
-the CLI/TUI owns the terminal interface.
+[`rune/`](rune/) (`mitsuro-desktop`) is the native GPU desktop client, built on Rune and [`crates/mitsuro-ui`](../../crates/mitsuro-ui/). It connects to a local or remote `mitsuro serve` instance for sessions, tools, Git changes, terminals, and artifacts.
 
-Canvas renders a native spatial workspace and uses the shared Mitsuro server for
-Agent, Hive, sessions, files, Git, browser, terminal, and durable resource authority.
-Shared behavior belongs in core/server and the Rust client contracts.
-
-## Development
+## Run from source
 
 ```bash
-cargo run -p mitsuro-canvas
+cargo run -p mitsuro-desktop
 ```
 
-Read [Canvas](canvas/README.md) for the product boundary, isolated validation,
-packaging, and the remaining acceptance work.
+## Offscreen snapshots
 
-## Retired implementations
+```bash
+cargo run -p mitsuro-desktop -- --list-scenes
+cargo run -p mitsuro-desktop -- --scene demo --size 1440x900 --scale 2 --snap demo.png
+```
 
-`gpui/` (the earlier dual-backend client), `shell/` (Tauri), `ui/` (desktop Expo),
-and `crates/mitsuro-desktop-backend` were retired and removed. Their source and
-compatibility readers remain recoverable from Git history at `07625972`.
-GPUI remains Canvas's native rendering framework; the retired target was the
-older application in `gpui/`.
+## Retired targets
 
-Existing installed applications, user data, shared runtime compatibility readers,
-and running service artifacts are preserved. Retirement does not automatically migrate or
-uninstall an existing application. See [desktop transition](../../docs/frontends/desktop-transition.md).
+Earlier desktop prototypes (`canvas/`, `gpui/`, `shell/`, `ui/`, and `crates/mitsuro-desktop-backend`) are retired and preserved in Git history.

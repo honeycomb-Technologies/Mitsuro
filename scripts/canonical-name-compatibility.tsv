@@ -30,8 +30,7 @@ content	.github/workflows/release.yml	487	            krusty-x86_64-pc-windows-m
 content	.gitignore	32	**/.krusty-shadow/
 content	.gitignore	97	.krusty/
 content	AGENTS.md	21	- The supported terminal command is `mitsuro`. The deprecated `krusty` command remains a tested compatibility alias for the announced transition window; removing it requires the migration cutover criteria to pass.
-content	README.md	39	| **Terminal** | Interactive coding via the Mitsuro TUI (`mitsuro` / `krusty` alias) |
-content	README.md	83	`mitsuro` is the primary command. The deprecated `krusty` command remains a
+content	README.md	75	mitsuro                    # Open the interactive TUI (krusty alias also supported)
 content	apps/mobile/EAS-PROJECT.md	4	- App `slug` is currently **`krusty`** so it matches the existing Expo project
 content	apps/mobile/EAS-PROJECT.md	6	- Apple bundle id remains **io.krusty.mobile** (TestFlight / App Store freeze).
 content	apps/mobile/EAS-PROJECT.md	14	Slug for project identified by "extra.eas.projectId" (krusty)
