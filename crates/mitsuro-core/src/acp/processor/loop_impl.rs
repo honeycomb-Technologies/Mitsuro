@@ -345,12 +345,9 @@ impl PromptProcessor {
                     success,
                     summary,
                 } => {
-                    if let Some(update) = delegated_tools.completed(
-                        delegated_run_id,
-                        agent_type,
-                        success,
-                        summary,
-                    ) {
+                    if let Some(update) =
+                        delegated_tools.completed(delegated_run_id, agent_type, success, summary)
+                    {
                         send_update(session, connection, update).await?;
                     }
                 }

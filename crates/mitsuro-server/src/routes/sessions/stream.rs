@@ -34,9 +34,9 @@ pub(super) async fn observe_agent_stream(
 ) -> Result<Sse<ReceiverStream<Result<Event, Infallible>>>, AppError> {
     let manager = open_session_manager(&state)?;
     let session = load_owned_session(&manager, &id, user.as_ref())?;
-    if session.session_type != SessionType::Code {
+    if session.session_type == SessionType::Hive {
         return Err(AppError::Conflict(
-            "Live Agent observation is available only for Code sessions".to_owned(),
+            "Live Agent observation is available for Chat and Code sessions".to_owned(),
         ));
     }
 

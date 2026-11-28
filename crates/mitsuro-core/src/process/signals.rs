@@ -27,11 +27,20 @@ pub(crate) fn signal_process_group(pid: u32, signal: libc::c_int, signal_name: &
     anyhow::bail!("failed to send {signal_name} to process group {pid}: {error}")
 }
 
-/// Return whether the process group led by `pid` still has any members.
+/// Return whether the process group led by `pid` still has any live members.
+///
+/// On Linux inside PID namespaces or containers without an aggressive PID 1
+/// reaper, a killed reparented descendant may linger briefly as a zombie (`Z`)
+/// while still causing `kill(-pgid, 0)` to return 0. Treat zombie-only process
+/// groups as terminated when `/proc` confirms no live member remains.
 #[cfg(unix)]
 pub(crate) fn process_group_exists(pid: u32) -> Result<bool> {
-    let pid = platform_pid(pid)?;
-    if unsafe { libc::kill(-pid, 0) } == 0 {
+    let raw_pid = platform_pid(pid)?;
+    if unsafe { libc::kill(-raw_pid, 0) } == 0 {
+        #[cfg(target_os = "linux")]
+        if let Some(has_live_member) = linux_process_group_has_live_member(pid) {
+            return Ok(has_live_member);
+        }
         return Ok(true);
     }
 
@@ -42,6 +51,37 @@ pub(crate) fn process_group_exists(pid: u32) -> Result<bool> {
         Some(libc::EPERM) => Ok(true),
         _ => Err(error).with_context(|| format!("failed to inspect process group {pid}")),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_group_has_live_member(target_pgid: u32) -> Option<bool> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        let _ppid = fields.next();
+        let Some(pgrp) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pgrp == target_pgid && state != "Z" && state != "X" && state != "x" {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 #[cfg(unix)]

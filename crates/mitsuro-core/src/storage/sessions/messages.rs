@@ -104,10 +104,43 @@ impl SessionManager {
         )
     }
 
-    /// Load all messages for a session
+    /// Load all messages for a session (active branch)
     /// Returns (role, content_json) pairs where content_json can be deserialized to Vec<Content>
     pub fn load_session_messages(&self, session_id: &str) -> Result<Vec<(String, String)>> {
         super::super::messages::MessageStore::new(&self.db).load_session_messages(session_id)
+    }
+
+    /// Load the full conversation tree for a session (including pre-compaction
+    /// nodes and sibling branches).
+    pub fn load_session_tree(&self, session_id: &str) -> Result<super::super::SessionTree> {
+        super::super::messages::MessageStore::new(&self.db).load_session_tree(session_id)
+    }
+
+    /// Switch the session's active branch leaf to `target_message_id`.
+    /// When `branch_summary` is provided, appends a `branch_summary` handoff
+    /// message directly under `target_message_id` and makes that the new leaf.
+    pub fn switch_session_branch(
+        &self,
+        session_id: &str,
+        target_message_id: i64,
+        branch_summary: Option<&str>,
+    ) -> Result<super::super::BranchSwitchResult> {
+        super::super::messages::MessageStore::new(&self.db).switch_branch(
+            session_id,
+            target_message_id,
+            branch_summary,
+        )
+    }
+
+    /// Build a concise deterministic summary of turns on the currently active
+    /// branch that would be abandoned when switching to `target_message_id`.
+    pub fn summarize_abandoned_branch(
+        &self,
+        session_id: &str,
+        target_message_id: i64,
+    ) -> Result<Option<String>> {
+        super::super::messages::MessageStore::new(&self.db)
+            .summarize_abandoned_branch(session_id, target_message_id)
     }
 
     /// Generate a title from the first message content

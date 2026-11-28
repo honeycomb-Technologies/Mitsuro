@@ -206,6 +206,21 @@ fn credentials_for_dynamic_models_with_env(
             .map(CatalogCredential::api_key)
             .into_iter()
             .collect(),
+        ProviderId::OpenCodeGo => credentials
+            .get(&ProviderId::OpenCodeGo)
+            .cloned()
+            .or_else(|| env("OPENCODE_GO_API_KEY"))
+            .map(CatalogCredential::api_key)
+            .into_iter()
+            .collect(),
+        ProviderId::OpenCode => credentials
+            .get(&ProviderId::OpenCode)
+            .cloned()
+            .or_else(|| env("OPENCODE_API_KEY"))
+            .or_else(|| env("OPENCODE_CONSOLE_API_KEY"))
+            .map(CatalogCredential::api_key)
+            .into_iter()
+            .collect(),
         ProviderId::OpenAI => {
             let mode = OpenAIAuthMode::from_env();
             let mut auth = Vec::new();
@@ -303,6 +318,9 @@ pub async fn fetch_dynamic_models(
 ) -> Result<Vec<ModelMetadata>> {
     match provider {
         ProviderId::OpenRouter => super::openrouter::fetch_models(auth.credential()).await,
+        ProviderId::OpenCodeGo | ProviderId::OpenCode => {
+            super::opencode_catalog::fetch_models(provider, auth.credential()).await
+        }
         ProviderId::OpenAI if auth.kind == CatalogAuthKind::OAuth => {
             super::openai::fetch_chatgpt_models(auth.credential(), auth.account_id.as_deref()).await
         }
@@ -427,14 +445,43 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_provider_list_includes_all_six_providers() {
+    fn dynamic_provider_list_includes_all_cloud_providers() {
         let providers = super::dynamic_model_providers();
         assert!(providers.contains(&ProviderId::OpenRouter));
+        assert!(providers.contains(&ProviderId::OpenCodeGo));
+        assert!(providers.contains(&ProviderId::OpenCode));
         assert!(providers.contains(&ProviderId::OpenAI));
         assert!(providers.contains(&ProviderId::Grok));
         assert!(providers.contains(&ProviderId::MiniMax));
         assert!(providers.contains(&ProviderId::Anthropic));
         assert!(providers.contains(&ProviderId::ZAi));
+    }
+
+    #[test]
+    fn opencode_catalogs_read_stored_and_env_keys() {
+        let mut credentials = CredentialStore::default();
+        credentials.set(ProviderId::OpenCodeGo, "oc_sk_go".to_string());
+        credentials.set(ProviderId::OpenCode, "oc_sk_console".to_string());
+
+        let go_auth =
+            credentials_for_dynamic_models_with_env(ProviderId::OpenCodeGo, &credentials, |_| None);
+        assert_eq!(go_auth.len(), 1);
+        assert_eq!(go_auth[0].kind, CatalogAuthKind::ApiKey);
+        assert_eq!(go_auth[0].credential(), "oc_sk_go");
+
+        let console_auth =
+            credentials_for_dynamic_models_with_env(ProviderId::OpenCode, &credentials, |_| None);
+        assert_eq!(console_auth.len(), 1);
+        assert_eq!(console_auth[0].kind, CatalogAuthKind::ApiKey);
+        assert_eq!(console_auth[0].credential(), "oc_sk_console");
+
+        let empty = CredentialStore::default();
+        let env_console =
+            credentials_for_dynamic_models_with_env(ProviderId::OpenCode, &empty, |key| {
+                (key == "OPENCODE_API_KEY").then(|| "oc_sk_env".to_string())
+            });
+        assert_eq!(env_console.len(), 1);
+        assert_eq!(env_console[0].credential(), "oc_sk_env");
     }
 
     #[test]

@@ -9,27 +9,32 @@ use super::super::core::AiClient;
 use super::shared::{ensure_success_stream_response, log_request_metrics, start_sse_stream};
 use crate::ai::format::anthropic::AnthropicFormat;
 use crate::ai::format::FormatHandler;
+use crate::ai::model_profile::SystemPromptSections;
 use crate::ai::parsers::AnthropicParser;
-use crate::ai::providers::{ProviderCapabilities, ProviderId};
+use crate::ai::providers::{ProviderCapabilities, ProviderId, ReasoningControl};
 use crate::ai::reasoning::ReasoningConfig;
 use crate::ai::streaming::StreamPart;
 use crate::ai::transform::apply_request_body_transform;
-use crate::ai::types::ModelMessage;
+use crate::ai::types::{ModelMessage, Usage};
+use crate::ai::usage::parse_anthropic_usage;
 
 impl AiClient {
-    /// Streaming call using Anthropic format
-    pub(super) async fn call_streaming_anthropic(
+    /// Build an Anthropic Messages request body shared between live streaming
+    /// turns and 1-token prompt-cache keepalive probes so both emit an exact
+    /// byte-for-byte `tools -> system -> messages` cache prefix.
+    pub(crate) fn build_anthropic_messages_body(
         &self,
-        messages: Vec<ModelMessage>,
+        messages: &[ModelMessage],
         options: &CallOptions,
-        call_start: Instant,
-    ) -> Result<mpsc::UnboundedReceiver<StreamPart>> {
+        max_tokens_override: Option<u32>,
+        stream: bool,
+    ) -> (Value, SystemPromptSections, bool) {
         let format_handler = AnthropicFormat::new();
         let mut anthropic_messages =
-            format_handler.convert_messages(&messages, Some(self.provider_id()));
+            format_handler.convert_messages(messages, Some(self.provider_id()));
         let prompt_sections = self.system_prompt_sections(
             &self.config().model,
-            &messages,
+            messages,
             options.system_prompt.as_deref(),
             options.tools.as_deref(),
         );
@@ -39,11 +44,13 @@ impl AiClient {
         let active_reasoning_format = legacy_thinking
             .then_some(options.reasoning_format)
             .flatten();
-        let max_tokens = ReasoningConfig::max_tokens_for_format(
-            active_reasoning_format,
-            fallback_tokens,
-            legacy_thinking,
-        );
+        let max_tokens = max_tokens_override.unwrap_or_else(|| {
+            ReasoningConfig::max_tokens_for_format(
+                active_reasoning_format,
+                fallback_tokens,
+                legacy_thinking,
+            )
+        });
 
         let is_anthropic_oauth = self.provider_id() == ProviderId::Anthropic
             && crate::auth::is_anthropic_oauth_token(self.api_key());
@@ -124,12 +131,28 @@ impl AiClient {
             (!system.is_empty()).then_some(Value::String(system))
         };
 
+        // Ensure non-streaming keepalive requests always end on a valid `user` turn
+        // without altering any earlier cached message blocks.
+        if !stream {
+            let ends_with_user = anthropic_messages
+                .last()
+                .and_then(|msg| msg.get("role"))
+                .and_then(Value::as_str)
+                == Some("user");
+            if !ends_with_user {
+                anthropic_messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": [{ "type": "text", "text": "." }]
+                }));
+            }
+        }
+
         // Build request body
         let mut body = serde_json::json!({
             "model": self.config().model,
             "messages": anthropic_messages,
             "max_tokens": max_tokens,
-            "stream": true,
+            "stream": stream,
         });
         if let Some(system) = system_value {
             body["system"] = system;
@@ -199,6 +222,63 @@ impl AiClient {
             self.config().api_format,
             &self.config().model,
         );
+        (body, prompt_sections, use_caching)
+    }
+
+    /// Send a 1-token non-streaming keepalive request matching the live
+    /// Anthropic streaming prefix to refresh the 5-minute ephemeral prompt cache.
+    pub async fn warm_anthropic_prompt_cache(
+        &self,
+        messages: &[ModelMessage],
+        options: &CallOptions,
+    ) -> Result<Option<Usage>> {
+        let canonical = self.canonical_call_options(&self.config().model, options);
+        if !crate::ai::client::config::supports_anthropic_cache_keepalive(
+            self.provider_id(),
+            self.config().api_format,
+            &canonical,
+        ) {
+            return Ok(None);
+        }
+        if canonical.thinking.is_some()
+            && canonical.reasoning_control != Some(ReasoningControl::AnthropicAdaptive)
+            && self.provider_id() == ProviderId::Anthropic
+        {
+            return Ok(None);
+        }
+
+        let (body, _, _) = self.build_anthropic_messages_body(messages, &canonical, Some(1), false);
+        let beta_headers = self.build_beta_headers(&canonical);
+        let session_id = canonical
+            .session_id
+            .as_deref()
+            .or(canonical.prompt_cache_key.as_deref());
+        let request = self.build_request_with_beta_and_session(
+            &self.config().api_url(),
+            &beta_headers,
+            session_id,
+        );
+
+        debug!(
+            provider = %self.provider_id(),
+            model = %self.config().model,
+            "Sending 1-token Anthropic prompt-cache keepalive"
+        );
+        let response = request.json(&body).send().await?;
+        let response = self.handle_error_response(response).await?;
+        let json: Value = response.json().await?;
+        Ok(parse_anthropic_usage(&json))
+    }
+
+    /// Streaming call using Anthropic format
+    pub(super) async fn call_streaming_anthropic(
+        &self,
+        messages: Vec<ModelMessage>,
+        options: &CallOptions,
+        call_start: Instant,
+    ) -> Result<mpsc::UnboundedReceiver<StreamPart>> {
+        let (body, prompt_sections, use_caching) =
+            self.build_anthropic_messages_body(&messages, options, None, true);
         log_request_metrics(
             "anthropic_stream",
             &prompt_sections,
@@ -214,7 +294,15 @@ impl AiClient {
 
         // Build beta headers
         let beta_headers = self.build_beta_headers(options);
-        let request = self.build_request_with_beta(&self.config().api_url(), &beta_headers);
+        let session_id = options
+            .session_id
+            .as_deref()
+            .or(options.prompt_cache_key.as_deref());
+        let request = self.build_request_with_beta_and_session(
+            &self.config().api_url(),
+            &beta_headers,
+            session_id,
+        );
 
         // Send request
         info!("Sending API request...");

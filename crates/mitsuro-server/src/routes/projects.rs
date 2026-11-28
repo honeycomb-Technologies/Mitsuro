@@ -322,7 +322,7 @@ mod tests {
 
         // 3. Server-side follow-up queue `/api/sessions/:id/queue`
         let enqueue_req = json!({
-            "content": {"text": "Now run clippy"},
+            "content": "Now run clippy",
             "client_turn_id": "turn-abc"
         })
         .to_string();
@@ -408,8 +408,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(t_patch.status(), StatusCode::OK);
-        let patched_task: ThreadTaskDto =
-            serde_json::from_value(json_body(t_patch).await).unwrap();
+        let patched_task: ThreadTaskDto = serde_json::from_value(json_body(t_patch).await).unwrap();
         assert_eq!(patched_task.status, ThreadTaskStatusDto::Completed);
 
         let t_list_res = app

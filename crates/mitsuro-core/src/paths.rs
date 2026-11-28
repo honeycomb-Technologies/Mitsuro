@@ -15,6 +15,9 @@ pub const HIVE_CHANNELS_FILE: &str = "HIVE_CHANNELS.md";
 pub const USER_MEMORY_FILE: &str = "USER.md";
 pub const GLOBAL_MEMORY_FILE: &str = "MEMORY.md";
 pub const PROJECT_MEMORY_FILE: &str = "MEMORY.md";
+pub const GLOBAL_AGENTS_FILE: &str = "AGENTS.md";
+pub const SYSTEM_PROMPT_OVERRIDE_FILE: &str = "SYSTEM.md";
+pub const SYSTEM_PROMPT_APPEND_FILE: &str = "APPEND_SYSTEM.md";
 
 /// Get the mitsuro config directory (~/.mitsuro)
 pub fn config_dir() -> PathBuf {
@@ -114,6 +117,21 @@ pub fn global_memory_path() -> PathBuf {
 /// Get the always-loaded bounded per-project memory file (`<project>/.mitsuro/MEMORY.md`).
 pub fn project_memory_path(project_root: &Path) -> PathBuf {
     project_state_dir(project_root).join(PROJECT_MEMORY_FILE)
+}
+
+/// Get the optional global user instructions file (`~/.mitsuro/AGENTS.md`).
+pub fn global_agents_path() -> PathBuf {
+    config_dir().join(GLOBAL_AGENTS_FILE)
+}
+
+/// Get the optional user base system-prompt override (`~/.mitsuro/SYSTEM.md`).
+pub fn system_prompt_override_path() -> PathBuf {
+    config_dir().join(SYSTEM_PROMPT_OVERRIDE_FILE)
+}
+
+/// Get the optional user base system-prompt append (`~/.mitsuro/APPEND_SYSTEM.md`).
+pub fn system_prompt_append_path() -> PathBuf {
+    config_dir().join(SYSTEM_PROMPT_APPEND_FILE)
 }
 
 /// Get the global Hive home directory (~/.mitsuro/hive)

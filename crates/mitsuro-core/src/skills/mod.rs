@@ -41,9 +41,14 @@
 
 mod loader;
 mod manager;
+pub mod registry;
 mod skill;
 
-pub use manager::{SkillRoot, SkillWriteScope, SkillsManager};
+pub use manager::{SkillOriginSummary, SkillRoot, SkillWriteScope, SkillsManager};
+pub use registry::{
+    install_skill_from_spec, list_openai_registry, parse_install_spec, search_skills_sh,
+    InstalledSkillReport, RemoteSkillEntry, SkillInstallSpec,
+};
 pub use skill::{Skill, SkillInfo, SkillPermission, SkillSource};
 
 // Re-export loader functions for direct use

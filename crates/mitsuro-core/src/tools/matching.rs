@@ -556,7 +556,8 @@ mod tests {
 
     #[test]
     fn test_fuzzy_whitespace_and_unicode_match_after_line_zero() {
-        let content = "header\nfn  helper(  x: i32  ) {\n    let s = \u{201C}hi\u{201D};\n}\ntrailer\n";
+        let content =
+            "header\nfn  helper(  x: i32  ) {\n    let s = \u{201C}hi\u{201D};\n}\ntrailer\n";
         let ws_match = fuzzy_find(content, "fn helper( x: i32 ) {").expect("pass 3 match");
         assert_eq!(ws_match.pass, 3);
         let replaced_ws = format!(
@@ -572,6 +573,9 @@ mod tests {
 
         let uni_match = fuzzy_find(content, "\"hi\"").expect("inline unicode match");
         assert_eq!(uni_match.pass, 4);
-        assert_eq!(&content[uni_match.start..uni_match.end], "\u{201C}hi\u{201D}");
+        assert_eq!(
+            &content[uni_match.start..uni_match.end],
+            "\u{201C}hi\u{201D}"
+        );
     }
 }

@@ -18,6 +18,10 @@ impl ReportStore {
         Self { db }
     }
 
+    pub fn into_db(self) -> Database {
+        self.db
+    }
+
     pub fn create_report(&self, input: CreateReportInput<'_>) -> Result<String> {
         let id = Uuid::new_v4().to_string();
         let tags_json = serde_json::to_string(input.tags).context("serializing tags")?;

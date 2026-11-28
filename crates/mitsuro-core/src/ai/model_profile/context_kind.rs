@@ -54,6 +54,7 @@ impl ContextKind {
         } else if text.starts_with("[DELEGATION MODE:") {
             Self::Delegation
         } else if starts_with(&[
+            "[GLOBAL INSTRUCTIONS",
             "[PROJECT INSTRUCTIONS",
             "[PROJECT SETTINGS]",
             "[HIVE PROJECT OVERLAY",

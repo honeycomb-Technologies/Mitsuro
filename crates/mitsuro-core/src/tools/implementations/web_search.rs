@@ -48,14 +48,6 @@ impl Tool for WebSearchTool {
         "Search the live web and return source URLs with titles. Use for current information or when the answer depends on online sources."
     }
 
-    fn prompt(&self) -> Option<&str> {
-        Some(
-            r#"Use for current, changing, or source-backed questions. Search results contain URLs and titles; use web_fetch on relevant results when you need page details.
-
-Prefer concise targeted queries. Cite sources in your final answer when you rely on web_search/web_fetch."#,
-        )
-    }
-
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",

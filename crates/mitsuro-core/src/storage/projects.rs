@@ -14,6 +14,14 @@ use super::database::Database;
 /// Reserved ID for the machine-wide System project (threads not pinned to a repo).
 pub const SYSTEM_PROJECT_ID: &str = "system";
 
+// Every caller binds the viewer (including the ownerless local scope) as ?1.
+const VISIBLE_PROJECTS: &str =
+    "SELECT p.id, p.name, p.root_path, p.default_branch, p.settings_json,
+       p.owner_user_id, p.is_system, p.created_at, p.updated_at,
+       (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id
+           AND s.archived_at IS NULL AND s.user_id IS ?1)
+       FROM projects p WHERE (p.is_system = 1 OR p.owner_user_id IS ?1)";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
@@ -63,11 +71,15 @@ impl<'a> ProjectStore<'a> {
              ) VALUES (?1, 'System', NULL, NULL, '{}', NULL, 1, ?2, ?2)",
             params![SYSTEM_PROJECT_ID, now],
         )?;
-        self.get_raw(SYSTEM_PROJECT_ID)?
+        self.get(SYSTEM_PROJECT_ID, None)?
             .context("built-in system project should exist")
     }
 
-    pub fn create(&self, owner_user_id: Option<&str>, input: CreateProjectInput) -> Result<Project> {
+    pub fn create(
+        &self,
+        owner_user_id: Option<&str>,
+        input: CreateProjectInput,
+    ) -> Result<Project> {
         let name = input.name.trim();
         ensure!(!name.is_empty(), "Project name must not be empty");
         let root_path = normalize_optional_path(input.root_path.as_deref());
@@ -131,8 +143,15 @@ impl<'a> ProjectStore<'a> {
     }
 
     pub fn get(&self, id: &str, owner_user_id: Option<&str>) -> Result<Option<Project>> {
-        let project = self.get_raw(id)?;
-        Ok(project.filter(|p| p.is_system || p.owner_user_id.as_deref() == owner_user_id))
+        self.db
+            .conn()
+            .query_row(
+                &format!("{VISIBLE_PROJECTS} AND p.id = ?2"),
+                params![owner_user_id, id],
+                map_project_row,
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn get_by_root_path(
@@ -143,16 +162,9 @@ impl<'a> ProjectStore<'a> {
         self.db
             .conn()
             .query_row(
-                "SELECT p.id, p.name, p.root_path, p.default_branch, p.settings_json,
-                        p.owner_user_id, p.is_system, p.created_at, p.updated_at,
-                        (SELECT COUNT(*) FROM sessions s
-                          WHERE s.project_id = p.id
-                            AND s.archived_at IS NULL
-                            AND ((?1 IS NULL AND s.user_id IS NULL) OR s.user_id = ?1))
-                 FROM projects p
-                 WHERE COALESCE(p.owner_user_id, '') = COALESCE(?1, '')
-                   AND p.root_path = ?2
-                 LIMIT 1",
+                &format!(
+                    "{VISIBLE_PROJECTS} AND p.owner_user_id IS ?1 AND p.root_path = ?2 LIMIT 1"
+                ),
                 params![owner_user_id, root_path.trim()],
                 map_project_row,
             )
@@ -164,18 +176,9 @@ impl<'a> ProjectStore<'a> {
     /// project first followed by most recently updated user projects.
     pub fn list_for_owner(&self, owner_user_id: Option<&str>) -> Result<Vec<Project>> {
         let _ = self.ensure_system_project()?;
-        let mut stmt = self.db.conn().prepare(
-            "SELECT p.id, p.name, p.root_path, p.default_branch, p.settings_json,
-                    p.owner_user_id, p.is_system, p.created_at, p.updated_at,
-                    (SELECT COUNT(*) FROM sessions s
-                      WHERE s.project_id = p.id
-                        AND s.archived_at IS NULL
-                        AND ((?1 IS NULL AND s.user_id IS NULL) OR s.user_id = ?1))
-             FROM projects p
-             WHERE p.is_system = 1
-                OR ((?1 IS NULL AND p.owner_user_id IS NULL) OR p.owner_user_id = ?1)
-             ORDER BY p.is_system DESC, p.updated_at DESC, p.name ASC",
-        )?;
+        let mut stmt = self.db.conn().prepare(&format!(
+            "{VISIBLE_PROJECTS} ORDER BY p.is_system DESC, p.updated_at DESC, p.name ASC"
+        ))?;
         let rows = stmt
             .query_map(params![owner_user_id], map_project_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -264,23 +267,6 @@ impl<'a> ProjectStore<'a> {
         )?;
         Ok(changed > 0)
     }
-
-    fn get_raw(&self, id: &str) -> Result<Option<Project>> {
-        self.db
-            .conn()
-            .query_row(
-                "SELECT p.id, p.name, p.root_path, p.default_branch, p.settings_json,
-                        p.owner_user_id, p.is_system, p.created_at, p.updated_at,
-                        (SELECT COUNT(*) FROM sessions s
-                          WHERE s.project_id = p.id AND s.archived_at IS NULL)
-                 FROM projects p
-                 WHERE p.id = ?1",
-                [id],
-                map_project_row,
-            )
-            .optional()
-            .map_err(Into::into)
-    }
 }
 
 fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
@@ -330,6 +316,50 @@ pub(crate) fn derive_project_name(root_path: &str) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn system_project_count_uses_the_viewer_in_list_and_detail() {
+        use crate::storage::SessionManager;
+        let dir = TempDir::new().unwrap();
+        let manager = SessionManager::new(Database::new(&dir.path().join("scope.db")).unwrap());
+        let store = ProjectStore::new(manager.db());
+        for (owner, expected) in [(None, 1), (Some("a"), 2), (Some("b"), 3)] {
+            if let Some(id) = owner {
+                manager
+                    .db()
+                    .conn()
+                    .execute(
+                        "INSERT INTO users (id,email,license_tier) VALUES (?1,?1,'free')",
+                        [id],
+                    )
+                    .unwrap();
+            }
+            for _ in 0..expected {
+                let sid = manager
+                    .create_session_for_user("scope", None, None, owner)
+                    .unwrap();
+                manager
+                    .db()
+                    .conn()
+                    .execute("UPDATE sessions SET project_id='system' WHERE id=?1", [sid])
+                    .unwrap();
+            }
+        }
+        for (viewer, expected) in [(None, 1), (Some("a"), 2), (Some("b"), 3)] {
+            assert_eq!(
+                store
+                    .get(SYSTEM_PROJECT_ID, viewer)
+                    .unwrap()
+                    .unwrap()
+                    .thread_count,
+                expected
+            );
+            assert_eq!(
+                store.list_for_owner(viewer).unwrap()[0].thread_count,
+                expected
+            );
+        }
+    }
 
     #[test]
     fn project_crud_respects_system_and_owner_isolation() {

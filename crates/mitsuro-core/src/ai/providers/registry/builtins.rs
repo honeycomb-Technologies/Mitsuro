@@ -8,6 +8,8 @@ use super::super::config::{
 pub(super) fn curated_providers() -> Vec<ProviderConfig> {
     vec![
         openrouter_provider(),
+        opencode_go_provider(),
+        opencode_provider(),
         zai_provider(),
         minimax_provider(),
         anthropic_provider(),
@@ -133,6 +135,300 @@ fn openrouter_provider() -> ProviderConfig {
         dynamic_models: true,
         pricing_hint: None,
         custom_headers: HashMap::new(),
+    }
+}
+
+fn opencode_go_provider() -> ProviderConfig {
+    use crate::ai::models::ApiFormat;
+
+    let mut custom_headers = HashMap::new();
+    custom_headers.insert("x-opencode-client".to_string(), "mitsuro".to_string());
+
+    ProviderConfig {
+        id: ProviderId::OpenCodeGo,
+        name: "OpenCode Go".to_string(),
+        description: "Flat-rate OpenCode Go subscription (live discovery)".to_string(),
+        base_url: "https://opencode.ai/inference/go/openai/v1/chat/completions".to_string(),
+        auth_header: AuthHeader::Bearer,
+        models: vec![
+            ModelInfo::new("glm-5.3", "GLM 5.3", 1_000_000, 131_072)
+                .with_vision()
+                .with_api_format(ApiFormat::OpenAI)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                    ],
+                    ReasoningEffort::High,
+                )
+                .with_reasoning_control(ReasoningControl::OpenAiEffort),
+            ModelInfo::new("glm-5.3-flash", "GLM 5.3 Flash", 200_000, 131_072)
+                .with_vision()
+                .with_api_format(ApiFormat::OpenAI)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[ReasoningEffort::None, ReasoningEffort::High],
+                    ReasoningEffort::High,
+                )
+                .with_reasoning_control(ReasoningControl::Boolean),
+            ModelInfo::new("deepseek-v4-pro", "DeepSeek V4 Pro", 1_000_000, 128_000)
+                .with_api_format(ApiFormat::OpenAI)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::None,
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                    ],
+                    ReasoningEffort::High,
+                )
+                .with_reasoning_control(ReasoningControl::OpenAiEffort),
+            ModelInfo::new(
+                "deepseek-v4.1-flash",
+                "DeepSeek V4.1 Flash",
+                1_000_000,
+                128_000,
+            )
+            .with_api_format(ApiFormat::OpenAI)
+            .with_reasoning(ReasoningFormat::OpenAI)
+            .with_reasoning_levels(
+                &[ReasoningEffort::None, ReasoningEffort::High],
+                ReasoningEffort::High,
+            )
+            .with_reasoning_control(ReasoningControl::Boolean),
+            ModelInfo::new("kimi-k3.1-pro", "Kimi K3.1 Pro", 1_000_000, 128_000)
+                .with_vision()
+                .with_api_format(ApiFormat::OpenAI)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::None,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                    ],
+                    ReasoningEffort::High,
+                )
+                .with_reasoning_control(ReasoningControl::OpenAiEffort),
+            ModelInfo::new("kimi-k3", "Kimi K3", 262_144, 128_000)
+                .with_vision()
+                .with_api_format(ApiFormat::OpenAI)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[ReasoningEffort::None, ReasoningEffort::High],
+                    ReasoningEffort::High,
+                )
+                .with_reasoning_control(ReasoningControl::Boolean),
+            ModelInfo::new("qwen4-max", "Qwen 4 Max", 1_000_000, 128_000)
+                .with_vision()
+                .with_api_format(ApiFormat::OpenAI)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::None,
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                    ],
+                    ReasoningEffort::Medium,
+                )
+                .with_reasoning_control(ReasoningControl::OpenAiEffort),
+            ModelInfo::new("qwen3.8-max", "Qwen 3.8 Max", 1_000_000, 65_536)
+                .with_vision()
+                .with_api_format(ApiFormat::OpenAI)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[ReasoningEffort::None, ReasoningEffort::High],
+                    ReasoningEffort::High,
+                )
+                .with_reasoning_control(ReasoningControl::Boolean),
+            ModelInfo::new("minimax-m3", "MiniMax M3", 1_000_000, 131_072)
+                .with_vision()
+                .with_api_format(ApiFormat::OpenAI)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[ReasoningEffort::None, ReasoningEffort::High],
+                    ReasoningEffort::High,
+                )
+                .with_reasoning_control(ReasoningControl::Boolean),
+            ModelInfo::new("mimo-v2.5-pro", "MiMo V2.5 Pro", 262_144, 65_536)
+                .with_api_format(ApiFormat::OpenAI)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[ReasoningEffort::None, ReasoningEffort::High],
+                    ReasoningEffort::High,
+                )
+                .with_reasoning_control(ReasoningControl::Boolean),
+        ],
+        supports_tools: true,
+        dynamic_models: true,
+        pricing_hint: Some("OpenCode Go subscription ($10/mo+)".to_string()),
+        custom_headers,
+    }
+}
+
+fn opencode_provider() -> ProviderConfig {
+    use crate::ai::models::ApiFormat;
+
+    let mut custom_headers = HashMap::new();
+    custom_headers.insert("x-opencode-client".to_string(), "mitsuro".to_string());
+
+    ProviderConfig {
+        id: ProviderId::OpenCode,
+        name: "OpenCode Console".to_string(),
+        description: "Unified frontier & open-weight models via OpenCode Console".to_string(),
+        base_url: "https://opencode.ai/inference/openai/v1/chat/completions".to_string(),
+        auth_header: AuthHeader::Bearer,
+        models: vec![
+            ModelInfo::new("claude-opus-5-5", "Claude Opus 5.5", 1_000_000, 128_000)
+                .with_vision()
+                .with_api_format(ApiFormat::Anthropic)
+                .with_anthropic_thinking()
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::XHigh,
+                        ReasoningEffort::Max,
+                    ],
+                    ReasoningEffort::Medium,
+                )
+                .with_mandatory_reasoning()
+                .with_reasoning_control(ReasoningControl::AnthropicAdaptive),
+            ModelInfo::new("claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000, 128_000)
+                .with_vision()
+                .with_api_format(ApiFormat::Anthropic)
+                .with_anthropic_thinking()
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::XHigh,
+                        ReasoningEffort::Max,
+                    ],
+                    ReasoningEffort::High,
+                )
+                .with_reasoning_control(ReasoningControl::AnthropicAdaptive),
+            ModelInfo::new("claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000, 128_000)
+                .with_vision()
+                .with_api_format(ApiFormat::Anthropic)
+                .with_anthropic_thinking()
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::XHigh,
+                        ReasoningEffort::Max,
+                    ],
+                    ReasoningEffort::Medium,
+                )
+                .with_reasoning_control(ReasoningControl::AnthropicAdaptive),
+            ModelInfo::new("gpt-6.1-sol", "GPT-6.1 Sol", 1_050_000, 128_000)
+                .with_vision()
+                .with_api_format(ApiFormat::OpenAIResponses)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::None,
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::XHigh,
+                    ],
+                    ReasoningEffort::Medium,
+                )
+                .with_reasoning_control(ReasoningControl::OpenAiEffort),
+            ModelInfo::new("gpt-5.6-luna", "GPT-5.6 Luna", 1_050_000, 128_000)
+                .with_vision()
+                .with_api_format(ApiFormat::OpenAIResponses)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::None,
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::XHigh,
+                    ],
+                    ReasoningEffort::Low,
+                )
+                .with_reasoning_control(ReasoningControl::OpenAiEffort),
+            ModelInfo::new("gemini-3.8-flash", "Gemini 3.8 Flash", 1_000_000, 65_536)
+                .with_vision()
+                .with_api_format(ApiFormat::Google),
+            ModelInfo::new("deepseek-v4-pro", "DeepSeek V4 Pro", 1_000_000, 128_000)
+                .with_api_format(ApiFormat::OpenAI)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::None,
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                    ],
+                    ReasoningEffort::High,
+                )
+                .with_reasoning_control(ReasoningControl::OpenAiEffort),
+            ModelInfo::new("glm-5.3", "GLM 5.3", 1_000_000, 131_072)
+                .with_vision()
+                .with_api_format(ApiFormat::OpenAI)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                    ],
+                    ReasoningEffort::High,
+                )
+                .with_reasoning_control(ReasoningControl::OpenAiEffort),
+            ModelInfo::new("kimi-k3", "Kimi K3", 262_144, 128_000)
+                .with_vision()
+                .with_api_format(ApiFormat::OpenAI)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[ReasoningEffort::None, ReasoningEffort::High],
+                    ReasoningEffort::High,
+                )
+                .with_reasoning_control(ReasoningControl::Boolean),
+            ModelInfo::new("qwen4-max", "Qwen 4 Max", 1_000_000, 128_000)
+                .with_vision()
+                .with_api_format(ApiFormat::OpenAI)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::None,
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                    ],
+                    ReasoningEffort::Medium,
+                )
+                .with_reasoning_control(ReasoningControl::OpenAiEffort),
+            ModelInfo::new("grok-4.7", "Grok 4.7", 500_000, 128_000)
+                .with_vision()
+                .with_api_format(ApiFormat::OpenAIResponses)
+                .with_reasoning(ReasoningFormat::OpenAI)
+                .with_reasoning_levels(
+                    &[
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::XHigh,
+                    ],
+                    ReasoningEffort::High,
+                )
+                .with_reasoning_control(ReasoningControl::OpenAiEffort),
+        ],
+        supports_tools: true,
+        dynamic_models: true,
+        pricing_hint: Some("OpenCode Console pay-as-you-go".to_string()),
+        custom_headers,
     }
 }
 

@@ -58,9 +58,9 @@ fn build_codex_input_messages_with_prior_calls(
         .iter()
         .filter(|m| m.role != Role::System)
         .flat_map(|m| m.content.iter())
-        .filter(|c| {
-            matches!(c, Content::ToolUse { id, .. } if !tool_result_ids.contains(id.as_str()))
-        })
+        .filter(
+            |c| matches!(c, Content::ToolUse { id, .. } if !tool_result_ids.contains(id.as_str())),
+        )
         .count();
     let orphaned_result_count = tool_result_ids.difference(&tool_use_ids).count();
     if orphaned_use_count > 0 || orphaned_result_count > 0 {
@@ -87,24 +87,42 @@ fn build_codex_input_messages_with_prior_calls(
             .any(|c| matches!(c, Content::ToolResult { .. }));
 
         if has_tool_results {
+            let mut attached_media: Vec<Content> = Vec::new();
             for content in &msg.content {
-                if let Content::ToolResult {
-                    tool_use_id,
-                    output,
-                    ..
-                } = content
-                {
-                    if !tool_use_ids.contains(tool_use_id.as_str()) {
-                        continue;
+                match content {
+                    Content::ToolResult {
+                        tool_use_id,
+                        output,
+                        ..
+                    } => {
+                        if !tool_use_ids.contains(tool_use_id.as_str()) {
+                            continue;
+                        }
+                        let output_str = match output {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        input_messages.push(serde_json::json!({
+                            "type": "function_call_output",
+                            "call_id": tool_use_id,
+                            "output": output_str
+                        }));
                     }
-                    let output_str = match output {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
+                    Content::Image { .. } => attached_media.push(content.clone()),
+                    _ => {}
+                }
+            }
+            if !attached_media.is_empty() {
+                let mut user_blocks = vec![Content::text(
+                    "[Attached image(s) returned by tool execution]".to_string(),
+                )];
+                user_blocks.extend(attached_media);
+                let user_content = content::build_codex_user_content(&user_blocks);
+                if !user_content.is_empty() {
                     input_messages.push(serde_json::json!({
-                        "type": "function_call_output",
-                        "call_id": tool_use_id,
-                        "output": output_str
+                        "type": "message",
+                        "role": "user",
+                        "content": user_content
                     }));
                 }
             }

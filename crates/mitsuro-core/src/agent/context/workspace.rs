@@ -1,7 +1,7 @@
 use std::path::Path;
 use tracing::warn;
 
-use git2::{Repository, Status, StatusOptions};
+use git2::Repository;
 
 use super::project::build_subagent_project_instructions;
 
@@ -83,49 +83,7 @@ fn current_git_branch(repo: &Repository) -> Option<String> {
     }
 }
 
-fn summarize_git_statuses(repo: &Repository) -> Option<String> {
-    let mut options = StatusOptions::new();
-    options.include_untracked(true);
-
-    let statuses = match repo.statuses(Some(&mut options)) {
-        Ok(statuses) => statuses,
-        Err(error) => {
-            warn!(
-                error = %error,
-                "Failed to inspect git status while building environment context"
-            );
-            return None;
-        }
-    };
-
-    let mut modified = 0usize;
-    let mut staged = 0usize;
-    let mut untracked = 0usize;
-
-    for entry in statuses.iter() {
-        let status = entry.status();
-        if status.contains(Status::WT_NEW) {
-            untracked += 1;
-        }
-        if status.intersects(
-            Status::INDEX_NEW
-                | Status::INDEX_MODIFIED
-                | Status::INDEX_DELETED
-                | Status::INDEX_RENAMED
-                | Status::INDEX_TYPECHANGE,
-        ) {
-            staged += 1;
-        }
-        if status.intersects(
-            Status::WT_MODIFIED | Status::WT_DELETED | Status::WT_RENAMED | Status::WT_TYPECHANGE,
-        ) {
-            modified += 1;
-        }
-    }
-
-    format_git_status_summary(modified, staged, untracked)
-}
-
+#[cfg(test)]
 fn format_git_status_summary(modified: usize, staged: usize, untracked: usize) -> Option<String> {
     let mut parts = Vec::new();
     if modified > 0 {
@@ -167,9 +125,11 @@ pub(super) fn summarize_git_status(status_text: &str) -> Option<String> {
 
 /// Build environment context with runtime information.
 ///
-/// Gathers working directory, git status, platform, shell, date, and model
+/// Gathers working directory, git root/branch, platform, shell, date, and model
 /// information. Repository metadata is read through libgit2 so context collection
-/// does not spawn repo-configurable Git helper commands.
+/// does not spawn repo-configurable Git helper commands. Live dirty-file counts
+/// are deliberately omitted so edits within a turn do not churn the prompt or
+/// invalidate provider prefix/KV caches.
 pub(super) fn build_environment_context(working_dir: &Path, model_id: Option<&str>) -> String {
     let mut lines = vec![
         "[ENVIRONMENT]".to_string(),
@@ -188,9 +148,6 @@ pub(super) fn build_environment_context(working_dir: &Path, model_id: Option<&st
         }
         if let Some(branch) = current_git_branch(&repo) {
             lines.push(format!("Git branch: {}", branch));
-        }
-        if let Some(summary) = summarize_git_statuses(&repo) {
-            lines.push(format!("Git status: {}", summary));
         }
     }
 
@@ -213,7 +170,7 @@ pub(super) fn build_environment_context(working_dir: &Path, model_id: Option<&st
 
 #[cfg(test)]
 mod workspace_context_tests {
-    use super::build_workspace_context;
+    use super::{build_environment_context, build_workspace_context};
 
     #[test]
     fn selected_home_directory_warns_against_recursive_scans() {
@@ -225,5 +182,18 @@ mod workspace_context_tests {
         assert!(context.contains("Do not recursively scan it"));
         assert!(context.contains("do not call any discovery tool"));
         assert!(context.contains("never list the same directory twice"));
+    }
+
+    #[test]
+    fn environment_context_stays_stable_across_workspace_file_edits() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        git2::Repository::init(temp.path()).expect("init git repo");
+
+        let before = build_environment_context(temp.path(), Some("test-model"));
+        std::fs::write(temp.path().join("new_file.rs"), "fn main() {}\n").expect("write file");
+        let after = build_environment_context(temp.path(), Some("test-model"));
+
+        assert_eq!(before, after);
+        assert!(!after.contains("Git status:"));
     }
 }

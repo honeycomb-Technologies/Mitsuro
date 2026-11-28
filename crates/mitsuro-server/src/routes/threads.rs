@@ -68,9 +68,15 @@ async fn search_threads(
         &ThreadSearchQuery {
             query: query_text,
             owner_user_id: current_user_id(user.as_ref()),
-            project_id: params.project_id.as_deref().filter(|s| !s.trim().is_empty()),
+            project_id: params
+                .project_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty()),
             project_dir: project_dir.as_deref(),
-            session_id: params.session_id.as_deref().filter(|s| !s.trim().is_empty()),
+            session_id: params
+                .session_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty()),
             limit,
         },
     )?

@@ -207,6 +207,18 @@ impl ToolControl {
         }
     }
 
+    pub(crate) fn publish_result_blocks(
+        &self,
+        call: &AiToolCall,
+        result: &ToolResult,
+        event_tx: &mpsc::UnboundedSender<LoopEvent>,
+    ) -> Vec<Content> {
+        let mut blocks = Vec::with_capacity(1 + result.attachments.len());
+        blocks.push(self.publish_result(call, result, event_tx));
+        blocks.extend(result.attachments.iter().cloned());
+        blocks
+    }
+
     async fn wait_for_approval(
         &self,
         call: &AiToolCall,

@@ -977,9 +977,9 @@ mod mixed_chat_tests {
         ));
 
         let second = parser.parse_events(&reasoning_content_event).await.unwrap();
-        assert!(second
-            .iter()
-            .any(|ev| matches!(ev, SseEvent::ThinkingDelta { thinking, .. } if thinking == "step two")));
+        assert!(second.iter().any(
+            |ev| matches!(ev, SseEvent::ThinkingDelta { thinking, .. } if thinking == "step two")
+        ));
         assert!(second
             .iter()
             .any(|ev| matches!(ev, SseEvent::TextDelta(text) if text == "answer")));

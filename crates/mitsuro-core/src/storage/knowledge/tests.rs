@@ -73,9 +73,13 @@ fn build_current_snapshot_content_excludes_existing_snapshot_memory() {
         "Full old transcript should not enter snapshots.",
     );
 
-    let content =
-        build_current_snapshot_content(&[snapshot, durable, compaction_flush], &[], &[], Some("/repo"))
-            .unwrap();
+    let content = build_current_snapshot_content(
+        &[snapshot, durable, compaction_flush],
+        &[],
+        &[],
+        Some("/repo"),
+    )
+    .unwrap();
 
     assert!(content.contains("Wake cadence"));
     assert!(!content.contains("old"));

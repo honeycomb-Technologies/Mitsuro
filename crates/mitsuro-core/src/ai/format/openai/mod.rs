@@ -259,6 +259,8 @@ mod tests {
         let chat_format = OpenAIFormat::new(ApiFormat::OpenAI);
         let chat_converted = chat_format.convert_messages(&messages, Some(ProviderId::Grok));
         assert_eq!(chat_converted.len(), 2);
-        assert!(!chat_converted.iter().any(|item| item.get("type") == Some(&serde_json::json!("reasoning"))));
+        assert!(!chat_converted
+            .iter()
+            .any(|item| item.get("type") == Some(&serde_json::json!("reasoning"))));
     }
 }

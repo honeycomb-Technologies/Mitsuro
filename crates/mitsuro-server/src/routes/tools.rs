@@ -185,6 +185,7 @@ mod tests {
                 agent_streams: Arc::new(RwLock::new(
                     crate::agent_streams::AgentStreamHub::default(),
                 )),
+                sync_hub: Arc::new(crate::sync_hub::SyncHub::default()),
                 remote_access: Arc::new(RwLock::new(crate::remote_access::RemoteAccessConfig {
                     enabled: true,
                     token: "test-token".to_string(),

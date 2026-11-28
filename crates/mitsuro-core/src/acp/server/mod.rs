@@ -209,7 +209,7 @@ pub struct AcpEnvConfig {
 /// 3. Mitsuro's stored credentials (~/.mitsuro/tokens/credentials.json)
 ///
 /// Environment variable options:
-/// - MITSURO_PROVIDER: minimax, openrouter, zai, openai, anthropic, grok
+/// - MITSURO_PROVIDER: minimax, openrouter, opencode_go, opencode, zai, openai, anthropic, grok
 /// - MITSURO_MODEL: Override the default model for the provider
 /// - MITSURO_API_KEY: Generic API key (used with MITSURO_PROVIDER)
 fn detect_api_key_from_env() -> Option<AcpEnvConfig> {
@@ -262,6 +262,8 @@ fn detect_api_key_from_env() -> Option<AcpEnvConfig> {
     let providers_and_vars = [
         (ProviderId::MiniMax, "MINIMAX_API_KEY"),
         (ProviderId::OpenRouter, "OPENROUTER_API_KEY"),
+        (ProviderId::OpenCodeGo, "OPENCODE_GO_API_KEY"),
+        (ProviderId::OpenCode, "OPENCODE_API_KEY"),
         (ProviderId::ZAi, "ZAI_API_KEY"),
         (ProviderId::OpenAI, "OPENAI_API_KEY"),
         (ProviderId::Anthropic, "ANTHROPIC_API_KEY"),
@@ -355,7 +357,18 @@ fn get_provider_auth_from_store(provider: ProviderId) -> Option<String> {
 /// Get API key for a specific provider from environment
 fn get_provider_api_key(provider: ProviderId) -> Option<String> {
     let env_var = provider.api_key_env_var();
-    std::env::var(env_var).ok().filter(|s| !s.is_empty())
+    std::env::var(env_var)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| match provider {
+            ProviderId::OpenCodeGo => std::env::var("OPENCODE_API_KEY")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            ProviderId::OpenCode => std::env::var("OPENCODE_CONSOLE_API_KEY")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        })
 }
 
 /// Check if we should run in ACP mode

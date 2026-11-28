@@ -52,6 +52,17 @@ impl AiClient {
 
     /// Build a request with proper authentication headers
     pub(crate) fn build_request(&self, url: &str) -> reqwest::RequestBuilder {
+        self.build_request_with_session(url, None)
+    }
+
+    /// Build a request with authentication headers and an optional conversation
+    /// session ID (used by OpenCode Go/Console for mandatory `x-opencode-session`
+    /// routing and prompt-cache locality).
+    pub(crate) fn build_request_with_session(
+        &self,
+        url: &str,
+        session_id: Option<&str>,
+    ) -> reqwest::RequestBuilder {
         let mut request = self.http.post(url);
 
         match self.config.auth_header {
@@ -77,6 +88,13 @@ impl AiClient {
                     info!("Using API key authentication");
                 }
             }
+            AuthHeader::GoogleApiKey => {
+                let token = self.api_key.trim();
+                if !token.is_empty() {
+                    request = request.header("x-goog-api-key", token);
+                    info!("Using Google API key authentication");
+                }
+            }
         }
 
         if self.config.uses_anthropic_api() {
@@ -92,7 +110,20 @@ impl AiClient {
         request = request.header("content-type", "application/json");
 
         for (key, value) in &self.config.custom_headers {
+            if self.config.provider_id.is_opencode()
+                && key.eq_ignore_ascii_case("x-opencode-session")
+            {
+                continue;
+            }
             request = request.header(key.as_str(), value.as_str());
+        }
+
+        if self.config.provider_id.is_opencode() {
+            let effective_session = session_id
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(self.fallback_session_id.as_str());
+            request = request.header("x-opencode-session", effective_session);
         }
 
         request
@@ -121,6 +152,11 @@ impl AiClient {
                     headers.insert("x-api-key", self.api_key.parse()?);
                 }
             }
+            AuthHeader::GoogleApiKey => {
+                if !self.api_key.trim().is_empty() {
+                    headers.insert("x-goog-api-key", self.api_key.parse()?);
+                }
+            }
         }
 
         headers.insert("content-type", "application/json".parse()?);
@@ -146,13 +182,14 @@ impl AiClient {
         Ok(request)
     }
 
-    /// Build a request with beta headers for thinking/reasoning
-    pub(crate) fn build_request_with_beta(
+    /// Build a request with beta headers and an optional session identifier.
+    pub(crate) fn build_request_with_beta_and_session(
         &self,
         url: &str,
         beta_headers: &[&str],
+        session_id: Option<&str>,
     ) -> reqwest::RequestBuilder {
-        let mut request = self.build_request(url);
+        let mut request = self.build_request_with_session(url, session_id);
 
         if self.config.provider_id == ProviderId::Anthropic {
             let mut all_betas: Vec<&str> = Vec::new();
@@ -167,6 +204,11 @@ impl AiClient {
                 let combined = all_betas.join(",");
                 request = request.header("anthropic-beta", combined);
             }
+        } else if self.config.provider_id.is_opencode()
+            && self.config.uses_anthropic_api()
+            && !beta_headers.is_empty()
+        {
+            request = request.header("anthropic-beta", beta_headers.join(","));
         }
 
         request
@@ -321,7 +363,10 @@ mod tests {
             .text()
             .await
             .expect_err("truly silent stalled stream must time out");
-        assert!(stalled_err.is_timeout(), "expected timeout error, got {stalled_err}");
+        assert!(
+            stalled_err.is_timeout(),
+            "expected timeout error, got {stalled_err}"
+        );
         stalled_task.abort();
     }
 
@@ -362,6 +407,124 @@ mod tests {
                 .get("authorization")
                 .and_then(|v| v.to_str().ok()),
             Some("Bearer secret-token")
+        );
+    }
+
+    #[test]
+    fn opencode_requests_emit_session_and_protocol_specific_auth_headers() {
+        use crate::ai::client::AiClientConfig;
+
+        let go_client = AiClient::new(
+            AiClientConfig::for_opencode(ProviderId::OpenCodeGo, "glm-5.3"),
+            "oc_sk_go_123".to_string(),
+        );
+        let fallback_req = go_client
+            .build_request(&go_client.config().api_url())
+            .build()
+            .expect("fallback request should build");
+        assert_eq!(
+            fallback_req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer oc_sk_go_123")
+        );
+        assert!(fallback_req
+            .headers()
+            .get("x-opencode-session")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|val| val.starts_with("ses_mitsuro_")));
+        assert_eq!(
+            fallback_req
+                .headers()
+                .get("x-opencode-client")
+                .and_then(|v| v.to_str().ok()),
+            Some("mitsuro")
+        );
+
+        let scoped_req = go_client
+            .build_request_with_session(&go_client.config().api_url(), Some("ses_thread_42"))
+            .build()
+            .expect("scoped request should build");
+        assert_eq!(
+            scoped_req
+                .headers()
+                .get_all("x-opencode-session")
+                .iter()
+                .count(),
+            1
+        );
+        assert_eq!(
+            scoped_req
+                .headers()
+                .get("x-opencode-session")
+                .and_then(|v| v.to_str().ok()),
+            Some("ses_thread_42")
+        );
+
+        let claude_client = AiClient::new(
+            AiClientConfig::for_opencode(ProviderId::OpenCode, "claude-opus-5-5"),
+            "oc_sk_console_123".to_string(),
+        );
+        let claude_req = claude_client
+            .build_request_with_beta_and_session(
+                &claude_client.config().api_url(),
+                &["interleaved-thinking-2025-05-14"],
+                Some("ses_claude_7"),
+            )
+            .build()
+            .expect("claude request should build");
+        assert_eq!(
+            claude_req
+                .headers()
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok()),
+            Some("oc_sk_console_123")
+        );
+        assert_eq!(
+            claude_req
+                .headers()
+                .get("anthropic-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2023-06-01")
+        );
+        assert_eq!(
+            claude_req
+                .headers()
+                .get("anthropic-beta")
+                .and_then(|v| v.to_str().ok()),
+            Some("interleaved-thinking-2025-05-14")
+        );
+        assert_eq!(
+            claude_req
+                .headers()
+                .get("x-opencode-session")
+                .and_then(|v| v.to_str().ok()),
+            Some("ses_claude_7")
+        );
+
+        let gemini_client = AiClient::new(
+            AiClientConfig::for_opencode(ProviderId::OpenCode, "gemini-3.8-flash"),
+            "oc_sk_console_123".to_string(),
+        );
+        let gemini_req = gemini_client
+            .build_request_with_session(&gemini_client.config().api_url(), Some("ses_gem_9"))
+            .build()
+            .expect("gemini request should build");
+        assert_eq!(
+            gemini_req
+                .headers()
+                .get("x-goog-api-key")
+                .and_then(|v| v.to_str().ok()),
+            Some("oc_sk_console_123")
+        );
+        assert!(gemini_req.headers().get("authorization").is_none());
+        assert_eq!(
+            gemini_req
+                .headers()
+                .get("x-opencode-session")
+                .and_then(|v| v.to_str().ok()),
+            Some("ses_gem_9")
         );
     }
 }

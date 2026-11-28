@@ -33,16 +33,6 @@ impl Tool for WriteTool {
         "Create new files or completely overwrite existing files. Shows diff when overwriting. WARNING: Overwrites without backup - prefer 'edit' tool for modifying existing files. Creates parent directories if needed. Max 10MB content."
     }
 
-    fn prompt(&self) -> Option<&str> {
-        Some(
-            r#"Use Write for new files; prefer Edit for existing files because Write replaces the whole file.
-
-Read pre-existing files before overwriting; files created or changed by file tools this run need no re-read. Parent directories are created automatically. Max content size is 10MB.
-
-Don't create documentation files unless explicitly requested."#,
-        )
-    }
-
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",

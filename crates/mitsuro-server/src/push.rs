@@ -518,7 +518,7 @@ impl PushService {
         for sub in subscriptions {
             stats.attempted += 1;
 
-            let outcome = self.send_with_retry(&sub, &delivery_payload).await;
+            let outcome = self.send_with_retry(&sub, delivery_payload).await;
             match &outcome {
                 DeliveryOutcome::Success { .. } => stats.sent += 1,
                 DeliveryOutcome::Stale { .. } => stats.stale_removed += 1,
@@ -532,7 +532,7 @@ impl PushService {
             stats.attempted += 1;
             let started_at = Instant::now();
             let response = self
-                .send_expo_once(&device, &delivery_payload, event_type)
+                .send_expo_once(&device, delivery_payload, event_type)
                 .await;
             match response {
                 Ok(response) => {

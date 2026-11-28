@@ -28,6 +28,11 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
+    /// Return the underlying database connection for reuse across context builders.
+    pub fn into_db(self) -> Database {
+        self.db
+    }
+
     /// Open a memory store.
     ///
     /// Production schema upgrades are migration-owned. The `CREATE IF NOT

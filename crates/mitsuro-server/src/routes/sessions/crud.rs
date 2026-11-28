@@ -245,6 +245,12 @@ pub(super) async fn create_session(
         .get_session(&session_id)?
         .ok_or_else(|| AppError::Internal("Failed to fetch created session".to_string()))?;
 
+    let owner_user_id = current_user_id(user.as_ref()).map(ToOwned::to_owned);
+    state.sync_hub.emit_session_created(
+        owner_user_id,
+        crate::sync_hub::session_info_to_sync_summary(&session, false),
+    );
+
     Ok((StatusCode::CREATED, Json(SessionResponse::from(session))))
 }
 
@@ -424,6 +430,16 @@ pub(super) async fn update_session(
         .get_session(&id)?
         .ok_or_else(|| AppError::Internal("Failed to fetch updated session".to_string()))?;
 
+    let owner_user_id = current_user_id(user.as_ref()).map(ToOwned::to_owned);
+    let has_draft = state
+        .sync_hub
+        .has_non_empty_draft(&state.db_pool, &id, owner_user_id.as_deref())
+        .await;
+    state.sync_hub.emit_session_updated(
+        owner_user_id,
+        crate::sync_hub::session_info_to_sync_summary(&session, has_draft),
+    );
+
     Ok(Json(SessionResponse::from(session)))
 }
 
@@ -440,6 +456,12 @@ pub(super) async fn delete_session(
 
     let mut locks = state.session_locks.write().await;
     locks.remove(&id);
+    drop(locks);
+
+    state.sync_hub.remove_cached_draft(&id).await;
+    state
+        .sync_hub
+        .emit_session_deleted(current_user_id(user.as_ref()).map(ToOwned::to_owned), id);
 
     Ok(StatusCode::NO_CONTENT)
 }

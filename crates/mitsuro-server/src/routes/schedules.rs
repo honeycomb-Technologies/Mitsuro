@@ -74,9 +74,15 @@ async fn create_schedule(
     Json(mut input): Json<CreateScheduleInput>,
 ) -> Result<(StatusCode, Json<Schedule>), AppError> {
     input.project_dir = resolve_schedule_project_dir(&state, user.as_ref(), input.project_dir)?;
+    let scope = request_workspace_scope(&state, user.as_ref());
     let store = ScheduleStore::new(Database::new(&state.db_path)?);
     let schedule = store
-        .create(current_user_id(user.as_ref()), input)
+        .create(
+            current_user_id(user.as_ref()),
+            input,
+            &scope.allowed_root,
+            &scope.base_dir,
+        )
         .map_err(|err| AppError::BadRequest(err.to_string()))?;
     state.scheduler.notify_changed();
     Ok((StatusCode::CREATED, Json(schedule)))
@@ -150,7 +156,10 @@ async fn run_schedule_now(
     let schedule = store
         .get(&id, current_user_id(user.as_ref()))?
         .ok_or_else(|| AppError::NotFound(format!("Schedule {id} not found")))?;
-    let session_id = state.scheduler.trigger_now(&state, schedule.clone()).await?;
+    let session_id = state
+        .scheduler
+        .trigger_now(&state, schedule.clone())
+        .await?;
     let refreshed = ScheduleStore::new(Database::new(&state.db_path)?)
         .get(&id, current_user_id(user.as_ref()))?
         .unwrap_or(schedule);
@@ -241,6 +250,7 @@ mod tests {
                 crate::control_leases::SessionControlLeaseRegistry::default(),
             )),
             agent_streams: Arc::new(RwLock::new(crate::agent_streams::AgentStreamHub::default())),
+            sync_hub: Arc::new(crate::sync_hub::SyncHub::default()),
             remote_access: Arc::new(RwLock::new(crate::remote_access::RemoteAccessConfig {
                 enabled: false,
                 token: String::new(),
@@ -298,10 +308,9 @@ mod tests {
         assert!(bob_list.schedules.is_empty());
 
         // Pause and resume
-        let Json(paused) =
-            pause_schedule(State(state.clone()), alice(), Path(created.id.clone()))
-                .await
-                .expect("pause");
+        let Json(paused) = pause_schedule(State(state.clone()), alice(), Path(created.id.clone()))
+            .await
+            .expect("pause");
         assert_eq!(paused.status, ScheduleStatus::Paused);
         assert!(paused.next_fire_at.is_none());
 

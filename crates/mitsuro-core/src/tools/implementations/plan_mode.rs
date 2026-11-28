@@ -40,12 +40,11 @@ impl Tool for EnterPlanModeTool {
 
     async fn execute(&self, _params: Value, _ctx: &ToolContext) -> ToolResult {
         // This tool is handled specially by the UI - this code shouldn't run
-        ToolResult {
-            output: json!({
+        ToolResult::success(
+            json!({
                 "note": "Plan mode switch handled by UI"
             })
             .to_string(),
-            is_error: false,
-        }
+        )
     }
 }

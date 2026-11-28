@@ -22,6 +22,10 @@ pub enum ProviderId {
     #[default]
     MiniMax,
     OpenRouter,
+    /// OpenCode Go flat-rate subscription gateway (`https://opencode.ai/inference/go`).
+    OpenCodeGo,
+    /// OpenCode Console pay-as-you-go managed inference (`https://opencode.ai/inference`).
+    OpenCode,
     ZAi,
     Anthropic,
     OpenAI,
@@ -51,6 +55,8 @@ impl ProviderId {
             ProviderId::Grok,
             ProviderId::ZAi,
             ProviderId::OpenRouter,
+            ProviderId::OpenCodeGo,
+            ProviderId::OpenCode,
             ProviderId::Exo,
             ProviderId::Ollama,
             ProviderId::LmStudio,
@@ -65,6 +71,9 @@ impl ProviderId {
         match raw.trim().to_ascii_lowercase().as_str() {
             "minimax" => Some(ProviderId::MiniMax),
             "openrouter" => Some(ProviderId::OpenRouter),
+            "opencode_go" | "opencode-go" | "opencodego" => Some(ProviderId::OpenCodeGo),
+            "opencode" | "opencode_console" | "opencode-console" | "opencodeconsole"
+            | "opencode_zen" | "opencode-zen" | "opencodezen" => Some(ProviderId::OpenCode),
             "z_ai" | "zai" | "z.ai" => Some(ProviderId::ZAi),
             "openai" => Some(ProviderId::OpenAI),
             "anthropic" => Some(ProviderId::Anthropic),
@@ -76,9 +85,7 @@ impl ProviderId {
             | "llama_server" => Some(ProviderId::LlamaCpp),
             "vllm" => Some(ProviderId::Vllm),
             "openai_compatible" | "openai-compatible" | "openai_compat" | "openai-compat"
-            | "custom_local" | "local" | "mlx" => {
-                Some(ProviderId::OpenAiCompatible)
-            }
+            | "custom_local" | "local" | "mlx" => Some(ProviderId::OpenAiCompatible),
             _ => None,
         }
     }
@@ -88,6 +95,8 @@ impl ProviderId {
         match self {
             ProviderId::MiniMax => "minimax",
             ProviderId::OpenRouter => "openrouter",
+            ProviderId::OpenCodeGo => "opencode_go",
+            ProviderId::OpenCode => "opencode",
             ProviderId::ZAi => "z_ai",
             ProviderId::Anthropic => "anthropic",
             ProviderId::OpenAI => "openai",
@@ -99,6 +108,12 @@ impl ProviderId {
             ProviderId::Vllm => "vllm",
             ProviderId::OpenAiCompatible => "openai_compatible",
         }
+    }
+
+    /// Whether this provider routes through OpenCode's managed inference gateway
+    /// (OpenCode Go subscription or OpenCode Console pay-as-you-go).
+    pub fn is_opencode(&self) -> bool {
+        matches!(self, ProviderId::OpenCodeGo | ProviderId::OpenCode)
     }
 
     /// Whether this provider runs on a user-configured local or self-hosted HTTP endpoint.
@@ -145,6 +160,8 @@ impl ProviderId {
         match self {
             ProviderId::MiniMax => "MINIMAX_API_KEY",
             ProviderId::OpenRouter => "OPENROUTER_API_KEY",
+            ProviderId::OpenCodeGo => "OPENCODE_GO_API_KEY",
+            ProviderId::OpenCode => "OPENCODE_API_KEY",
             ProviderId::ZAi => "Z_AI_API_KEY",
             ProviderId::Anthropic => "ANTHROPIC_API_KEY",
             ProviderId::OpenAI => "OPENAI_API_KEY",
@@ -190,6 +207,8 @@ impl fmt::Display for ProviderId {
         match self {
             ProviderId::MiniMax => write!(f, "MiniMax"),
             ProviderId::OpenRouter => write!(f, "OpenRouter"),
+            ProviderId::OpenCodeGo => write!(f, "OpenCode Go"),
+            ProviderId::OpenCode => write!(f, "OpenCode Console"),
             ProviderId::ZAi => write!(f, "Z.ai"),
             ProviderId::Anthropic => write!(f, "Anthropic"),
             ProviderId::OpenAI => write!(f, "OpenAI"),
@@ -212,6 +231,8 @@ pub enum AuthHeader {
     XApiKey,
     /// Use `Authorization: Bearer <key>` header (OpenAI style).
     Bearer,
+    /// Use `x-goog-api-key: <key>` header (Google Gemini style).
+    GoogleApiKey,
 }
 
 /// Different reasoning/thinking formats used by various providers.
@@ -423,6 +444,8 @@ impl ProviderConfig {
         } else {
             match self.id {
                 ProviderId::OpenRouter => "openai/gpt-6.2-sol",
+                ProviderId::OpenCodeGo => "glm-5.3",
+                ProviderId::OpenCode => "claude-opus-5-5",
                 ProviderId::OpenAI => "gpt-6.2-sol",
                 ProviderId::Grok => "grok-4.7",
                 ProviderId::Anthropic => "claude-opus-5-5",

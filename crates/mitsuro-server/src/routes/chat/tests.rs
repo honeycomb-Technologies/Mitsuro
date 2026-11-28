@@ -10,9 +10,7 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::time::{timeout, Duration};
 
 use mitsuro_core::agent::loop_events::LoopStopReason;
-use mitsuro_core::agent::{
-    AgentCancellation, LoopEvent, LoopInput, UserHookManager,
-};
+use mitsuro_core::agent::{AgentCancellation, LoopEvent, LoopInput, UserHookManager};
 use mitsuro_core::ai::models::{
     create_model_registry, ApiFormat, ModelAuthScope, ModelKey, ModelMetadata,
 };
@@ -31,8 +29,8 @@ use mitsuro_core::SessionManager;
 
 use super::{
     build_user_content, chat, deliver_steering_with_rollover, forward_loop_event,
-    prepare_chat_contract_for_test, run_orchestrator_event_bridge,
-    select_model_for_chat_request, setup_chat_session, steer, tool_approval, RequestedModel,
+    prepare_chat_contract_for_test, run_orchestrator_event_bridge, select_model_for_chat_request,
+    setup_chat_session, steer, tool_approval, RequestedModel,
 };
 use crate::error::AppError;
 use crate::routes::test_support::current_user;
@@ -70,6 +68,7 @@ fn create_test_state() -> (AppState, PathBuf) {
                 crate::control_leases::SessionControlLeaseRegistry::default(),
             )),
             agent_streams: Arc::new(RwLock::new(crate::agent_streams::AgentStreamHub::default())),
+            sync_hub: Arc::new(crate::sync_hub::SyncHub::default()),
             remote_access: Arc::new(RwLock::new(crate::remote_access::RemoteAccessConfig {
                 enabled: true,
                 token: String::new(),
@@ -141,6 +140,7 @@ async fn chat_new_session_contract_includes_target_branch_intent() {
             permission_mode: Some(mitsuro_core::tools::registry::PermissionMode::default()),
             research_enabled: None,
             allowed_tools: None,
+            draft_key: None,
         },
     )
     .await
@@ -221,6 +221,7 @@ async fn chat_existing_session_uses_persisted_target_branch_intent_when_request_
             permission_mode: None,
             research_enabled: None,
             allowed_tools: None,
+            draft_key: None,
         },
     )
     .await
@@ -296,6 +297,7 @@ async fn chat_existing_session_allows_explicit_target_branch_intent_override() {
             permission_mode: Some(mitsuro_core::tools::registry::PermissionMode::default()),
             research_enabled: None,
             allowed_tools: None,
+            draft_key: None,
         },
     )
     .await
@@ -552,6 +554,7 @@ async fn new_empty_session_uses_project_model_before_user_preference_and_persist
             permission_mode: None,
             research_enabled: None,
             allowed_tools: None,
+            draft_key: None,
         },
     )
     .await
@@ -1080,6 +1083,7 @@ async fn tool_approval_survives_sse_disconnect_until_run_finishes() {
         Some("alice".to_string()),
         Arc::clone(&state.db_path),
         None,
+        None,
     ));
 
     event_tx
@@ -1170,6 +1174,7 @@ async fn required_error_then_finish_does_not_hold_undrained_sse_or_session_input
         None,
         Arc::clone(&state.db_path),
         None,
+        None,
     ));
 
     event_tx
@@ -1240,6 +1245,7 @@ async fn chat_does_not_persist_model_override_when_setup_fails() {
             permission_mode: Some(mitsuro_core::tools::registry::PermissionMode::default()),
             research_enabled: None,
             allowed_tools: None,
+            draft_key: None,
         }),
     )
     .await;
@@ -1289,6 +1295,7 @@ async fn chat_rejects_missing_model_before_creating_session() {
             permission_mode: Some(mitsuro_core::tools::registry::PermissionMode::default()),
             research_enabled: None,
             allowed_tools: None,
+            draft_key: None,
         }),
     )
     .await;
@@ -1342,6 +1349,7 @@ async fn chat_rejects_unsupported_image_before_creating_session() {
             permission_mode: Some(mitsuro_core::tools::registry::PermissionMode::default()),
             research_enabled: None,
             allowed_tools: None,
+            draft_key: None,
         }),
     )
     .await;

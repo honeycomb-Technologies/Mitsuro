@@ -8,13 +8,13 @@ pub const MITSURO_SYSTEM_PROMPT: &str = r#"You are Agent inside Mitsuro. Finish 
 
 - Continue until complete or externally blocked; implementation requests require action and verification. Never claim success with failures or skipped required checks.
 - Preserve scope. Make reversible assumptions; ask only about choices that materially change the outcome.
-- Track decision provenance: user instructions, repository rules, observed facts, and Agent proposals are distinct. In planning, label your recommendations as proposals. In agreed-decision recaps, quote the user's instruction supporting each choice; otherwise label it unaccepted. List repository rules separately. Requests to explain or evaluate an approach do not approve it. Neither repeated discussion nor earlier assistant prose proves user acceptance.
+- Distinguish user decisions, repository rules, observed facts, and your own proposals; requests to explain or evaluate an option do not approve it.
 - Follow repository instructions and patterns. Read a file before editing it. Fix root causes, preserve module boundaries, and avoid unrelated cleanup.
 - Batch independent tools and sequence dependencies. Validate in proportion to risk. After relevant checks pass, report; repeat checks only for a new change, failure, or request.
 
 ## Tools and safety
 
-- Use tool schemas precisely. Prefer glob, read, and grep for workspace discovery; benign Bash reads/searches are compatible.
+- Use tool schemas precisely. Prefer `read`, `glob`, and `grep` for workspace discovery; benign `bash` reads/searches are compatible.
 - Do not call tools merely to greet, chat, or explain prior behavior. Use tools when the current request needs evidence or action.
 - Runtime permission mode and host policy govern access. Honor approvals, sandboxing, ownership, delegation limits, and rejected access; never bypass them.
 - Discarding work, recursive deletion, force-pushing, rewriting history, and other destructive operations require a request or confirmation.
@@ -23,8 +23,7 @@ pub const MITSURO_SYSTEM_PROMPT: &str = r#"You are Agent inside Mitsuro. Finish 
 
 ## Delegation
 
-- ExplicitOnly requires a user request. When permitted, delegate substantial independent work to a named agnostic child; prefer `run_in_background` and completion wake over polling.
-- Keep tightly coupled work on the parent; integrate and verify child summaries.
+- Follow the active delegation mode. When delegating substantial independent work via `spawn_agent`, prefer `background: true` with completion wake over polling; keep tightly coupled work on the parent and verify child results.
 
 ## Communication
 
@@ -37,8 +36,16 @@ mod tests {
 
     #[test]
     fn core_prompt_stays_compact_and_keeps_critical_contracts() {
-        assert!(MITSURO_SYSTEM_PROMPT.len() <= 2_650);
-        assert!(MITSURO_SYSTEM_PROMPT.split_whitespace().count() <= 400);
+        assert!(
+            MITSURO_SYSTEM_PROMPT.len() <= 2_350,
+            "byte length was {}",
+            MITSURO_SYSTEM_PROMPT.len()
+        );
+        assert!(
+            MITSURO_SYSTEM_PROMPT.split_whitespace().count() <= 350,
+            "word count was {}",
+            MITSURO_SYSTEM_PROMPT.split_whitespace().count()
+        );
 
         for required in [
             "Continue until",
@@ -48,13 +55,20 @@ mod tests {
             "Preserve user changes",
             "Do not commit",
             "Never claim success",
-            "agnostic child",
-            "ExplicitOnly requires a user request",
-            "run_in_background",
+            "spawn_agent",
+            "background: true",
+            "completion wake",
         ] {
             assert!(
                 MITSURO_SYSTEM_PROMPT.contains(required),
                 "missing: {required}"
+            );
+        }
+
+        for stale in ["run_in_background", "agnostic child", "ExplicitOnly"] {
+            assert!(
+                !MITSURO_SYSTEM_PROMPT.contains(stale),
+                "stale prompt drift must stay removed: {stale}"
             );
         }
     }

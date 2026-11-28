@@ -13,6 +13,7 @@ pub mod format_detection;
 pub mod grok;
 pub mod local_catalog;
 pub mod minimax_catalog;
+pub mod opencode_catalog;
 pub mod retry;
 pub mod zai_catalog;
 

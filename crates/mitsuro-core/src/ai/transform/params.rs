@@ -157,6 +157,8 @@ pub fn wrap_provider_options(options: Value, provider_id: ProviderId) -> Provide
         | ProviderId::MiniMax
         | ProviderId::OpenAI
         | ProviderId::Grok
+        | ProviderId::OpenCodeGo
+        | ProviderId::OpenCode
         | ProviderId::Exo
         | ProviderId::Ollama
         | ProviderId::LmStudio

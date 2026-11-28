@@ -79,13 +79,16 @@ impl<'a> QueuedInputStore<'a> {
     /// Durably enqueue a follow-up input. When `client_turn_id` is supplied,
     /// retries with the same `(session_id, client_turn_id)` adopt the original
     /// row idempotently instead of duplicating queued prompts.
-    pub fn enqueue(
+    pub fn enqueue_scoped(
         &self,
         session_id: &str,
         content: &Value,
         client_turn_id: Option<&str>,
     ) -> Result<QueuedInput> {
-        ensure!(!session_id.trim().is_empty(), "session_id must not be empty");
+        ensure!(
+            !session_id.trim().is_empty(),
+            "session_id must not be empty"
+        );
         let client_turn_id = client_turn_id
             .map(str::trim)
             .filter(|value| !value.is_empty());
@@ -109,7 +112,8 @@ impl<'a> QueuedInputStore<'a> {
             }
         }
 
-        let id = Uuid::new_v4().to_string();
+        // Legacy rows contain arbitrary client JSON, never authority metadata.
+        let id = format!("scoped-v1:{}", Uuid::new_v4());
         tx.execute(
             "INSERT INTO queued_inputs (
                 id, session_id, client_turn_id, content_json, status, created_at, updated_at
@@ -143,7 +147,7 @@ impl<'a> QueuedInputStore<'a> {
                FROM queued_inputs
               WHERE session_id = ?1
                 AND status IN ('queued', 'processing')
-              ORDER BY created_at ASC, rowid ASC",
+              ORDER BY rowid ASC",
         )?;
         let rows = stmt
             .query_map([session_id], map_queued_input_row)?
@@ -151,45 +155,54 @@ impl<'a> QueuedInputStore<'a> {
         Ok(rows)
     }
 
-    /// Atomically claim the oldest `queued` input for a session, transitioning
-    /// it to `processing`.
-    pub fn dequeue_next(&self, session_id: &str) -> Result<Option<QueuedInput>> {
-        let now = Utc::now().to_rfc3339();
-        let tx = Transaction::new_unchecked(self.db.conn(), TransactionBehavior::Immediate)?;
-        let next = tx
-            .query_row(
-                "SELECT id, session_id, client_turn_id, content_json, status, created_at, updated_at
-                   FROM queued_inputs
-                  WHERE session_id = ?1 AND status = 'queued'
-                  ORDER BY created_at ASC, rowid ASC
-                  LIMIT 1",
-                [session_id],
-                map_queued_input_row,
-            )
-            .optional()?;
-        let Some(mut item) = next else {
-            tx.commit()?;
-            return Ok(None);
-        };
-        tx.execute(
-            "UPDATE queued_inputs
-                SET status = 'processing', updated_at = ?1
-              WHERE id = ?2 AND status = 'queued'",
-            params![now, item.id],
+    /// Sessions with work, paginated by a stable cursor so a blocked head does
+    /// not starve other sessions. Never scan transcript bodies here.
+    pub fn pending_sessions(&self, after: &str) -> Result<Vec<String>> {
+        let mut stmt = self.db.conn().prepare(
+            "SELECT DISTINCT session_id FROM queued_inputs
+            WHERE session_id > ?1 AND status = 'queued' ORDER BY session_id LIMIT 64",
         )?;
-        tx.commit()?;
-        item.status = QueuedInputStatus::Processing;
-        item.updated_at = now;
-        Ok(Some(item))
+        let sessions = stmt
+            .query_map([after], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(sessions)
     }
 
-    pub fn mark_status(&self, id: &str, status: QueuedInputStatus) -> Result<bool> {
+    pub fn head(&self, session_id: &str) -> Result<Option<QueuedInput>> {
+        Ok(self.db.conn().query_row("SELECT id, session_id, client_turn_id, content_json, status, created_at, updated_at
+            FROM queued_inputs WHERE session_id = ?1 AND status IN ('queued','processing') ORDER BY rowid LIMIT 1",
+            [session_id], map_queued_input_row).optional()?)
+    }
+
+    /// Point of no automatic retry. The canonical message and processing
+    /// fence either both commit or neither commits, before starting any run.
+    pub fn begin_dispatch(&self, session_id: &str, id: &str, message: &str) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
-        let changed = self.db.conn().execute(
-            "UPDATE queued_inputs SET status = ?1, updated_at = ?2 WHERE id = ?3",
-            params![status.as_str(), now, id],
+        let tx = Transaction::new_unchecked(self.db.conn(), TransactionBehavior::Immediate)?;
+        let changed = tx.execute("UPDATE queued_inputs SET status='processing', updated_at=?3
+            WHERE session_id=?1 AND id=?2 AND status='queued' AND id LIKE 'scoped-v1:%'
+            AND id=(SELECT id FROM queued_inputs WHERE session_id=?1 AND status IN ('queued','processing') ORDER BY rowid LIMIT 1)
+            AND NOT EXISTS (SELECT 1 FROM queued_inputs WHERE session_id=?1 AND status='processing')",
+            params![session_id, id, &now])?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        let message_id = super::messages::MessageStore::save_message_in_tx(
+            &tx, session_id, "user", message, &now,
         )?;
-        Ok(changed > 0)
+        tx.commit()?;
+        super::messages::MessageStore::new(self.db)
+            .index_saved_message(session_id, message_id, "user", message, &now);
+        Ok(true)
+    }
+
+    pub fn finish_dispatch(&self, session_id: &str, id: &str, completed: bool) -> Result<bool> {
+        let status = if completed { "completed" } else { "cancelled" };
+        Ok(self.db.conn().execute(
+            "UPDATE queued_inputs SET status=?3, updated_at=?4
+            WHERE session_id=?1 AND id=?2 AND status='processing'",
+            params![session_id, id, status, Utc::now().to_rfc3339()],
+        )? == 1)
     }
 
     pub fn cancel(&self, session_id: &str, id: &str) -> Result<bool> {
@@ -239,16 +252,20 @@ mod tests {
         let store = QueuedInputStore::new(&db);
 
         let first = store
-            .enqueue(&session_id, &json!({"text": "step 1"}), Some("turn-1"))
+            .enqueue_scoped(&session_id, &json!({"text": "step 1"}), Some("turn-1"))
             .expect("enqueue 1");
         let duplicate = store
-            .enqueue(&session_id, &json!({"text": "step 1 retry"}), Some("turn-1"))
+            .enqueue_scoped(
+                &session_id,
+                &json!({"text": "step 1 retry"}),
+                Some("turn-1"),
+            )
             .expect("enqueue dup");
         assert_eq!(first.id, duplicate.id);
         assert_eq!(duplicate.content, json!({"text": "step 1"}));
 
         let second = store
-            .enqueue(&session_id, &json!({"text": "step 2"}), Some("turn-2"))
+            .enqueue_scoped(&session_id, &json!({"text": "step 2"}), Some("turn-2"))
             .expect("enqueue 2");
 
         let active = store.list_active(&session_id).expect("list");
@@ -256,17 +273,26 @@ mod tests {
         assert_eq!(active[0].id, first.id);
         assert_eq!(active[1].id, second.id);
 
-        let claimed = store
-            .dequeue_next(&session_id)
-            .expect("dequeue")
-            .expect("claimed");
-        assert_eq!(claimed.id, first.id);
-        assert_eq!(claimed.status, QueuedInputStatus::Processing);
-
-        assert!(store.cancel(&session_id, &second.id).expect("cancel"));
-        assert!(store
-            .mark_status(&claimed.id, QueuedInputStatus::Completed)
-            .expect("complete"));
-        assert!(store.list_active(&session_id).expect("empty").is_empty());
+        let body = r#"[{"type":"text","text":"step 1"}]"#;
+        assert!(!store.begin_dispatch(&session_id, &second.id, body).unwrap());
+        assert!(store.begin_dispatch(&session_id, &first.id, body).unwrap());
+        drop(db);
+        let db = Database::new(&db_path).unwrap();
+        let store = QueuedInputStore::new(&db);
+        assert!(!store.begin_dispatch(&session_id, &first.id, body).unwrap());
+        assert!(!store.begin_dispatch(&session_id, &second.id, body).unwrap());
+        let messages: i64 = db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM messages WHERE session_id=?1",
+                [&session_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(messages, 1);
+        assert!(!store.finish_dispatch("other", &first.id, true).unwrap());
+        assert!(store.finish_dispatch(&session_id, &first.id, true).unwrap());
+        assert!(store.cancel(&session_id, &second.id).unwrap());
+        assert!(store.head(&session_id).unwrap().is_none());
     }
 }

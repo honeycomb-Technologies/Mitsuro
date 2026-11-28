@@ -34,14 +34,6 @@ impl Tool for EditTool {
         "String replacement in files with fuzzy matching. Handles whitespace and unicode differences automatically. Requires unique old_string match (or use replace_all:true for bulk rename)."
     }
 
-    fn prompt(&self) -> Option<&str> {
-        Some(
-            r#"Read pre-existing files first; files created or changed by file tools this run need no re-read. old_string must match exactly one location; add surrounding context when needed.
-
-Preserve exact indentation and prefer small replacements. Use replace_all:true only for exact bulk renames."#,
-        )
-    }
-
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",

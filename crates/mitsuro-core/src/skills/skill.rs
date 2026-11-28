@@ -85,6 +85,21 @@ pub struct SkillInfo {
     pub permission: SkillPermission,
     /// Whether the skill should be advertised to the model automatically.
     pub model_invocable: bool,
+    /// Optional target environment hints from frontmatter (e.g. `["cloud"]`, `["local"]`).
+    #[serde(default)]
+    pub environments: Vec<String>,
+}
+
+impl SkillInfo {
+    /// Returns true when frontmatter marks this skill as cloud-only (e.g. Cursor BDK)
+    /// rather than local/CLI-capable, so local prompt advertising deprioritizes it.
+    pub fn is_cloud_only(&self) -> bool {
+        !self.environments.is_empty()
+            && self
+                .environments
+                .iter()
+                .all(|env| env.eq_ignore_ascii_case("cloud") || env.eq_ignore_ascii_case("ide"))
+    }
 }
 
 /// YAML frontmatter from `SKILL.md`.
@@ -100,11 +115,13 @@ pub struct SkillFrontmatter {
     #[serde(default)]
     pub compatibility: Option<String>,
     #[serde(default)]
-    pub metadata: BTreeMap<String, String>,
+    pub metadata: BTreeMap<String, serde_yaml::Value>,
     #[serde(default, rename = "allowed-tools")]
     pub allowed_tools: Option<String>,
     #[serde(default, rename = "disable-model-invocation")]
     pub disable_model_invocation: bool,
+    #[serde(default)]
+    pub environments: Vec<String>,
     #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]
@@ -123,6 +140,7 @@ pub struct Skill {
     pub metadata: BTreeMap<String, String>,
     pub allowed_tools: Option<String>,
     pub disable_model_invocation: bool,
+    pub environments: Vec<String>,
     pub version: Option<String>,
     pub author: Option<String>,
     pub tags: Vec<String>,
@@ -167,15 +185,40 @@ impl Skill {
         origin: String,
     ) -> Result<Self> {
         let (frontmatter, body) = parse_frontmatter(content)?;
+        let mut environments = frontmatter.environments;
+        let metadata = frontmatter
+            .metadata
+            .into_iter()
+            .filter_map(|(k, v)| {
+                if k == "surfaces" {
+                    if let serde_yaml::Value::Sequence(items) = &v {
+                        for item in items {
+                            if let Some(s) = item.as_str() {
+                                if !environments.iter().any(|e| e.eq_ignore_ascii_case(s)) {
+                                    environments.push(s.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                match v {
+                    serde_yaml::Value::String(s) => Some((k, s)),
+                    serde_yaml::Value::Number(n) => Some((k, n.to_string())),
+                    serde_yaml::Value::Bool(b) => Some((k, b.to_string())),
+                    _ => None,
+                }
+            })
+            .collect();
 
         Ok(Self {
             name: frontmatter.name,
             description: frontmatter.description,
             license: frontmatter.license,
             compatibility: frontmatter.compatibility,
-            metadata: frontmatter.metadata,
+            metadata,
             allowed_tools: frontmatter.allowed_tools,
             disable_model_invocation: frontmatter.disable_model_invocation,
+            environments,
             version: frontmatter.version,
             author: frontmatter.author,
             tags: frontmatter.tags,
@@ -203,6 +246,7 @@ impl Skill {
             enabled: self.enabled,
             permission: self.permission,
             model_invocable: self.is_model_invocable(),
+            environments: self.environments.clone(),
         }
     }
 

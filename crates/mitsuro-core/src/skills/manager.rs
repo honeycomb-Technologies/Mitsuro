@@ -98,6 +98,17 @@ impl SkillRoot {
 struct SkillPolicyFile {
     #[serde(default)]
     skills: BTreeMap<String, SkillPolicyOverride>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    roots: BTreeMap<String, bool>,
+}
+
+/// Summary of one skill discovery origin (e.g. `mitsuro`, `agents`, `codex`, `claude`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillOriginSummary {
+    pub origin: String,
+    pub total_skills: usize,
+    pub enabled_skills: usize,
+    pub root_enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -116,6 +127,7 @@ pub struct SkillsManager {
     project_dir: Option<PathBuf>,
     roots: Vec<SkillRoot>,
     policy_files: Vec<PathBuf>,
+    global_policy_path: PathBuf,
     policy_write_path: PathBuf,
     cache: HashMap<String, Skill>,
     diagnostics: Vec<SkillDiagnostic>,
@@ -160,6 +172,7 @@ impl SkillsManager {
             project_dir,
             roots,
             policy_files: vec![global_policy.clone()],
+            global_policy_path: global_policy.clone(),
             policy_write_path: global_policy,
             cache: HashMap::new(),
             diagnostics: Vec::new(),
@@ -283,6 +296,7 @@ impl SkillsManager {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(POLICY_FILE_NAME);
+        let global_policy_path = global_policy.clone();
         let mut policy_files = vec![global_policy];
         for directory in &ancestors {
             policy_files.push(crate::paths::project_state_dir(directory).join(POLICY_FILE_NAME));
@@ -308,6 +322,7 @@ impl SkillsManager {
             project_dir: Some(project_dir),
             roots,
             policy_files,
+            global_policy_path,
             policy_write_path,
             cache: HashMap::new(),
             diagnostics: Vec::new(),
@@ -391,7 +406,7 @@ impl SkillsManager {
     fn rebuild_cache(&mut self, fingerprint: u64) {
         self.cache.clear();
         self.diagnostics.clear();
-        let policy = self.load_policy();
+        let (policy, root_policy) = self.load_policy();
 
         let mut roots = self.roots.clone();
         roots.sort_by(|left, right| {
@@ -453,8 +468,13 @@ impl SkillsManager {
                     break 'roots;
                 }
                 catalog_content_bytes = catalog_content_bytes.saturating_add(definition_bytes);
+                if root_policy.get(&skill.origin) == Some(&false) {
+                    skill.enabled = false;
+                }
                 if let Some(override_) = policy.get(&skill.name) {
-                    skill.enabled = override_.enabled.unwrap_or(true);
+                    if let Some(enabled) = override_.enabled {
+                        skill.enabled = enabled;
+                    }
                     skill.permission = override_.permission.unwrap_or_default();
                 }
                 if let Some(winner) = self.cache.get(&skill.name) {
@@ -544,6 +564,49 @@ impl SkillsManager {
         Ok(skill.content.clone())
     }
 
+    /// Load a skill explicitly invoked by the user (e.g. via `/<skill-name>`).
+    /// Succeeds for any discovered non-denied skill even when passive system-prompt
+    /// advertising is toggled off for that skill or origin.
+    pub fn load_skill_for_user(&mut self, name: &str) -> Result<(SkillInfo, String)> {
+        self.ensure_cache();
+        let skill = self
+            .cache
+            .get(name)
+            .ok_or_else(|| anyhow!("Skill '{name}' not found"))?;
+        if skill.permission == SkillPermission::Deny {
+            return Err(anyhow!("Skill '{name}' is denied by local policy"));
+        }
+        Ok((skill.to_info(), skill.content.clone()))
+    }
+
+    /// Summarize all discovered skill origins (`mitsuro`, `agents`, `codex`, `claude`, etc.).
+    pub fn list_origins(&mut self) -> Vec<SkillOriginSummary> {
+        self.ensure_cache();
+        let (_, root_policy) = self.load_policy();
+        let mut by_origin: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for root in &self.roots {
+            by_origin.entry(root.origin.clone()).or_insert((0, 0));
+        }
+        for skill in self.cache.values() {
+            let entry = by_origin.entry(skill.origin.clone()).or_insert((0, 0));
+            entry.0 += 1;
+            if skill.enabled {
+                entry.1 += 1;
+            }
+        }
+        by_origin
+            .into_iter()
+            .map(
+                |(origin, (total_skills, enabled_skills))| SkillOriginSummary {
+                    root_enabled: root_policy.get(&origin).copied().unwrap_or(true),
+                    origin,
+                    total_skills,
+                    enabled_skills,
+                },
+            )
+            .collect()
+    }
+
     pub fn load_file_from_skill(&mut self, skill_name: &str, file: &str) -> Result<String> {
         let skill = self.enabled_skill(skill_name)?;
         if skill.permission == SkillPermission::Deny {
@@ -571,7 +634,52 @@ impl SkillsManager {
         if !self.cache.contains_key(name) {
             return Err(anyhow!("Skill '{name}' not found"));
         }
-        self.update_policy(name, |entry| entry.enabled = Some(enabled))
+        self.update_policy_at(&self.policy_write_path.clone(), name, |entry| {
+            entry.enabled = Some(enabled);
+        })
+    }
+
+    /// Persist an enable/disable override to either Global (`~/.mitsuro/skills-policy.json`)
+    /// or Project (`<project>/.mitsuro/skills-policy.json`) policy.
+    pub fn set_skill_enabled_in_scope(
+        &mut self,
+        name: &str,
+        enabled: bool,
+        scope: SkillWriteScope,
+    ) -> Result<()> {
+        validate_skill_name(name)?;
+        self.ensure_cache();
+        if !self.cache.contains_key(name) {
+            return Err(anyhow!("Skill '{name}' not found"));
+        }
+        let target = match scope {
+            SkillWriteScope::Global => self.global_policy_path.clone(),
+            SkillWriteScope::Project => self.policy_write_path.clone(),
+        };
+        self.update_policy_at(&target, name, |entry| entry.enabled = Some(enabled))
+    }
+
+    /// Enable or mute an entire discovery origin (e.g. `"claude"`, `"codex"`, `"agents"`).
+    pub fn set_origin_enabled(
+        &mut self,
+        origin: &str,
+        enabled: bool,
+        scope: SkillWriteScope,
+    ) -> Result<()> {
+        let origin = origin.trim();
+        if origin.is_empty() {
+            return Err(anyhow!("Origin name must not be empty"));
+        }
+        let target = match scope {
+            SkillWriteScope::Global => self.global_policy_path.clone(),
+            SkillWriteScope::Project => self.policy_write_path.clone(),
+        };
+        let mut file = read_policy_file(&target)?;
+        file.roots.insert(origin.to_string(), enabled);
+        write_policy_file(&target, &file)?;
+        self.invalidate();
+        self.ensure_cache();
+        Ok(())
     }
 
     /// Persist an allow/ask/deny override at the nearest project policy path.
@@ -581,28 +689,38 @@ impl SkillsManager {
         if !self.cache.contains_key(name) {
             return Err(anyhow!("Skill '{name}' not found"));
         }
-        self.update_policy(name, |entry| entry.permission = Some(permission))
+        self.update_policy_at(&self.policy_write_path.clone(), name, |entry| {
+            entry.permission = Some(permission);
+        })
     }
 
-    fn update_policy(
+    fn update_policy_at(
         &mut self,
+        policy_path: &Path,
         name: &str,
         update: impl FnOnce(&mut SkillPolicyOverride),
     ) -> Result<()> {
-        let mut file = read_policy_file(&self.policy_write_path)?;
+        let mut file = read_policy_file(policy_path)?;
         update(file.skills.entry(name.to_string()).or_default());
-        write_policy_file(&self.policy_write_path, &file)?;
+        write_policy_file(policy_path, &file)?;
         self.invalidate();
         self.ensure_cache();
         Ok(())
     }
 
-    fn load_policy(&mut self) -> BTreeMap<String, SkillPolicyOverride> {
+    fn load_policy(
+        &mut self,
+    ) -> (
+        BTreeMap<String, SkillPolicyOverride>,
+        BTreeMap<String, bool>,
+    ) {
         let mut global = BTreeMap::new();
+        let mut global_roots = BTreeMap::new();
         if let Some(path) = self.policy_files.first() {
             merge_policy_file(
                 path,
                 &mut global,
+                &mut global_roots,
                 &mut self.diagnostics,
                 "Global skill policy",
             );
@@ -612,6 +730,7 @@ impl SkillsManager {
         // It is combined with user policy below instead of replacing it: a
         // repository may narrow user policy, but must never loosen it.
         let mut project = BTreeMap::new();
+        let mut project_roots = BTreeMap::new();
         for path in self
             .policy_files
             .iter()
@@ -622,9 +741,18 @@ impl SkillsManager {
             merge_policy_file(
                 path,
                 &mut project,
+                &mut project_roots,
                 &mut self.diagnostics,
                 "Project skill policy",
             );
+        }
+
+        let mut effective_roots = global_roots;
+        for (origin, project_enabled) in project_roots {
+            effective_roots
+                .entry(origin)
+                .and_modify(|global_enabled| *global_enabled = *global_enabled && project_enabled)
+                .or_insert(project_enabled);
         }
 
         let mut effective = global;
@@ -651,7 +779,7 @@ impl SkillsManager {
                 break;
             }
         }
-        effective
+        (effective, effective_roots)
     }
 
     fn discovery_fingerprint(&self) -> u64 {
@@ -672,7 +800,8 @@ impl SkillsManager {
             root.path.hash(&mut hasher);
             root.origin.hash(&mut hasher);
             root.priority.hash(&mut hasher);
-            hash_tree(&root.path, 0, &mut budget, &mut hasher);
+            let mut visited = HashSet::new();
+            hash_tree(&root.path, 0, &mut budget, &mut visited, &mut hasher);
         }
         for path in self.policy_files.iter().take(MAX_POLICY_FILES) {
             path.hash(&mut hasher);
@@ -718,9 +847,8 @@ impl SkillsManager {
             ));
         }
 
-        fs::create_dir_all(&skill_dir).with_context(|| {
-            format!("creating skill directory {}", skill_dir.display())
-        })?;
+        fs::create_dir_all(&skill_dir)
+            .with_context(|| format!("creating skill directory {}", skill_dir.display()))?;
 
         if let Some((rel_path, file_content)) = extra_file {
             let target = resolve_safe_skill_subpath(&skill_dir, rel_path)?;
@@ -745,9 +873,7 @@ impl SkillsManager {
             format!("{trimmed_body}\n")
         } else {
             let escaped_desc = trimmed_desc.replace('"', "\\\"");
-            format!(
-                "---\nname: {name}\ndescription: \"{escaped_desc}\"\n---\n\n{trimmed_body}\n"
-            )
+            format!("---\nname: {name}\ndescription: \"{escaped_desc}\"\n---\n\n{trimmed_body}\n")
         };
         if rendered.len() > MAX_SKILL_DEFINITION_BYTES {
             return Err(anyhow!(
@@ -787,7 +913,7 @@ impl SkillsManager {
 
         let target = match file {
             Some(rel_path) => resolve_safe_skill_subpath(&skill.path, rel_path)?,
-            None => skill.definition_path.clone(),
+            None => skill.definition_path,
         };
         let current = fs::read_to_string(&target)
             .with_context(|| format!("reading skill file {}", target.display()))?;
@@ -825,9 +951,10 @@ impl SkillsManager {
     fn resolve_write_root(&self, scope: SkillWriteScope) -> Result<PathBuf> {
         match scope {
             SkillWriteScope::Global => Ok(self.global_dir.clone()),
-            SkillWriteScope::Project => self.project_dir.clone().ok_or_else(|| {
-                anyhow!("Project skill scope requires an active project workspace")
-            }),
+            SkillWriteScope::Project => self
+                .project_dir
+                .clone()
+                .ok_or_else(|| anyhow!("Project skill scope requires an active project workspace")),
         }
     }
 }
@@ -867,6 +994,7 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
 fn merge_policy_file(
     path: &Path,
     merged: &mut BTreeMap<String, SkillPolicyOverride>,
+    merged_roots: &mut BTreeMap<String, bool>,
     diagnostics: &mut Vec<SkillDiagnostic>,
     scope: &str,
 ) {
@@ -875,6 +1003,9 @@ fn merge_policy_file(
     }
     match read_policy_file(path) {
         Ok(file) => {
+            for (origin, enabled) in file.roots {
+                merged_roots.entry(origin).or_insert(enabled);
+            }
             for (name, override_) in file.skills {
                 if let Err(error) = validate_skill_name(&name) {
                     if diagnostics.len() < MAX_CATALOG_DIAGNOSTICS - 1 {
@@ -1083,6 +1214,7 @@ fn hash_tree(
     path: &Path,
     depth: usize,
     budget: &mut FingerprintBudget,
+    visited: &mut HashSet<PathBuf>,
     hasher: &mut DefaultHasher,
 ) {
     if path.is_file() {
@@ -1091,6 +1223,11 @@ fn hash_tree(
     }
     if depth > 9 || !path.is_dir() {
         return;
+    }
+    if let Ok(canonical) = fs::canonicalize(path) {
+        if !visited.insert(canonical) {
+            return;
+        }
     }
     let definition = path.join("SKILL.md");
     if definition.is_file() {
@@ -1118,15 +1255,27 @@ fn hash_tree(
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
+        let entry_path = entry.path();
         if file_type.is_symlink() {
             "symlink".hash(hasher);
+            if let Ok(meta) = fs::metadata(&entry_path) {
+                if meta.is_dir() {
+                    hash_tree(&entry_path, depth + 1, budget, visited, hasher);
+                } else if meta.is_file()
+                    && (entry.file_name() == "SKILL.md"
+                        || (depth == 0
+                            && entry_path.extension().and_then(|value| value.to_str())
+                                == Some("md")))
+                {
+                    hash_bounded_file(&entry_path, MAX_SKILL_DEFINITION_BYTES, budget, hasher);
+                }
+            }
         } else if file_type.is_dir() {
-            hash_tree(&entry.path(), depth + 1, budget, hasher);
+            hash_tree(&entry_path, depth + 1, budget, visited, hasher);
         } else if entry.file_name() == "SKILL.md"
-            || (depth == 0
-                && entry.path().extension().and_then(|value| value.to_str()) == Some("md"))
+            || (depth == 0 && entry_path.extension().and_then(|value| value.to_str()) == Some("md"))
         {
-            hash_bounded_file(&entry.path(), MAX_SKILL_DEFINITION_BYTES, budget, hasher);
+            hash_bounded_file(&entry_path, MAX_SKILL_DEFINITION_BYTES, budget, hasher);
         }
     }
 }
@@ -1253,6 +1402,7 @@ mod tests {
         write_policy_file(
             &global_policy,
             &SkillPolicyFile {
+                roots: BTreeMap::new(),
                 skills: BTreeMap::from([
                     (
                         "locked-off".to_string(),
@@ -1296,6 +1446,7 @@ mod tests {
         write_policy_file(
             &root_policy,
             &SkillPolicyFile {
+                roots: BTreeMap::new(),
                 skills: BTreeMap::from([
                     (
                         "locked-off".to_string(),
@@ -1339,6 +1490,7 @@ mod tests {
         write_policy_file(
             &nearest_policy,
             &SkillPolicyFile {
+                roots: BTreeMap::new(),
                 skills: BTreeMap::from([
                     (
                         "supervised".to_string(),

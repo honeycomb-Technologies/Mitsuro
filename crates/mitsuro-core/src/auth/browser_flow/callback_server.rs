@@ -361,14 +361,20 @@ mod tests {
 
         // Stale tab state mismatch must NOT kill the live listener.
         let stale = send_raw("/auth/callback?code=old&state=wrong-state");
-        assert!(stale.contains("400"), "expected 400 for stale state, got: {stale}");
+        assert!(
+            stale.contains("400"),
+            "expected 400 for stale state, got: {stale}"
+        );
 
         // Matching state succeeds with confirmation HTML page.
         let ok = send_raw("/auth/callback?code=fresh-code&state=expected-state");
         assert!(ok.contains("200"), "expected 200 confirmation, got: {ok}");
         assert!(ok.contains("Authentication Successful"));
 
-        match rx.recv_timeout(Duration::from_secs(2)).expect("callback result") {
+        match rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("callback result")
+        {
             CallbackResult::Success { code } => assert_eq!(code, "fresh-code"),
             CallbackResult::Error { error, description } => {
                 panic!("expected success, got error {error}: {description}")

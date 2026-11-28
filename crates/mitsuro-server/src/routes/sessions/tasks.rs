@@ -71,19 +71,37 @@ pub(super) async fn create_thread_task(
     Path(session_id): Path<String>,
     Json(req): Json<CreateThreadTaskRequest>,
 ) -> Result<(StatusCode, Json<ThreadTaskDto>), AppError> {
-    let session_manager = open_session_manager(&state)?;
-    ensure_owned_session(&session_manager, &session_id, user.as_ref())?;
-    let task = ThreadTaskStore::new(session_manager.db())
-        .create(
-            &session_id,
-            CreateThreadTaskInput {
-                title: req.title,
-                status: req.status.map(from_status_dto).unwrap_or_default(),
-                position: req.position,
-                notes: req.notes,
-            },
-        )
-        .map_err(|err| AppError::BadRequest(err.to_string()))?;
+    let (task, snapshot) = {
+        let session_manager = open_session_manager(&state)?;
+        ensure_owned_session(&session_manager, &session_id, user.as_ref())?;
+        let store = ThreadTaskStore::new(session_manager.db());
+        let task = store
+            .create(
+                &session_id,
+                CreateThreadTaskInput {
+                    title: req.title,
+                    status: req.status.map(from_status_dto).unwrap_or_default(),
+                    position: req.position,
+                    notes: req.notes,
+                },
+            )
+            .map_err(|err| AppError::BadRequest(err.to_string()))?;
+        let snapshot = store
+            .list(&session_id)
+            .ok()
+            .map(|list| list.into_iter().map(to_dto).collect::<Vec<_>>());
+        (task, snapshot)
+    };
+    if let Some(tasks) = snapshot {
+        state
+            .sync_hub
+            .emit_tasks_updated(
+                &session_id,
+                user.as_ref().and_then(|u| u.0.user_id.clone()),
+                tasks,
+            )
+            .await;
+    }
     Ok((StatusCode::CREATED, Json(to_dto(task))))
 }
 
@@ -93,24 +111,34 @@ pub(super) async fn replace_thread_tasks(
     Path(session_id): Path<String>,
     Json(req): Json<ReplaceThreadTasksRequest>,
 ) -> Result<Json<ThreadTaskListResponse>, AppError> {
-    let session_manager = open_session_manager(&state)?;
-    ensure_owned_session(&session_manager, &session_id, user.as_ref())?;
-    let inputs = req
-        .tasks
-        .into_iter()
-        .map(|item| CreateThreadTaskInput {
-            title: item.title,
-            status: item.status.map(from_status_dto).unwrap_or_default(),
-            position: item.position,
-            notes: item.notes,
-        })
-        .collect();
-    let tasks = ThreadTaskStore::new(session_manager.db())
-        .replace_all(&session_id, inputs)
-        .map_err(|err| AppError::BadRequest(err.to_string()))?
-        .into_iter()
-        .map(to_dto)
-        .collect();
+    let tasks: Vec<ThreadTaskDto> = {
+        let session_manager = open_session_manager(&state)?;
+        ensure_owned_session(&session_manager, &session_id, user.as_ref())?;
+        let inputs = req
+            .tasks
+            .into_iter()
+            .map(|item| CreateThreadTaskInput {
+                title: item.title,
+                status: item.status.map(from_status_dto).unwrap_or_default(),
+                position: item.position,
+                notes: item.notes,
+            })
+            .collect();
+        ThreadTaskStore::new(session_manager.db())
+            .replace_all(&session_id, inputs)
+            .map_err(|err| AppError::BadRequest(err.to_string()))?
+            .into_iter()
+            .map(to_dto)
+            .collect()
+    };
+    state
+        .sync_hub
+        .emit_tasks_updated(
+            &session_id,
+            user.as_ref().and_then(|u| u.0.user_id.clone()),
+            tasks.clone(),
+        )
+        .await;
     Ok(Json(ThreadTaskListResponse { session_id, tasks }))
 }
 
@@ -120,21 +148,39 @@ pub(super) async fn update_thread_task(
     Path((session_id, task_id)): Path<(String, String)>,
     Json(req): Json<UpdateThreadTaskRequest>,
 ) -> Result<Json<ThreadTaskDto>, AppError> {
-    let session_manager = open_session_manager(&state)?;
-    ensure_owned_session(&session_manager, &session_id, user.as_ref())?;
-    let task = ThreadTaskStore::new(session_manager.db())
-        .update(
-            &session_id,
-            &task_id,
-            UpdateThreadTaskInput {
-                title: req.title,
-                status: req.status.map(from_status_dto),
-                position: req.position,
-                notes: req.notes,
-            },
-        )
-        .map_err(|err| AppError::BadRequest(err.to_string()))?
-        .ok_or_else(|| AppError::NotFound(format!("Thread task {task_id} not found")))?;
+    let (task, snapshot) = {
+        let session_manager = open_session_manager(&state)?;
+        ensure_owned_session(&session_manager, &session_id, user.as_ref())?;
+        let store = ThreadTaskStore::new(session_manager.db());
+        let task = store
+            .update(
+                &session_id,
+                &task_id,
+                UpdateThreadTaskInput {
+                    title: req.title,
+                    status: req.status.map(from_status_dto),
+                    position: req.position,
+                    notes: req.notes,
+                },
+            )
+            .map_err(|err| AppError::BadRequest(err.to_string()))?
+            .ok_or_else(|| AppError::NotFound(format!("Thread task {task_id} not found")))?;
+        let snapshot = store
+            .list(&session_id)
+            .ok()
+            .map(|list| list.into_iter().map(to_dto).collect::<Vec<_>>());
+        (task, snapshot)
+    };
+    if let Some(tasks) = snapshot {
+        state
+            .sync_hub
+            .emit_tasks_updated(
+                &session_id,
+                user.as_ref().and_then(|u| u.0.user_id.clone()),
+                tasks,
+            )
+            .await;
+    }
     Ok(Json(to_dto(task)))
 }
 
@@ -143,13 +189,30 @@ pub(super) async fn delete_thread_task(
     user: Option<CurrentUser>,
     Path((session_id, task_id)): Path<(String, String)>,
 ) -> Result<StatusCode, AppError> {
-    let session_manager = open_session_manager(&state)?;
-    ensure_owned_session(&session_manager, &session_id, user.as_ref())?;
-    let deleted = ThreadTaskStore::new(session_manager.db()).delete(&session_id, &task_id)?;
-    if !deleted {
-        return Err(AppError::NotFound(format!(
-            "Thread task {task_id} not found"
-        )));
+    let snapshot = {
+        let session_manager = open_session_manager(&state)?;
+        ensure_owned_session(&session_manager, &session_id, user.as_ref())?;
+        let store = ThreadTaskStore::new(session_manager.db());
+        let deleted = store.delete(&session_id, &task_id)?;
+        if !deleted {
+            return Err(AppError::NotFound(format!(
+                "Thread task {task_id} not found"
+            )));
+        }
+        store
+            .list(&session_id)
+            .ok()
+            .map(|list| list.into_iter().map(to_dto).collect::<Vec<_>>())
+    };
+    if let Some(tasks) = snapshot {
+        state
+            .sync_hub
+            .emit_tasks_updated(
+                &session_id,
+                user.as_ref().and_then(|u| u.0.user_id.clone()),
+                tasks,
+            )
+            .await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

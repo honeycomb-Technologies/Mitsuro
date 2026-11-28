@@ -114,7 +114,10 @@ fn run_git_action(working_dir: &Path, params: Params) -> ToolResult {
         Err(err) => {
             return ToolResult::error_with_code(
                 "not_a_git_repository",
-                format!("No git repository found from {}: {err}", working_dir.display()),
+                format!(
+                    "No git repository found from {}: {err}",
+                    working_dir.display()
+                ),
             )
         }
     };

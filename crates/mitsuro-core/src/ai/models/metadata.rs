@@ -259,6 +259,9 @@ impl ModelMetadata {
                 ProviderId::Anthropic | ProviderId::MiniMax | ProviderId::OpenRouter => {
                     ApiFormat::Anthropic
                 }
+                ProviderId::OpenCodeGo | ProviderId::OpenCode => {
+                    crate::ai::opencode_catalog::detect_opencode_api_format(id)
+                }
                 ProviderId::OpenAI
                 | ProviderId::ZAi
                 | ProviderId::Exo
@@ -371,7 +374,10 @@ pub fn dynamic_model_cache_ttl(provider: ProviderId) -> u64 {
         // Match the official Codex catalog manager's five-minute freshness
         // window so newly entitled ChatGPT models appear promptly.
         ProviderId::OpenAI => 5 * 60,
-        ProviderId::Anthropic | ProviderId::MiniMax => 6 * 60 * 60,
+        ProviderId::Anthropic
+        | ProviderId::MiniMax
+        | ProviderId::OpenCodeGo
+        | ProviderId::OpenCode => 6 * 60 * 60,
         ProviderId::OpenRouter => 12 * 60 * 60,
         _ => 24 * 60 * 60,
     }

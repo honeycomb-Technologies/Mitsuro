@@ -487,7 +487,11 @@ fn find_anchor_line(lines: &[&str], header: &str, search_cursor: usize) -> Optio
             return Some(idx);
         }
     }
-    for (idx, line) in lines.iter().enumerate().take(search_cursor.min(lines.len())) {
+    for (idx, line) in lines
+        .iter()
+        .enumerate()
+        .take(search_cursor.min(lines.len()))
+    {
         if matches_line(line) {
             return Some(idx);
         }
@@ -530,7 +534,8 @@ async fn stage_update(
         let dest_resolved = ctx
             .sandboxed_resolve_new_path(dest)
             .map_err(|e| format!("Move target path error: {}", e))?;
-        let dest_exists_in_state = (dest_resolved.exists() && !staged_deleted.contains(&dest_resolved))
+        let dest_exists_in_state = (dest_resolved.exists()
+            && !staged_deleted.contains(&dest_resolved))
             || staged_created.contains(&dest_resolved);
         if dest_resolved != resolved && dest_exists_in_state {
             return Err(format!("Move target '{}' already exists", dest));
@@ -623,13 +628,14 @@ fn apply_chunks_to_content(content: &str, chunks: &[Chunk]) -> Result<String, St
         let pattern_refs: Vec<&str> = seek_pattern.iter().map(|s| s.as_str()).collect();
         let effective_start = anchor_start.unwrap_or(search_cursor);
 
-        let start = matching::seek_sequence(&line_refs, &pattern_refs, effective_start, chunk.is_eof)
-            .ok_or_else(|| {
-                format!(
-                    "Could not find matching location for chunk starting with: {:?}",
-                    seek_pattern.first().unwrap_or(&String::new())
-                )
-            })?;
+        let start =
+            matching::seek_sequence(&line_refs, &pattern_refs, effective_start, chunk.is_eof)
+                .ok_or_else(|| {
+                    format!(
+                        "Could not find matching location for chunk starting with: {:?}",
+                        seek_pattern.first().unwrap_or(&String::new())
+                    )
+                })?;
 
         let end = start + seek_pattern.len();
         search_cursor = end;
@@ -641,7 +647,9 @@ fn apply_chunks_to_content(content: &str, chunks: &[Chunk]) -> Result<String, St
     for window in replacements.windows(2) {
         let (prev_start, prev_end, _) = &window[0];
         let (next_start, next_end, _) = &window[1];
-        if *prev_end > *next_start || (*prev_start == *next_start && *prev_end == *next_end && *prev_start < *prev_end) {
+        if *prev_end > *next_start
+            || (*prev_start == *next_start && *prev_end == *next_end && *prev_start < *prev_end)
+        {
             return Err(format!(
                 "Overlapping patch hunks detected (lines {prev_start}..{prev_end} and {next_start}..{next_end})"
             ));
@@ -673,8 +681,8 @@ async fn stage_add(
         .sandboxed_resolve_new_path(path)
         .map_err(|e| format!("Path error: {}", e))?;
 
-    let exists_now =
-        (resolved.exists() && !staged_deleted.contains(&resolved)) || staged_created.contains(&resolved);
+    let exists_now = (resolved.exists() && !staged_deleted.contains(&resolved))
+        || staged_created.contains(&resolved);
     if exists_now {
         return Err(
             "Add File target already exists; read it and use Update File to modify it".to_string(),
@@ -766,7 +774,11 @@ async fn commit_update(
     Ok((resolved, None))
 }
 
-async fn commit_add(resolved: PathBuf, content: &str, ctx: &ToolContext) -> Result<PathBuf, String> {
+async fn commit_add(
+    resolved: PathBuf,
+    content: &str,
+    ctx: &ToolContext,
+) -> Result<PathBuf, String> {
     if let Some(parent) = resolved.parent() {
         fs::create_dir_all(parent)
             .await
@@ -1049,7 +1061,9 @@ mod tests {
             first.display(),
             second.display()
         );
-        let result = ApplyPatchTool.execute(json!({ "patch": patch }), &ctx).await;
+        let result = ApplyPatchTool
+            .execute(json!({ "patch": patch }), &ctx)
+            .await;
 
         assert!(result.is_error);
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
@@ -1077,7 +1091,9 @@ mod tests {
             src.display(),
             dst.display()
         );
-        let result = ApplyPatchTool.execute(json!({ "patch": patch }), &ctx).await;
+        let result = ApplyPatchTool
+            .execute(json!({ "patch": patch }), &ctx)
+            .await;
 
         assert!(!result.is_error, "unexpected move error: {}", result.output);
         assert!(!src.exists());
@@ -1106,9 +1122,15 @@ mod tests {
             "*** Begin Patch ***\n*** Update File: {} ***\n@@ fn second()\n-    let x = 1;\n+    let x = 2;\n@@\n-let end = 0;\n+let end = 9;\n*** End of File\n*** End Patch ***",
             file.display()
         );
-        let result = ApplyPatchTool.execute(json!({ "patch": patch }), &ctx).await;
+        let result = ApplyPatchTool
+            .execute(json!({ "patch": patch }), &ctx)
+            .await;
 
-        assert!(!result.is_error, "unexpected anchor error: {}", result.output);
+        assert!(
+            !result.is_error,
+            "unexpected anchor error: {}",
+            result.output
+        );
         let updated = fs::read_to_string(&file).await.unwrap();
         assert_eq!(
             updated,
@@ -1135,9 +1157,15 @@ mod tests {
             empty.display(),
             crlf.display()
         );
-        let result = ApplyPatchTool.execute(json!({ "patch": patch }), &ctx).await;
+        let result = ApplyPatchTool
+            .execute(json!({ "patch": patch }), &ctx)
+            .await;
 
-        assert!(!result.is_error, "unexpected patch error: {}", result.output);
+        assert!(
+            !result.is_error,
+            "unexpected patch error: {}",
+            result.output
+        );
         assert_eq!(fs::read_to_string(&empty).await.unwrap(), "first line");
         assert_eq!(fs::read_to_string(&crlf).await.unwrap(), "one\r\nTWO\r\n");
     }

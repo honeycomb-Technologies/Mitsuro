@@ -1,6 +1,6 @@
 //! Streaming child-agent runner backed by the canonical `AgenticOrchestrator`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,8 +21,8 @@ use crate::storage::{Database, SessionManager, SessionType, WorkMode, WorkspaceM
 use crate::tools::registry::{PermissionMode, ToolOutputChunk, ToolRegistry};
 
 use super::{
-    SpawnAgentMode, SpawnAgentModel, SpawnAgentOutput, SpawnAgentRequest, WorktreeDiffSummary,
-    WorktreeHandle,
+    ChildAgentRegistry, ChildAgentStatus, SpawnAgentMode, SpawnAgentModel, SpawnAgentOutput,
+    SpawnAgentRequest, WorktreeDiffSummary, WorktreeHandle,
 };
 
 /// Minimal universal read-only tools available when `spawn_agent(mode="read")`.
@@ -71,6 +71,7 @@ pub struct ChildRunParams {
     pub global_cancellation: AgentCancellation,
     pub output_tx: Option<mpsc::UnboundedSender<ToolOutputChunk>>,
     pub tool_use_id: Option<String>,
+    pub registry: Option<ChildAgentRegistry>,
 }
 
 /// Create the linked child session row in SQLite before execution starts so
@@ -117,6 +118,17 @@ pub async fn run_child_agent(params: ChildRunParams) -> SpawnAgentOutput {
         match WorktreeHandle::create(params.working_dir.clone(), child_session_id.clone()).await {
             Ok(handle) => Some(handle),
             Err(error) => {
+                let err_msg = format!("Failed to create git worktree: {error}");
+                if let Some(ref registry) = params.registry {
+                    registry.finish(
+                        &child_session_id,
+                        ChildAgentStatus::Failed,
+                        "worktree_error".to_string(),
+                        Some(err_msg.clone()),
+                        0,
+                        0,
+                    );
+                }
                 return SpawnAgentOutput {
                     child_session_id,
                     mode,
@@ -127,7 +139,7 @@ pub async fn run_child_agent(params: ChildRunParams) -> SpawnAgentOutput {
                     tool_calls: 0,
                     tokens_used: 0,
                     worktree: None,
-                    error: Some(format!("Failed to create git worktree: {error}")),
+                    error: Some(err_msg),
                 };
             }
         }
@@ -202,6 +214,17 @@ pub async fn run_child_agent(params: ChildRunParams) -> SpawnAgentOutput {
             if let Some(handle) = worktree {
                 handle.remove().await;
             }
+            let err_msg = format!("Failed to build child run spec: {error}");
+            if let Some(ref registry) = params.registry {
+                registry.finish(
+                    &child_session_id,
+                    ChildAgentStatus::Failed,
+                    "invalid_run_spec".to_string(),
+                    Some(err_msg.clone()),
+                    0,
+                    0,
+                );
+            }
             return SpawnAgentOutput {
                 child_session_id,
                 mode,
@@ -212,7 +235,7 @@ pub async fn run_child_agent(params: ChildRunParams) -> SpawnAgentOutput {
                 tool_calls: 0,
                 tokens_used: 0,
                 worktree: None,
-                error: Some(format!("Failed to build child run spec: {error}")),
+                error: Some(err_msg),
             };
         }
     };
@@ -228,7 +251,11 @@ pub async fn run_child_agent(params: ChildRunParams) -> SpawnAgentOutput {
     let conversation = vec![
         ModelMessage {
             role: Role::System,
-            content: vec![Content::text(child_system_instruction(mode, model, worktree.is_some()))],
+            content: vec![Content::text(child_system_instruction(
+                mode,
+                model,
+                worktree.is_some(),
+            ))],
         },
         ModelMessage {
             role: Role::User,
@@ -239,7 +266,11 @@ pub async fn run_child_agent(params: ChildRunParams) -> SpawnAgentOutput {
     emit_progress(
         params.output_tx.as_ref(),
         params.tool_use_id.as_deref(),
-        format!("[spawn_agent:{mode}/{model}] started ({child_session_id})\n", mode = mode.as_str(), model = model.as_str()),
+        format!(
+            "[spawn_agent:{mode}/{model}] started ({child_session_id})\n",
+            mode = mode.as_str(),
+            model = model.as_str()
+        ),
     );
 
     let (mut events, inputs) = run_spec.start(services, conversation);
@@ -270,19 +301,61 @@ pub async fn run_child_agent(params: ChildRunParams) -> SpawnAgentOutput {
     let mut tokens_used = 0usize;
     let mut stop_reason = LoopStopReason::Completed;
     let mut last_error: Option<String> = None;
+    let mut tool_step_labels: HashMap<String, String> = HashMap::new();
+    let mut emitted_tool_starts: HashSet<String> = HashSet::new();
 
     while let Some(event) = events.recv().await {
         match event {
             LoopEvent::TextDelta { delta } | LoopEvent::TextDeltaWithCitations { delta, .. } => {
                 current_turn_text.push_str(&delta);
             }
-            LoopEvent::ToolExecuting { name, .. } => {
+            LoopEvent::ToolCallComplete {
+                id,
+                name,
+                arguments,
+            } => {
+                let label = format_tool_step(&name, &arguments);
+                tool_step_labels.insert(id, label);
+            }
+            LoopEvent::ToolExecuting { id, name } => {
                 tool_calls += 1;
+                let step = tool_step_labels
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| name.clone());
+                emitted_tool_starts.insert(id);
                 emit_progress(
                     params.output_tx.as_ref(),
                     params.tool_use_id.as_deref(),
-                    format!("  ▸ {name}\n"),
+                    format!("· {step}\n"),
                 );
+                if let Some(ref registry) = params.registry {
+                    registry.record_activity(
+                        &child_session_id,
+                        Some(Some(step.clone())),
+                        Some(tool_calls),
+                        Some(tokens_used),
+                        Some(format!("▸ {step}")),
+                    );
+                }
+            }
+            LoopEvent::ToolResult { id, is_error, .. } => {
+                let step = tool_step_labels.remove(&id);
+                let had_start = emitted_tool_starts.remove(&id);
+                if let Some(ref registry) = params.registry {
+                    let marker = if is_error { "×" } else { "✓" };
+                    let line = step
+                        .as_deref()
+                        .filter(|_| had_start || is_error)
+                        .map(|label| format!("{marker} {label}"));
+                    registry.record_activity(
+                        &child_session_id,
+                        Some(None),
+                        Some(tool_calls),
+                        Some(tokens_used),
+                        line,
+                    );
+                }
             }
             LoopEvent::ToolApprovalRequired { id, .. } => {
                 let approved = mode == SpawnAgentMode::Write;
@@ -293,16 +366,51 @@ pub async fn run_child_agent(params: ChildRunParams) -> SpawnAgentOutput {
             }
             LoopEvent::TurnComplete { .. } => {
                 if !current_turn_text.trim().is_empty() {
-                    final_text = std::mem::take(&mut current_turn_text);
+                    let turn_copy = std::mem::take(&mut current_turn_text);
+                    if let Some(ref registry) = params.registry {
+                        for line in turn_copy
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .take(4)
+                        {
+                            registry.record_activity(
+                                &child_session_id,
+                                None,
+                                None,
+                                None,
+                                Some(format!("assistant: {line}")),
+                            );
+                        }
+                    }
+                    final_text = turn_copy;
                 } else {
                     current_turn_text.clear();
                 }
             }
             LoopEvent::Usage { total_tokens, .. } => {
                 tokens_used = tokens_used.max(total_tokens);
+                if let Some(ref registry) = params.registry {
+                    registry.record_activity(
+                        &child_session_id,
+                        None,
+                        None,
+                        Some(tokens_used),
+                        None,
+                    );
+                }
             }
             LoopEvent::Error { error } => {
-                last_error = Some(error);
+                last_error = Some(error.clone());
+                if let Some(ref registry) = params.registry {
+                    registry.record_activity(
+                        &child_session_id,
+                        Some(None),
+                        None,
+                        None,
+                        Some(format!("× error: {error}")),
+                    );
+                }
             }
             LoopEvent::Finished {
                 stop_reason: reason,
@@ -334,12 +442,34 @@ pub async fn run_child_agent(params: ChildRunParams) -> SpawnAgentOutput {
 
     let success = matches!(stop_reason, LoopStopReason::Completed) && last_error.is_none();
     let stop_reason_label = stop_reason_to_str(&stop_reason).to_string();
+    let final_status = if matches!(stop_reason, LoopStopReason::UserAbort) {
+        ChildAgentStatus::Cancelled
+    } else if success {
+        ChildAgentStatus::Completed
+    } else {
+        ChildAgentStatus::Failed
+    };
+    let final_summary = if !final_text.trim().is_empty() {
+        Some(final_text.trim().to_string())
+    } else {
+        last_error.clone()
+    };
 
     emit_progress(
         params.output_tx.as_ref(),
         params.tool_use_id.as_deref(),
         format!("[spawn_agent] {stop_reason_label} ({tool_calls} tools, {tokens_used} tokens)\n"),
     );
+    if let Some(ref registry) = params.registry {
+        registry.finish(
+            &child_session_id,
+            final_status,
+            stop_reason_label.clone(),
+            final_summary,
+            tool_calls,
+            tokens_used,
+        );
+    }
 
     SpawnAgentOutput {
         child_session_id,
@@ -459,6 +589,28 @@ fn concise_child_title(task: &str) -> String {
     title
 }
 
+fn format_tool_step(name: &str, arguments: &serde_json::Value) -> String {
+    const TARGET_KEYS: &[&str] = &["command", "file_path", "path", "pattern", "query", "url"];
+    let target = TARGET_KEYS
+        .iter()
+        .find_map(|key| arguments.get(*key).and_then(|v| v.as_str()))
+        .map(|s| s.lines().next().unwrap_or_default().trim())
+        .filter(|s| !s.is_empty());
+    match target {
+        Some(target) => {
+            let mut short = String::new();
+            for ch in target.chars().take(56) {
+                short.push(ch);
+            }
+            if target.chars().count() > 56 {
+                short.push('…');
+            }
+            format!("{name} {short}")
+        }
+        None => name.to_string(),
+    }
+}
+
 fn emit_progress(
     output_tx: Option<&mpsc::UnboundedSender<ToolOutputChunk>>,
     tool_use_id: Option<&str>,
@@ -500,8 +652,7 @@ mod tests {
         let registry = ToolRegistry::new();
         register_all_tools(&registry).await;
 
-        let read_allowed =
-            build_child_tool_allowlist(&registry, SpawnAgentMode::Read, None).await;
+        let read_allowed = build_child_tool_allowlist(&registry, SpawnAgentMode::Read, None).await;
         assert_eq!(read_allowed.len(), 6);
         assert!(read_allowed.contains("read"));
         assert!(read_allowed.contains("tool_search"));

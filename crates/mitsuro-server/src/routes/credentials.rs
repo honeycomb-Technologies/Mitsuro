@@ -111,9 +111,7 @@ async fn get_provider(
     )))
 }
 
-fn deserialize_optional_nullable<'de, D, T>(
-    deserializer: D,
-) -> Result<Option<Option<T>>, D::Error>
+fn deserialize_optional_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -200,25 +198,28 @@ async fn set_credential(
             )
             .await
             {
-            Ok(models) => {
-                let count = models.len();
-                state.model_registry.set_models(provider_id, models.clone()).await;
-                if let Ok(db) = mitsuro_core::storage::Database::new(state.db_path.as_path()) {
-                    let prefs = mitsuro_core::storage::Preferences::new(db);
-                    let _ = prefs.cache_models(provider_id, &models);
+                Ok(models) => {
+                    let count = models.len();
+                    state
+                        .model_registry
+                        .set_models(provider_id, models.clone())
+                        .await;
+                    if let Ok(db) = mitsuro_core::storage::Database::new(state.db_path.as_path()) {
+                        let prefs = mitsuro_core::storage::Preferences::new(db);
+                        let _ = prefs.cache_models(provider_id, &models);
+                    }
+                    (Some(count), None)
                 }
-                (Some(count), None)
-            }
-            Err(err) => {
-                warn!(
-                    provider = ?provider_id,
-                    endpoint = %normalized_url,
-                    error = %err,
-                    "Saved local provider endpoint, but live discovery probe failed"
-                );
-                (Some(0), Some(err.to_string()))
-            }
-        };
+                Err(err) => {
+                    warn!(
+                        provider = ?provider_id,
+                        endpoint = %normalized_url,
+                        error = %err,
+                        "Saved local provider endpoint, but live discovery probe failed"
+                    );
+                    (Some(0), Some(err.to_string()))
+                }
+            };
 
         let oauth_store = load_oauth_store_or_default("setting local provider");
         let credentials = state.credential_store.read().await;
@@ -410,8 +411,7 @@ mod tests {
 
         store.set_endpoint(ProviderId::Exo, "http://192.168.1.50:52415".to_string());
         store.set_context_window(ProviderId::Exo, Some(10_240));
-        let configured =
-            build_provider_status(ProviderId::Exo, &store, &oauth, Some(4), None);
+        let configured = build_provider_status(ProviderId::Exo, &store, &oauth, Some(4), None);
         assert!(configured.configured);
         assert!(!configured.has_api_key);
         assert_eq!(

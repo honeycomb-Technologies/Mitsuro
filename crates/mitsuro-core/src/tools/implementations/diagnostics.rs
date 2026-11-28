@@ -86,7 +86,12 @@ impl Tool for DiagnosticsTool {
             Err(e) => return e,
         };
 
-        let target_dir = match params.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let target_dir = match params
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(rel) => match ctx.sandboxed_resolve(rel) {
                 Ok(p) => p,
                 Err(err) => return ToolResult::error_with_code("invalid_path", err),
@@ -111,12 +116,14 @@ impl Tool for DiagnosticsTool {
         };
 
         match kind {
-            "cargo" => run_cargo_diagnostics(
-                &target_dir,
-                params.package.as_deref(),
-                params.include_warnings,
-            )
-            .await,
+            "cargo" => {
+                run_cargo_diagnostics(
+                    &target_dir,
+                    params.package.as_deref(),
+                    params.include_warnings,
+                )
+                .await
+            }
             "tsc" => run_tsc_diagnostics(&target_dir).await,
             "deno" => run_deno_diagnostics(&target_dir).await,
             other => ToolResult::invalid_parameters(format!(
@@ -353,7 +360,8 @@ mod tests {
         let with_warnings = parse_cargo_json_diagnostics(cargo_sample, true);
         assert_eq!(with_warnings.len(), 2);
 
-        let tsc_sample = "src/app.ts(18,5): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+        let tsc_sample =
+            "src/app.ts(18,5): error TS2322: Type 'string' is not assignable to type 'number'.\n";
         let tsc = parse_tsc_diagnostics(tsc_sample);
         assert_eq!(tsc.len(), 1);
         assert_eq!(tsc[0].file.as_deref(), Some("src/app.ts"));

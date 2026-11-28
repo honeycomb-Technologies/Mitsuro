@@ -161,16 +161,6 @@ impl Tool for GlobTool {
         "Find files by name/path instead of Bash find/ls (for example '**/*.rs' or 'src/**/*.ts'). Searches are ignore-aware and bounded; use a specific base path and pattern for large workspaces."
     }
 
-    fn prompt(&self) -> Option<&str> {
-        Some(
-            r#"Use for file discovery by name/path instead of shell find/ls. Results are sorted newest-first and capped at 100.
-
-Use specific subdirectory patterns in large repos. Examples: "**/*.rs", "src/**/*.ts", "*.{js,jsx}".
-
-Use Grep for file contents and List for directory trees."#,
-        )
-    }
-
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",

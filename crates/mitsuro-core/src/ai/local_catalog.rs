@@ -1,8 +1,8 @@
 //! Live model discovery and URL normalization for local & self-hosted providers.
 //!
 //! Supports runtime-native metadata endpoints (Exo `/models`, Ollama `/api/tags`
-//! + `/api/show`, LM Studio `/api/v0/models`, llama.cpp `/props`, vLLM `/v1/models`)
-//! with clean fallback to standard OpenAI-compatible `GET /v1/models`.
+//! and `/api/show`, LM Studio `/api/v0/models`, llama.cpp `/props`, vLLM
+//! `/v1/models`) with clean fallback to standard OpenAI-compatible `GET /v1/models`.
 
 use std::time::Duration;
 
@@ -33,8 +33,9 @@ pub fn normalize_local_base_url(raw: &str) -> Result<String> {
         bail!("Endpoint URL cannot be empty");
     }
 
-    let mut url = reqwest::Url::parse(trimmed)
-        .with_context(|| format!("Invalid endpoint URL '{trimmed}' (expected http:// or https://)"))?;
+    let mut url = reqwest::Url::parse(trimmed).with_context(|| {
+        format!("Invalid endpoint URL '{trimmed}' (expected http:// or https://)")
+    })?;
 
     match url.scheme() {
         "http" | "https" => {}
@@ -520,7 +521,10 @@ fn extract_ollama_context(show: &OllamaShowResponse) -> Option<usize> {
     if let Some(params) = show.parameters.as_deref() {
         for line in params.lines() {
             let mut parts = line.split_whitespace();
-            if parts.next().is_some_and(|key| key.eq_ignore_ascii_case("num_ctx")) {
+            if parts
+                .next()
+                .is_some_and(|key| key.eq_ignore_ascii_case("num_ctx"))
+            {
                 if let Some(val) = parts.next().and_then(|v| v.parse::<usize>().ok()) {
                     if val >= 512 {
                         return Some(val);
@@ -628,7 +632,8 @@ async fn fetch_llama_cpp_models(
     api_key: Option<&str>,
 ) -> Result<Vec<ModelMetadata>> {
     let props = fetch_llama_cpp_props(client, root, api_key).await;
-    let mut models = fetch_openai_compat_models(client, ProviderId::LlamaCpp, root, api_key).await?;
+    let mut models =
+        fetch_openai_compat_models(client, ProviderId::LlamaCpp, root, api_key).await?;
 
     if let Some((n_ctx, vision)) = props {
         for model in &mut models {
@@ -1015,9 +1020,8 @@ mod tests {
                 {"id":"mlx-community/bge-embed","context_length":8192,"tasks":["Embeddings"]}
             ]}"#;
             req.respond(
-                Response::from_string(body).with_header(
-                    Header::from_bytes("Content-Type", "application/json").unwrap(),
-                ),
+                Response::from_string(body)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
             )
             .unwrap();
 
@@ -1113,9 +1117,8 @@ mod tests {
                 {"id":"mlx-community/DeepSeek-V3.1-8bit","name":"DeepSeek-V3.1-8bit","context_length":163840,"tasks":["TextGeneration"]}
             ]}"#;
             req.respond(
-                Response::from_string(body).with_header(
-                    Header::from_bytes("Content-Type", "application/json").unwrap(),
-                ),
+                Response::from_string(body)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
             )
             .unwrap();
         });
@@ -1157,10 +1160,9 @@ mod tests {
             .unwrap();
         });
 
-        let models =
-            fetch_models_with_options(ProviderId::Exo, &base_url, None, Some(10_240))
-                .await
-                .expect("capped exo models");
+        let models = fetch_models_with_options(ProviderId::Exo, &base_url, None, Some(10_240))
+            .await
+            .expect("capped exo models");
         handle.join().unwrap();
 
         assert_eq!(models.len(), 1);
@@ -1222,9 +1224,8 @@ mod tests {
                 {"id":"text-embedding-nomic","type":"embeddings","max_context_length":8192}
             ]}"#;
             req.respond(
-                Response::from_string(body).with_header(
-                    Header::from_bytes("Content-Type", "application/json").unwrap(),
-                ),
+                Response::from_string(body)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
             )
             .unwrap();
         });

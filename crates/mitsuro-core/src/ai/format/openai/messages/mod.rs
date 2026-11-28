@@ -61,25 +61,49 @@ impl OpenAIFormat {
                 .any(|c| matches!(c, Content::ToolResult { .. }));
 
             if has_tool_results {
+                let mut attached_image_parts: Vec<Value> = Vec::new();
                 for content in &msg.content {
-                    if let Content::ToolResult {
-                        tool_use_id,
-                        output,
-                        ..
-                    } = content
-                    {
-                        let output_str = match output {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        result.push(serde_json::json!({
-                            "role": "tool",
-                            "tool_call_id": tool_use_id,
-                            "content": output_str
-                        }));
+                    match content {
+                        Content::ToolResult {
+                            tool_use_id,
+                            output,
+                            ..
+                        } => {
+                            let output_str = match output {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            result.push(serde_json::json!({
+                                "role": "tool",
+                                "tool_call_id": tool_use_id,
+                                "content": output_str
+                            }));
+                        }
+                        Content::Image { image, detail } => {
+                            if let Some(part) =
+                                parts::user_image_part(self, image, detail.as_deref())
+                            {
+                                attached_image_parts.push(part);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                last_role = Some("tool");
+                if !attached_image_parts.is_empty() {
+                    let mut user_parts = Vec::with_capacity(1 + attached_image_parts.len());
+                    user_parts.push(parts::user_text_part(
+                        self,
+                        "[Attached image(s) returned by tool execution]",
+                    ));
+                    user_parts.extend(attached_image_parts);
+                    result.push(serde_json::json!({
+                        "role": "user",
+                        "content": user_parts
+                    }));
+                    last_role = Some("user");
+                } else {
+                    last_role = Some("tool");
+                }
                 continue;
             }
 
@@ -237,5 +261,56 @@ impl OpenAIFormat {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+    use crate::ai::types::ImageContent;
+    use serde_json::json;
+
+    #[test]
+    fn tool_result_with_image_attachment_emits_followup_user_image_message() {
+        let format = OpenAIFormat::new(crate::ai::models::ApiFormat::OpenAI);
+        let messages = vec![
+            ModelMessage {
+                role: Role::Assistant,
+                content: vec![Content::ToolUse {
+                    id: "call_img".to_string(),
+                    name: "read".to_string(),
+                    input: json!({ "file_path": "shot.png" }),
+                }],
+            },
+            ModelMessage {
+                role: Role::User,
+                content: vec![
+                    Content::ToolResult {
+                        tool_use_id: "call_img".to_string(),
+                        output: json!({ "ok": true, "attached_multimodal": true }),
+                        is_error: None,
+                    },
+                    Content::Image {
+                        image: ImageContent {
+                            url: None,
+                            base64: Some("iVBORw0KGgo=".to_string()),
+                            media_type: Some("image/png".to_string()),
+                        },
+                        detail: None,
+                    },
+                ],
+            },
+        ];
+
+        let converted = format.convert_messages_impl(&messages, Some(ProviderId::OpenAI));
+        assert_eq!(converted.len(), 3);
+        assert_eq!(converted[1]["role"], "tool");
+        assert_eq!(converted[1]["tool_call_id"], "call_img");
+        assert_eq!(converted[2]["role"], "user");
+        let parts = converted[2]["content"]
+            .as_array()
+            .expect("multimodal parts");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1]["type"], "image_url");
     }
 }

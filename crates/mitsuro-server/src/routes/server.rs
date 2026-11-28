@@ -49,7 +49,17 @@ async fn update_server_access(
     if rotate_token {
         remote_access.rotate(&state.db_path)?;
     } else {
+        if remote_access.enabled {
+            remote_access.ensure_token();
+        }
         remote_access.persist(&state.db_path)?;
+    }
+
+    if req.enabled == Some(true) {
+        let port = state.server_port;
+        tokio::task::spawn_blocking(move || {
+            let _ = mitsuro_core::tailscale::setup_tailscale_serve(port);
+        });
     }
 
     let reveal_token = rotate_token || req.reveal_token.unwrap_or(false);
@@ -225,6 +235,7 @@ mod tests {
                 agent_streams: Arc::new(RwLock::new(
                     crate::agent_streams::AgentStreamHub::default(),
                 )),
+                sync_hub: Arc::new(crate::sync_hub::SyncHub::default()),
                 remote_access: Arc::new(RwLock::new(crate::remote_access::RemoteAccessConfig {
                     enabled: true,
                     token: "test-token".to_string(),

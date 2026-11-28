@@ -389,9 +389,15 @@ fn all_providers_share_the_universal_edit_write_surface() {
 
     for (provider, model) in [
         (crate::ai::providers::ProviderId::OpenAI, "gpt-6.2-astra"),
-        (crate::ai::providers::ProviderId::Anthropic, "claude-opus-4-6"),
+        (
+            crate::ai::providers::ProviderId::Anthropic,
+            "claude-opus-4-6",
+        ),
         (crate::ai::providers::ProviderId::Grok, "grok-4.5"),
-        (crate::ai::providers::ProviderId::OpenRouter, "openai/gpt-5.4"),
+        (
+            crate::ai::providers::ProviderId::OpenRouter,
+            "openai/gpt-5.4",
+        ),
     ] {
         let policy = ToolRequestPolicy::default()
             .with_mutation_surface(MutationToolSurface::for_model(provider, model));

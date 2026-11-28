@@ -13,9 +13,9 @@ pub mod truncation;
 pub use git_identity::{GitIdentity, GitIdentityMode};
 pub use image::{is_supported_file, load_from_clipboard_rgba, load_from_path, load_from_url};
 pub use implementations::{
-    register_acp_tools, register_agent_tool, register_all_tools, AddSubtaskTool,
-    ApplyPatchTool, AskUserQuestionTool, BashTool, BrowserCheckTool, EditTool, EnterPlanModeTool,
-    GlobTool, GrepTool, ListTool, MemoryTool, MultiEditTool, ProcessesTool, ReadTool, ReportTool,
+    register_acp_tools, register_agent_tool, register_all_tools, AddSubtaskTool, ApplyPatchTool,
+    AskUserQuestionTool, BashTool, BrowserCheckTool, EditTool, EnterPlanModeTool, GlobTool,
+    GrepTool, ListTool, MemoryTool, MultiEditTool, ProcessesTool, ReadTool, ReportTool,
     SendUserMessageTool, SetDependencyTool, SetWorkModeTool, SetWorkspaceContextTool, SkillTool,
     SpawnAgentTool, TaskCompleteTool, TaskStartTool, ToolSearchTool, WebFetchTool, WebSearchTool,
     WorkflowProposeTool, WorkflowReadTool, WorkflowUpdateTool, WriteTool,

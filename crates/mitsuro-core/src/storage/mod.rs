@@ -16,6 +16,7 @@ pub mod credentials;
 mod database;
 #[cfg(test)]
 mod database_tests;
+mod drafts;
 mod episodes;
 pub mod expo_push_devices;
 mod file_activity;
@@ -37,12 +38,17 @@ mod runtime_traces;
 pub mod schedules;
 mod sessions;
 mod thread_tasks;
+mod waits;
 
 pub use agent_state::AgentState;
 pub use block_ui::BlockUiState;
 pub use compaction::{CompactionSegmentRecord, CompactionStore};
 pub use credentials::CredentialStore;
 pub use database::{Database, DatabasePool, PooledDatabase, SharedDatabase};
+pub use drafts::{
+    dir_continuity_scope_key, global_continuity_scope_key, normalize_continuity_dir, SessionDraft,
+    SessionDraftStore, WorkspaceContinuityRecord, MAX_DRAFT_BYTES,
+};
 pub use episodes::{ConversationEpisode, EpisodeSearch, EpisodeStore};
 pub use expo_push_devices::{ExpoPushDevice, ExpoPushDeviceRegistration, ExpoPushDeviceStore};
 pub use file_activity::{FileActivityTracker, RankedFile};
@@ -57,12 +63,12 @@ pub use memories::{
 };
 pub use memory_files::{
     add_memory_file_entry, build_hermes_memory_files_prompt, read_memory_file,
-    remove_memory_file_entry, replace_memory_file_text, set_memory_file_content,
-    MemoryFileScope, MemoryFileSnapshot, GLOBAL_MEMORY_MAX_CHARS, PROJECT_MEMORY_MAX_CHARS,
-    USER_MEMORY_MAX_CHARS,
+    remove_memory_file_entry, replace_memory_file_text, set_memory_file_content, MemoryFileScope,
+    MemoryFileSnapshot, GLOBAL_MEMORY_MAX_CHARS, PROJECT_MEMORY_MAX_CHARS, USER_MEMORY_MAX_CHARS,
 };
 pub use messages::{
-    search_threads_fts, MessageStore, StoredMessageRecord, ThreadSearchHit, ThreadSearchQuery,
+    search_threads_fts, BranchSwitchResult, MessageEntryKind, MessageStore, SessionTree,
+    SessionTreeNode, StoredMessageRecord, ThreadSearchHit, ThreadSearchQuery,
 };
 pub use notification_intents::{NotificationIntent, NotificationIntentStore};
 pub use plans::{PlanStore, PlanSummary};
@@ -80,7 +86,8 @@ pub use recovery::{
     ContinuationClaimSnapshot, PartialAssistantState, PendingInteractionSnapshot,
     PendingPlanTaskSnapshot, PendingQuestionOptionSnapshot, PendingQuestionSnapshot,
     RecoveryDecision, RecoveryNonResumableReason, RecoveryStatus, RecoveryToolArguments,
-    RecoveryToolCall, SessionRecoveryState, REDACTED_ARGUMENT_VALUE,
+    RecoveryToolCall, SessionRecoveryState, ToolRecoveryDisposition,
+    MAX_CONSECUTIVE_CRASH_RESTARTS, REDACTED_ARGUMENT_VALUE,
 };
 pub use reports::{Report, ReportScope, ReportStore};
 pub use runtime_traces::{
@@ -93,6 +100,9 @@ pub use schedules::{
 pub use sessions::{SessionInfo, SessionManager, SessionType, WorkMode, WorkspaceMode};
 pub use thread_tasks::{
     CreateThreadTaskInput, ThreadTask, ThreadTaskStatus, ThreadTaskStore, UpdateThreadTaskInput,
+};
+pub use waits::{
+    CreateSessionWaitInput, SessionWait, SessionWaitKind, SessionWaitStatus, SessionWaitStore,
 };
 
 /// Get current Unix timestamp in seconds

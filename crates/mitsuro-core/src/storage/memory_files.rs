@@ -67,8 +67,8 @@ impl MemoryFileScope {
             Self::User => Ok(paths::user_memory_path()),
             Self::Global => Ok(paths::global_memory_path()),
             Self::Project => {
-                let root = project_dir
-                    .context("project memory file requires an active project_dir")?;
+                let root =
+                    project_dir.context("project memory file requires an active project_dir")?;
                 Ok(paths::project_memory_path(root))
             }
         }
@@ -96,8 +96,7 @@ pub fn read_memory_file(
         Ok(content) => (true, content),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, String::new()),
         Err(err) => {
-            return Err(err)
-                .with_context(|| format!("reading memory file {}", path.display()));
+            return Err(err).with_context(|| format!("reading memory file {}", path.display()));
         }
     };
     let trimmed = raw.trim().to_string();
@@ -123,11 +122,12 @@ pub fn add_memory_file_entry(
 ) -> Result<MemoryFileSnapshot> {
     let cleaned = entry.trim();
     ensure!(!cleaned.is_empty(), "Memory entry must not be empty");
-    let formatted = if cleaned.starts_with("- ") || cleaned.starts_with("* ") || cleaned.starts_with('#') {
-        cleaned.to_string()
-    } else {
-        format!("- {cleaned}")
-    };
+    let formatted =
+        if cleaned.starts_with("- ") || cleaned.starts_with("* ") || cleaned.starts_with('#') {
+            cleaned.to_string()
+        } else {
+            format!("- {cleaned}")
+        };
 
     let current = read_memory_file(scope, project_dir)?;
     let normalized_target = normalize_line(&formatted);
@@ -307,8 +307,7 @@ fn write_atomic(path: &Path, content: &str) -> Result<()> {
     };
     fs::write(&tmp, payload)
         .with_context(|| format!("writing temporary memory file {}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .with_context(|| format!("committing memory file {}", path.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("committing memory file {}", path.display()))?;
     Ok(())
 }
 

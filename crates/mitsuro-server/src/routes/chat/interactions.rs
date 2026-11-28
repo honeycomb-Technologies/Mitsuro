@@ -131,8 +131,33 @@ pub(super) async fn steer(
             ))
         })?;
 
+    let content_value = serde_json::to_value(&content)?;
     let content_json = serde_json::to_string(&content)?;
     session_manager.queue_pending_steering(&req.session_id, &pending_id, &content_json)?;
+    let (origin_client_id, origin_surface) = crate::sync_hub::extract_client_origin(&headers);
+    let user_id = user.as_ref().and_then(|u| u.0.user_id.clone());
+
+    state
+        .sync_hub
+        .clear_draft(
+            &state.db_pool,
+            &req.session_id,
+            Some(&req.session_id),
+            user_id.as_deref(),
+            origin_client_id.as_deref(),
+            origin_surface.as_deref(),
+        )
+        .await;
+    state
+        .sync_hub
+        .emit_user_message_added(
+            &req.session_id,
+            user_id,
+            origin_client_id,
+            origin_surface,
+            content_value,
+        )
+        .await;
 
     let input = LoopInput::Steer {
         pending_id: Some(pending_id.clone()),
@@ -248,6 +273,13 @@ pub(super) async fn tool_result(
             ctx.work_mode
         };
         let result = start_orchestrator_sse(&state, ctx, work_mode, permission_mode, false).await;
+        if result.is_ok() {
+            let user_id = user.as_ref().and_then(|u| u.0.user_id.clone());
+            state
+                .sync_hub
+                .emit_interaction_resolved(&req.session_id, user_id, &req.tool_call_id, &req.result)
+                .await;
+        }
         return claim_lease.complete(result);
     }
 
@@ -305,6 +337,13 @@ pub(super) async fn tool_result(
 
     let work_mode = ctx.work_mode;
     let result = start_orchestrator_sse(&state, ctx, work_mode, permission_mode, false).await;
+    if result.is_ok() {
+        let user_id = user.as_ref().and_then(|u| u.0.user_id.clone());
+        state
+            .sync_hub
+            .emit_interaction_resolved(&req.session_id, user_id, &req.tool_call_id, &req.result)
+            .await;
+    }
     claim_lease.complete(result)
 }
 
@@ -440,6 +479,11 @@ pub(crate) async fn submit_tool_approval(
             req.session_id
         )));
     }
+    let user_id = user.and_then(|u| u.0.user_id.clone());
+    state
+        .sync_hub
+        .emit_approval_resolved(&req.session_id, user_id, &req.tool_call_id, req.approved)
+        .await;
     Ok(Json(json!({"status": "ok"})))
 }
 

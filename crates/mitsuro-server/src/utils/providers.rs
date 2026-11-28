@@ -8,6 +8,8 @@ pub fn provider_display_name(provider_id: ProviderId) -> &'static str {
     match provider_id {
         ProviderId::MiniMax => "MiniMax",
         ProviderId::OpenRouter => "OpenRouter",
+        ProviderId::OpenCodeGo => "OpenCode Go",
+        ProviderId::OpenCode => "OpenCode Console",
         ProviderId::ZAi => "Z.ai",
         ProviderId::Anthropic => "Anthropic",
         ProviderId::OpenAI => "OpenAI",
@@ -36,6 +38,11 @@ mod tests {
     #[test]
     fn provider_display_name_uses_product_casing() {
         assert_eq!(provider_display_name(ProviderId::MiniMax), "MiniMax");
+        assert_eq!(provider_display_name(ProviderId::OpenCodeGo), "OpenCode Go");
+        assert_eq!(
+            provider_display_name(ProviderId::OpenCode),
+            "OpenCode Console"
+        );
         assert_eq!(provider_display_name(ProviderId::OpenAI), "OpenAI");
         assert_eq!(provider_display_name(ProviderId::Grok), "xAI");
         assert_eq!(provider_display_name(ProviderId::Exo), "Exo");
@@ -65,6 +72,11 @@ mod tests {
         assert_eq!(
             parse_provider("openai-compat"),
             Some(ProviderId::OpenAiCompatible)
+        );
+        assert_eq!(parse_provider("opencode-go"), Some(ProviderId::OpenCodeGo));
+        assert_eq!(
+            parse_provider("opencode_console"),
+            Some(ProviderId::OpenCode)
         );
     }
 }

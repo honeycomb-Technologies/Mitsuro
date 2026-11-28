@@ -1709,10 +1709,7 @@ mod tests {
                 .await
                 .expect("PORT=5943 command must bind");
         assert_eq!(env_binding.as_deref(), Some(env_pid.as_str()));
-        registry
-            .kill_for_user("test-user", &env_pid)
-            .await
-            .unwrap();
+        registry.kill_for_user("test-user", &env_pid).await.unwrap();
 
         // Spawn a silent background Python server that binds an ephemeral loopback
         // port (no --port and no PORT= on the command line) and writes its port to a file.
@@ -1762,7 +1759,10 @@ mod tests {
                     .await
                     .expect_err("unrelated port must still fail process binding");
             let envelope: Value = serde_json::from_str(&mismatch.output).unwrap();
-            assert_eq!(envelope["error"]["code"], "browser_process_endpoint_mismatch");
+            assert_eq!(
+                envelope["error"]["code"],
+                "browser_process_endpoint_mismatch"
+            );
         }
 
         registry

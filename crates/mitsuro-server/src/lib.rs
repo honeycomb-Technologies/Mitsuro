@@ -51,6 +51,7 @@ mod ai_bootstrap;
 mod child_wake;
 mod control_leases;
 mod process_wake;
+mod wait_wake;
 type SessionLockMap = HashMap<String, (SessionGuard, Instant)>;
 type SessionInputMap =
     HashMap<String, tokio::sync::mpsc::UnboundedSender<mitsuro_core::agent::LoopInput>>;
@@ -64,6 +65,7 @@ pub mod push;
 pub mod remote_access;
 pub mod routes;
 pub mod scheduler;
+pub mod sync_hub;
 pub mod types;
 pub mod utils;
 pub mod ws;
@@ -160,6 +162,8 @@ pub struct AppState {
     pub(crate) session_control_leases: Arc<RwLock<control_leases::SessionControlLeaseRegistry>>,
     /// Bounded canonical live/replay events for interactive Code Agent views.
     pub(crate) agent_streams: Arc<RwLock<agent_streams::AgentStreamHub>>,
+    /// Real-time cross-surface sync hub (live drafts, messages, stream fan-out, presence).
+    pub(crate) sync_hub: Arc<sync_hub::SyncHub>,
     /// Cached remote-access authority configuration.
     pub remote_access: Arc<RwLock<remote_access::RemoteAccessConfig>>,
     /// Count of currently active agent SSE streams.
@@ -183,6 +187,7 @@ pub struct AppState {
 impl AppState {
     /// Gracefully tear down live runtime handles owned by this server instance.
     pub async fn shutdown(&self) {
+        self.sync_hub.flush_dirty_drafts(&self.db_pool).await;
         self.terminal_manager.shutdown_all().await;
         self.browser_runtime.shutdown_all().await;
     }
@@ -271,7 +276,15 @@ impl AppState {
 pub(crate) enum ServerRuntimeMode {
     Standard,
     DesktopManaged,
+    LocalOneShot,
     IsolatedEvaluation,
+}
+
+impl ServerRuntimeMode {
+    /// Only long-lived daemon modes may claim work on behalf of other sessions.
+    pub(crate) fn is_authoritative(self) -> bool {
+        matches!(self, Self::Standard | Self::DesktopManaged)
+    }
 }
 
 async fn initialize_mcp_manager(
@@ -303,7 +316,10 @@ fn initialize_remote_access(
 ) -> anyhow::Result<remote_access::RemoteAccessConfig> {
     match mode {
         ServerRuntimeMode::Standard => remote_access::RemoteAccessConfig::load_or_create(db_path),
-        ServerRuntimeMode::DesktopManaged | ServerRuntimeMode::IsolatedEvaluation => {
+        ServerRuntimeMode::DesktopManaged => {
+            remote_access::RemoteAccessConfig::load_persisted_readonly(db_path)
+        }
+        ServerRuntimeMode::LocalOneShot | ServerRuntimeMode::IsolatedEvaluation => {
             Ok(remote_access::RemoteAccessConfig::disabled_ephemeral())
         }
     }
@@ -318,7 +334,7 @@ pub(crate) async fn build_app_state(
     let isolated_evaluation = matches!(mode, ServerRuntimeMode::IsolatedEvaluation);
     let db_path = database_path.unwrap_or_else(|| paths::config_dir().join("mitsuro.db"));
     let db_pool = DatabasePool::new(&db_path)?;
-    if matches!(mode, ServerRuntimeMode::Standard | ServerRuntimeMode::DesktopManaged) {
+    if mode.is_authoritative() {
         reconcile_transient_agent_states(&db_path)?;
     }
 
@@ -363,12 +379,11 @@ pub(crate) async fn build_app_state(
         tracing::info!("Registered unified agent sub-agent tool");
     }
 
-    let mcp_manager =
-        initialize_mcp_manager(mode, &config.working_dir, &tool_registry).await;
+    let mcp_manager = initialize_mcp_manager(mode, &config.working_dir, &tool_registry).await;
     let tool_count = tool_registry.get_ai_tools_all().await.len();
     tracing::info!("Tool registry initialized with {} tools", tool_count);
 
-    let push_service = if isolated_evaluation {
+    let push_service = if !mode.is_authoritative() {
         None
     } else {
         match push::PushService::init(&paths::vapid_key_path(), Arc::new(db_path.clone())) {
@@ -418,6 +433,7 @@ pub(crate) async fn build_app_state(
             control_leases::SessionControlLeaseRegistry::default(),
         )),
         agent_streams: Arc::new(RwLock::new(agent_streams::AgentStreamHub::default())),
+        sync_hub: Arc::new(sync_hub::SyncHub::default()),
         remote_access,
         active_agent_streams: Arc::new(AtomicUsize::new(0)),
         peak_rss_bytes: Arc::new(AtomicU64::new(0)),
@@ -429,22 +445,24 @@ pub(crate) async fn build_app_state(
         browser_runtime,
     };
 
-    // Detached bash jobs wake their parent session on terminal status so the
-    // agent does not thrash on gh/process status polls.
-    process_wake::install_process_completion_wake(process_registry, state.clone()).await;
-    // Background child agents wake the parent the same way (no status thrash).
-    child_wake::install_child_completion_wake(
-        state.tool_registry.child_agent_registry(),
-        state.clone(),
-    )
-    .await;
+    if mode != ServerRuntimeMode::LocalOneShot {
+        // Detached bash jobs wake their parent session on terminal status so the
+        // agent does not thrash on gh/process status polls.
+        process_wake::install_process_completion_wake(process_registry, state.clone()).await;
+        // Background child agents wake the parent the same way (no status thrash).
+        child_wake::install_child_completion_wake(
+            state.tool_registry.child_agent_registry(),
+            state.clone(),
+        )
+        .await;
 
-    spawn_model_catalog_refresh(
-        state.model_registry.clone(),
-        state.credential_store.clone(),
-        state.db_path.clone(),
-    );
-    if !isolated_evaluation {
+        spawn_model_catalog_refresh(
+            state.model_registry.clone(),
+            state.credential_store.clone(),
+            state.db_path.clone(),
+        );
+    }
+    if mode.is_authoritative() {
         state.scheduler.start(state.clone());
     }
 
@@ -460,17 +478,18 @@ async fn build_router_with_runtime_mode(
     config: &ServerConfig,
     mode: ServerRuntimeMode,
 ) -> anyhow::Result<(Router, AppState)> {
-    let isolated_evaluation = matches!(mode, ServerRuntimeMode::IsolatedEvaluation);
+    let restricted = !mode.is_authoritative();
     let http_policy = ServerHttpPolicy::default();
     let state = build_app_state(config, mode, config.database_path.clone()).await?;
 
     let cors = http_policy.cors_layer();
 
-    let protected_routes = if isolated_evaluation {
+    let protected_routes = if restricted {
         Router::new().nest("/api", routes::evaluation_api_router())
     } else {
         Router::new()
             .route("/ws/terminal", get(ws::terminal::handler))
+            .route("/ws/sync", get(ws::sync::handler))
             .nest("/api", routes::api_router())
     }
     .layer(middleware::from_fn_with_state(
@@ -479,7 +498,7 @@ async fn build_router_with_runtime_mode(
     ));
 
     let public_routes = Router::new().route("/health", get(health));
-    let public_routes = if isolated_evaluation {
+    let public_routes = if restricted {
         public_routes
     } else {
         public_routes.merge(routes::oauth::callback_router())
@@ -594,8 +613,9 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let local_addr = listener.local_addr()?;
-    let (app, state) =
-        build_router_with_runtime_mode(&config, ServerRuntimeMode::Standard).await?;
+    let (app, state) = build_router_with_runtime_mode(&config, ServerRuntimeMode::Standard).await?;
+    let queue_worker = routes::chat::queue_dispatch::start(state.clone());
+    let draft_flusher = state.sync_hub.start_flush_worker(state.db_pool.clone());
 
     tracing::info!(
         bind_address = %local_addr,
@@ -609,6 +629,8 @@ where
     )
     .with_graceful_shutdown(shutdown)
     .await?;
+    drop(queue_worker);
+    drop(draft_flusher);
     state.shutdown().await;
 
     Ok(())
@@ -627,6 +649,8 @@ where
     let local_addr = listener.local_addr()?;
     let (app, state) =
         build_router_with_runtime_mode(&config, ServerRuntimeMode::DesktopManaged).await?;
+    let queue_worker = routes::chat::queue_dispatch::start(state.clone());
+    let draft_flusher = state.sync_hub.start_flush_worker(state.db_pool.clone());
 
     tracing::info!(
         bind_address = %local_addr,
@@ -640,8 +664,36 @@ where
     )
     .with_graceful_shutdown(shutdown)
     .await?;
+    drop(queue_worker);
+    drop(draft_flusher);
     state.shutdown().await;
 
+    Ok(())
+}
+
+/// Serve a single local CLI turn without claiming daemon work. The caller
+/// reserves shared DB ownership before resolving the working directory.
+pub async fn start_local_oneshot_with_listener_and_shutdown<F>(
+    config: ServerConfig,
+    listener: tokio::net::TcpListener,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    anyhow::ensure!(
+        listener.local_addr()?.ip().is_loopback(),
+        "one-shot listener must be loopback"
+    );
+    let (app, state) =
+        build_router_with_runtime_mode(&config, ServerRuntimeMode::LocalOneShot).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await?;
+    state.shutdown().await;
     Ok(())
 }
 
@@ -663,7 +715,13 @@ async fn start_server_with_listener_mode(
     mode: ServerRuntimeMode,
 ) -> anyhow::Result<()> {
     let local_addr = listener.local_addr()?;
-    let (app, _state) = build_router_with_runtime_mode(&config, mode).await?;
+    let (app, state) = build_router_with_runtime_mode(&config, mode).await?;
+    let _draft_flusher = mode
+        .is_authoritative()
+        .then(|| state.sync_hub.start_flush_worker(state.db_pool.clone()));
+    let _queue_worker = mode
+        .is_authoritative()
+        .then(|| routes::chat::queue_dispatch::start(state));
 
     tracing::info!(
         bind_address = %local_addr,
@@ -693,6 +751,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         capabilities: HashMap::from([
             ("agent_streams".to_string(), 1),
             ("browser_sessions".to_string(), 1),
+            ("live_sync".to_string(), 1),
             ("terminal_sessions".to_string(), 2),
         ]),
         features: HashMap::from([
@@ -722,6 +781,14 @@ mod tests {
     use mitsuro_core::tools::registry::ToolRegistry;
 
     use super::*;
+
+    #[test]
+    fn only_daemon_modes_claim_background_work() {
+        assert!(!ServerRuntimeMode::LocalOneShot.is_authoritative());
+        assert!(!ServerRuntimeMode::IsolatedEvaluation.is_authoritative());
+        assert!(ServerRuntimeMode::DesktopManaged.is_authoritative());
+        assert!(ServerRuntimeMode::Standard.is_authoritative());
+    }
 
     #[test]
     fn health_payload_carries_canonical_server_identity_and_process_pid() {
@@ -765,9 +832,12 @@ mod tests {
         .expect("MCP config should be written");
         let registry = ToolRegistry::new();
 
-        let manager =
-            initialize_mcp_manager(ServerRuntimeMode::IsolatedEvaluation, temp.path(), &registry)
-                .await;
+        let manager = initialize_mcp_manager(
+            ServerRuntimeMode::IsolatedEvaluation,
+            temp.path(),
+            &registry,
+        )
+        .await;
 
         assert!(manager.list_servers().await.is_empty());
         assert!(registry
@@ -794,5 +864,27 @@ mod tests {
             Preferences::new(Database::new(&db_path).expect("test database should reopen"));
         assert!(preferences.get("server_remote_access_enabled").is_none());
         assert!(preferences.get("server_remote_access_token").is_none());
+    }
+
+    #[test]
+    fn desktop_managed_honors_persisted_enabled_remote_access_readonly() {
+        use mitsuro_core::storage::Preferences;
+
+        let temp = TempDir::new().expect("temporary root should exist");
+        let db_path = temp.path().join("mitsuro.db");
+        let db = Database::new(&db_path).expect("test database should initialize");
+        let prefs = Preferences::new(db);
+        prefs
+            .set("server_remote_access_enabled", "true")
+            .expect("enable remote access");
+        prefs
+            .set("server_remote_access_token", "mitsuro_remote_saved123")
+            .expect("save token");
+
+        let config = initialize_remote_access(ServerRuntimeMode::DesktopManaged, &db_path)
+            .expect("desktop-managed should honor persisted remote access");
+
+        assert!(config.enabled);
+        assert_eq!(config.token, "mitsuro_remote_saved123");
     }
 }

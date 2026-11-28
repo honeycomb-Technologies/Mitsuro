@@ -49,23 +49,24 @@ pub fn inject_context(
     let workspace_ctx = workspace::build_workspace_context(working_dir, project_dir);
     let env_ctx = workspace::build_environment_context(working_dir, model_id);
     let context_project_dir = project_dir.map(|p| p.to_string_lossy().to_string());
-    let memory_ctx = memory::build_memory_context(
-        db_path,
-        context_project_dir.as_deref(),
-        user_id,
-        conversation,
-    );
+    let shared_db = open_context_database(db_path, "building request context");
     let episode_ctx = episodes::build_episode_context(
-        db_path,
+        shared_db.as_ref(),
         context_project_dir.as_deref(),
         user_id,
         None,
         session_id,
         conversation,
     );
+    let (memory_ctx, shared_db) = memory::build_memory_context(
+        shared_db,
+        context_project_dir.as_deref(),
+        user_id,
+        conversation,
+    );
     let plan_ctx = build_plan_context(db_path, session_id, work_mode);
     let report_ctx = reports::build_report_context(
-        db_path,
+        shared_db,
         context_project_dir.as_deref(),
         user_id,
         conversation,
@@ -73,7 +74,7 @@ pub fn inject_context(
     let skills_ctx = build_skills_context(skills_manager, project_dir.is_some());
     let project_settings = project_dir.map(ProjectSettings::load).unwrap_or_default();
     let project_context =
-        project::ProjectContext::load(working_dir, project_dir, &project_settings);
+        project::ProjectContext::load(working_dir, project_dir, &project_settings, user_id);
     let mut injected = Vec::with_capacity(conversation.len() + 8);
 
     for text in [workspace_ctx, env_ctx, memory_ctx, episode_ctx] {
@@ -97,12 +98,7 @@ pub fn inject_context(
         role: Role::System,
         content: vec![Content::text(delegation_mode.prompt_contract())],
     });
-    for text in [
-        project_context.settings,
-        plan_ctx,
-        report_ctx,
-        skills_ctx,
-    ] {
+    for text in [project_context.settings, plan_ctx, report_ctx, skills_ctx] {
         if !text.is_empty() {
             injected.push(ModelMessage {
                 role: Role::System,

@@ -6,9 +6,11 @@ use crate::ai::providers::{
 #[test]
 fn test_builtin_providers() {
     let providers = builtin_providers();
-    assert_eq!(providers.len(), 12);
+    assert_eq!(providers.len(), 14);
     assert!(providers.iter().any(|p| p.id == ProviderId::MiniMax));
     assert!(providers.iter().any(|p| p.id == ProviderId::OpenRouter));
+    assert!(providers.iter().any(|p| p.id == ProviderId::OpenCodeGo));
+    assert!(providers.iter().any(|p| p.id == ProviderId::OpenCode));
     assert!(providers.iter().any(|p| p.id == ProviderId::Anthropic));
     assert!(providers.iter().any(|p| p.id == ProviderId::OpenAI));
     assert!(providers.iter().any(|p| p.id == ProviderId::Grok));
@@ -18,10 +20,12 @@ fn test_builtin_providers() {
     assert!(providers.iter().any(|p| p.id == ProviderId::LmStudio));
     assert!(providers.iter().any(|p| p.id == ProviderId::LlamaCpp));
     assert!(providers.iter().any(|p| p.id == ProviderId::Vllm));
-    assert!(providers.iter().any(|p| p.id == ProviderId::OpenAiCompatible));
+    assert!(providers
+        .iter()
+        .any(|p| p.id == ProviderId::OpenAiCompatible));
     assert!(
         providers.iter().all(|p| p.dynamic_models),
-        "all 12 providers support live runtime model discovery"
+        "all 14 providers support live runtime model discovery"
     );
 }
 
@@ -328,4 +332,31 @@ fn test_openai_config() {
     assert!(provider.supports_tools);
     assert!(provider.dynamic_models);
     assert!(!provider.models.is_empty());
+}
+
+#[test]
+fn test_opencode_go_and_console_configs() {
+    let go = get_provider(ProviderId::OpenCodeGo).unwrap();
+    assert_eq!(go.name, "OpenCode Go");
+    assert_eq!(
+        go.base_url,
+        "https://opencode.ai/inference/go/openai/v1/chat/completions"
+    );
+    assert_eq!(go.auth_header, AuthHeader::Bearer);
+    assert!(go.dynamic_models);
+    assert!(go.supports_tools);
+    assert_eq!(go.default_model(), "glm-5.3");
+    assert!(!go.models.is_empty());
+
+    let console = get_provider(ProviderId::OpenCode).unwrap();
+    assert_eq!(console.name, "OpenCode Console");
+    assert_eq!(
+        console.base_url,
+        "https://opencode.ai/inference/openai/v1/chat/completions"
+    );
+    assert_eq!(console.auth_header, AuthHeader::Bearer);
+    assert!(console.dynamic_models);
+    assert!(console.supports_tools);
+    assert_eq!(console.default_model(), "claude-opus-5-5");
+    assert!(!console.models.is_empty());
 }

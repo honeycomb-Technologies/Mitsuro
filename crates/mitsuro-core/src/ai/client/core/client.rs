@@ -51,6 +51,9 @@ pub struct AiClient {
     pub(super) config: AiClientConfig,
     pub(super) api_key: String,
     pub(crate) codex_ws_pool: CodexWsPool,
+    /// Stable fallback session ID for providers like OpenCode Go that require
+    /// `x-opencode-session` even on non-conversational calls (title, compaction).
+    pub(super) fallback_session_id: String,
     /// Immutable provider/model/capability row used for the lifetime of this
     /// client. Dynamic catalog refreshes cannot alter an in-flight run.
     resolved_model: ResolvedModelRuntime,
@@ -67,6 +70,7 @@ impl AiClient {
             config,
             api_key,
             codex_ws_pool: CodexWsPool::default(),
+            fallback_session_id: format!("ses_mitsuro_{}", uuid::Uuid::new_v4().simple()),
             resolved_model,
         }
     }
@@ -105,6 +109,7 @@ impl AiClient {
             config,
             api_key,
             codex_ws_pool: CodexWsPool::default(),
+            fallback_session_id: format!("ses_mitsuro_{}", uuid::Uuid::new_v4().simple()),
             resolved_model,
         })
     }

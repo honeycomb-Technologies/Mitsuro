@@ -50,7 +50,7 @@ pub(super) fn ensure_owned_session(
     load_owned_session(session_manager, session_id, user).map(|_| ())
 }
 
-pub(super) fn load_owned_session(
+pub(crate) fn load_owned_session(
     session_manager: &SessionManager,
     session_id: &str,
     user: Option<&CurrentUser>,
@@ -70,7 +70,7 @@ pub(super) fn load_owned_session(
     Ok(session)
 }
 
-pub(super) fn load_agent_state_or_idle(
+pub(crate) fn load_agent_state_or_idle(
     session_manager: &SessionManager,
     session_id: &str,
 ) -> Result<AgentState, AppError> {

@@ -404,7 +404,10 @@ mod tests {
             .into_iter()
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
-        assert_eq!(names, vec!["web_search", "web_fetch", "spawn_agent", "bash"]);
+        assert_eq!(
+            names,
+            vec!["web_search", "web_fetch", "spawn_agent", "bash"]
+        );
     }
 
     #[test]

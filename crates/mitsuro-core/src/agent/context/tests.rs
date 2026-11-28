@@ -933,7 +933,7 @@ fn assembled_code_and_child_prompts_share_bounded_nested_project_instructions() 
     assert!(instructions.len() < 41 * 1024);
     assert!(parent
         .base_prompt
-        .contains("ExplicitOnly requires a user request"));
+        .contains("Follow the active delegation mode"));
 }
 
 #[test]
@@ -946,6 +946,6 @@ fn environment_discovers_git_from_a_nested_working_directory() {
     let context = build_environment_context(&nested, None);
     assert!(context.contains("Git repository: yes"));
     assert!(context.contains("Git root:"));
-    assert!(context.contains("untracked"));
+    assert!(!context.contains("Git status:"));
     assert!(context.contains(&format!("Working directory: {}", nested.display())));
 }

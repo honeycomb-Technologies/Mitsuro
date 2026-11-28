@@ -67,6 +67,34 @@ impl DatabasePool {
         })
     }
 
+    /// Return an owned `Database` connection back to this pool if capacity allows.
+    pub fn return_db(&self, db: Database) {
+        if self.inner.max_idle == 0 {
+            return;
+        }
+        let mut idle = self
+            .inner
+            .idle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if idle.len() < self.inner.max_idle {
+            idle.push(db);
+        }
+    }
+
+    /// Execute an operation with a pooled `SessionManager` and return its
+    /// underlying SQLite connection to the pool when done.
+    pub fn with_session_manager<T>(
+        &self,
+        f: impl FnOnce(&crate::storage::SessionManager) -> Result<T>,
+    ) -> Result<T> {
+        let db = self.get()?.into_inner();
+        let manager = crate::storage::SessionManager::new(db);
+        let result = f(&manager);
+        self.return_db(manager.into_db());
+        result
+    }
+
     pub fn path(&self) -> &Path {
         &self.inner.path
     }

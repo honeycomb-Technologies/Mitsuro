@@ -234,9 +234,10 @@ fn default_max_output_for_model(model_id: &str, context_window: usize) -> usize 
         // xAI's Grok 4.7+ has no low 16k output cap; match curated 128k output
         // ceiling without exceeding half of the active context window.
         128_000
-    } else if is_grok_46_or_newer(&normalized) || is_grok_build_reasoning_model(&normalized) {
-        32_768
-    } else if context_window >= 400_000 {
+    } else if is_grok_46_or_newer(&normalized)
+        || is_grok_build_reasoning_model(&normalized)
+        || context_window >= 400_000
+    {
         32_768
     } else {
         16_384

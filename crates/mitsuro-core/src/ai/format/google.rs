@@ -165,6 +165,30 @@ fn convert_content_to_part(
                     })
                 })
         }
+        Content::Document { source } => {
+            let mime = source.media_type.as_str();
+            source
+                .data
+                .as_ref()
+                .map(|data| {
+                    serde_json::json!({
+                        "inline_data": {
+                            "mime_type": mime,
+                            "data": data
+                        }
+                    })
+                })
+                .or_else(|| {
+                    source.url.as_ref().map(|url| {
+                        serde_json::json!({
+                            "file_data": {
+                                "file_uri": url,
+                                "mime_type": mime
+                            }
+                        })
+                    })
+                })
+        }
         Content::ToolUse { name, input, .. } => {
             // Function call in assistant message
             Some(serde_json::json!({
@@ -226,5 +250,45 @@ mod tests {
 
         let converted = format.convert_messages(&messages, Some(ProviderId::OpenRouter));
         assert_eq!(converted[1]["parts"][0]["functionResponse"]["name"], "read");
+    }
+
+    #[test]
+    fn converts_tool_result_with_multimodal_document_and_image_attachments() {
+        let format = GoogleFormat::new();
+        let messages = vec![
+            ModelMessage {
+                role: Role::Assistant,
+                content: vec![Content::ToolUse {
+                    id: "call_1".to_string(),
+                    name: "read".to_string(),
+                    input: json!({ "file_path": "spec.pdf" }),
+                }],
+            },
+            ModelMessage {
+                role: Role::User,
+                content: vec![
+                    Content::ToolResult {
+                        tool_use_id: "call_1".to_string(),
+                        output: json!({ "ok": true }),
+                        is_error: None,
+                    },
+                    Content::Document {
+                        source: crate::ai::types::DocumentSource {
+                            source_type: "base64".to_string(),
+                            media_type: "application/pdf".to_string(),
+                            data: Some("JVBERi0=".to_string()),
+                            url: None,
+                        },
+                    },
+                ],
+            },
+        ];
+
+        let converted = format.convert_messages(&messages, Some(ProviderId::OpenRouter));
+        let parts = converted[1]["parts"].as_array().expect("parts array");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["functionResponse"]["name"], "read");
+        assert_eq!(parts[1]["inline_data"]["mime_type"], "application/pdf");
+        assert_eq!(parts[1]["inline_data"]["data"], "JVBERi0=");
     }
 }

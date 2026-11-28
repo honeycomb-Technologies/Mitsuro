@@ -45,10 +45,9 @@ pub fn handle_mode_switch(
     } else {
         let Some(mode) = call.arguments.get("mode").and_then(|v| v.as_str()) else {
             return ModeSwitchResult {
-                tool_result: ToolResult {
-                    output: "Error: mode parameter is required (build|plan)".to_string(),
-                    is_error: true,
-                },
+                tool_result: ToolResult::raw_error(
+                    "Error: mode parameter is required (build|plan)",
+                ),
                 next_mode: current_mode,
                 mode_change_reason: None,
             };
@@ -58,10 +57,10 @@ pub fn handle_mode_switch(
             "plan" => WorkMode::Plan,
             other => {
                 return ModeSwitchResult {
-                    tool_result: ToolResult {
-                        output: format!("Error: invalid mode '{}'. Use 'build' or 'plan'.", other),
-                        is_error: true,
-                    },
+                    tool_result: ToolResult::raw_error(format!(
+                        "Error: invalid mode '{}'. Use 'build' or 'plan'.",
+                        other
+                    )),
                     next_mode: current_mode,
                     mode_change_reason: None,
                 };
@@ -105,10 +104,10 @@ pub fn handle_mode_switch(
             Ok(db) => SessionManager::new(db),
             Err(e) => {
                 return ModeSwitchResult {
-                    tool_result: ToolResult {
-                        output: format!("Error: failed to open database for mode switch: {}", e),
-                        is_error: true,
-                    },
+                    tool_result: ToolResult::raw_error(format!(
+                        "Error: failed to open database for mode switch: {}",
+                        e
+                    )),
                     next_mode: current_mode,
                     mode_change_reason: None,
                 };
@@ -116,10 +115,10 @@ pub fn handle_mode_switch(
         };
         if let Err(e) = session_manager.update_session_work_mode(session_id, target_mode) {
             return ModeSwitchResult {
-                tool_result: ToolResult {
-                    output: format!("Error: failed to switch work mode: {}", e),
-                    is_error: true,
-                },
+                tool_result: ToolResult::raw_error(format!(
+                    "Error: failed to switch work mode: {}",
+                    e
+                )),
                 next_mode: current_mode,
                 mode_change_reason: None,
             };
@@ -141,10 +140,7 @@ pub fn handle_mode_switch(
     };
 
     ModeSwitchResult {
-        tool_result: ToolResult {
-            output,
-            is_error: false,
-        },
+        tool_result: ToolResult::success(output),
         next_mode,
         mode_change_reason,
     }
@@ -369,26 +365,20 @@ pub fn handle_plan_task(
     let plan_manager = match PlanManager::new(db_path.to_path_buf()) {
         Ok(manager) => manager,
         Err(e) => {
-            return ToolResult {
-                output: format!("Error: failed to initialize plan manager: {}", e),
-                is_error: true,
-            };
+            return ToolResult::raw_error(format!(
+                "Error: failed to initialize plan manager: {}",
+                e
+            ));
         }
     };
 
     let mut plan = match plan_manager.get_active_plan(session_id) {
         Ok(Some(plan)) => plan,
         Ok(None) => {
-            return ToolResult {
-                output: "Error: No active plan. Create a plan first.".to_string(),
-                is_error: true,
-            };
+            return ToolResult::raw_error("Error: No active plan. Create a plan first.");
         }
         Err(e) => {
-            return ToolResult {
-                output: format!("Error: failed to load plan: {}", e),
-                is_error: true,
-            };
+            return ToolResult::raw_error(format!("Error: failed to load plan: {}", e));
         }
     };
 
@@ -397,10 +387,7 @@ pub fn handle_plan_task(
         "task_complete" => handle_task_complete(call, session_id, &plan_manager, &mut plan),
         "add_subtask" => handle_add_subtask(call, session_id, &plan_manager, &mut plan),
         "set_dependency" => handle_set_dependency(call, session_id, &plan_manager, &mut plan),
-        _ => ToolResult {
-            output: format!("Error: unsupported plan tool '{}'", call.name),
-            is_error: true,
-        },
+        _ => ToolResult::raw_error(format!("Error: unsupported plan tool '{}'", call.name)),
     }
 }
 
@@ -671,29 +658,17 @@ fn handle_task_start(
     plan: &mut PlanFile,
 ) -> ToolResult {
     let Some(task_id) = call.arguments.get("task_id").and_then(|v| v.as_str()) else {
-        return ToolResult {
-            output: "Error: task_id required".to_string(),
-            is_error: true,
-        };
+        return ToolResult::raw_error("Error: task_id required");
     };
 
     match plan.start_task(task_id) {
         Ok(()) => {
             if let Err(e) = plan_manager.save_plan_for_session(session_id, plan) {
-                return ToolResult {
-                    output: format!("Error: failed to save plan: {}", e),
-                    is_error: true,
-                };
+                return ToolResult::raw_error(format!("Error: failed to save plan: {}", e));
             }
-            ToolResult {
-                output: format!("Started task {}. Status: in_progress", task_id),
-                is_error: false,
-            }
+            ToolResult::success(format!("Started task {}. Status: in_progress", task_id))
         }
-        Err(e) => ToolResult {
-            output: format!("Error: {}", e),
-            is_error: true,
-        },
+        Err(e) => ToolResult::raw_error(format!("Error: {}", e)),
     }
 }
 
@@ -711,10 +686,9 @@ fn handle_task_complete(
         .to_string();
 
     if result_text.is_empty() {
-        return ToolResult {
-            output: "Error: 'result' parameter is required. Describe what you accomplished for this specific task.".to_string(),
-            is_error: true,
-        };
+        return ToolResult::raw_error(
+            "Error: 'result' parameter is required. Describe what you accomplished for this specific task.",
+        );
     }
 
     if call
@@ -723,65 +697,48 @@ fn handle_task_complete(
         .and_then(|v| v.as_array())
         .is_some()
     {
-        return ToolResult {
-            output: "Error: Batch completion (task_ids) is not allowed. Complete ONE task at a time with task_id. This ensures focused, quality work.".to_string(),
-            is_error: true,
-        };
+        return ToolResult::raw_error(
+            "Error: Batch completion (task_ids) is not allowed. Complete ONE task at a time with task_id. This ensures focused, quality work.",
+        );
     }
 
     let Some(task_id) = call.arguments.get("task_id").and_then(|v| v.as_str()) else {
-        return ToolResult {
-            output: "Error: task_id required. Specify which task you're completing.".to_string(),
-            is_error: true,
-        };
+        return ToolResult::raw_error(
+            "Error: task_id required. Specify which task you're completing.",
+        );
     };
 
     let task_status = plan.find_task(task_id).map(|t| t.status);
     match task_status {
         None => {
-            return ToolResult {
-                output: format!("Error: Task '{}' not found in plan.", task_id),
-                is_error: true,
-            };
+            return ToolResult::raw_error(format!("Error: Task '{}' not found in plan.", task_id));
         }
         Some(TaskStatus::Completed) => {
-            return ToolResult {
-                output: format!("Error: Task '{}' is already completed.", task_id),
-                is_error: true,
-            };
+            return ToolResult::raw_error(format!(
+                "Error: Task '{}' is already completed.",
+                task_id
+            ));
         }
         Some(TaskStatus::Blocked) => {
-            return ToolResult {
-                output: format!(
-                    "Error: Task '{}' is blocked. Complete its dependencies first, then use task_start.",
-                    task_id
-                ),
-                is_error: true,
-            };
+            return ToolResult::raw_error(format!(
+                "Error: Task '{}' is blocked. Complete its dependencies first, then use task_start.",
+                task_id
+            ));
         }
         Some(TaskStatus::Pending) => {
-            return ToolResult {
-                output: format!(
-                    "Error: Task '{}' was not started. Use task_start(\"{}\") first, do the work, then complete it.",
-                    task_id, task_id
-                ),
-                is_error: true,
-            };
+            return ToolResult::raw_error(format!(
+                "Error: Task '{}' was not started. Use task_start(\"{}\") first, do the work, then complete it.",
+                task_id, task_id
+            ));
         }
         Some(TaskStatus::InProgress) => {}
     }
 
     if let Err(e) = plan.complete_task(task_id, &result_text) {
-        return ToolResult {
-            output: format!("Error: {}", e),
-            is_error: true,
-        };
+        return ToolResult::raw_error(format!("Error: {}", e));
     }
     if let Err(e) = plan_manager.save_plan_for_session(session_id, plan) {
-        return ToolResult {
-            output: format!("Error: failed to save plan: {}", e),
-            is_error: true,
-        };
+        return ToolResult::raw_error(format!("Error: failed to save plan: {}", e));
     }
 
     let (completed, total) = plan.progress();
@@ -804,10 +761,7 @@ fn handle_task_complete(
         }
     }
 
-    ToolResult {
-        output: msg,
-        is_error: false,
-    }
+    ToolResult::success(msg)
 }
 
 fn handle_add_subtask(
@@ -829,29 +783,20 @@ fn handle_add_subtask(
     let context = call.arguments.get("context").and_then(|v| v.as_str());
 
     if parent_id.is_empty() || description.is_empty() {
-        return ToolResult {
-            output: "Error: parent_id and description required".to_string(),
-            is_error: true,
-        };
+        return ToolResult::raw_error("Error: parent_id and description required");
     }
 
     match plan.add_subtask(parent_id, description, context) {
         Ok(subtask_id) => {
             if let Err(e) = plan_manager.save_plan_for_session(session_id, plan) {
-                return ToolResult {
-                    output: format!("Error: failed to save plan: {}", e),
-                    is_error: true,
-                };
+                return ToolResult::raw_error(format!("Error: failed to save plan: {}", e));
             }
-            ToolResult {
-                output: format!("Created subtask {} under {}", subtask_id, parent_id),
-                is_error: false,
-            }
+            ToolResult::success(format!(
+                "Created subtask {} under {}",
+                subtask_id, parent_id
+            ))
         }
-        Err(e) => ToolResult {
-            output: format!("Error: {}", e),
-            is_error: true,
-        },
+        Err(e) => ToolResult::raw_error(format!("Error: {}", e)),
     }
 }
 
@@ -873,29 +818,17 @@ fn handle_set_dependency(
         .unwrap_or("");
 
     if task_id.is_empty() || blocked_by.is_empty() {
-        return ToolResult {
-            output: "Error: task_id and blocked_by required".to_string(),
-            is_error: true,
-        };
+        return ToolResult::raw_error("Error: task_id and blocked_by required");
     }
 
     match plan.add_dependency(task_id, blocked_by) {
         Ok(()) => {
             if let Err(e) = plan_manager.save_plan_for_session(session_id, plan) {
-                return ToolResult {
-                    output: format!("Error: failed to save plan: {}", e),
-                    is_error: true,
-                };
+                return ToolResult::raw_error(format!("Error: failed to save plan: {}", e));
             }
-            ToolResult {
-                output: format!("Task {} is now blocked by {}", task_id, blocked_by),
-                is_error: false,
-            }
+            ToolResult::success(format!("Task {} is now blocked by {}", task_id, blocked_by))
         }
-        Err(e) => ToolResult {
-            output: format!("Error: {}", e),
-            is_error: true,
-        },
+        Err(e) => ToolResult::raw_error(format!("Error: {}", e)),
     }
 }
 

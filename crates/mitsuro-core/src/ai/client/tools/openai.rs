@@ -320,7 +320,11 @@ impl AiClient {
             model,
             options,
         );
-        let mut request = self.build_request(&self.config().api_url());
+        let session_id = options
+            .session_id
+            .as_deref()
+            .or(options.prompt_cache_key.as_deref());
+        let mut request = self.build_request_with_session(&self.config().api_url(), session_id);
         if self.provider_id() == crate::ai::providers::ProviderId::Grok {
             if let Some(conv_id) = normalized_prompt_cache_key(options) {
                 request = request.header("x-grok-conv-id", conv_id);

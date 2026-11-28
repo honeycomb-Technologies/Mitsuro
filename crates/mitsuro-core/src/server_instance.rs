@@ -43,15 +43,7 @@ impl ServerInstanceGuard {
     }
 
     fn acquire_at(pid_path: PathBuf, port: u16) -> Result<Self> {
-        ensure_private_parent(&pid_path)?;
-        let lock_path = pid_path.with_extension("pid.lock");
-        let lock_file = open_private_lock_file(&lock_path)?;
-        fs2::FileExt::try_lock_exclusive(&lock_file).with_context(|| {
-            format!(
-                "Another Mitsuro server process owns the singleton lock {}",
-                lock_path.display()
-            )
-        })?;
+        let lock_file = lock_server_runtime(&pid_path)?;
 
         match read_pid_file_from(&pid_path, true) {
             Some(existing) if existing.pid != std::process::id() || existing.port != port => {
@@ -81,6 +73,38 @@ impl ServerInstanceGuard {
     pub fn instance(&self) -> &ServerInstance {
         &self.instance
     }
+}
+
+/// Reserve the shared session database for a local turn, without publishing
+/// an endpoint or altering even a stale canonical PID record.
+#[must_use = "hold the lock until the local runtime exits"]
+pub fn reserve_local_runtime() -> Result<File> {
+    reserve_local_runtime_at(&pid_file_path())
+}
+
+fn reserve_local_runtime_at(pid_path: &std::path::Path) -> Result<File> {
+    let lock = lock_server_runtime(pid_path)?;
+    if let Some(instance) = read_pid_file_from(pid_path, false) {
+        bail!(
+            "Mitsuro server PID {} owns the database on port {}",
+            instance.pid,
+            instance.port
+        );
+    }
+    Ok(lock)
+}
+
+fn lock_server_runtime(pid_path: &std::path::Path) -> Result<File> {
+    ensure_private_parent(pid_path)?;
+    let lock_path = pid_path.with_extension("pid.lock");
+    let lock_file = open_private_lock_file(&lock_path)?;
+    fs2::FileExt::try_lock_exclusive(&lock_file).with_context(|| {
+        format!(
+            "Another Mitsuro server process owns the singleton lock {}",
+            lock_path.display()
+        )
+    })?;
+    Ok(lock_file)
 }
 
 impl Drop for ServerInstanceGuard {
@@ -469,6 +493,23 @@ mod tests {
 
         assert_eq!(read_pid_file_from(&path, true), None);
         assert!(!path.exists(), "the exact stale authority must be removed");
+    }
+
+    #[test]
+    fn local_reservation_excludes_both_owners_without_publishing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("server.pid");
+        let local = reserve_local_runtime_at(&path).unwrap();
+        assert!(reserve_local_runtime_at(&path).is_err());
+        assert!(ServerInstanceGuard::acquire_at(path.clone(), 3000).is_err());
+        assert!(!path.exists());
+        drop(local);
+        let _daemon = ServerInstanceGuard::acquire_at(path.clone(), 3000).unwrap();
+        assert!(reserve_local_runtime_at(&path).is_err());
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            format!("{}:3000", std::process::id())
+        );
     }
 
     #[test]

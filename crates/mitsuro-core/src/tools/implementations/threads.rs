@@ -108,7 +108,11 @@ impl Tool for ThreadsTool {
 
         match params.action.as_str() {
             "search" => {
-                let Some(query) = params.query.as_deref().map(str::trim).filter(|q| !q.is_empty())
+                let Some(query) = params
+                    .query
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
                 else {
                     return ToolResult::invalid_parameters("'search' requires non-empty query");
                 };
@@ -121,12 +125,18 @@ impl Tool for ThreadsTool {
                     &ThreadSearchQuery {
                         query,
                         owner_user_id: owner,
-                        project_id: params.project_id.as_deref().filter(|s| !s.trim().is_empty()),
+                        project_id: params
+                            .project_id
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty()),
                         project_dir: params
                             .project_dir
                             .as_deref()
                             .filter(|s| !s.trim().is_empty()),
-                        session_id: params.session_id.as_deref().filter(|s| !s.trim().is_empty()),
+                        session_id: params
+                            .session_id
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty()),
                         limit,
                     },
                 ) {
@@ -200,9 +210,7 @@ impl Tool for ThreadsTool {
                     .limit
                     .unwrap_or(DEFAULT_READ_LIMIT)
                     .clamp(1, MAX_READ_LIMIT);
-                let offset = params
-                    .offset
-                    .unwrap_or_else(|| total.saturating_sub(limit));
+                let offset = params.offset.unwrap_or_else(|| total.saturating_sub(limit));
                 let raw_messages = match MessageStore::new(manager.db())
                     .load_session_messages_paginated(session_id, offset, Some(limit))
                 {
@@ -247,7 +255,10 @@ fn compact_message_text(content_json: &str) -> String {
             .filter_map(|block| {
                 let obj = block.as_object()?;
                 match obj.get("type").and_then(Value::as_str) {
-                    Some("text") => obj.get("text").and_then(Value::as_str).map(ToOwned::to_owned),
+                    Some("text") => obj
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
                     Some("tool_use") => obj
                         .get("name")
                         .and_then(Value::as_str)
@@ -301,7 +312,10 @@ mod tests {
         };
 
         let search = ThreadsTool
-            .execute(json!({"action": "search", "query": "fresnel falloff"}), &ctx)
+            .execute(
+                json!({"action": "search", "query": "fresnel falloff"}),
+                &ctx,
+            )
             .await;
         assert!(!search.is_error, "{}", search.output);
         let search_json: Value = serde_json::from_str(&search.output).unwrap();

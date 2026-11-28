@@ -6,6 +6,7 @@ use super::truncate_utf8_bytes;
 use crate::storage::ProjectSettings;
 
 const MAX_PROJECT_SETTINGS_APPEND_BYTES: usize = 8 * 1024;
+const MAX_GLOBAL_AGENTS_BYTES: usize = 8 * 1024;
 
 /// Identical bounded repository instructions for parent and delegated runs.
 /// Workspace orientation is kept separate: isolated children have a different
@@ -20,10 +21,21 @@ impl ProjectContext {
         working_dir: &Path,
         project_dir: Option<&Path>,
         settings: &ProjectSettings,
+        user_id: Option<&str>,
     ) -> Self {
-        let instructions = project_dir
+        let global_instructions = if user_id.is_none() {
+            load_global_agents_instructions(&crate::paths::global_agents_path())
+        } else {
+            String::new()
+        };
+        let repo_instructions = project_dir
             .map(|root| build_project_context_for_workspace(working_dir, root))
             .unwrap_or_default();
+        let instructions = [global_instructions, repo_instructions]
+            .into_iter()
+            .filter(|section| !section.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         let settings = settings
             .system_prompt_append
             .as_deref()
@@ -66,7 +78,35 @@ pub fn build_subagent_project_instructions(
     project_dir: Option<&Path>,
 ) -> String {
     let settings = project_dir.map(ProjectSettings::load).unwrap_or_default();
-    ProjectContext::load(working_dir, project_dir, &settings).combined()
+    ProjectContext::load(working_dir, project_dir, &settings, None).combined()
+}
+
+fn load_global_agents_instructions(path: &Path) -> String {
+    if !path.is_file() {
+        return String::new();
+    }
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) => {
+            warn!(path = %path.display(), error = %error, "Failed to read global AGENTS.md");
+            return String::new();
+        }
+    };
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let formatted = format!(
+        "[GLOBAL INSTRUCTIONS - AGENTS.md]\n\n{}\n\n[END GLOBAL INSTRUCTIONS]",
+        trimmed
+    );
+    if formatted.len() <= MAX_GLOBAL_AGENTS_BYTES {
+        return formatted;
+    }
+    const MARKER: &str = "\n\n[GLOBAL INSTRUCTIONS TRUNCATED AT REQUEST BUDGET]";
+    let mut bounded = truncate_utf8_bytes(&formatted, MAX_GLOBAL_AGENTS_BYTES - MARKER.len());
+    bounded.push_str(MARKER);
+    bounded
 }
 
 /// Match the documented Codex project-instruction ceiling. The cap applies to
@@ -76,13 +116,14 @@ pub fn build_subagent_project_instructions(
 const DEFAULT_PROJECT_CONTEXT_MAX_BYTES: usize = 32 * 1024;
 
 /// Instruction files to search for in the working directory (priority order).
+/// Canonical `AGENTS.md` takes priority over legacy `KRAB.md` and other agent files.
 const PROJECT_FILES: &[&str] = &[
-    "KRAB.md",
-    "krab.md",
     "AGENTS.md",
     "agents.md",
     "CLAUDE.md",
     "claude.md",
+    "KRAB.md",
+    "krab.md",
     ".cursorrules",
     ".windsurfrules",
     ".clinerules",
@@ -234,5 +275,29 @@ mod tests {
         assert!(context.len() <= 1_024);
         assert!(context.is_char_boundary(context.len()));
         assert!(context.contains("TRUNCATED"));
+    }
+
+    #[test]
+    fn agents_md_takes_priority_over_legacy_krab_md() {
+        let temp = TempDir::new().expect("temp dir");
+        let repo = temp.path();
+        fs::create_dir_all(repo.join(".git")).expect("git dir");
+        fs::write(repo.join("AGENTS.md"), "canonical agents instructions").expect("agents");
+        fs::write(repo.join("KRAB.md"), "legacy krab instructions").expect("krab");
+
+        let context = build_project_context_with_limit(repo, 4_096);
+        assert!(context.contains("canonical agents instructions"));
+        assert!(!context.contains("legacy krab instructions"));
+    }
+
+    #[test]
+    fn global_agents_file_loads_with_bounded_framing() {
+        let temp = TempDir::new().expect("temp dir");
+        let global = temp.path().join("AGENTS.md");
+        fs::write(&global, "Always run focused cargo test.").expect("global agents");
+
+        let loaded = super::load_global_agents_instructions(&global);
+        assert!(loaded.contains("[GLOBAL INSTRUCTIONS - AGENTS.md]"));
+        assert!(loaded.contains("Always run focused cargo test."));
     }
 }

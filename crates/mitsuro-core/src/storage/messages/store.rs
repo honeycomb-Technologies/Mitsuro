@@ -1,16 +1,23 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
+use crate::ai::types::Content;
 use crate::storage::database::Database;
 use crate::storage::episodes::EpisodeStore;
 
-use super::fts::{delete_session_fts_on_conn, upsert_message_fts_on_conn};
-use super::model::StoredMessageRecord;
+use super::fts::upsert_message_fts_on_conn;
+use super::model::{
+    BranchSwitchResult, MessageEntryKind, SessionTree, SessionTreeNode, StoredMessageRecord,
+};
 
 const CHILD_WAKE_PENDING_PREFIX: &str = "child-wake-";
+const MAX_TREE_WALK_DEPTH: usize = 10_000;
+const MAX_BRANCH_SUMMARY_CHARS: usize = 1_500;
+const MAX_NODE_PREVIEW_CHARS: usize = 120;
 
 pub struct MessageStore<'a> {
     db: &'a Database,
@@ -21,22 +28,232 @@ impl<'a> MessageStore<'a> {
         Self { db }
     }
 
+    /// Expose FTS upsert for atomic core writers (such as tree compaction)
+    /// that insert canonical message nodes directly inside an outer transaction.
+    pub(crate) fn index_message_fts_on_conn(
+        conn: &Connection,
+        message_id: i64,
+        session_id: &str,
+        role: &str,
+        content_json: &str,
+        created_at: &str,
+    ) -> Result<()> {
+        upsert_message_fts_on_conn(conn, message_id, session_id, role, content_json, created_at)
+    }
+
+    /// Load canonical message records on the session's active branch in
+    /// chronological order, stopping backward traversal at the active
+    /// compaction node (inclusive) while preserving older tree ancestors.
+    pub(crate) fn load_active_branch_records_on_conn(
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<Vec<StoredMessageRecord>> {
+        let active_leaf_id: Option<i64> = conn
+            .query_row(
+                "SELECT active_leaf_id FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+
+        let Some(leaf_id) = active_leaf_id else {
+            // Backwards-compatible fallback for empty sessions or legacy
+            // fixtures that inserted raw rows without setting active_leaf_id.
+            let mut stmt = conn.prepare(
+                "SELECT id, role, content, created_at
+                   FROM messages
+                  WHERE session_id = ?1 AND role NOT LIKE 'pending_user:%'
+                  ORDER BY id",
+            )?;
+            let rows = stmt.query_map([session_id], |row| {
+                Ok(StoredMessageRecord {
+                    id: row.get(0)?,
+                    role: row.get(1)?,
+                    content_json: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
+        };
+
+        let mut stmt = conn.prepare(
+            "WITH RECURSIVE active_path(id, parent_message_id, role, content, created_at, entry_kind, depth) AS (
+                 SELECT id, parent_message_id, role, content, created_at, entry_kind, 0
+                   FROM messages
+                  WHERE session_id = ?1
+                    AND id = ?2
+                    AND role NOT LIKE 'pending_user:%'
+                 UNION ALL
+                 SELECT m.id, m.parent_message_id, m.role, m.content, m.created_at, m.entry_kind, p.depth + 1
+                   FROM messages m
+                   JOIN active_path p ON m.id = p.parent_message_id
+                  WHERE m.session_id = ?1
+                    AND m.role NOT LIKE 'pending_user:%'
+                    AND p.entry_kind != 'compaction'
+                    AND p.depth < ?3
+             )
+             SELECT id, role, content, created_at
+               FROM active_path
+              ORDER BY depth DESC",
+        )?;
+        let rows = stmt.query_map(
+            params![session_id, leaf_id, MAX_TREE_WALK_DEPTH as i64],
+            |row| {
+                Ok(StoredMessageRecord {
+                    id: row.get(0)?,
+                    role: row.get(1)?,
+                    content_json: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Resolve the parent message ID for the next canonical append on
+    /// `session_id`. If legacy raw-SQL rows exist without `active_leaf_id`,
+    /// chain them linearly first so no historical message is orphaned.
+    fn ensure_active_leaf_for_append(
+        tx: &Transaction<'_>,
+        session_id: &str,
+    ) -> Result<Option<i64>> {
+        let active_leaf_id: Option<i64> = tx
+            .query_row(
+                "SELECT active_leaf_id FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+        if active_leaf_id.is_some() {
+            return Ok(active_leaf_id);
+        }
+
+        let existing_ids: Vec<(i64, Option<i64>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, parent_message_id
+                   FROM messages
+                  WHERE session_id = ?1 AND role NOT LIKE 'pending_user:%'
+                  ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([session_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let mut prev_id: Option<i64> = None;
+        for (id, parent_id) in existing_ids {
+            if parent_id.is_none() && prev_id.is_some() {
+                tx.execute(
+                    "UPDATE messages SET parent_message_id = ?1 WHERE id = ?2",
+                    params![prev_id, id],
+                )?;
+            }
+            prev_id = Some(id);
+        }
+        Ok(prev_id)
+    }
+
+    pub(crate) fn save_message_in_tx(
+        tx: &Transaction<'_>,
+        session_id: &str,
+        role: &str,
+        content_json: &str,
+        now: &str,
+    ) -> Result<i64> {
+        let parent_id = Self::ensure_active_leaf_for_append(tx, session_id)?;
+        tx.execute(
+            "INSERT INTO messages (session_id, role, content, created_at, parent_message_id, entry_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'message')",
+            params![session_id, role, content_json, now, parent_id],
+        )?;
+        let message_id = tx.last_insert_rowid();
+
+        tx.execute(
+            "UPDATE sessions SET active_leaf_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![message_id, now, session_id],
+        )?;
+        Ok(message_id)
+    }
+
     pub fn save_message(&self, session_id: &str, role: &str, content_json: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        if role.starts_with("pending_user:") {
+            self.db.conn().execute(
+                "INSERT INTO messages (session_id, role, content, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![session_id, role, content_json, now],
+            )?;
+            let message_id = self.db.conn().last_insert_rowid();
+            self.db.conn().execute(
+                "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+                params![now, session_id],
+            )?;
+            self.index_saved_message(session_id, message_id, role, content_json, &now);
+            return Ok(());
+        }
 
-        self.db.conn().execute(
-            "INSERT INTO messages (session_id, role, content, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![session_id, role, content_json, now],
+        let tx = Transaction::new_unchecked(self.db.conn(), TransactionBehavior::Immediate)?;
+        let message_id = Self::save_message_in_tx(&tx, session_id, role, content_json, &now)?;
+        tx.commit()?;
+
+        self.index_saved_message(session_id, message_id, role, content_json, &now);
+        Ok(())
+    }
+
+    /// Commit canonical history and its next recovery state together. Search
+    /// and recall are derived projections; neither participates in the commit.
+    pub(crate) fn save_message_with_recovery(
+        &self,
+        session_id: &str,
+        role: &str,
+        content_json: &str,
+        recovery_json: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let tx = Transaction::new_unchecked(self.db.conn(), TransactionBehavior::Immediate)?;
+        let parent_id = Self::ensure_active_leaf_for_append(&tx, session_id)?;
+        let inserted = tx.execute(
+            "INSERT INTO messages (session_id, role, content, created_at, parent_message_id, entry_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'message')",
+            params![session_id, role, content_json, now, parent_id],
         )?;
-        let message_id = self.db.conn().last_insert_rowid();
+        ensure!(
+            inserted == 1,
+            "message not inserted for session {session_id}"
+        );
+        let message_id = tx.last_insert_rowid();
+        let changed = tx.execute(
+            "UPDATE sessions
+                SET active_leaf_id = ?1, recovery_json = ?2, updated_at = ?3
+              WHERE id = ?4",
+            params![message_id, recovery_json, now, session_id],
+        )?;
+        ensure!(
+            changed == 1,
+            "recovery not updated for session {session_id}"
+        );
+        tx.commit()?;
+        self.index_saved_message(session_id, message_id, role, content_json, &now);
+        Ok(())
+    }
 
+    pub(crate) fn index_saved_message(
+        &self,
+        session_id: &str,
+        message_id: i64,
+        role: &str,
+        content_json: &str,
+        now: &str,
+    ) {
         if let Err(error) = EpisodeStore::new(self.db).record_message(
             session_id,
             message_id,
             role,
             content_json,
-            &now,
+            now,
         ) {
             tracing::warn!(
                 session_id,
@@ -51,7 +268,7 @@ impl<'a> MessageStore<'a> {
             session_id,
             role,
             content_json,
-            &now,
+            now,
         ) {
             tracing::warn!(
                 session_id,
@@ -60,13 +277,6 @@ impl<'a> MessageStore<'a> {
                 "Canonical message saved but messages_fts indexing failed"
             );
         }
-
-        self.db.conn().execute(
-            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-            params![now, session_id],
-        )?;
-
-        Ok(())
     }
 
     /// Persist one canonical message for a session-scoped idempotency key and
@@ -109,16 +319,25 @@ impl<'a> MessageStore<'a> {
             existing
         } else {
             let now = Utc::now().to_rfc3339();
+            let parent_id = Self::ensure_active_leaf_for_append(&tx, session_id)?;
             tx.execute(
                 "INSERT INTO messages (
-                     session_id, role, content, created_at, idempotency_key
-                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![session_id, role, content_json, now, idempotency_key],
+                     session_id, role, content, created_at, idempotency_key,
+                     parent_message_id, entry_kind
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'message')",
+                params![
+                    session_id,
+                    role,
+                    content_json,
+                    now,
+                    idempotency_key,
+                    parent_id
+                ],
             )?;
             let message_id = tx.last_insert_rowid();
             tx.execute(
-                "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-                params![now, session_id],
+                "UPDATE sessions SET active_leaf_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![message_id, now, session_id],
             )?;
             (message_id, role.to_string(), content_json.to_string(), now)
         };
@@ -224,14 +443,15 @@ impl<'a> MessageStore<'a> {
             let now = Utc::now().to_rfc3339();
             tx.execute(
                 "INSERT INTO messages (
-                     session_id, role, content, created_at, idempotency_key
-                 ) VALUES (?1, 'assistant', ?2, ?3, ?4)",
+                     session_id, role, content, created_at, idempotency_key,
+                     parent_message_id, entry_kind
+                 ) VALUES (?1, 'assistant', ?2, ?3, ?4, NULL, 'message')",
                 params![session_id, content_json, now, idempotency_key],
             )?;
             let message_id = tx.last_insert_rowid();
             tx.execute(
-                "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-                params![now, session_id],
+                "UPDATE sessions SET active_leaf_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![message_id, now, session_id],
             )?;
             (
                 message_id,
@@ -481,19 +701,20 @@ impl<'a> MessageStore<'a> {
             );
         }
 
+        let parent_id = Self::ensure_active_leaf_for_append(&tx, session_id)?;
         tx.execute(
             "DELETE FROM messages WHERE session_id = ?1 AND role = ?2",
             params![session_id, role],
         )?;
         tx.execute(
-            "INSERT INTO messages (session_id, role, content, created_at)
-             VALUES (?1, 'user', ?2, ?3)",
-            params![session_id, content, now],
+            "INSERT INTO messages (session_id, role, content, created_at, parent_message_id, entry_kind)
+             VALUES (?1, 'user', ?2, ?3, ?4, 'message')",
+            params![session_id, content, now, parent_id],
         )?;
         let promoted_message_id = tx.last_insert_rowid();
         tx.execute(
-            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-            params![now, session_id],
+            "UPDATE sessions SET active_leaf_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![promoted_message_id, now, session_id],
         )?;
         tx.commit()?;
 
@@ -559,6 +780,7 @@ impl<'a> MessageStore<'a> {
             return Ok(0);
         }
 
+        let mut parent_id = Self::ensure_active_leaf_for_append(&tx, session_id)?;
         tx.execute(
             "DELETE FROM messages
              WHERE session_id = ?1
@@ -569,15 +791,17 @@ impl<'a> MessageStore<'a> {
         let mut promoted = Vec::with_capacity(pending.len());
         for content in &pending {
             tx.execute(
-                "INSERT INTO messages (session_id, role, content, created_at)
-                 VALUES (?1, 'user', ?2, ?3)",
-                params![session_id, content, now],
+                "INSERT INTO messages (session_id, role, content, created_at, parent_message_id, entry_kind)
+                 VALUES (?1, 'user', ?2, ?3, ?4, 'message')",
+                params![session_id, content, now, parent_id],
             )?;
-            promoted.push((tx.last_insert_rowid(), content.clone()));
+            let inserted_id = tx.last_insert_rowid();
+            parent_id = Some(inserted_id);
+            promoted.push((inserted_id, content.clone()));
         }
         tx.execute(
-            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-            params![now, session_id],
+            "UPDATE sessions SET active_leaf_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![parent_id, now, session_id],
         )?;
         tx.commit()?;
 
@@ -639,17 +863,23 @@ impl<'a> MessageStore<'a> {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
+        tx.execute(
+            "UPDATE sessions SET active_leaf_id = NULL WHERE id = ?1",
+            [session_id],
+        )?;
         tx.execute("DELETE FROM messages WHERE session_id = ?1", [session_id])?;
-        let _ = delete_session_fts_on_conn(&tx, session_id);
 
         let mut inserted_for_fts = Vec::with_capacity(messages.len());
+        let mut parent_id: Option<i64> = None;
         for (role, content_json) in messages {
             tx.execute(
-                "INSERT INTO messages (session_id, role, content, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![session_id, role, content_json, now],
+                "INSERT INTO messages (session_id, role, content, created_at, parent_message_id, entry_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'message')",
+                params![session_id, role, content_json, now, parent_id],
             )?;
-            inserted_for_fts.push((tx.last_insert_rowid(), role.clone(), content_json.clone()));
+            let inserted_id = tx.last_insert_rowid();
+            parent_id = Some(inserted_id);
+            inserted_for_fts.push((inserted_id, role.clone(), content_json.clone()));
         }
 
         // Staged steering remains non-canonical and follows the replaced
@@ -664,8 +894,8 @@ impl<'a> MessageStore<'a> {
         }
 
         tx.execute(
-            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-            params![now, session_id],
+            "UPDATE sessions SET active_leaf_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![parent_id, now, session_id],
         )?;
         tx.commit()?;
 
@@ -698,23 +928,7 @@ impl<'a> MessageStore<'a> {
         &self,
         session_id: &str,
     ) -> Result<Vec<StoredMessageRecord>> {
-        let mut stmt = self.db.conn().prepare(
-            "SELECT id, role, content, created_at
-             FROM messages
-             WHERE session_id = ?1 AND role NOT LIKE 'pending_user:%'
-             ORDER BY id",
-        )?;
-
-        let rows = stmt.query_map([session_id], |row| {
-            Ok(StoredMessageRecord {
-                id: row.get(0)?,
-                role: row.get(1)?,
-                content_json: row.get(2)?,
-                created_at: row.get(3)?,
-            })
-        })?;
-
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        Self::load_active_branch_records_on_conn(self.db.conn(), session_id)
     }
 
     pub fn load_session_messages_paginated(
@@ -723,35 +937,22 @@ impl<'a> MessageStore<'a> {
         offset: usize,
         limit: Option<usize>,
     ) -> Result<Vec<(String, String)>> {
-        let sql = match (limit, offset) {
-            (Some(limit_value), _) => format!(
-                "SELECT role, content FROM messages WHERE session_id = ?1 AND role NOT LIKE 'pending_user:%' ORDER BY id LIMIT {} OFFSET {}",
-                limit_value, offset
-            ),
-            (None, 0) => {
-                "SELECT role, content FROM messages WHERE session_id = ?1 AND role NOT LIKE 'pending_user:%' ORDER BY id".to_string()
-            }
-            (None, _) => format!(
-                "SELECT role, content FROM messages WHERE session_id = ?1 AND role NOT LIKE 'pending_user:%' ORDER BY id LIMIT -1 OFFSET {}",
-                offset
-            ),
+        let records = Self::load_active_branch_records_on_conn(self.db.conn(), session_id)?;
+        let iter = records.into_iter().skip(offset);
+        let pairs = match limit {
+            Some(limit_value) => iter
+                .take(limit_value)
+                .map(|record| (record.role, record.content_json))
+                .collect(),
+            None => iter
+                .map(|record| (record.role, record.content_json))
+                .collect(),
         };
-
-        let mut stmt = self.db.conn().prepare(&sql)?;
-        let messages = stmt.query_map([session_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-
-        messages.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        Ok(pairs)
     }
 
     pub fn get_message_count(&self, session_id: &str) -> Result<usize> {
-        let count: i64 = self.db.conn().query_row(
-            "SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND role NOT LIKE 'pending_user:%'",
-            [session_id],
-            |row| row.get(0),
-        )?;
-        Ok(count as usize)
+        Ok(Self::load_active_branch_records_on_conn(self.db.conn(), session_id)?.len())
     }
 
     pub fn update_last_message(
@@ -761,17 +962,12 @@ impl<'a> MessageStore<'a> {
         content_json: &str,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let message = self
-            .db
-            .conn()
-            .query_row(
-                "SELECT id, created_at FROM messages
-                 WHERE session_id = ?1 AND role = ?2
-                 ORDER BY id DESC LIMIT 1",
-                params![session_id, role],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
+        let active_records = Self::load_active_branch_records_on_conn(self.db.conn(), session_id)?;
+        let message = active_records
+            .into_iter()
+            .rev()
+            .find(|record| record.role == role)
+            .map(|record| (record.id, record.created_at));
         let Some((message_id, created_at)) = message else {
             anyhow::bail!(
                 "No {} message found to update in session {}",
@@ -820,9 +1016,393 @@ impl<'a> MessageStore<'a> {
     }
 
     pub fn delete_session_messages(&self, session_id: &str) -> Result<()> {
+        self.db.conn().execute(
+            "UPDATE sessions SET active_leaf_id = NULL WHERE id = ?1",
+            [session_id],
+        )?;
         self.db
             .conn()
             .execute("DELETE FROM messages WHERE session_id = ?1", [session_id])?;
         Ok(())
+    }
+
+    /// Load the full conversation tree for a session (including pre-compaction
+    /// ancestors and inactive sibling branches) for `/tree` inspection.
+    pub fn load_session_tree(&self, session_id: &str) -> Result<SessionTree> {
+        struct RawNode {
+            id: i64,
+            parent_message_id: Option<i64>,
+            role: String,
+            content_json: String,
+            created_at: String,
+            entry_kind: MessageEntryKind,
+            compaction_checkpoint_id: Option<String>,
+        }
+
+        let raw_nodes: Vec<RawNode> = {
+            let mut stmt = self.db.conn().prepare(
+                "SELECT id, parent_message_id, role, content, created_at, entry_kind, compaction_checkpoint_id
+                   FROM messages
+                  WHERE session_id = ?1 AND role NOT LIKE 'pending_user:%'
+                  ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([session_id], |row| {
+                let kind_str: String = row.get(5)?;
+                Ok(RawNode {
+                    id: row.get(0)?,
+                    parent_message_id: row.get(1)?,
+                    role: row.get(2)?,
+                    content_json: row.get(3)?,
+                    created_at: row.get(4)?,
+                    entry_kind: MessageEntryKind::from_db(&kind_str),
+                    compaction_checkpoint_id: row.get(6)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let active_branch = Self::load_active_branch_records_on_conn(self.db.conn(), session_id)?;
+        let active_branch_ids: Vec<i64> = active_branch.iter().map(|record| record.id).collect();
+        let active_branch_set: HashSet<i64> = active_branch_ids.iter().copied().collect();
+        let active_leaf_id = self
+            .db
+            .conn()
+            .query_row(
+                "SELECT active_leaf_id FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten()
+            .or_else(|| active_branch_ids.last().copied());
+
+        let mut parent_map: HashMap<i64, Option<i64>> = HashMap::with_capacity(raw_nodes.len());
+        let mut has_child: HashSet<i64> = HashSet::new();
+        for node in &raw_nodes {
+            parent_map.insert(node.id, node.parent_message_id);
+            if let Some(parent_id) = node.parent_message_id {
+                has_child.insert(parent_id);
+            }
+        }
+
+        let mut leaf_ids = Vec::new();
+        let mut nodes = Vec::with_capacity(raw_nodes.len());
+        for raw in raw_nodes {
+            let is_branch_leaf = !has_child.contains(&raw.id);
+            if is_branch_leaf {
+                leaf_ids.push(raw.id);
+            }
+            let depth = compute_node_depth(raw.id, &parent_map);
+            nodes.push(SessionTreeNode {
+                id: raw.id,
+                parent_message_id: raw.parent_message_id,
+                role: raw.role,
+                entry_kind: raw.entry_kind,
+                compaction_checkpoint_id: raw.compaction_checkpoint_id,
+                preview: build_node_preview(&raw.content_json),
+                created_at: raw.created_at,
+                on_active_branch: active_branch_set.contains(&raw.id),
+                is_active_leaf: active_leaf_id == Some(raw.id),
+                is_branch_leaf,
+                depth,
+            });
+        }
+
+        Ok(SessionTree {
+            session_id: session_id.to_string(),
+            active_leaf_id,
+            active_branch_ids,
+            leaf_ids,
+            nodes,
+        })
+    }
+
+    /// Build a deterministic summary of turns on the current active branch
+    /// that lie after its lowest common ancestor with `target_message_id`.
+    pub fn summarize_abandoned_branch(
+        &self,
+        session_id: &str,
+        target_message_id: i64,
+    ) -> Result<Option<String>> {
+        let tree = self.load_session_tree(session_id)?;
+        let Some(current_leaf) = tree.active_leaf_id else {
+            return Ok(None);
+        };
+        if current_leaf == target_message_id {
+            return Ok(None);
+        }
+
+        let by_id: HashMap<i64, &SessionTreeNode> =
+            tree.nodes.iter().map(|node| (node.id, node)).collect();
+        if !by_id.contains_key(&target_message_id) {
+            return Ok(None);
+        }
+
+        let target_ancestors = collect_ancestor_set(target_message_id, &by_id);
+        let mut abandoned: Vec<&SessionTreeNode> = Vec::new();
+        let mut cursor = Some(current_leaf);
+        let mut guard = 0usize;
+        while let Some(id) = cursor {
+            if target_ancestors.contains(&id) || guard >= MAX_TREE_WALK_DEPTH {
+                break;
+            }
+            guard += 1;
+            let Some(node) = by_id.get(&id).copied() else {
+                break;
+            };
+            abandoned.push(node);
+            cursor = node.parent_message_id;
+        }
+
+        if abandoned.is_empty() {
+            return Ok(None);
+        }
+        abandoned.reverse();
+
+        let mut summary = String::new();
+        for node in abandoned {
+            let line = format!("- [{} #{}] {}\n", node.role, node.id, node.preview);
+            if summary.len() + line.len() > MAX_BRANCH_SUMMARY_CHARS {
+                summary.push_str("- ...(additional branch turns omitted)\n");
+                break;
+            }
+            summary.push_str(&line);
+        }
+        let trimmed = summary.trim().to_string();
+        Ok((!trimmed.is_empty()).then_some(trimmed))
+    }
+
+    /// Switch the active leaf of `session_id` to `target_message_id` (or to a
+    /// newly appended `branch_summary` handoff node parented at `target_message_id`).
+    pub fn switch_branch(
+        &self,
+        session_id: &str,
+        target_message_id: i64,
+        branch_summary: Option<&str>,
+    ) -> Result<BranchSwitchResult> {
+        let now = Utc::now().to_rfc3339();
+        let tx = Transaction::new_unchecked(self.db.conn(), TransactionBehavior::Immediate)?;
+
+        let target_exists: bool = tx
+            .query_row(
+                "SELECT 1
+                   FROM messages
+                  WHERE session_id = ?1
+                    AND id = ?2
+                    AND role NOT LIKE 'pending_user:%'
+                  LIMIT 1",
+                params![session_id, target_message_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        ensure!(
+            target_exists,
+            "Target message {target_message_id} not found in session {session_id}"
+        );
+
+        let previous_leaf_id: Option<i64> = tx
+            .query_row(
+                "SELECT active_leaf_id FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+
+        let summary_text = branch_summary
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let (new_leaf_id, branch_summary_message_id, summary_content_json) =
+            if let Some(summary) = summary_text {
+                let content = vec![Content::text(format!(
+                    "[BRANCH SUMMARY FROM PREVIOUS PATH]\n{summary}"
+                ))];
+                let content_json = serde_json::to_string(&content)?;
+                tx.execute(
+                    "INSERT INTO messages (
+                        session_id, role, content, created_at, parent_message_id, entry_kind
+                     ) VALUES (?1, 'user', ?2, ?3, ?4, 'branch_summary')",
+                    params![session_id, content_json, now, target_message_id],
+                )?;
+                let inserted_id = tx.last_insert_rowid();
+                (inserted_id, Some(inserted_id), Some(content_json))
+            } else {
+                (target_message_id, None, None)
+            };
+
+        let updated = tx.execute(
+            "UPDATE sessions
+                SET active_leaf_id = ?1, recovery_json = NULL, updated_at = ?2
+              WHERE id = ?3",
+            params![new_leaf_id, now, session_id],
+        )?;
+        ensure!(updated == 1, "Session {session_id} not found");
+
+        let active_message_count = Self::load_active_branch_records_on_conn(&tx, session_id)?.len();
+        tx.commit()?;
+
+        if let (Some(summary_id), Some(content_json)) =
+            (branch_summary_message_id, summary_content_json)
+        {
+            self.index_saved_message(session_id, summary_id, "user", &content_json, &now);
+        }
+
+        Ok(BranchSwitchResult {
+            session_id: session_id.to_string(),
+            previous_leaf_id,
+            active_leaf_id: new_leaf_id,
+            branch_summary_message_id,
+            active_message_count,
+        })
+    }
+}
+
+fn compute_node_depth(node_id: i64, parent_map: &HashMap<i64, Option<i64>>) -> usize {
+    let mut depth = 0usize;
+    let mut cursor = parent_map.get(&node_id).copied().flatten();
+    let mut visited = HashSet::new();
+    visited.insert(node_id);
+    while let Some(parent_id) = cursor {
+        if !visited.insert(parent_id) || depth >= MAX_TREE_WALK_DEPTH {
+            break;
+        }
+        depth += 1;
+        cursor = parent_map.get(&parent_id).copied().flatten();
+    }
+    depth
+}
+
+fn collect_ancestor_set(start_id: i64, by_id: &HashMap<i64, &SessionTreeNode>) -> HashSet<i64> {
+    let mut ancestors = HashSet::new();
+    let mut cursor = Some(start_id);
+    let mut guard = 0usize;
+    while let Some(id) = cursor {
+        if !ancestors.insert(id) || guard >= MAX_TREE_WALK_DEPTH {
+            break;
+        }
+        guard += 1;
+        cursor = by_id.get(&id).and_then(|node| node.parent_message_id);
+    }
+    ancestors
+}
+
+fn build_node_preview(content_json: &str) -> String {
+    let extracted = match serde_json::from_str::<Vec<Content>>(content_json) {
+        Ok(blocks) => {
+            let mut parts = Vec::new();
+            for block in &blocks {
+                match block {
+                    Content::Text { text, .. } => {
+                        if !text.trim().is_empty() {
+                            parts.push(text.trim().to_string());
+                        }
+                    }
+                    Content::ToolUse { name, .. } => parts.push(format!("[tool: {name}]")),
+                    Content::ToolResult { is_error, .. } => {
+                        if is_error.unwrap_or(false) {
+                            parts.push("[tool_error]".to_string());
+                        } else {
+                            parts.push("[tool_result]".to_string());
+                        }
+                    }
+                    Content::Image { .. } => parts.push("[image]".to_string()),
+                    Content::Document { .. } => parts.push("[document]".to_string()),
+                    Content::Thinking { .. } | Content::RedactedThinking { .. } => {}
+                }
+                if !parts.is_empty() {
+                    break;
+                }
+            }
+            parts.join(" ")
+        }
+        Err(_) => content_json.trim().to_string(),
+    };
+
+    let single_line = extracted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= MAX_NODE_PREVIEW_CHARS {
+        single_line
+    } else {
+        let prefix: String = single_line
+            .chars()
+            .take(MAX_NODE_PREVIEW_CHARS.saturating_sub(3))
+            .collect();
+        format!("{prefix}...")
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+    use crate::storage::SessionManager;
+
+    fn text_json(text: &str) -> String {
+        serde_json::to_string(&vec![Content::text(text.to_string())]).unwrap()
+    }
+
+    #[test]
+    fn tree_branching_preserves_siblings_and_supports_branch_summary_handoff() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let db = Database::new(&temp_dir.path().join("tree.db")).expect("db");
+        let sessions = SessionManager::new(db);
+        let session_id = sessions
+            .create_session("Tree Session", None, None)
+            .expect("session");
+
+        sessions
+            .save_message(&session_id, "user", &text_json("Root prompt"))
+            .unwrap();
+        sessions
+            .save_message(&session_id, "assistant", &text_json("Initial plan"))
+            .unwrap();
+        sessions
+            .save_message(&session_id, "user", &text_json("Try approach A"))
+            .unwrap();
+        sessions
+            .save_message(
+                &session_id,
+                "assistant",
+                &text_json("Approach A failed on X"),
+            )
+            .unwrap();
+
+        let tree_a = sessions.load_session_tree(&session_id).expect("tree A");
+        assert_eq!(tree_a.nodes.len(), 4);
+        assert_eq!(tree_a.leaf_ids.len(), 1);
+        let branch_point_id = tree_a.nodes[1].id;
+
+        let summary = sessions
+            .summarize_abandoned_branch(&session_id, branch_point_id)
+            .expect("summary")
+            .expect("non-empty summary");
+        assert!(summary.contains("Approach A failed on X"));
+
+        let switched = sessions
+            .switch_session_branch(&session_id, branch_point_id, Some(&summary))
+            .expect("switch with summary");
+        assert!(switched.branch_summary_message_id.is_some());
+        assert_eq!(switched.active_message_count, 3);
+
+        sessions
+            .save_message(&session_id, "user", &text_json("Try approach B"))
+            .unwrap();
+        let active_b = sessions.load_session_messages(&session_id).unwrap();
+        assert_eq!(active_b.len(), 4);
+        assert!(active_b[2].1.contains("BRANCH SUMMARY FROM PREVIOUS PATH"));
+        assert!(active_b[3].1.contains("Try approach B"));
+
+        // Both branch leaves remain preserved in the full tree.
+        let tree_b = sessions.load_session_tree(&session_id).expect("tree B");
+        assert_eq!(tree_b.nodes.len(), 6);
+        assert_eq!(tree_b.leaf_ids.len(), 2);
+
+        // Switching back to the original leaf restores Approach A intact.
+        let original_leaf = tree_a.active_leaf_id.unwrap();
+        sessions
+            .switch_session_branch(&session_id, original_leaf, None)
+            .expect("switch back to A");
+        let active_a = sessions.load_session_messages(&session_id).unwrap();
+        assert_eq!(active_a.len(), 4);
+        assert!(active_a[3].1.contains("Approach A failed on X"));
     }
 }

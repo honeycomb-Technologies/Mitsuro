@@ -10,8 +10,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use mitsuro_core::agent::loop_events::{LoopEvent, LoopStopReason};
 use mitsuro_core::agent::{
-    effective_context_window_for_runtime, AgentCancellation,
-    LoopInput, UserHookManager,
+    effective_context_window_for_runtime, AgentCancellation, LoopInput, UserHookManager,
 };
 use mitsuro_core::ai::models::{
     create_model_registry, ApiFormat, ModelCatalogSource, ModelKey, ModelMetadata,
@@ -23,10 +22,9 @@ use mitsuro_core::process::ProcessRegistry;
 use mitsuro_core::skills::SkillsManager;
 use mitsuro_core::storage::credentials::CredentialStore;
 use mitsuro_core::storage::{
-    Database, PartialAssistantState, PendingInteractionSnapshot,
-    PendingPlanTaskSnapshot, RecoveryDecision, RecoveryNonResumableReason, RecoveryStatus,
-    RecoveryToolCall, RuntimeTraceEvent, RuntimeTraceStore, SessionRecoveryState, SessionType,
-    WorkspaceMode,
+    Database, PartialAssistantState, PendingInteractionSnapshot, PendingPlanTaskSnapshot,
+    RecoveryDecision, RecoveryNonResumableReason, RecoveryStatus, RecoveryToolCall,
+    RuntimeTraceEvent, RuntimeTraceStore, SessionRecoveryState, SessionType, WorkspaceMode,
 };
 use mitsuro_core::tools::registry::ToolRegistry;
 use mitsuro_core::workflow::{
@@ -73,6 +71,7 @@ fn create_test_state() -> (AppState, PathBuf) {
                 crate::control_leases::SessionControlLeaseRegistry::default(),
             )),
             agent_streams: Arc::new(RwLock::new(crate::agent_streams::AgentStreamHub::default())),
+            sync_hub: Arc::new(crate::sync_hub::SyncHub::default()),
             remote_access: Arc::new(RwLock::new(crate::remote_access::RemoteAccessConfig {
                 enabled: true,
                 token: "test-token".to_string(),
@@ -206,7 +205,7 @@ async fn code_agent_observer_stream_is_exact_owner_scoped() {
 }
 
 #[tokio::test]
-async fn code_agent_observer_cannot_mutate_and_explicit_transfer_invalidates_old_token() {
+async fn code_agent_surfaces_co_control_and_transfer_cleanly_for_same_owner() {
     let (state, _temp_dir) = create_test_state();
     create_test_user(&state, "alice");
     let session_id = create_owned_code_session(&state, "alice", "Lease Transfer");
@@ -222,7 +221,7 @@ async fn code_agent_observer_cannot_mutate_and_explicit_transfer_invalidates_old
     .await
     .expect("first claim");
 
-    let denied = take_session_control(
+    let Json(second) = take_session_control(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
         Path(session_id.clone()),
@@ -231,27 +230,17 @@ async fn code_agent_observer_cannot_mutate_and_explicit_transfer_invalidates_old
             force: false,
         }),
     )
-    .await;
-    assert!(matches!(denied, Err(AppError::Conflict(_))));
-
-    let Json(second) = take_session_control(
-        State(state.clone()),
-        Some(current_user("alice", state.working_dir.as_ref())),
-        Path(session_id.clone()),
-        Json(crate::types::TakeSessionControlRequest {
-            client_id: "canvas-b".to_owned(),
-            force: true,
-        }),
-    )
     .await
-    .expect("explicit transfer");
+    .expect("seamless transfer for same owner");
+    assert_eq!(second.lease.client_id, "canvas-b");
+    assert_ne!(first.lease.lease_token, second.lease.lease_token);
 
-    let old = state
+    state
         .session_control_leases
         .write()
         .await
-        .authorize_mutation(&session_id, Some(&first.lease.lease_token));
-    assert!(matches!(old, Err(AppError::Conflict(_))));
+        .authorize_mutation(&session_id, Some(&first.lease.lease_token))
+        .expect("co-active same-owner surface should authorize");
     state
         .session_control_leases
         .write()
@@ -995,15 +984,17 @@ async fn legacy_code_agent_cancel_yields_to_explicit_native_control() {
         .take(&session_id, "canvas-a".to_owned(), true)
         .expect("control lease");
 
-    let denied = cancel_session(
+    // Seamless co-control: same-owner surfaces can cooperate without 15s 409 lockouts.
+    let co_controlled = cancel_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
         Path(session_id.clone()),
         HeaderMap::new(),
     )
-    .await;
-    assert!(matches!(denied, Err(AppError::Conflict(_))));
-    assert!(input_rx.try_recv().is_err());
+    .await
+    .expect("same-owner co-control cancellation should succeed");
+    assert!(co_controlled.0.ok);
+    assert!(matches!(input_rx.try_recv(), Ok(LoopInput::Cancel)));
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -1023,7 +1014,7 @@ async fn legacy_code_agent_cancel_yields_to_explicit_native_control() {
 }
 
 #[tokio::test]
-async fn expired_code_agent_lease_rejects_stale_tokens_but_allows_legacy_claim() {
+async fn expired_code_agent_lease_allows_seamless_co_control_for_same_owner() {
     let (mut state, _temp_dir) = create_test_state();
     create_test_user(&state, "alice");
     let session_id = create_owned_code_session(&state, "alice", "Expired Control");
@@ -1051,15 +1042,16 @@ async fn expired_code_agent_lease_rejects_stale_tokens_but_allows_legacy_claim()
         crate::control_leases::CONTROL_LEASE_HEADER,
         lease.lease_token.parse().expect("lease header"),
     );
-    let denied = cancel_session(
+    let resumed = cancel_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
         Path(session_id.clone()),
         stale_headers,
     )
-    .await;
-    assert!(matches!(denied, Err(AppError::Conflict(_))));
-    assert!(input_rx.try_recv().is_err());
+    .await
+    .expect("expired lease should seamlessly resume for same owner");
+    assert!(resumed.0.ok);
+    assert!(matches!(input_rx.try_recv(), Ok(LoopInput::Cancel)));
     let legacy = cancel_session(
         State(state.clone()),
         Some(current_user("alice", state.working_dir.as_ref())),
@@ -1067,7 +1059,7 @@ async fn expired_code_agent_lease_rejects_stale_tokens_but_allows_legacy_claim()
         HeaderMap::new(),
     )
     .await
-    .expect("installed client may claim after native expiry");
+    .expect("installed client may cancel seamlessly");
     assert!(legacy.0.ok);
     assert!(matches!(input_rx.try_recv(), Ok(LoopInput::Cancel)));
 }
@@ -2229,4 +2221,265 @@ async fn session_routes_reject_working_dir_updates_outside_user_root() {
     .await;
 
     assert!(matches!(result, Err(AppError::BadRequest(_))));
+}
+
+#[tokio::test]
+async fn tree_and_wait_routes_enforce_ownership_and_work_end_to_end() {
+    let (state, temp_dir) = create_test_state();
+    create_test_user(&state, "alice");
+    create_test_user(&state, "bob");
+    let alice_root = temp_dir.join("alice-home");
+    let bob_root = temp_dir.join("bob-home");
+    std::fs::create_dir_all(&alice_root).expect("alice root");
+    std::fs::create_dir_all(&bob_root).expect("bob root");
+
+    let (_, Json(created)) = create_session(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        Json(CreateSessionRequest {
+            title: Some("Tree & Waits".to_string()),
+            model: None,
+            model_key: None,
+            project_dir: None,
+            working_dir: None,
+            workspace_mode: None,
+            target_branch: None,
+            session_type: None,
+            permission_mode: None,
+        }),
+    )
+    .await
+    .expect("create session");
+
+    let sessions = open_session_manager(&state).expect("session manager");
+    sessions
+        .save_message(&created.id, "user", r#"[{"type":"text","text":"step 1"}]"#)
+        .unwrap();
+    sessions
+        .save_message(
+            &created.id,
+            "assistant",
+            r#"[{"type":"text","text":"reply 1"}]"#,
+        )
+        .unwrap();
+    sessions
+        .save_message(
+            &created.id,
+            "user",
+            r#"[{"type":"text","text":"branch A"}]"#,
+        )
+        .unwrap();
+
+    // Foreign owner cannot read tree.
+    let foreign = super::tree::get_session_tree(
+        State(state.clone()),
+        Some(current_user("bob", &bob_root)),
+        Path(created.id.clone()),
+    )
+    .await;
+    assert!(foreign.is_err());
+
+    let Json(tree) = super::tree::get_session_tree(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        Path(created.id.clone()),
+    )
+    .await
+    .expect("get tree");
+    assert_eq!(tree.nodes.len(), 3);
+    let target_id = tree.nodes[1].id;
+
+    let Json(switched) = super::tree::switch_session_branch(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        axum::http::HeaderMap::new(),
+        Path(created.id.clone()),
+        Json(
+            serde_json::from_value(serde_json::json!({
+                "target_message_id": target_id,
+                "summarize_abandoned": true
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .expect("switch branch");
+    assert!(switched.branch_summary_message_id.is_some());
+    assert_eq!(switched.active_message_count, 3);
+
+    // Durable waits lifecycle: create, list, cancel.
+    let (status, Json(wait)) = super::waits::create_session_wait(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        axum::http::HeaderMap::new(),
+        Path(created.id.clone()),
+        Json(
+            serde_json::from_value(serde_json::json!({
+                "kind": "webhook",
+                "target_id": "ci-callback",
+                "payload": {"prompt": "Resume after CI passes"}
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .expect("create wait");
+    assert_eq!(status, axum::http::StatusCode::CREATED);
+
+    let Json(listed) = super::waits::list_session_waits(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        Path(created.id.clone()),
+        axum::extract::Query(
+            serde_json::from_value(serde_json::json!({ "pending_only": true })).unwrap(),
+        ),
+    )
+    .await
+    .expect("list waits");
+    assert_eq!(listed.waits.len(), 1);
+    assert_eq!(listed.waits[0].wait_id, wait.wait_id);
+
+    let cancel_status = super::waits::cancel_session_wait(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        axum::http::HeaderMap::new(),
+        Path((created.id.clone(), wait.wait_id.clone())),
+    )
+    .await
+    .expect("cancel wait");
+    assert_eq!(cancel_status, axum::http::StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn continuity_and_draft_routes_prioritize_directory_live_and_draft_then_global() {
+    let (state, temp_dir) = create_test_state();
+    create_test_user(&state, "alice");
+    let alice_root = temp_dir.join("alice-home");
+    let repo_a = alice_root.join("repo-a");
+    let repo_b = alice_root.join("repo-b");
+    std::fs::create_dir_all(&repo_a).expect("repo a");
+    std::fs::create_dir_all(&repo_b).expect("repo b");
+    let repo_a_str = repo_a.to_string_lossy().to_string();
+    let repo_b_str = repo_b.to_string_lossy().to_string();
+
+    let (sess_a1, sess_a2, sess_b1) = {
+        let db = state.db_pool.get().expect("db");
+        let mgr = SessionManager::new(db.into_inner());
+        let a1 = mgr
+            .create_session_for_user("Repo A Idle", None, Some(&repo_a_str), Some("alice"))
+            .expect("a1");
+        let a2 = mgr
+            .create_session_for_user("Repo A Drafted", None, Some(&repo_a_str), Some("alice"))
+            .expect("a2");
+        let b1 = mgr
+            .create_session_for_user("Repo B Active", None, Some(&repo_b_str), Some("alice"))
+            .expect("b1");
+        mitsuro_core::storage::SessionDraftStore::new(mgr.db())
+            .record_active_session(Some("alice"), &b1, Some(&repo_b_str), Some("ios"))
+            .expect("record active");
+        (a1, a2, b1)
+    };
+
+    // PUT /api/sessions/:id/draft saves & fans out live draft.
+    let mut headers = HeaderMap::new();
+    headers.insert("x-mitsuro-client-id", "ios-1".parse().unwrap());
+    headers.insert("x-mitsuro-surface", "ios".parse().unwrap());
+    let Json(saved_draft) = super::continuity::put_session_draft(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        Path(sess_a2.clone()),
+        headers.clone(),
+        Json(mitsuro_protocol::UpdateDraftRequest {
+            text: "draft in repo A".to_string(),
+            cursor_offset: Some(15),
+            base_revision: None,
+            client_id: None,
+            surface: None,
+        }),
+    )
+    .await
+    .expect("put draft");
+    assert_eq!(saved_draft.text, "draft in repo A");
+    assert_eq!(saved_draft.revision, 1);
+
+    // GET /api/sessions/continuity?working_dir=repo_a picks the drafted repo A session.
+    let Json(cont_a) = super::continuity::get_workspace_continuity(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        axum::extract::Query(super::continuity::ContinuityQuery {
+            working_dir: Some(repo_a_str.clone()),
+        }),
+    )
+    .await
+    .expect("continuity repo a");
+    assert_eq!(
+        cont_a.directory_session_id.as_deref(),
+        Some(sess_a2.as_str())
+    );
+    assert_eq!(
+        cont_a.recommended_session_id.as_deref(),
+        Some(sess_a2.as_str())
+    );
+    assert_eq!(
+        cont_a.recommendation_reason.as_deref(),
+        Some("directory_draft")
+    );
+    assert_eq!(
+        cont_a.global_active_session_id.as_deref(),
+        Some(sess_b1.as_str())
+    );
+    assert_eq!(cont_a.global_active_surface.as_deref(), Some("ios"));
+
+    // Global continuity without working_dir recommends repo B active session.
+    let Json(cont_global) = super::continuity::get_workspace_continuity(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        axum::extract::Query(super::continuity::ContinuityQuery { working_dir: None }),
+    )
+    .await
+    .expect("continuity global");
+    assert_eq!(
+        cont_global.recommended_session_id.as_deref(),
+        Some(sess_b1.as_str())
+    );
+    assert_eq!(cont_global.active_drafts.len(), 1);
+
+    // Live session in repo A beats drafted session in repo A.
+    {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        state
+            .session_inputs
+            .write()
+            .await
+            .insert(sess_a1.clone(), tx);
+    }
+    let Json(cont_a_live) = super::continuity::get_workspace_continuity(
+        State(state.clone()),
+        Some(current_user("alice", &alice_root)),
+        axum::extract::Query(super::continuity::ContinuityQuery {
+            working_dir: Some(repo_a_str),
+        }),
+    )
+    .await
+    .expect("continuity repo a live");
+    assert_eq!(
+        cont_a_live.recommended_session_id.as_deref(),
+        Some(sess_a1.as_str())
+    );
+    assert_eq!(
+        cont_a_live.recommendation_reason.as_deref(),
+        Some("directory_live")
+    );
+
+    // DELETE /api/sessions/:id/draft clears draft and bumps revision.
+    let Json(cleared) = super::continuity::delete_session_draft(
+        State(state),
+        Some(current_user("alice", &alice_root)),
+        Path(sess_a2),
+        headers,
+    )
+    .await
+    .expect("delete draft");
+    assert!(cleared.text.is_empty());
+    assert_eq!(cleared.revision, 2);
 }

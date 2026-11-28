@@ -794,6 +794,81 @@ async fn adopted_running_attempt_seeds_durable_counter_offsets() -> anyhow::Resu
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_checkpoint_insert_failure_prevents_dispatch() -> anyhow::Result<()> {
+    let fixture = RuntimeFixture::new().await?;
+    let (mut events, _inputs) = fixture.run(WorkMode::Build).await;
+    let (request, _) = fixture.request().await?;
+    Database::new(&fixture.services.db_path)?
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER reject_call BEFORE INSERT ON messages WHEN NEW.role = 'assistant'
+         BEGIN SELECT RAISE(ABORT, 'injected assistant write failure'); END;",
+        )?;
+    respond(
+        request,
+        "Saving work.",
+        Some((
+            "write-1",
+            "write",
+            json!({"file_path":"marker", "content":"executed"}),
+        )),
+    );
+    assert_eq!(finished(&mut events).await, LoopStopReason::ProviderError);
+    assert!(!fixture.temp.path().join("marker").exists());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_checkpoint_failed_result_preserves_non_replayable_restart() -> anyhow::Result<()> {
+    for trigger in [
+        "BEFORE INSERT ON messages WHEN NEW.role = 'user'",
+        "BEFORE UPDATE OF recovery_json ON sessions WHEN NEW.recovery_json IS NULL",
+    ] {
+        let fixture = RuntimeFixture::new().await?;
+        let (mut events, _inputs) = fixture.run(WorkMode::Build).await;
+        let (request, _) = fixture.request().await?;
+        Database::new(&fixture.services.db_path)?
+            .conn()
+            .execute_batch(&format!(
+                "CREATE TRIGGER reject_result {trigger} BEGIN SELECT RAISE(IGNORE); END;"
+            ))?;
+        respond(
+            request,
+            "Saving work.",
+            Some((
+                "write-1",
+                "write",
+                json!({"file_path":"marker", "content":"executed"}),
+            )),
+        );
+        assert_eq!(finished(&mut events).await, LoopStopReason::ProviderError);
+        assert_eq!(
+            std::fs::read_to_string(fixture.temp.path().join("marker"))?,
+            "executed"
+        );
+        // Simulate process restart with a fresh connection and the production startup repairs.
+        let sessions = SessionManager::new(Database::new(&fixture.services.db_path)?);
+        sessions.reset_transient_agent_states()?;
+        sessions.clear_stale_transient_recovery_states()?;
+        let recovery = sessions
+            .load_recovery_state(&fixture.session_id)?
+            .expect("execution fence");
+        assert_eq!(recovery.status, RecoveryStatus::ToolExecuting);
+        assert!(!recovery.is_resumable());
+        assert!(!recovery.has_pending_interactions());
+        let messages = sessions.load_session_messages(&fixture.session_id)?;
+        assert!(messages
+            .iter()
+            .any(|(role, text)| role == "assistant" && text.contains("write-1")));
+        assert!(!messages
+            .iter()
+            .any(|(role, text)| role == "user" && text.contains("write-1")));
+        assert!(fixture.server.try_recv()?.is_none());
+    }
+    Ok(())
+}
+
 struct WaitingBashFixtureTool {
     started: Arc<tokio::sync::Notify>,
 }

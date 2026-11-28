@@ -69,8 +69,10 @@ async fn fetch_models_from_urls(
             return Ok(models);
         }
 
-        let is_fallback_candidate = matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
-            && idx + 1 < urls.len();
+        let is_fallback_candidate = matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) && idx + 1 < urls.len();
         let detail = response.text().await.unwrap_or_default();
         let err = anyhow::anyhow!("Z.ai models API error ({url}): {status} - {detail}");
         if is_fallback_candidate {

@@ -647,3 +647,103 @@ async fn compaction_preserves_citations_on_retained_text_in_durable_storage() {
         .collect::<Vec<_>>();
     assert!(has_source(&reloaded));
 }
+
+#[tokio::test]
+async fn lossless_tree_compaction_preserves_pre_compaction_nodes_for_branching() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("tree-compaction.db");
+    let db = Database::new(&db_path).unwrap();
+    let sessions = SessionManager::new(db);
+    let session_id = sessions
+        .create_session("Tree Compaction", Some("claude-sonnet-4"), None)
+        .unwrap();
+
+    let mut conversation = Vec::new();
+    for idx in 1..=8 {
+        let user = ModelMessage {
+            role: Role::User,
+            content: vec![Content::text(format!(
+                "Turn {idx} user prompt with substantial detail {}",
+                "a".repeat(200)
+            ))],
+        };
+        let assistant = ModelMessage {
+            role: Role::Assistant,
+            content: vec![Content::text(format!(
+                "Turn {idx} assistant analysis {}",
+                "b".repeat(200)
+            ))],
+        };
+        sessions
+            .save_message(
+                &session_id,
+                "user",
+                &serde_json::to_string(&user.content).unwrap(),
+            )
+            .unwrap();
+        sessions
+            .save_message(
+                &session_id,
+                "assistant",
+                &serde_json::to_string(&assistant.content).unwrap(),
+            )
+            .unwrap();
+        conversation.push(user);
+        conversation.push(assistant);
+    }
+
+    let before_tree = sessions.load_session_tree(&session_id).unwrap();
+    assert_eq!(before_tree.nodes.len(), 16);
+    let early_node_id = before_tree.nodes[3].id;
+    drop(sessions);
+
+    let result = run_compaction_pipeline(CompactionRequest {
+        db_path: &db_path,
+        session_id: &session_id,
+        conversation: &conversation,
+        working_dir: temp.path(),
+        ai_client: None,
+        model: None,
+        trigger: CompactionTrigger::Manual {
+            preservation_hints: None,
+            direction: None,
+        },
+        compaction_manager: CompactionManager::default(),
+        request_budget: None,
+        last_usage_prompt_tokens: None,
+        messages_after_usage: 0,
+        project_dir: None,
+        user_id: None,
+        summary_override: Some(crate::agent::SummarizationResult {
+            work_summary: "Summarized early turns".into(),
+            key_decisions: Vec::new(),
+            pending_tasks: Vec::new(),
+            important_files: Vec::new(),
+        }),
+    })
+    .await
+    .unwrap();
+    assert!(result.replaced_messages > 0);
+
+    let sessions = SessionManager::new(Database::new(&db_path).unwrap());
+    let active_after = sessions.load_session_messages(&session_id).unwrap();
+    assert_eq!(active_after.len(), result.compacted_conversation.len());
+    assert!(active_after.len() < 16);
+
+    // Pre-compaction messages are still intact in the tree alongside the compaction node.
+    let after_tree = sessions.load_session_tree(&session_id).unwrap();
+    assert!(after_tree.nodes.len() > 16);
+    assert!(after_tree.nodes.iter().any(|n| n.id == early_node_id));
+    assert!(after_tree.nodes.iter().any(|n| n.entry_kind
+        == crate::storage::MessageEntryKind::Compaction
+        && n.on_active_branch));
+
+    // Rewinding via tree switch back to a pre-compaction turn restores its exact prefix.
+    let switched = sessions
+        .switch_session_branch(&session_id, early_node_id, None)
+        .unwrap();
+    assert_eq!(switched.active_message_count, 4);
+    let rewound = sessions.load_session_messages(&session_id).unwrap();
+    assert_eq!(rewound.len(), 4);
+    assert!(rewound[0].1.contains("Turn 1 user prompt"));
+}

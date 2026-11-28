@@ -542,7 +542,10 @@ fn is_local_gpu_oom_detail(message: &str) -> bool {
     lower.contains("out of memory") || lower.contains("cudamalloc") || lower.contains("oom")
 }
 
-fn local_error_hint(provider: crate::ai::providers::ProviderId, message: &str) -> Option<&'static str> {
+fn local_error_hint(
+    provider: crate::ai::providers::ProviderId,
+    message: &str,
+) -> Option<&'static str> {
     if is_local_gpu_oom_detail(message) {
         return Some(
             "GPU out of memory — try a smaller quantization/model or lower context/prefill step size",
@@ -1333,15 +1336,13 @@ mod tests {
 
     #[tokio::test]
     async fn local_provider_503_preserves_retryability_retry_after_and_detail() {
-        let body = br#"{"error":{"message":"Model not ready: loading. Try again in 5 s."}}"#.to_vec();
+        let body =
+            br#"{"error":{"message":"Model not ready: loading. Try again in 5 s."}}"#.to_vec();
         let (response, server) = serve_error_response(body, "").await;
 
-        let err = local_provider_http_error(
-            response,
-            crate::ai::providers::ProviderId::Exo,
-            "API error",
-        )
-        .await;
+        let err =
+            local_provider_http_error(response, crate::ai::providers::ProviderId::Exo, "API error")
+                .await;
         server.await.expect("test server should finish");
 
         assert!(err.is_retryable());
@@ -1359,12 +1360,9 @@ mod tests {
                 .to_vec();
         let (response, server) = serve_error_response(body, "").await;
 
-        let err = local_provider_http_error(
-            response,
-            crate::ai::providers::ProviderId::Exo,
-            "API error",
-        )
-        .await;
+        let err =
+            local_provider_http_error(response, crate::ai::providers::ProviderId::Exo, "API error")
+                .await;
         server.await.expect("test server should finish");
 
         assert!(!err.is_retryable());

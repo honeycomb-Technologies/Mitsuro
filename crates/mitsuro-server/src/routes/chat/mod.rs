@@ -2,6 +2,7 @@
 
 mod content;
 mod interactions;
+pub(crate) mod queue_dispatch;
 mod session;
 mod stream;
 mod stream_notify;
@@ -163,7 +164,10 @@ async fn chat(
     apply_code_turn_tool_policy(&state, &mut ctx, &req).await?;
 
     let user_content = build_user_content(&req.message, &req.content)?;
+    let user_content_value = serde_json::to_value(&user_content)?;
     let user_content_json = serde_json::to_string(&user_content)?;
+    let (origin_client_id, origin_surface) = crate::sync_hub::extract_client_origin(&headers);
+    let working_dir_str = ctx.working_dir.to_string_lossy().to_string();
 
     ctx.conversation.push(ModelMessage {
         role: Role::User,
@@ -174,6 +178,74 @@ async fn chat(
 
     ctx.session_manager
         .update_session_permission_mode(&session_id, permission_mode)?;
+
+    let _ = mitsuro_core::storage::SessionDraftStore::new(ctx.session_manager.db())
+        .record_active_session(
+            user_id.as_deref(),
+            &session_id,
+            Some(&working_dir_str),
+            origin_surface.as_deref(),
+        );
+
+    // Clear both the session draft and any pre-creation scratchpad draft atomically.
+    state
+        .sync_hub
+        .clear_draft(
+            &state.db_pool,
+            &session_id,
+            Some(&session_id),
+            user_id.as_deref(),
+            origin_client_id.as_deref(),
+            origin_surface.as_deref(),
+        )
+        .await;
+    if let Some(ref extra_key) = req.draft_key {
+        let trimmed = extra_key.trim();
+        if !trimmed.is_empty() && trimmed != session_id {
+            state
+                .sync_hub
+                .clear_draft(
+                    &state.db_pool,
+                    trimmed,
+                    None,
+                    user_id.as_deref(),
+                    origin_client_id.as_deref(),
+                    origin_surface.as_deref(),
+                )
+                .await;
+        }
+    }
+
+    if let Ok(Some(session_info)) = ctx.session_manager.get_session(&session_id) {
+        let mut summary = crate::sync_hub::session_info_to_sync_summary(&session_info, false);
+        summary.agent_state = "streaming".to_string();
+        if is_first_message {
+            state
+                .sync_hub
+                .emit_session_created(user_id.clone(), summary);
+        } else {
+            state
+                .sync_hub
+                .emit_session_updated(user_id.clone(), summary);
+        }
+    }
+    state.sync_hub.emit_active_context_changed(
+        user_id.clone(),
+        origin_client_id.clone(),
+        session_id.clone(),
+        Some(working_dir_str),
+        origin_surface.clone(),
+    );
+    state
+        .sync_hub
+        .emit_user_message_added(
+            &session_id,
+            user_id.clone(),
+            origin_client_id,
+            origin_surface,
+            user_content_value,
+        )
+        .await;
 
     let sse =
         start_orchestrator_sse(&state, ctx, work_mode, permission_mode, is_first_message).await?;

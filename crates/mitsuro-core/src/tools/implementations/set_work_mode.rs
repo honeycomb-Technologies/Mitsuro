@@ -45,12 +45,11 @@ impl Tool for SetWorkModeTool {
 
     async fn execute(&self, _params: Value, _ctx: &ToolContext) -> ToolResult {
         // This tool is handled specially by the UI/server.
-        ToolResult {
-            output: json!({
+        ToolResult::success(
+            json!({
                 "note": "Work mode switch handled by caller"
             })
             .to_string(),
-            is_error: false,
-        }
+        )
     }
 }

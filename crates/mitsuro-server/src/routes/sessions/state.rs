@@ -130,7 +130,7 @@ fn trace_response_from_snapshot(
     }
 }
 
-pub(super) fn live_partial_assistant_for_state(
+pub(crate) fn live_partial_assistant_for_state(
     agent_state: &str,
     recovery: Option<&mitsuro_core::storage::SessionRecoveryState>,
 ) -> Option<mitsuro_core::storage::PartialAssistantState> {

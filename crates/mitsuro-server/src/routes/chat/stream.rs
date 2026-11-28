@@ -70,7 +70,7 @@ pub(super) async fn start_orchestrator_sse(
 ) -> Result<Sse<ReceiverStream<Result<Event, Infallible>>>, AppError> {
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_BUFFER);
     let run = start_chat_run(state, ctx, work_mode, permission_mode, generate_title)?;
-    launch_chat_run_bridge(state, run, sse_tx).await;
+    launch_chat_run_bridge(state, run, sse_tx, None).await;
 
     Ok(crate::routes::sse::sse_response(sse_rx))
 }
@@ -87,7 +87,21 @@ pub(super) async fn start_orchestrator_detached(
     let run = start_chat_run(state, ctx, work_mode, permission_mode, false)?;
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(1);
     drop(sse_rx);
-    launch_chat_run_bridge(state, run, sse_tx).await;
+    launch_chat_run_bridge(state, run, sse_tx, None).await;
+    Ok(())
+}
+
+pub(super) async fn start_follow_up(
+    state: &AppState,
+    ctx: ChatSessionContext,
+    work_mode: WorkMode,
+    permission_mode: PermissionMode,
+    input_id: String,
+) -> Result<(), AppError> {
+    let run = start_chat_run(state, ctx, work_mode, permission_mode, false)?;
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    launch_chat_run_bridge(state, run, tx, Some(input_id)).await;
     Ok(())
 }
 
@@ -150,6 +164,7 @@ async fn launch_chat_run_bridge(
     state: &AppState,
     run: StartedChatRun,
     sse_tx: mpsc::Sender<Result<Event, Infallible>>,
+    input_id: Option<String>,
 ) {
     let StartedChatRun {
         event_rx,
@@ -173,21 +188,56 @@ async fn launch_chat_run_bridge(
         .await
         .begin_generation(&session_id);
     let agent_streams = Arc::clone(&state.agent_streams);
+    let sync_hub = Arc::clone(&state.sync_hub);
+    let db_pool = state.db_pool.clone();
+
+    sync_hub
+        .emit_session_state_changed(&session_id, user_id.clone(), "streaming")
+        .await;
 
     tokio::spawn(async move {
         active_agent_streams.fetch_add(1, Ordering::Relaxed);
         let _guard = guard;
-        run_orchestrator_event_bridge(
+        let completed = run_orchestrator_event_bridge(
             event_rx,
             sse_tx,
-            session_id,
+            session_id.clone(),
             session_inputs,
             push_service,
-            user_id,
-            db_path,
+            user_id.clone(),
+            db_path.clone(),
             Some((agent_streams, agent_stream_generation)),
+            Some((sync_hub.clone(), db_pool.clone())),
         )
         .await;
+        if let (Some(input_id), true) = (input_id, completed) {
+            let result = Database::new(db_path.as_path()).and_then(|db| {
+                mitsuro_core::storage::QueuedInputStore::new(&db).finish_dispatch(
+                    &session_id,
+                    &input_id,
+                    true,
+                )
+            });
+            if !matches!(result, Ok(true)) {
+                tracing::error!(%session_id, %input_id, ?result, "Failed to acknowledge dispatched follow-up");
+            }
+        }
+        // Broadcast final session summary & state so all sidebars/watchers settle cleanly.
+        if let Ok(db) = db_pool.get() {
+            let mgr = SessionManager::new(db.into_inner());
+            if let Ok(Some(session)) = mgr.get_session(&session_id) {
+                let has_draft = sync_hub
+                    .has_non_empty_draft(&db_pool, &session_id, user_id.as_deref())
+                    .await;
+                sync_hub
+                    .emit_session_state_changed(&session_id, user_id.clone(), &session.agent_state)
+                    .await;
+                sync_hub.emit_session_updated(
+                    user_id,
+                    crate::sync_hub::session_info_to_sync_summary(&session, has_draft),
+                );
+            }
+        }
         active_agent_streams.fetch_sub(1, Ordering::Relaxed);
     });
 }
@@ -207,25 +257,68 @@ pub(super) async fn run_orchestrator_event_bridge(
     user_id: Option<String>,
     db_path: Arc<std::path::PathBuf>,
     agent_stream: Option<(Arc<RwLock<crate::agent_streams::AgentStreamHub>>, u64)>,
-) {
+    sync: Option<(
+        Arc<crate::sync_hub::SyncHub>,
+        mitsuro_core::storage::DatabasePool,
+    )>,
+) -> bool {
+    let mut completed = false;
     let mut outcome = ChatStreamRunOutcome::default();
     let mut skipped_events = 0usize;
     let mut sse_tx = Some(sse_tx);
 
     while let Some(loop_event) = event_rx.recv().await {
-        outcome.record_event(
-            &push_service,
-            user_id.as_deref(),
-            &session_id,
-            &loop_event,
-        );
+        outcome.record_event(&push_service, user_id.as_deref(), &session_id, &loop_event);
         let is_finished = matches!(loop_event, LoopEvent::Finished { .. });
+        let is_title_generated = matches!(loop_event, LoopEvent::TitleGenerated { .. });
+        let is_awaiting_input = matches!(
+            loop_event,
+            LoopEvent::AwaitingInput { .. } | LoopEvent::PlanComplete { .. }
+        );
+        if matches!(
+            loop_event,
+            LoopEvent::Finished {
+                stop_reason: mitsuro_core::agent::loop_events::LoopStopReason::Completed,
+                ..
+            }
+        ) {
+            completed = true;
+        }
         if let Some((stream, generation)) = agent_stream.as_ref() {
-            stream.write().await.publish(
-                &session_id,
-                *generation,
-                AgenticEvent::from(loop_event.clone()),
-            );
+            let agentic = AgenticEvent::from(loop_event.clone());
+            let seq = stream
+                .write()
+                .await
+                .publish(&session_id, *generation, agentic.clone());
+            if let (Some(sequence), Some((hub, db_pool))) = (seq, sync.as_ref()) {
+                if let Ok(event_json) = serde_json::to_value(&agentic) {
+                    hub.emit_agent_event(
+                        &session_id,
+                        user_id.clone(),
+                        *generation,
+                        sequence,
+                        event_json,
+                    )
+                    .await;
+                }
+                if is_awaiting_input {
+                    hub.emit_session_state_changed(&session_id, user_id.clone(), "awaiting_input")
+                        .await;
+                } else if is_title_generated {
+                    if let Ok(db) = db_pool.get() {
+                        let mgr = SessionManager::new(db.into_inner());
+                        if let Ok(Some(session)) = mgr.get_session(&session_id) {
+                            let has_draft = hub
+                                .has_non_empty_draft(db_pool, &session_id, user_id.as_deref())
+                                .await;
+                            hub.emit_session_updated(
+                                user_id.clone(),
+                                crate::sync_hub::session_info_to_sync_summary(&session, has_draft),
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         let delivered = match sse_tx.as_ref() {
@@ -256,6 +349,7 @@ pub(super) async fn run_orchestrator_event_bridge(
     );
     yield_orphaned_continuation_claim(db_path.as_ref(), &session_id);
     session_inputs.write().await.remove(&session_id);
+    completed
 }
 
 /// `RunSpec::start` spawns the orchestrator before returning its event stream.

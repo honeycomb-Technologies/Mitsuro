@@ -69,18 +69,6 @@ impl Tool for SpawnAgentTool {
         "Spawn a focused child agent with its own fresh context window. Supports read-only research, write/edit tasks, optional isolated git worktree, model tiers (inherit, fast, oracle), and background execution."
     }
 
-    fn prompt(&self) -> Option<&str> {
-        Some(
-            r#"Use `spawn_agent` for independent exploration, parallel read-only lookups, deep Oracle analysis, or isolated coding tasks that benefit from a fresh context window:
-- `mode: "read"` (default): read-only tools (`read`, `grep`, `glob`, `web_search`, `web_fetch`, `tool_search`). Multiple read-mode calls can run in parallel in one turn.
-- `mode: "write"`: universal coding tools (`read`, `edit`, `write`, `bash`, `glob`, `grep`, `web_search`, `web_fetch`, `tool_search`) respecting workspace permissions.
-- `model: "fast"` for quick codebase search; `"oracle"` for deep architectural review or difficult bugs; `"inherit"` (default) for standard work.
-- `worktree: true` (with `mode: "write"`): isolates edits in a detached git worktree and returns the worktree path + unified diff.
-- `background: true`: launches the child asynchronously as a linked thread and wakes this thread when finished.
-Do not spawn a child for trivial single-file reads or quick one-line edits."#,
-        )
-    }
-
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
@@ -210,9 +198,14 @@ Do not spawn a child for trivial single-file reads or quick one-line edits."#,
         };
 
         let child_token = CancellationToken::new();
-        self.registry.register(
+        self.registry.register_with_meta(
             child_session_id.clone(),
             ctx.session_id.clone(),
+            request.task.clone(),
+            request.mode,
+            request.model,
+            request.background,
+            request.worktree,
             child_token.clone(),
         );
 
@@ -237,6 +230,25 @@ Do not spawn a child for trivial single-file reads or quick one-line edits."#,
             let project_dir = ctx.project_dir.clone();
             let user_id = ctx.user_id.clone();
             let child_id_for_task = child_session_id.clone();
+            if let Ok(db) = crate::storage::Database::new(&db_path) {
+                let _ = crate::storage::SessionWaitStore::new(&db).register(
+                    crate::storage::CreateSessionWaitInput {
+                        session_id: parent_session_id.clone(),
+                        kind: crate::storage::SessionWaitKind::ChildRun,
+                        target_id: Some(child_session_id.clone()),
+                        wake_at: None,
+                        payload_json: Some(
+                            json!({
+                                "mode": params.mode.as_str(),
+                                "model": params.model.as_str(),
+                                "worktree": params.worktree
+                            })
+                            .to_string(),
+                        ),
+                    },
+                );
+            }
+
             let run_params = ChildRunParams {
                 request,
                 child_session_id: child_session_id.clone(),
@@ -257,6 +269,7 @@ Do not spawn a child for trivial single-file reads or quick one-line edits."#,
                 global_cancellation: self.cancellation.clone(),
                 output_tx: None,
                 tool_use_id: None,
+                registry: Some(registry.clone()),
             };
 
             tokio::spawn(async move {
@@ -317,6 +330,7 @@ Do not spawn a child for trivial single-file reads or quick one-line edits."#,
             global_cancellation: self.cancellation.clone(),
             output_tx: ctx.output_tx.clone(),
             tool_use_id: ctx.tool_use_id.clone(),
+            registry: Some(self.registry.clone()),
         };
 
         let output = run_child_agent(run_params).await;

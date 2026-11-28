@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use mitsuro_core::agent::{ChildAgentRegistry, ChildCompletionEvent, LoopInput};
 use mitsuro_core::ai::types::Content;
-use mitsuro_core::storage::{Database, SessionManager};
+use mitsuro_core::storage::{Database, SessionManager, SessionWaitKind, SessionWaitStore};
 use tokio::sync::mpsc;
 
 use crate::routes::chat::{deliver_steering_with_rollover, resume_child_completion_session};
@@ -47,6 +47,20 @@ async fn handle_child_completion(
         .unwrap_or_else(|| event.working_dir.clone());
     let content = vec![Content::text(event.to_parent_steering_text())];
     let content_json = serde_json::to_string(&content)?;
+
+    if let Ok(db) = Database::new(&state.db_path) {
+        let wait_payload = serde_json::json!({
+            "child_session_id": event.child_session_id,
+            "success": event.success,
+            "stop_reason": event.stop_reason,
+        })
+        .to_string();
+        let _ = SessionWaitStore::new(&db).complete_by_target(
+            SessionWaitKind::ChildRun,
+            &event.child_session_id,
+            Some(&wait_payload),
+        );
+    }
 
     // If the parent session currently has a live loop, steer it durably at the
     // next safe model boundary.

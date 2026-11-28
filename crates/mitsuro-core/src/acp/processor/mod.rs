@@ -237,6 +237,9 @@ impl PromptProcessor {
                 self.anthropic_config_for_selected_credential(model, credential)
             }
             ProviderId::Grok => AiClientConfig::for_grok(model),
+            ProviderId::OpenCodeGo | ProviderId::OpenCode => {
+                AiClientConfig::for_opencode(provider, model)
+            }
             _ => self.generic_provider_config(provider, model),
         }
     }
@@ -249,6 +252,9 @@ impl PromptProcessor {
     ) -> AiClientConfig {
         if metadata.provider == ProviderId::Grok {
             return AiClientConfig::for_grok_with_metadata(metadata);
+        }
+        if metadata.provider.is_opencode() {
+            return AiClientConfig::for_opencode_with_metadata(metadata);
         }
 
         let mut config = self.config_for_selected_credential(
@@ -340,7 +346,12 @@ impl PromptProcessor {
                 .resolve_endpoint(&provider)
                 .or_else(|| provider.default_base_url().map(ToOwned::to_owned))
                 .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
-            return AiClientConfig::for_local_provider(provider, &root, model, ACP_DEFAULT_MAX_TOKENS);
+            return AiClientConfig::for_local_provider(
+                provider,
+                &root,
+                model,
+                ACP_DEFAULT_MAX_TOKENS,
+            );
         }
 
         let provider_config = get_provider(provider);

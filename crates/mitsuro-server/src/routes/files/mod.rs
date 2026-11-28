@@ -11,6 +11,7 @@ use crate::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(workspace::read_file).put(workspace::write_file))
+        .route("/preview", get(workspace::preview_file))
         .route("/tree", get(workspace::get_tree))
         .route("/browse", get(browse::browse_directories))
 }
@@ -37,7 +38,7 @@ mod tests {
     use mitsuro_core::tools::registry::ToolRegistry;
 
     use super::browse::browse_directories;
-    use super::workspace::{get_tree, read_file, resolve_file_path};
+    use super::workspace::{get_tree, preview_file, read_file, resolve_file_path};
     use crate::error::AppError;
     use crate::types::{BrowseQuery, FileQuery, TreeQuery};
     use crate::AppState;
@@ -77,6 +78,7 @@ mod tests {
                 agent_streams: Arc::new(RwLock::new(
                     crate::agent_streams::AgentStreamHub::default(),
                 )),
+                sync_hub: Arc::new(crate::sync_hub::SyncHub::default()),
                 remote_access: Arc::new(RwLock::new(crate::remote_access::RemoteAccessConfig {
                     enabled: true,
                     token: "test-token".to_string(),
@@ -242,5 +244,55 @@ mod tests {
             .map(|entry| entry.name)
             .collect();
         assert_eq!(names, vec!["src"]);
+    }
+
+    #[tokio::test]
+    async fn preview_file_serves_sandboxed_html_within_workspace() {
+        let (state, temp_dir) = create_test_state();
+        let user_root = temp_dir.join("user");
+        std::fs::create_dir_all(&user_root).expect("user root should exist");
+        std::fs::write(
+            user_root.join("pong.html"),
+            "<!doctype html><html><body>Pong</body></html>",
+        )
+        .expect("html file should exist");
+
+        let response = preview_file(
+            State(state.clone()),
+            Some(current_user("alice", &user_root)),
+            Query(FileQuery {
+                path: "pong.html".to_string(),
+            }),
+        )
+        .await
+        .expect("preview should succeed");
+
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let csp = response
+            .headers()
+            .get(axum::http::header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .expect("CSP header");
+        assert!(csp.starts_with("sandbox"));
+        assert!(!csp.contains("allow-same-origin"));
+
+        let outside = temp_dir.join("outside.html");
+        std::fs::write(&outside, "<h1>nope</h1>").expect("outside file");
+        let rejected = preview_file(
+            State(state),
+            Some(current_user("alice", &user_root)),
+            Query(FileQuery {
+                path: outside.to_string_lossy().into_owned(),
+            }),
+        )
+        .await;
+        assert!(matches!(rejected, Err(AppError::BadRequest(_))));
     }
 }

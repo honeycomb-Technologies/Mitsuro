@@ -34,7 +34,10 @@ use std::time::Instant;
 
 use tokio::sync::{mpsc, RwLock};
 
-use crate::ai::client::{AiClient, CallOptions, RemoteAttemptPolicy};
+use crate::ai::client::{
+    arm_session_cache_keepalive, cancel_session_cache_keepalive, AiClient, CacheKeepaliveGuard,
+    CacheKeepaliveSnapshot, CallOptions, RemoteAttemptPolicy,
+};
 use crate::ai::transport_policy::StreamTransportPolicy;
 use crate::ai::types::{AiToolCall, Content, ModelMessage, Role};
 use crate::constants;
@@ -67,13 +70,14 @@ use super::stream;
 
 use self::message_builder::{build_assistant_message, finalize_explore_only_turn};
 use self::persistence::{
-    clear_recovery_state, persist_context_state, persist_recovery_state,
-    persist_required_recovery_state, save_message, set_agent_state, update_token_count,
+    clear_recovery_state, persist_context_state, persist_recovery_state, persist_tool_checkpoint,
+    save_message, save_message_required, set_agent_state, update_token_count,
 };
 use self::recovery::{
     build_awaiting_input_recovery_state, build_partial_assistant_state, build_recovery_state,
     continuation_recovery_message,
 };
+pub use self::recovery::{plan_interrupted_tool_recovery, InterruptedToolRecoveryPlan};
 use self::title::maybe_generate_title;
 use self::tool_surface::{advertised_names, ModeAwareToolSurface};
 use self::workflow_runtime::{
@@ -85,8 +89,6 @@ use self::workflow_runtime::{
 use crate::plan::has_active_workflow_or_plan;
 
 const EMPTY_COMPLETION_RECOVERY_INSTRUCTION: &str = "[EMPTY RESPONSE RECOVERY]\nThe previous model completion contained no user-visible text or tool call. Continue the same turn from the existing conversation and provide the response requested by the user now, or make a necessary new tool call. Do not repeat a completed tool call merely because the prior completion was empty, and do not mention this recovery instruction.";
-const AWAITING_INPUT_PERSISTENCE_ERROR: &str =
-    "Unable to safely pause for user input because the continuation policy could not be persisted.";
 const EMPTY_COMPLETION_ERROR: &str = "The AI provider completed twice without producing user-visible text or a tool call. Try again or choose another model.";
 const EMPTY_COMPLETION_AFTER_SERVER_TOOL_ERROR: &str = "The AI provider completed after hosted tool activity without producing a user-visible response. The hosted tool was not replayed; try again or choose another model.";
 const LOOP_GUARD_LANDING_FALLBACK: &str = super::loop_kernel::LANDING_FALLBACK_USER;
@@ -195,21 +197,23 @@ fn tool_batch_made_material_progress(tool_results: &[Content]) -> bool {
     })
 }
 
-fn fail_required_recovery_persistence(
+/// A failed tool checkpoint is terminal, even when a live tool result was
+/// already delivered. Never clear the previous checkpoint or retry dispatch.
+#[must_use]
+fn commit_tool_checkpoint(
     workflow_goal_id: Option<&str>,
     db_path: &Path,
     session_id: &str,
     event_tx: &mpsc::UnboundedSender<LoopEvent>,
-    error: &anyhow::Error,
-) {
-    tracing::error!(
-        session_id = %session_id,
-        %error,
-        "Failed to persist required awaiting-input continuation policy"
-    );
-    set_agent_state(db_path, session_id, "error");
+    message: &ModelMessage,
+    recovery: Option<&crate::storage::SessionRecoveryState>,
+) -> bool {
+    let Err(error) = persist_tool_checkpoint(db_path, session_id, message, recovery) else {
+        return true;
+    };
+    tracing::error!(%session_id, %error, "Failed to persist tool checkpoint");
     let _ = event_tx.send(LoopEvent::Error {
-        error: AWAITING_INPUT_PERSISTENCE_ERROR.to_string(),
+        error: "Tool history and recovery could not be saved. Execution stopped; check for side effects before retrying.".into(),
     });
     finish_run_preserving_recovery(
         workflow_goal_id,
@@ -219,6 +223,36 @@ fn fail_required_recovery_persistence(
         "error",
         LoopStopReason::ProviderError,
     );
+    false
+}
+
+/// Commit a canonical assistant turn durably before emitting terminal events
+/// ("commit before display"). If persistence fails, emit an error and end the
+/// run cleanly rather than presenting unpersisted completion to clients.
+#[must_use]
+fn commit_assistant_message(
+    workflow_goal_id: Option<&str>,
+    db_path: &Path,
+    session_id: &str,
+    event_tx: &mpsc::UnboundedSender<LoopEvent>,
+    message: &ModelMessage,
+) -> bool {
+    let Err(error) = save_message_required(db_path, session_id, message) else {
+        return true;
+    };
+    tracing::error!(%session_id, %error, "Failed to persist canonical assistant message");
+    let _ = event_tx.send(LoopEvent::Error {
+        error: "Assistant response could not be persisted to session storage.".into(),
+    });
+    finish_run_preserving_recovery(
+        workflow_goal_id,
+        db_path,
+        session_id,
+        event_tx,
+        "error",
+        LoopStopReason::ProviderError,
+    );
+    false
 }
 
 fn should_retry_empty_stream_interruption(
@@ -307,14 +341,19 @@ fn finish_cancelled_tool_batch(
             });
         }
     }
-    save_message(
+    if !commit_tool_checkpoint(
+        tracker.goal_id(),
         db_path,
         session_id,
+        event_tx,
         &ModelMessage {
             role: Role::User,
             content: results,
         },
-    );
+        None,
+    ) {
+        return;
+    }
     finish_run(
         tracker.goal_id(),
         db_path,
@@ -718,8 +757,13 @@ impl AgenticOrchestrator {
             generate_title,
         } = self.config;
 
+        // Cancel any idle prompt-cache keepalive armed at the end of a prior turn
+        // before starting a new model run for this session.
+        cancel_session_cache_keepalive(&session_id);
+
         // Load per-project settings from .mitsuro/settings.json
-        let project_settings = ProjectSettings::load(project_dir.as_deref().unwrap_or(&working_dir));
+        let project_settings =
+            ProjectSettings::load(project_dir.as_deref().unwrap_or(&working_dir));
 
         let manages_workflow_lifecycle = matches!(&context_mode, RunContextMode::Standard);
         let mut active_goal =
@@ -756,6 +800,7 @@ impl AgenticOrchestrator {
         let mut last_token_count = 0usize;
         let mut last_usage_prompt_tokens = None::<usize>;
         let mut messages_at_last_usage = 0usize;
+        let mut latest_keepalive_snapshot = None::<CacheKeepaliveSnapshot>;
         let mut loop_guard = LoopGuard::new();
         let mut delegation_nudge_tracker = DelegationNudgeTracker::new();
         let mut title_generated = !generate_title;
@@ -1224,6 +1269,13 @@ impl AgenticOrchestrator {
                 turn: iteration,
                 diagnostics: Box::new(request_diagnostics.into()),
             });
+            let pending_keepalive_request =
+                crate::ai::client::config::supports_anthropic_cache_keepalive(
+                    ai_client.provider_id(),
+                    ai_client.config().api_format,
+                    &request_options,
+                )
+                .then(|| (conversation_with_context.clone(), request_options.clone()));
             // Keep the request future in a nested scope so its immutable
             // borrow of `options` ends as soon as setup resolves. Later mode
             // transitions must be able to replace the governed schemas.
@@ -1477,6 +1529,14 @@ impl AgenticOrchestrator {
             if result.prompt_tokens > 0 {
                 last_usage_prompt_tokens = Some(result.prompt_tokens);
                 messages_at_last_usage = conversation.len();
+                if let Some((keepalive_messages, keepalive_options)) = pending_keepalive_request {
+                    latest_keepalive_snapshot = Some(CacheKeepaliveSnapshot::new(
+                        Arc::clone(&ai_client),
+                        keepalive_messages,
+                        keepalive_options,
+                        result.prompt_tokens,
+                    ));
+                }
             }
             provider_tool_activity_seen |= result.had_server_tool_activity;
             let goal_token_stop = if active_goal {
@@ -1735,10 +1795,38 @@ impl AgenticOrchestrator {
                 &result.citations,
             );
             if !assistant_msg.content.is_empty() {
+                if !assistant_tool_calls.is_empty() {
+                    let executing = build_recovery_state(
+                        &context_ledger,
+                        RecoveryStatus::ToolExecuting,
+                        None,
+                        None,
+                        build_partial_assistant_state(&result.recovery_checkpoint),
+                    );
+                    if !commit_tool_checkpoint(
+                        attempt_progress_tracker.goal_id(),
+                        &db_path,
+                        &session_id,
+                        &event_tx,
+                        &assistant_msg,
+                        Some(&executing),
+                    ) {
+                        return;
+                    }
+                } else {
+                    if !commit_assistant_message(
+                        attempt_progress_tracker.goal_id(),
+                        &db_path,
+                        &session_id,
+                        &event_tx,
+                        &assistant_msg,
+                    ) {
+                        return;
+                    }
+                }
                 conversation.push(assistant_msg.clone());
                 context_ledger.update_from_conversation(&conversation);
                 persist_context_state(&db_path, &session_id, &context_ledger);
-                save_message(&db_path, &session_id, &assistant_msg);
             }
 
             input_inbox.collect_ready();
@@ -1818,10 +1906,19 @@ impl AgenticOrchestrator {
                         role: Role::User,
                         content: results,
                     };
+                    if !commit_tool_checkpoint(
+                        attempt_progress_tracker.goal_id(),
+                        &db_path,
+                        &session_id,
+                        &event_tx,
+                        &tool_msg,
+                        None,
+                    ) {
+                        return;
+                    }
                     conversation.push(tool_msg.clone());
                     context_ledger.update_from_conversation(&conversation);
                     persist_context_state(&db_path, &session_id, &context_ledger);
-                    save_message(&db_path, &session_id, &tool_msg);
                 }
                 if cancelled || workflow_control_stop.is_some() {
                     finish_run(
@@ -1887,17 +1984,23 @@ impl AgenticOrchestrator {
                     .expect("landing state checked immediately before completion");
                 if result.text.trim().is_empty() {
                     let fallback = LOOP_GUARD_LANDING_FALLBACK.to_string();
-                    let _ = event_tx.send(LoopEvent::TextDelta {
-                        delta: fallback.clone(),
-                    });
                     let fallback_msg = ModelMessage {
                         role: Role::Assistant,
-                        content: vec![Content::text(fallback)],
+                        content: vec![Content::text(fallback.clone())],
                     };
-                    conversation.push(fallback_msg.clone());
+                    if !commit_assistant_message(
+                        attempt_progress_tracker.goal_id(),
+                        &db_path,
+                        &session_id,
+                        &event_tx,
+                        &fallback_msg,
+                    ) {
+                        return;
+                    }
+                    let _ = event_tx.send(LoopEvent::TextDelta { delta: fallback });
+                    conversation.push(fallback_msg);
                     context_ledger.update_from_conversation(&conversation);
                     persist_context_state(&db_path, &session_id, &context_ledger);
-                    save_message(&db_path, &session_id, &fallback_msg);
                     if !title_generated {
                         maybe_generate_title(&conversation, &event_tx, &session_id, &db_path);
                     }
@@ -1931,19 +2034,28 @@ impl AgenticOrchestrator {
                     turn: iteration,
                     has_more: false,
                 });
+                let stop_reason = if landing.block_goal {
+                    LoopStopReason::LoopGuardTriggered
+                } else if active_goal {
+                    LoopStopReason::AwaitingInput
+                } else {
+                    LoopStopReason::Completed
+                };
+                if matches!(
+                    stop_reason,
+                    LoopStopReason::Completed | LoopStopReason::AwaitingInput
+                ) {
+                    if let Some(snapshot) = latest_keepalive_snapshot.take() {
+                        arm_session_cache_keepalive(&session_id, snapshot);
+                    }
+                }
                 finish_run(
                     attempt_progress_tracker.goal_id(),
                     &db_path,
                     &session_id,
                     &event_tx,
                     "idle",
-                    if landing.block_goal {
-                        LoopStopReason::LoopGuardTriggered
-                    } else if active_goal {
-                        LoopStopReason::AwaitingInput
-                    } else {
-                        LoopStopReason::Completed
-                    },
+                    stop_reason,
                 );
                 return;
             }
@@ -2031,6 +2143,9 @@ impl AgenticOrchestrator {
                                 return;
                             }
                             let _ = event_tx.send(LoopEvent::Error { error: "The Agent ended twice while the Goal was still active. The Goal is paused with its work preserved; completion was not verified.".into() });
+                            if let Some(snapshot) = latest_keepalive_snapshot.take() {
+                                arm_session_cache_keepalive(&session_id, snapshot);
+                            }
                             finish_run(
                                 attempt_progress_tracker.goal_id(),
                                 &db_path,
@@ -2077,17 +2192,23 @@ impl AgenticOrchestrator {
                         ),
                     });
                 }
+                let stop_reason = if goal_token_stop.is_some() {
+                    LoopStopReason::BudgetExhausted
+                } else {
+                    LoopStopReason::Completed
+                };
+                if stop_reason == LoopStopReason::Completed {
+                    if let Some(snapshot) = latest_keepalive_snapshot.take() {
+                        arm_session_cache_keepalive(&session_id, snapshot);
+                    }
+                }
                 finish_run(
                     attempt_progress_tracker.goal_id(),
                     &db_path,
                     &session_id,
                     &event_tx,
                     "idle",
-                    if goal_token_stop.is_some() {
-                        LoopStopReason::BudgetExhausted
-                    } else {
-                        LoopStopReason::Completed
-                    },
+                    stop_reason,
                 );
                 return;
             }
@@ -2202,10 +2323,25 @@ impl AgenticOrchestrator {
                     role: Role::User,
                     content: all_results,
                 };
+                let recovery = build_awaiting_input_recovery_state(
+                    ask_user_partial_assistant,
+                    ask_user_pending_interactions,
+                    permission_mode,
+                    execution_tool_allowlist.as_ref(),
+                );
+                if !commit_tool_checkpoint(
+                    attempt_progress_tracker.goal_id(),
+                    &db_path,
+                    &session_id,
+                    &event_tx,
+                    &tool_msg,
+                    Some(&recovery),
+                ) {
+                    return;
+                }
                 conversation.push(tool_msg.clone());
                 context_ledger.update_from_conversation(&conversation);
                 persist_context_state(&db_path, &session_id, &context_ledger);
-                save_message(&db_path, &session_id, &tool_msg);
 
                 let injected_steering = inject_pending_steering(
                     &mut input_inbox,
@@ -2253,30 +2389,14 @@ impl AgenticOrchestrator {
                         return;
                     }
                 }
-                let recovery = build_awaiting_input_recovery_state(
-                    ask_user_partial_assistant,
-                    ask_user_pending_interactions,
-                    permission_mode,
-                    execution_tool_allowlist.as_ref(),
-                );
-                if let Err(error) =
-                    persist_required_recovery_state(&db_path, &session_id, &recovery)
-                {
-                    fail_required_recovery_persistence(
-                        attempt_progress_tracker.goal_id(),
-                        &db_path,
-                        &session_id,
-                        &event_tx,
-                        &error,
-                    );
-                    return;
-                }
-
                 let _ = event_tx.send(LoopEvent::AwaitingInput {
                     tool_call_id: pending_ask_user_call.id.clone(),
                     tool_name: pending_ask_user_call.name.clone(),
                 });
 
+                if let Some(snapshot) = latest_keepalive_snapshot.take() {
+                    arm_session_cache_keepalive(&session_id, snapshot);
+                }
                 finish_run_preserving_recovery(
                     attempt_progress_tracker.goal_id(),
                     &db_path,
@@ -2288,21 +2408,14 @@ impl AgenticOrchestrator {
                 return;
             }
 
-            // Execute tools
+            // Execute tools (keep Anthropic prompt cache warm across long tool
+            // runs or supervised tool-approval waits, cancelling immediately on return).
             let tool_execution_partial_assistant =
                 build_partial_assistant_state(&result.recovery_checkpoint);
-            persist_recovery_state(
-                &db_path,
-                &session_id,
-                &build_recovery_state(
-                    &context_ledger,
-                    RecoveryStatus::ToolExecuting,
-                    None,
-                    None,
-                    tool_execution_partial_assistant.clone(),
-                ),
-            );
             set_agent_state(&db_path, &session_id, "tool_executing");
+            let tool_keepalive_guard = latest_keepalive_snapshot
+                .clone()
+                .and_then(CacheKeepaliveGuard::start_default);
             let tool_batch = executor::execute_tools(
                 &result.tool_calls,
                 &tool_registry,
@@ -2328,6 +2441,7 @@ impl AgenticOrchestrator {
                 Arc::clone(&file_observations),
             )
             .await;
+            drop(tool_keepalive_guard);
             work_mode = tool_batch.next_work_mode;
             let background_agent_started = tool_batch.background_agent_started;
             mode_tool_surface.refresh(
@@ -2459,6 +2573,16 @@ impl AgenticOrchestrator {
                 role: Role::User,
                 content: tool_results,
             };
+            if !commit_tool_checkpoint(
+                attempt_progress_tracker.goal_id(),
+                &db_path,
+                &session_id,
+                &event_tx,
+                &tool_msg,
+                None,
+            ) {
+                return;
+            }
             conversation.push(tool_msg.clone());
             super::progress::refresh_progress_feedback(
                 &mut conversation,
@@ -2478,8 +2602,6 @@ impl AgenticOrchestrator {
             );
             context_ledger.update_from_conversation(&conversation);
             persist_context_state(&db_path, &session_id, &context_ledger);
-            save_message(&db_path, &session_id, &tool_msg);
-            clear_recovery_state(&db_path, &session_id);
 
             if let Some(error) = attempt_accounting_error {
                 let _ = event_tx.send(LoopEvent::Error {
@@ -2627,18 +2749,26 @@ impl AgenticOrchestrator {
                 .then(|| finalize_explore_only_turn(&result.tool_calls, &tool_msg.content))
                 .flatten()
             {
-                let _ = event_tx.send(LoopEvent::TextDelta {
-                    delta: explore_summary.clone(),
-                });
-
                 let assistant_msg = ModelMessage {
                     role: Role::Assistant,
-                    content: vec![Content::text(explore_summary)],
+                    content: vec![Content::text(explore_summary.clone())],
                 };
-                conversation.push(assistant_msg.clone());
+                if !commit_assistant_message(
+                    attempt_progress_tracker.goal_id(),
+                    &db_path,
+                    &session_id,
+                    &event_tx,
+                    &assistant_msg,
+                ) {
+                    return;
+                }
+                let _ = event_tx.send(LoopEvent::TextDelta {
+                    delta: explore_summary,
+                });
+
+                conversation.push(assistant_msg);
                 context_ledger.update_from_conversation(&conversation);
                 persist_context_state(&db_path, &session_id, &context_ledger);
-                save_message(&db_path, &session_id, &assistant_msg);
 
                 if !title_generated {
                     maybe_generate_title(&conversation, &event_tx, &session_id, &db_path);
@@ -2651,6 +2781,9 @@ impl AgenticOrchestrator {
                     turn: iteration,
                     has_more: false,
                 });
+                if let Some(snapshot) = latest_keepalive_snapshot.take() {
+                    arm_session_cache_keepalive(&session_id, snapshot);
+                }
                 finish_run(
                     attempt_progress_tracker.goal_id(),
                     &db_path,
@@ -2921,7 +3054,8 @@ fn remove_validation_reminders(conversation: &mut Vec<ModelMessage>) {
 }
 
 fn is_mutation_call(call: &crate::ai::types::AiToolCall) -> bool {
-    let (name, arguments) = crate::tools::registry::effective_tool_call(&call.name, &call.arguments);
+    let (name, arguments) =
+        crate::tools::registry::effective_tool_call(&call.name, &call.arguments);
     match name {
         "edit" | "write" | "multiedit" | "apply_patch" => true,
         "spawn_agent" | "agent" => agent_call_requests_write(arguments),

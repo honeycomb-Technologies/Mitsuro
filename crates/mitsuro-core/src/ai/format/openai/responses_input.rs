@@ -15,7 +15,9 @@ fn responses_provider_tag(provider: ProviderId) -> &'static str {
         ProviderId::OpenRouter => "openrouter",
         ProviderId::MiniMax => "minimax",
         ProviderId::ZAi => "zai",
-        ProviderId::Exo
+        ProviderId::OpenCodeGo
+        | ProviderId::OpenCode
+        | ProviderId::Exo
         | ProviderId::Ollama
         | ProviderId::LmStudio
         | ProviderId::LlamaCpp

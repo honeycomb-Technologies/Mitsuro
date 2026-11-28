@@ -88,10 +88,7 @@ fn is_openai_reasoning_only_model(model_id: &str) -> bool {
         .next()
         .unwrap_or(model_id)
         .to_ascii_lowercase();
-    id.starts_with("o1")
-        || id.starts_with("o3")
-        || id.starts_with("o4")
-        || id.starts_with("gpt-5")
+    id.starts_with("o1") || id.starts_with("o3") || id.starts_with("o4") || id.starts_with("gpt-5")
 }
 
 /// Apply coding-safe sampling defaults for local/self-hosted OpenAI Chat

@@ -66,6 +66,11 @@ static MODEL_MAPPINGS: LazyLock<Vec<(ModelFamily, ProviderId, &'static str)>> =
                 "anthropic/claude-opus-5.5",
             ),
             (
+                ModelFamily::ClaudeOpus5_5,
+                ProviderId::OpenCode,
+                "claude-opus-5-5",
+            ),
+            (
                 ModelFamily::ClaudeSonnet5_5,
                 ProviderId::Anthropic,
                 "claude-sonnet-5-5",
@@ -76,6 +81,11 @@ static MODEL_MAPPINGS: LazyLock<Vec<(ModelFamily, ProviderId, &'static str)>> =
                 "anthropic/claude-sonnet-5.5",
             ),
             (
+                ModelFamily::ClaudeSonnet5_5,
+                ProviderId::OpenCode,
+                "claude-sonnet-5-5",
+            ),
+            (
                 ModelFamily::ClaudeHaiku5_5,
                 ProviderId::Anthropic,
                 "claude-haiku-5-5",
@@ -84,6 +94,11 @@ static MODEL_MAPPINGS: LazyLock<Vec<(ModelFamily, ProviderId, &'static str)>> =
                 ModelFamily::ClaudeHaiku5_5,
                 ProviderId::OpenRouter,
                 "anthropic/claude-haiku-5.5",
+            ),
+            (
+                ModelFamily::ClaudeHaiku5_5,
+                ProviderId::OpenCode,
+                "claude-haiku-5-5",
             ),
             (
                 ModelFamily::ClaudeFable5,
@@ -155,7 +170,11 @@ static MODEL_MAPPINGS: LazyLock<Vec<(ModelFamily, ProviderId, &'static str)>> =
                 ProviderId::OpenRouter,
                 "anthropic/claude-opus-4",
             ),
-            (ModelFamily::Gpt6_2Astra, ProviderId::OpenAI, "gpt-6.2-astra"),
+            (
+                ModelFamily::Gpt6_2Astra,
+                ProviderId::OpenAI,
+                "gpt-6.2-astra",
+            ),
             (
                 ModelFamily::Gpt6_2Astra,
                 ProviderId::OpenRouter,
@@ -167,7 +186,11 @@ static MODEL_MAPPINGS: LazyLock<Vec<(ModelFamily, ProviderId, &'static str)>> =
                 ProviderId::OpenRouter,
                 "openai/gpt-6.2-sol",
             ),
-            (ModelFamily::Gpt6_1Terra, ProviderId::OpenAI, "gpt-6.1-terra"),
+            (
+                ModelFamily::Gpt6_1Terra,
+                ProviderId::OpenAI,
+                "gpt-6.1-terra",
+            ),
             (
                 ModelFamily::Gpt6_1Terra,
                 ProviderId::OpenRouter,
@@ -253,15 +276,29 @@ static MODEL_MAPPINGS: LazyLock<Vec<(ModelFamily, ProviderId, &'static str)>> =
                 ProviderId::OpenRouter,
                 "minimax/minimax-m3",
             ),
+            (ModelFamily::MiniMaxM3, ProviderId::OpenCodeGo, "minimax-m3"),
+            (ModelFamily::MiniMaxM3, ProviderId::OpenCode, "minimax-m3"),
             (ModelFamily::Glm5_4, ProviderId::ZAi, "glm-5.4"),
             (ModelFamily::Glm5_4, ProviderId::OpenRouter, "z-ai/glm-5.4"),
             (ModelFamily::Glm5_3, ProviderId::ZAi, "glm-5.3"),
             (ModelFamily::Glm5_3, ProviderId::OpenRouter, "z-ai/glm-5.3"),
+            (ModelFamily::Glm5_3, ProviderId::OpenCodeGo, "glm-5.3"),
+            (ModelFamily::Glm5_3, ProviderId::OpenCode, "glm-5.3"),
             (ModelFamily::Glm5_3Flash, ProviderId::ZAi, "glm-5.3-flash"),
             (
                 ModelFamily::Glm5_3Flash,
                 ProviderId::OpenRouter,
                 "z-ai/glm-5.3-flash",
+            ),
+            (
+                ModelFamily::Glm5_3Flash,
+                ProviderId::OpenCodeGo,
+                "glm-5.3-flash",
+            ),
+            (
+                ModelFamily::Glm5_3Flash,
+                ProviderId::OpenCode,
+                "glm-5.3-flash",
             ),
             (ModelFamily::Glm5_2, ProviderId::ZAi, "glm-5.2"),
             (ModelFamily::Glm5_2, ProviderId::OpenRouter, "z-ai/glm-5.2"),

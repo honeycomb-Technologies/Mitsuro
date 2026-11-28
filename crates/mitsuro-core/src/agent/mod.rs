@@ -58,14 +58,19 @@ pub use context::{
 pub use hooks::{LoggingHook, PlanModeHook, SafetyHook};
 pub use loop_events::{LoopEvent, LoopInput, PlanTaskInfo, ProviderRequestSnapshot};
 pub use observability::{ProviderCallTraceContext, ProviderCallTraceOutcome};
-pub use orchestrator::OrchestratorServices;
+pub use orchestrator::{
+    plan_interrupted_tool_recovery, InterruptedToolRecoveryPlan, OrchestratorServices,
+};
 pub use pinch_context::{PinchContext, PinchContextInput};
 pub use progress::{ActionClass, ProgressGuardAction, ProgressGuardTelemetry, ProgressLedger};
-pub use run_spec::{RunContextMode, RunKernel, RunProvenance, RunSpec, RunSpecBuilder, RunSpecError};
+pub use run_spec::{
+    RunContextMode, RunKernel, RunProvenance, RunSpec, RunSpecBuilder, RunSpecError,
+};
 pub use state::{AgentConfig, RunBudget, RunBudgetResolution, RunBudgetSource};
 pub use subagent::{
-    ChildAgentRegistry, ChildCompletionEvent, SpawnAgentMode, SpawnAgentModel, SpawnAgentOutput,
-    SpawnAgentRequest, WorktreeDiffSummary,
+    parse_child_completion_text, ChildAgentRegistry, ChildAgentSnapshot, ChildAgentStatus,
+    ChildCompletionEvent, ParsedChildCompletion, SpawnAgentMode, SpawnAgentModel, SpawnAgentOutput,
+    SpawnAgentRequest, WorktreeDiffSummary, BACKGROUND_AGENT_COMPLETE_PREFIX,
 };
 pub use summarizer::{generate_summary, SummarizationResult};
 pub use user_hooks::{

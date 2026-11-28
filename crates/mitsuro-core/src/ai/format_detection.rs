@@ -29,6 +29,9 @@ pub fn detect_api_format(provider: ProviderId, model: &str) -> ApiFormat {
 
     match provider {
         ProviderId::Grok => ApiFormat::OpenAIResponses,
+        ProviderId::OpenCodeGo | ProviderId::OpenCode => {
+            super::opencode_catalog::detect_opencode_api_format(model)
+        }
         ProviderId::OpenAI
         | ProviderId::ZAi
         | ProviderId::Exo
@@ -87,5 +90,25 @@ mod tests {
             detect_api_format(ProviderId::ZAi, "GLM-5"),
             ApiFormat::OpenAI
         ));
+    }
+
+    #[test]
+    fn test_detect_api_format_opencode_providers() {
+        assert_eq!(
+            detect_api_format(ProviderId::OpenCodeGo, "glm-5.3"),
+            ApiFormat::OpenAI
+        );
+        assert_eq!(
+            detect_api_format(ProviderId::OpenCode, "claude-opus-5-5"),
+            ApiFormat::Anthropic
+        );
+        assert_eq!(
+            detect_api_format(ProviderId::OpenCode, "gpt-6.1-sol"),
+            ApiFormat::OpenAIResponses
+        );
+        assert_eq!(
+            detect_api_format(ProviderId::OpenCode, "gemini-3.8-flash"),
+            ApiFormat::Google
+        );
     }
 }

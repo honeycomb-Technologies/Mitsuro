@@ -90,6 +90,21 @@ pub(crate) async fn execute_tools(
             continue;
         }
 
+        // Mid-batch steering preemption (Pi pattern): once at least one tool call
+        // in this batch has completed, skip remaining queued calls if the user
+        // sent a steering directive so the orchestrator can redirect immediately
+        // while keeping every ToolUse paired with a ToolResult.
+        if !results.is_empty() && input_inbox.has_pending_steering() {
+            for remaining in &tool_calls[call_index..] {
+                let skipped = ToolResult::error_with_code(
+                    "skipped_due_to_steering",
+                    "Skipped remaining tool call because the user sent a steering message.",
+                );
+                results.push(tool_control.publish_result(remaining, &skipped, event_tx));
+            }
+            break;
+        }
+
         // Treat the frozen provider request as an execution capability. A
         // provider may hallucinate a registered tool that was not included in
         // this run's schema; reject it before approvals, recovery
@@ -226,7 +241,11 @@ pub(crate) async fn execute_tools(
                 for (parallel_call, result) in parallel_calls.iter().zip(batch_results.iter()) {
                     background_agent_started |=
                         successful_background_agent_start(parallel_call, result);
-                    results.push(tool_control.publish_result(parallel_call, result, event_tx));
+                    results.extend(tool_control.publish_result_blocks(
+                        parallel_call,
+                        result,
+                        event_tx,
+                    ));
                 }
                 parallel_calls_to_skip = parallel_calls.len() - 1;
                 continue;
@@ -433,7 +452,7 @@ pub(crate) async fn execute_tools(
         };
 
         background_agent_started |= successful_background_agent_start(call, &result);
-        results.push(tool_control.publish_result(call, &result, event_tx));
+        results.extend(tool_control.publish_result_blocks(call, &result, event_tx));
     }
 
     ToolExecutionBatch {
@@ -1502,5 +1521,136 @@ mod tests {
             loaded.partial_assistant.tool_calls[0].arguments.value["file_path"],
             "src/lib.rs"
         );
+    }
+
+    #[tokio::test]
+    async fn mid_batch_steering_skips_remaining_sequential_tools_without_cancelling() {
+        struct SteeringProbeTool {
+            name: &'static str,
+            hits: Arc<AtomicUsize>,
+            steer_tx: Option<mpsc::UnboundedSender<LoopInput>>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::tools::registry::Tool for SteeringProbeTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+
+            fn description(&self) -> &str {
+                "probe sequential tool execution with steering"
+            }
+
+            fn parameters_schema(&self) -> serde_json::Value {
+                json!({"type": "object"})
+            }
+
+            async fn execute(
+                &self,
+                _params: serde_json::Value,
+                _ctx: &crate::tools::registry::ToolContext,
+            ) -> ToolResult {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = &self.steer_tx {
+                    let _ = tx.send(LoopInput::Steer {
+                        pending_id: Some("steer-1".into()),
+                        content: vec![Content::text("switch to plan B".into())],
+                    });
+                }
+                ToolResult::success_data(json!({"ran": self.name}))
+            }
+        }
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let registry = Arc::new(ToolRegistry::new());
+        let first_hits = Arc::new(AtomicUsize::new(0));
+        let second_hits = Arc::new(AtomicUsize::new(0));
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+
+        // Use write-classified names so they execute sequentially rather than in parallel.
+        registry
+            .register(Arc::new(SteeringProbeTool {
+                name: "probe_first_write",
+                hits: Arc::clone(&first_hits),
+                steer_tx: Some(input_tx),
+            }))
+            .await;
+        registry
+            .register(Arc::new(SteeringProbeTool {
+                name: "probe_second_write",
+                hits: Arc::clone(&second_hits),
+                steer_tx: None,
+            }))
+            .await;
+
+        let ai_client = Arc::new(AiClient::new(Default::default(), String::new()));
+        let process_registry = Arc::new(ProcessRegistry::new());
+        let skills_manager = Arc::new(tokio::sync::RwLock::new(SkillsManager::new(
+            temp_dir.path().join("skills"),
+            None,
+        )));
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut input_inbox = LoopInputInbox::new(input_rx);
+        let advertised = HashSet::from([
+            "probe_first_write".to_string(),
+            "probe_second_write".to_string(),
+        ]);
+        let calls = vec![
+            AiToolCall {
+                id: "call-1".into(),
+                name: "probe_first_write".into(),
+                arguments: json!({}),
+            },
+            AiToolCall {
+                id: "call-2".into(),
+                name: "probe_second_write".into(),
+                arguments: json!({}),
+            },
+        ];
+
+        let batch = execute_tools(
+            &calls,
+            &registry,
+            &ai_client,
+            temp_dir.path(),
+            Some(temp_dir.path()),
+            &process_registry,
+            &skills_manager,
+            "steer-session",
+            &temp_dir.path().join("steer.db"),
+            None,
+            PermissionMode::Autonomous,
+            WorkMode::Build,
+            None,
+            &event_tx,
+            None,
+            &mut input_inbox,
+            None,
+            None,
+            &advertised,
+            None,
+            None,
+            Arc::new(FileObservationTracker::new()),
+        )
+        .await;
+
+        assert!(!batch.cancelled);
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(batch.results.len(), 2);
+        match &batch.results[1] {
+            Content::ToolResult {
+                tool_use_id,
+                output,
+                is_error,
+            } => {
+                assert_eq!(tool_use_id, "call-2");
+                assert_eq!(output["error_code"], "skipped_due_to_steering");
+                assert_eq!(*is_error, Some(true));
+            }
+            other => panic!("unexpected second result: {other:?}"),
+        }
+        // Steering message remains intact in the inbox for the orchestrator to inject.
+        assert_eq!(input_inbox.take_steering().len(), 1);
     }
 }

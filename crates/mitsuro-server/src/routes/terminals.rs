@@ -1408,9 +1408,12 @@ mod tests {
 
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(outside.path(), root.path().join("escape"))
+            // A nested symlink inside a project must never escape the allowed root.
+            std::os::unix::fs::symlink(outside.path(), project.join("escape"))
                 .expect("symlink should be created");
-            assert!(resolve_terminal_working_dir(&user, root.path(), Some("escape")).is_err());
+            assert!(
+                resolve_terminal_working_dir(&user, root.path(), Some("project/escape")).is_err()
+            );
         }
     }
 

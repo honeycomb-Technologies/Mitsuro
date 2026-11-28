@@ -11,6 +11,14 @@ use uuid::Uuid;
 
 use crate::scheduler::{canonical_timestamp, parse_timezone, DstPolicy, RecurrenceV1};
 use crate::storage::Database;
+use crate::SessionManager;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct ScheduledOccurrence {
+    pub session_id: String,
+    pub schedule: Schedule,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,19 +111,29 @@ fn default_timezone() -> String {
 const COLUMNS: &str = "id, owner_user_id, title, prompt, project_dir, recurrence_json, timezone, dst_policy_json, status, model, next_fire_at, last_fired_at, last_session_id, last_error, created_at, updated_at";
 
 pub struct ScheduleStore {
-    db: Database,
+    manager: SessionManager,
 }
 
 impl ScheduleStore {
     pub fn new(db: Database) -> Self {
-        Self { db }
+        Self {
+            manager: SessionManager::new(db),
+        }
     }
 
     pub fn create(
         &self,
         owner_user_id: Option<&str>,
         input: CreateScheduleInput,
+        allowed_root: &Path,
+        base: &Path,
     ) -> Result<Schedule> {
+        let root = allowed_root.canonicalize()?;
+        let base = base.canonicalize()?;
+        let working = checked_directory(
+            &root,
+            input.project_dir.as_deref().map(Path::new).unwrap_or(&base),
+        )?;
         let title = input.title.trim();
         let prompt = input.prompt.trim();
         if title.is_empty() {
@@ -143,7 +161,9 @@ impl ScheduleStore {
             owner_user_id: owner_user_id.map(ToOwned::to_owned),
             title: title.to_string(),
             prompt: prompt.to_string(),
-            project_dir: input.project_dir.filter(|dir| !dir.trim().is_empty()),
+            project_dir: input
+                .project_dir
+                .map(|_| working.to_string_lossy().into_owned()),
             recurrence: input.recurrence,
             timezone: input.timezone,
             dst_policy: input.dst_policy,
@@ -159,7 +179,8 @@ impl ScheduleStore {
 
         let recurrence_json = serde_json::to_string(&schedule.recurrence)?;
         let dst_policy_json = serde_json::to_string(&schedule.dst_policy)?;
-        self.db.conn().execute(
+        let tx = self.transaction()?;
+        tx.execute(
             "INSERT INTO schedules (
                 id, owner_user_id, title, prompt, project_dir, recurrence_json,
                 timezone, dst_policy_json, status, model, next_fire_at,
@@ -186,14 +207,47 @@ impl ScheduleStore {
                 schedule.updated_at,
             ],
         )?;
+        tx.execute(
+            "INSERT INTO schedule_scopes(schedule_id, root, base) VALUES (?1, ?2, ?3)",
+            params![
+                schedule.id,
+                root.to_str().context("non-UTF8 schedule root")?,
+                base.to_str().context("non-UTF8 schedule base")?
+            ],
+        )?;
+        tx.commit()?;
         Ok(schedule)
     }
 
+    fn transaction(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            self.manager.db().conn(),
+            TransactionBehavior::Immediate,
+        )?)
+    }
+
+    pub fn working_dir(&self, schedule: &Schedule) -> Result<PathBuf> {
+        let (root, base): (String, String) = self
+            .manager
+            .db()
+            .conn()
+            .query_row(
+                "SELECT root, base FROM schedule_scopes WHERE schedule_id=?1",
+                [&schedule.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .context("Schedule has no trusted workspace scope; recreate it")?;
+        checked_directory(
+            Path::new(&root),
+            Path::new(schedule.project_dir.as_deref().unwrap_or(&base)),
+        )
+    }
+
     pub fn get(&self, id: &str, owner_user_id: Option<&str>) -> Result<Option<Schedule>> {
-        let sql = format!(
-            "SELECT {COLUMNS} FROM schedules WHERE id = ?1 AND owner_user_id IS ?2"
-        );
-        self.db
+        let sql = format!("SELECT {COLUMNS} FROM schedules WHERE id = ?1 AND owner_user_id IS ?2");
+        self.manager
+            .db()
             .conn()
             .query_row(&sql, params![id, owner_user_id], map_schedule)
             .optional()
@@ -214,7 +268,7 @@ impl ScheduleStore {
                 updated_at DESC
              LIMIT ?2"
         );
-        let mut stmt = self.db.conn().prepare(&sql)?;
+        let mut stmt = self.manager.db().conn().prepare(&sql)?;
         let rows = stmt.query_map(params![owner_user_id, limit as i64], map_schedule)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("listing schedules")
@@ -245,6 +299,15 @@ impl ScheduleStore {
         }
         if let Some(project_dir) = input.project_dir {
             schedule.project_dir = project_dir.filter(|dir| !dir.trim().is_empty());
+            let validated = self.working_dir(&schedule)?;
+            if schedule.project_dir.is_some() {
+                schedule.project_dir = Some(
+                    validated
+                        .to_str()
+                        .context("non-UTF8 project directory")?
+                        .to_owned(),
+                );
+            }
         }
         let mut recompute_next = false;
         if let Some(recurrence) = input.recurrence {
@@ -280,7 +343,7 @@ impl ScheduleStore {
 
         let recurrence_json = serde_json::to_string(&schedule.recurrence)?;
         let dst_policy_json = serde_json::to_string(&schedule.dst_policy)?;
-        self.db.conn().execute(
+        self.manager.db().conn().execute(
             "UPDATE schedules
              SET title = ?1, prompt = ?2, project_dir = ?3, recurrence_json = ?4,
                  timezone = ?5, dst_policy_json = ?6, status = ?7, model = ?8,
@@ -331,7 +394,7 @@ impl ScheduleStore {
         };
         schedule.updated_at = canonical_timestamp(now);
 
-        self.db.conn().execute(
+        self.manager.db().conn().execute(
             "UPDATE schedules
              SET status = ?1, next_fire_at = ?2, updated_at = ?3
              WHERE id = ?4 AND owner_user_id IS ?5",
@@ -347,7 +410,7 @@ impl ScheduleStore {
     }
 
     pub fn delete(&self, id: &str, owner_user_id: Option<&str>) -> Result<bool> {
-        let affected = self.db.conn().execute(
+        let affected = self.manager.db().conn().execute(
             "DELETE FROM schedules WHERE id = ?1 AND owner_user_id IS ?2",
             params![id, owner_user_id],
         )?;
@@ -361,8 +424,9 @@ impl ScheduleStore {
             return Ok(Vec::new());
         }
         let now_str = canonical_timestamp(now);
-        let tx = Transaction::new_unchecked(self.db.conn(), TransactionBehavior::Immediate)
-            .context("beginning schedule claim transaction")?;
+        let tx =
+            Transaction::new_unchecked(self.manager.db().conn(), TransactionBehavior::Immediate)
+                .context("beginning schedule claim transaction")?;
         let due = {
             let sql = format!(
                 "SELECT {COLUMNS}
@@ -417,7 +481,7 @@ impl ScheduleStore {
         error: Option<&str>,
     ) -> Result<()> {
         let now_str = canonical_timestamp(Utc::now());
-        self.db.conn().execute(
+        self.manager.db().conn().execute(
             "UPDATE schedules
              SET last_session_id = COALESCE(?1, last_session_id),
                  last_error = ?2,
@@ -427,6 +491,23 @@ impl ScheduleStore {
         )?;
         Ok(())
     }
+}
+
+fn checked_directory(root: &Path, target: &Path) -> Result<PathBuf> {
+    anyhow::ensure!(
+        root.is_absolute() && target.is_absolute(),
+        "schedule workspace must be absolute"
+    );
+    anyhow::ensure!(
+        root.canonicalize()? == root,
+        "schedule workspace root changed"
+    );
+    let canonical = target.canonicalize()?;
+    anyhow::ensure!(
+        canonical.is_dir() && canonical.starts_with(root),
+        "schedule workspace outside trusted root or not a directory"
+    );
+    Ok(canonical)
 }
 
 fn map_schedule(row: &Row<'_>) -> rusqlite::Result<Schedule> {
@@ -485,14 +566,16 @@ mod tests {
 
     #[test]
     fn create_list_update_pause_resume_and_delete_schedule() {
-        let (store, _dir) = test_store();
+        let (store, dir) = test_store();
+        let demo_dir = dir.path().join("demo");
+        std::fs::create_dir_all(&demo_dir).expect("demo dir");
         let created = store
             .create(
                 Some("alice"),
                 CreateScheduleInput {
                     title: "Morning check".to_string(),
                     prompt: "Review git status and failing tests".to_string(),
-                    project_dir: Some("/tmp/demo".to_string()),
+                    project_dir: Some(demo_dir.to_string_lossy().into_owned()),
                     recurrence: RecurrenceV1::Daily {
                         start_date: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
                         time: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
@@ -501,6 +584,8 @@ mod tests {
                     dst_policy: DstPolicy::default(),
                     model: None,
                 },
+                dir.path(),
+                dir.path(),
             )
             .expect("create should succeed");
 
@@ -542,7 +627,7 @@ mod tests {
 
     #[test]
     fn claim_due_fires_once_and_completes_one_shot_schedule() {
-        let (store, _dir) = test_store();
+        let (store, dir) = test_store();
         let fire_at = Utc::now() + Duration::seconds(30);
         let created = store
             .create(
@@ -556,14 +641,14 @@ mod tests {
                     dst_policy: DstPolicy::default(),
                     model: None,
                 },
+                dir.path(),
+                dir.path(),
             )
             .expect("create one-shot");
 
         assert!(store.claim_due(Utc::now(), 10).unwrap().is_empty());
 
-        let claimed = store
-            .claim_due(fire_at + Duration::seconds(1), 10)
-            .unwrap();
+        let claimed = store.claim_due(fire_at + Duration::seconds(1), 10).unwrap();
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].id, created.id);
         assert_eq!(claimed[0].status, ScheduleStatus::Completed);

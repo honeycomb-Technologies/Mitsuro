@@ -448,6 +448,26 @@ fn create_ai_client_for_provider_with_metadata(
             };
             (config, api_key)
         }
+        opencode if opencode.is_opencode() => {
+            let api_key = auth
+                .or_else(|| match opencode {
+                    ProviderId::OpenCodeGo => std::env::var("OPENCODE_API_KEY").ok(),
+                    ProviderId::OpenCode => std::env::var("OPENCODE_CONSOLE_API_KEY").ok(),
+                    _ => None,
+                })
+                .filter(|key| !key.trim().is_empty());
+            let Some(api_key) = api_key else {
+                tracing::warn!(
+                    "No credentials found for provider {}; chat API will be unavailable until credentials are configured",
+                    opencode
+                );
+                return None;
+            };
+            let config = metadata
+                .map(AiClientConfig::for_opencode_with_metadata)
+                .unwrap_or_else(|| AiClientConfig::for_opencode(opencode, &model));
+            (config, api_key)
+        }
         local if local.is_local() => {
             let Some(root_url) = credentials.resolve_endpoint(&local) else {
                 tracing::warn!(

@@ -9238,7 +9238,8 @@ impl Database {
                             Some(id) => id,
                             None => {
                                 let id = uuid::Uuid::new_v4().to_string();
-                                let name = crate::storage::projects::derive_project_name(&root_path);
+                                let name =
+                                    crate::storage::projects::derive_project_name(&root_path);
                                 tx.execute(
                                     "INSERT INTO projects (
                                         id, name, root_path, default_branch, settings_json,
@@ -9265,61 +9266,7 @@ impl Database {
                 }
             }
 
-            // Attach delete trigger and backfill `messages_fts` if `messages` exists.
-            let messages_exists: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
-                [],
-                |row| row.get(0),
-            )?;
-            if messages_exists > 0 {
-                tx.execute_batch(
-                    r#"
-                    CREATE TRIGGER IF NOT EXISTS trg_messages_fts_delete
-                    AFTER DELETE ON messages
-                    BEGIN
-                        DELETE FROM messages_fts WHERE message_id = OLD.id;
-                    END;
-                    "#,
-                )?;
-
-                let message_cols: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM pragma_table_info('messages')
-                      WHERE name IN ('id', 'session_id', 'role', 'content', 'created_at')",
-                    [],
-                    |row| row.get(0),
-                )?;
-                if message_cols == 5 {
-                    let rows: Vec<(i64, String, String, String, String)> = {
-                        let mut stmt = tx.prepare(
-                            "SELECT id, session_id, role, content, created_at
-                               FROM messages
-                              WHERE role IN ('user', 'assistant')
-                              ORDER BY id ASC",
-                        )?;
-                        let mapped = stmt.query_map([], |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, String>(4)?,
-                            ))
-                        })?;
-                        mapped.collect::<rusqlite::Result<Vec<_>>>()?
-                    };
-                    for (message_id, session_id, role, content, created_at) in rows {
-                        crate::storage::messages::upsert_message_fts_on_conn(
-                            &tx,
-                            message_id,
-                            &session_id,
-                            &role,
-                            &content,
-                            &created_at,
-                        )?;
-                    }
-                }
-            }
-
+            // The derived search projection is rebuilt once in migration 90.
             tx.execute(
                 "INSERT OR IGNORE INTO schema_version (version) VALUES (82)",
                 [],
@@ -9498,7 +9445,8 @@ impl Database {
                             Some(id) => id,
                             None => {
                                 let id = uuid::Uuid::new_v4().to_string();
-                                let name = crate::storage::projects::derive_project_name(&root_path);
+                                let name =
+                                    crate::storage::projects::derive_project_name(&root_path);
                                 tx.execute(
                                     "INSERT INTO projects (
                                         id, name, root_path, default_branch, settings_json,
@@ -9525,66 +9473,251 @@ impl Database {
                 }
             }
 
-            let messages_exists: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
+            // The derived search projection is rebuilt once in migration 90.
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_version (version) VALUES (88)",
                 [],
-                |row| row.get(0),
             )?;
-            if messages_exists > 0 {
+            tx.commit()?;
+        }
+
+        // Legacy rows deliberately receive no inferred workspace authority.
+        if current_version < 89 {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schedule_scopes (
+                schedule_id TEXT PRIMARY KEY REFERENCES schedules(id) ON DELETE CASCADE,
+                root TEXT NOT NULL, base TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS schedule_occurrences (
+                session_id TEXT PRIMARY KEY,
+                schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+                due_at TEXT, snapshot TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('pending','dispatched','finished','failed')),
+                error TEXT, UNIQUE(schedule_id, due_at)
+            );
+            CREATE INDEX IF NOT EXISTS idx_schedule_occurrences_pending
+                ON schedule_occurrences(state) WHERE state = 'pending';
+            INSERT OR IGNORE INTO schema_version(version) VALUES (89);",
+            )?;
+            tx.commit()?;
+        }
+
+        // Replace the old FTS rowids, which were assigned independently of
+        // canonical message IDs. Never mix old and new keys outside this tx.
+        if current_version < 90 {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            if Self::column_exists(&tx, "messages", "id") {
                 tx.execute_batch(
-                    r#"
-                    CREATE TRIGGER IF NOT EXISTS trg_messages_fts_delete
-                    AFTER DELETE ON messages
-                    BEGIN
-                        DELETE FROM messages_fts WHERE message_id = OLD.id;
-                    END;
-                    "#,
+                    "DROP TRIGGER IF EXISTS trg_messages_fts_delete;
+                     CREATE TRIGGER trg_messages_fts_delete AFTER DELETE ON messages BEGIN
+                         DELETE FROM messages_fts WHERE rowid = OLD.id;
+                     END;",
                 )?;
-                let fts_count: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM messages_fts",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let message_cols: i64 = tx.query_row(
+                let canonical_columns: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM pragma_table_info('messages')
                       WHERE name IN ('id', 'session_id', 'role', 'content', 'created_at')",
                     [],
                     |row| row.get(0),
                 )?;
-                if fts_count == 0 && message_cols == 5 {
-                    let rows: Vec<(i64, String, String, String, String)> = {
-                        let mut stmt = tx.prepare(
-                            "SELECT id, session_id, role, content, created_at
-                               FROM messages
-                              WHERE role IN ('user', 'assistant')
-                              ORDER BY id ASC",
-                        )?;
-                        let mapped = stmt.query_map([], |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, String>(4)?,
-                            ))
-                        })?;
-                        mapped.collect::<rusqlite::Result<Vec<_>>>()?
-                    };
-                    for (message_id, session_id, role, content, created_at) in rows {
-                        crate::storage::messages::upsert_message_fts_on_conn(
-                            &tx,
-                            message_id,
-                            &session_id,
-                            &role,
-                            &content,
-                            &created_at,
+                if canonical_columns == 5 {
+                    crate::storage::messages::rebuild_message_fts_on_conn(&tx)?;
+                }
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_version (version) VALUES (90)",
+                [],
+            )?;
+            tx.commit()?;
+        }
+
+        // Migration 91: Tree-structured session messages (`parent_message_id`,
+        // `entry_kind`, `compaction_checkpoint_id`) and active branch leaf
+        // pointer (`sessions.active_leaf_id`), backfilling existing linear
+        // histories in-place without deleting or reordering any rows.
+        if current_version < 91 {
+            info!("Running migration 91: tree-structured session messages and active_leaf_id");
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+                .context("acquiring migration 91 lock")?;
+            let has_messages = Self::table_exists(&tx, "messages");
+            let has_sessions = Self::table_exists(&tx, "sessions");
+
+            if has_messages {
+                if !Self::column_exists(&tx, "messages", "parent_message_id") {
+                    tx.execute(
+                        "ALTER TABLE messages ADD COLUMN parent_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL",
+                        [],
+                    )
+                    .context("Migration 91: adding messages.parent_message_id")?;
+                }
+                if !Self::column_exists(&tx, "messages", "entry_kind") {
+                    tx.execute(
+                        "ALTER TABLE messages ADD COLUMN entry_kind TEXT NOT NULL DEFAULT 'message'",
+                        [],
+                    )
+                    .context("Migration 91: adding messages.entry_kind")?;
+                }
+                if !Self::column_exists(&tx, "messages", "compaction_checkpoint_id") {
+                    tx.execute(
+                        "ALTER TABLE messages ADD COLUMN compaction_checkpoint_id TEXT",
+                        [],
+                    )
+                    .context("Migration 91: adding messages.compaction_checkpoint_id")?;
+                }
+                tx.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_messages_session_parent
+                        ON messages(session_id, parent_message_id, id)",
+                    [],
+                )
+                .context("Migration 91: creating idx_messages_session_parent")?;
+
+                // Backfill existing canonical messages into linear parent chains.
+                let canonical_rows: Vec<(String, i64)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT session_id, id
+                           FROM messages
+                          WHERE role NOT LIKE 'pending_user:%'
+                          ORDER BY session_id ASC, id ASC",
+                    )?;
+                    let rows = stmt.query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+
+                let mut prev_session: Option<String> = None;
+                let mut prev_id: Option<i64> = None;
+                let mut session_leaves: Vec<(String, i64)> = Vec::new();
+                for (session_id, msg_id) in canonical_rows {
+                    if prev_session.as_deref() == Some(session_id.as_str()) {
+                        if let Some(parent_id) = prev_id {
+                            tx.execute(
+                                "UPDATE messages
+                                    SET parent_message_id = ?1
+                                  WHERE id = ?2 AND parent_message_id IS NULL",
+                                params![parent_id, msg_id],
+                            )?;
+                        }
+                        if let Some(last) = session_leaves.last_mut() {
+                            last.1 = msg_id;
+                        }
+                    } else {
+                        session_leaves.push((session_id.clone(), msg_id));
+                        prev_session = Some(session_id);
+                    }
+                    prev_id = Some(msg_id);
+                }
+
+                if has_sessions {
+                    if !Self::column_exists(&tx, "sessions", "active_leaf_id") {
+                        tx.execute(
+                            "ALTER TABLE sessions ADD COLUMN active_leaf_id INTEGER REFERENCES messages(id) ON DELETE SET NULL",
+                            [],
+                        )
+                        .context("Migration 91: adding sessions.active_leaf_id")?;
+                    }
+                    for (session_id, leaf_id) in session_leaves {
+                        tx.execute(
+                            "UPDATE sessions
+                                SET active_leaf_id = ?1
+                              WHERE id = ?2 AND active_leaf_id IS NULL",
+                            params![leaf_id, session_id],
                         )?;
                     }
                 }
+            } else if has_sessions && !Self::column_exists(&tx, "sessions", "active_leaf_id") {
+                tx.execute("ALTER TABLE sessions ADD COLUMN active_leaf_id INTEGER", [])
+                    .context("Migration 91: adding sessions.active_leaf_id")?;
             }
 
             tx.execute(
-                "INSERT OR IGNORE INTO schema_version (version) VALUES (88)",
+                "INSERT OR IGNORE INTO schema_version (version) VALUES (91)",
+                [],
+            )?;
+            tx.commit()?;
+        }
+
+        // Migration 92: Unified durable wait / alarm table (`session_waits`)
+        // supporting timer, child_run, process, and webhook wakes across restarts.
+        if current_version < 92 {
+            info!("Running migration 92: unified durable session_waits table");
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+                .context("acquiring migration 92 lock")?;
+            tx.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS session_waits (
+                    wait_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL
+                        CHECK (kind IN ('timer', 'child_run', 'process', 'webhook')),
+                    target_id TEXT,
+                    wake_at TEXT,
+                    payload_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(payload_json)),
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'fired', 'cancelled', 'expired')),
+                    fired_at TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_session_waits_due
+                    ON session_waits(status, wake_at)
+                    WHERE status = 'pending' AND wake_at IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_session_waits_session_status
+                    ON session_waits(session_id, status, created_at ASC);
+                CREATE INDEX IF NOT EXISTS idx_session_waits_target
+                    ON session_waits(kind, target_id, status)
+                    WHERE target_id IS NOT NULL;
+                "#,
+            )
+            .context("Migration 92: creating session_waits table and indexes")?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_version (version) VALUES (92)",
+                [],
+            )?;
+            tx.commit()?;
+        }
+
+        // Migration 93: Live cross-surface composer drafts (`session_drafts`)
+        // and global/per-directory continuity pointers (`workspace_continuity`).
+        if current_version < 93 {
+            info!("Running migration 93: session_drafts and workspace_continuity tables");
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+                .context("acquiring migration 93 lock")?;
+            tx.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS session_drafts (
+                    draft_key TEXT PRIMARY KEY,
+                    session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+                    user_id TEXT,
+                    text TEXT NOT NULL DEFAULT '',
+                    revision INTEGER NOT NULL DEFAULT 0,
+                    cursor_offset INTEGER,
+                    updated_by_client_id TEXT,
+                    updated_by_surface TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_session_drafts_session
+                    ON session_drafts(session_id)
+                    WHERE session_id IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_session_drafts_user_updated
+                    ON session_drafts(user_id, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS workspace_continuity (
+                    scope_key TEXT PRIMARY KEY,
+                    user_id TEXT,
+                    working_dir TEXT,
+                    active_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+                    active_surface TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_workspace_continuity_user
+                    ON workspace_continuity(user_id, updated_at DESC);
+                "#,
+            )
+            .context("Migration 93: creating session_drafts and workspace_continuity tables")?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_version (version) VALUES (93)",
                 [],
             )?;
             tx.commit()?;
@@ -9962,9 +10095,9 @@ mod delegation_event_migration_tests {
             .list_for_owner(None)
             .expect("list projects after v88 upgrade");
         assert!(projects.iter().any(|p| p.id == "system" && p.is_system));
-        assert!(projects
-            .iter()
-            .any(|p| p.root_path.as_deref() == Some("/home/user/Work/Mitsuro") && p.thread_count == 1));
+        assert!(projects.iter().any(
+            |p| p.root_path.as_deref() == Some("/home/user/Work/Mitsuro") && p.thread_count == 1
+        ));
 
         let hits = crate::storage::search_threads_fts(
             &db,
@@ -9978,5 +10111,108 @@ mod delegation_event_migration_tests {
         .expect("fts search on upgraded v87 db");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "s-old");
+    }
+
+    #[test]
+    fn migrations_91_and_92_backfill_message_tree_and_create_session_waits() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let db_path = temp_dir.path().join("migration-91-92.db");
+        let fixture = Connection::open(&db_path).expect("open v90 fixture");
+        fixture
+            .execute_batch(
+                r#"
+                CREATE TABLE schema_version (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                INSERT INTO schema_version (version) VALUES (90);
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO sessions (id, title, created_at, updated_at)
+                VALUES ('s-tree', 'Linear History', '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z');
+                INSERT INTO messages (session_id, role, content, created_at)
+                VALUES
+                    ('s-tree', 'user', '[{"type":"text","text":"m1"}]', '2026-11-27T00:00:01Z'),
+                    ('s-tree', 'assistant', '[{"type":"text","text":"m2"}]', '2026-11-27T00:00:02Z'),
+                    ('s-tree', 'pending_user:p1', '[{"type":"text","text":"queued"}]', '2026-11-27T00:00:03Z'),
+                    ('s-tree', 'user', '[{"type":"text","text":"m3"}]', '2026-11-27T00:00:04Z');
+                "#,
+            )
+            .expect("seed v90 db");
+        drop(fixture);
+
+        let db = Database::new(&db_path).expect("upgrade v90 db to 92");
+        assert_eq!(db.get_schema_version(), SCHEMA_VERSION);
+
+        let leaf: Option<i64> = db
+            .conn()
+            .query_row(
+                "SELECT active_leaf_id FROM sessions WHERE id = 's-tree'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read active_leaf_id");
+        assert_eq!(leaf, Some(4));
+
+        let parents: Vec<(i64, Option<i64>, String)> = {
+            let mut stmt = db
+                .conn()
+                .prepare("SELECT id, parent_message_id, entry_kind FROM messages ORDER BY id ASC")
+                .expect("prepare");
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .expect("query")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("collect")
+        };
+        assert_eq!(
+            parents,
+            vec![
+                (1, None, "message".to_string()),
+                (2, Some(1), "message".to_string()),
+                (3, None, "message".to_string()), // pending_user stays unlinked
+                (4, Some(2), "message".to_string()),
+            ]
+        );
+
+        let waits_table_exists: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_waits'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check session_waits");
+        assert_eq!(waits_table_exists, 1);
+
+        let drafts_table_exists: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_drafts'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check session_drafts");
+        assert_eq!(drafts_table_exists, 1);
+
+        let continuity_table_exists: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'workspace_continuity'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check workspace_continuity");
+        assert_eq!(continuity_table_exists, 1);
     }
 }

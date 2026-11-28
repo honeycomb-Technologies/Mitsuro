@@ -1,9 +1,7 @@
 use serde_json::json;
 
 use crate::storage::reports::{promote_report_content, CreateReportInput};
-use crate::storage::{
-    refresh_current_snapshot, Database, MemoryStore, MemoryType, ReportStore,
-};
+use crate::storage::{refresh_current_snapshot, Database, MemoryStore, MemoryType, ReportStore};
 use crate::tools::registry::{ToolContext, ToolResult};
 
 use super::{resolve_reader_scope, Params};

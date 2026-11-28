@@ -123,18 +123,22 @@ impl AgentStreamHub {
         stream.generation
     }
 
-    pub(crate) fn publish(&mut self, session_id: &str, generation: u64, event: AgenticEvent) {
-        let Some(stream) = self.sessions.get_mut(session_id) else {
-            return;
-        };
+    pub(crate) fn publish(
+        &mut self,
+        session_id: &str,
+        generation: u64,
+        event: AgenticEvent,
+    ) -> Option<u64> {
+        let stream = self.sessions.get_mut(session_id)?;
         if stream.generation != generation {
-            return;
+            return None;
         }
         stream.sequence = stream.sequence.saturating_add(1);
         stream.last_activity = Instant::now();
+        let sequence = stream.sequence;
         let envelope = AgentStreamEnvelope {
             generation,
-            sequence: stream.sequence,
+            sequence,
             event,
         };
         stream.replay.push_back(envelope.clone());
@@ -144,6 +148,7 @@ impl AgentStreamHub {
         // No live receivers is normal; replay remains authoritative for the
         // next attaching surface.
         let _ = stream.sender.send(envelope);
+        Some(sequence)
     }
 
     fn ensure_session(&mut self, session_id: &str) -> &mut SessionAgentStream {

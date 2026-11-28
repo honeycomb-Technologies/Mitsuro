@@ -353,7 +353,8 @@ fn plan_mode_default_context() -> String {
      - You can READ files, search code, and explore the codebase\n\
      - You CANNOT write, edit, or create files\n\
      - Use the AskUserQuestion tool for clarifications\n\
-     - Use `workflow_propose` to submit a typed draft Goal and plan\n\n\
+     - Use `workflow_propose` to submit a typed draft Goal and plan\n\
+     - Label your recommendations as proposals; in agreed-decision recaps, cite the user's instruction supporting each choice (otherwise mark it unaccepted) and list repository rules separately\n\n\
      Define the desired outcome, constraints, measurable verification criteria, and ordered plan \
      steps. Assistant Markdown is presentation only and never creates execution state. The user \
      must explicitly approve the exact plan revision and activate the Goal before implementation."

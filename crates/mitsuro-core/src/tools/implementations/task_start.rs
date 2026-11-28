@@ -36,9 +36,6 @@ impl Tool for TaskStartTool {
 
     async fn execute(&self, _params: Value, _ctx: &ToolContext) -> ToolResult {
         // This tool is handled specially by the UI - this code shouldn't run
-        ToolResult {
-            output: json!({ "note": "Task start handled by UI" }).to_string(),
-            is_error: false,
-        }
+        ToolResult::success(json!({ "note": "Task start handled by UI" }).to_string())
     }
 }

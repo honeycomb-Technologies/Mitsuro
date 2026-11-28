@@ -158,7 +158,12 @@ async fn background_start_result(
 }
 
 fn clean_shell_token(token: &str) -> &str {
-    token.trim_matches(|character| matches!(character, '\'' | '"' | '`' | ',' | ';' | '(' | ')' | '[' | ']'))
+    token.trim_matches(|character| {
+        matches!(
+            character,
+            '\'' | '"' | '`' | ',' | ';' | '(' | ')' | '[' | ']'
+        )
+    })
 }
 
 fn parse_port(value: &str) -> Option<u16> {
@@ -167,10 +172,7 @@ fn parse_port(value: &str) -> Option<u16> {
         .split(['/', '?', '#'])
         .next()
         .unwrap_or_default();
-    trimmed
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port > 0)
+    trimmed.parse::<u16>().ok().filter(|port| *port > 0)
 }
 
 fn parse_host_port_token(token: &str) -> Option<(String, u16)> {
@@ -764,25 +766,7 @@ impl Tool for BashTool {
     fn description(&self) -> &str {
         "Execute shell commands for git, builds, tests, package managers, compilers, servers, and system utilities. \
          Prefer read, glob, and grep for workspace files. \
-         Set run_in_background:true for servers/watchers."
-    }
-
-    fn prompt(&self) -> Option<&str> {
-        Some(
-            r#"Use bash for git, builds, package managers, compilers, servers/watchers, and system utilities. Use dedicated tools for routine file read/search/edit operations.
-
-Chain dependent commands with `&&`; run independent commands as separate parallel tool calls. Use `run_in_background:true` for servers/watchers instead of a trailing `&`. Preview servers must bind explicitly to `127.0.0.1` or `localhost`; do not expose a wildcard listener. Run the server as its own command rather than combining it with file discovery.
-
-Background results return a durable `process_id` for lifecycle control after the turn. Use `processes` status/control for that process and probe its endpoint for service readiness; do not launch a duplicate while the tracked process is still running. If startup failed, act on the captured stderr or select an unused high port instead of repeating the command unchanged.
-
-For user-requested private tailnet exposure, keep the application bound to loopback and run a tailnet-only `tailscale serve` proxy as a separate command. Do not use public Tailscale Funnel unless the user explicitly requests public exposure.
-
-Default timeout is 30 seconds; set `timeout` explicitly for long-running commands (max 600000ms). Include a concise `description` for logging/progress.
-
-Relative paths resolve from the tool working directory; chain `cd dir && command` when a command must run from a specific directory. Avoid interactive commands; avoid `sudo` unless explicitly requested.
-
-If a validation/preflight command fails with actionable file diagnostics (for example `git diff --check` reporting trailing whitespace), fix the reported files with the dedicated edit tools, re-stage affected paths when needed, then rerun the check. If `git diff --cached --check` fails, remember that the staged index is stale until you run `git add <reported-path>` after the edit. Do not repeat the same failing command unchanged."#,
-        )
+         Set run_in_background:true for servers/watchers and bind preview listeners to 127.0.0.1/localhost."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -953,6 +937,23 @@ If a validation/preflight command fails with actionable file diagnostics (for ex
                         return existing_background_result(process, endpoint_hints, warnings);
                     }
                     Ok((process, false)) => {
+                        if let (Some(db_path), Some(session_id)) =
+                            (ctx.db_path.as_deref(), ctx.session_id.as_deref())
+                        {
+                            if let Ok(db) = crate::storage::Database::new(db_path) {
+                                let _ = crate::storage::SessionWaitStore::new(&db).register(
+                                    crate::storage::CreateSessionWaitInput {
+                                        session_id: session_id.to_string(),
+                                        kind: crate::storage::SessionWaitKind::Process,
+                                        target_id: Some(process.id.clone()),
+                                        wake_at: None,
+                                        payload_json: Some(
+                                            json!({ "command": clean_command }).to_string(),
+                                        ),
+                                    },
+                                );
+                            }
+                        }
                         return background_start_result(
                             registry,
                             ctx.effective_process_owner_id(),

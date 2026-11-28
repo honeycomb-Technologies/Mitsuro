@@ -1,13 +1,12 @@
 use std::collections::HashSet;
-use std::path::Path;
 
 use tracing::warn;
 
 use crate::agent::context_ledger::ContextLedger;
 use crate::ai::types::ModelMessage;
-use crate::storage::{Report, ReportStore};
+use crate::storage::{Database, Report, ReportStore};
 
-use super::{open_context_database, truncate_utf8};
+use super::truncate_utf8;
 
 const MAX_KNOWLEDGE_TITLE_CHARS: usize = 160;
 const MAX_REPORT_QUERY_TERMS: usize = 10;
@@ -21,12 +20,12 @@ const REPORT_QUERY_STOPWORDS: &[&str] = &[
 
 /// Build context for recent reports in this project.
 pub(super) fn build_report_context(
-    db_path: &Path,
+    db: Option<Database>,
     project_dir: Option<&str>,
     user_id: Option<&str>,
     conversation: &[ModelMessage],
 ) -> String {
-    let Some(db) = open_context_database(db_path, "building report context") else {
+    let Some(db) = db else {
         return String::new();
     };
     let store = ReportStore::new(db);
@@ -41,7 +40,8 @@ pub(super) fn build_report_context(
         return String::new();
     }
 
-    let selection = select_reports_for_context(&reports, &build_report_relevance_terms(conversation), 5);
+    let selection =
+        select_reports_for_context(&reports, &build_report_relevance_terms(conversation), 5);
     if selection.reports.is_empty() {
         return String::new();
     }

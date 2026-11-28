@@ -3,9 +3,9 @@ use std::collections::HashSet;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::build_codex_input_messages_with_prior_calls;
 #[cfg(test)]
 use super::build_codex_input_messages;
+use super::build_codex_input_messages_with_prior_calls;
 use crate::ai::client::streaming::codex::session::CodexContinuation;
 use crate::ai::types::{Content, ModelMessage, Role};
 

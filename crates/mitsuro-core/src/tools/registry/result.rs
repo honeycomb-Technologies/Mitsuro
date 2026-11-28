@@ -47,11 +47,14 @@ pub fn progress_change_key_for_paths(
     format!("{:x}", hasher.finalize())
 }
 
+use crate::ai::types::Content;
+
 /// Tool execution result
 #[derive(Debug, Clone)]
 pub struct ToolResult {
     pub output: String,
     pub is_error: bool,
+    pub attachments: Vec<Content>,
 }
 
 impl ToolResult {
@@ -60,7 +63,24 @@ impl ToolResult {
         Self {
             output: output.into(),
             is_error: false,
+            attachments: Vec::new(),
         }
+    }
+
+    /// Create a plain error result without wrapping in a JSON envelope.
+    pub fn raw_error(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            is_error: true,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// Attach multimodal content blocks (such as images or PDFs loaded by `read`)
+    /// to accompany the textual tool result in the model conversation.
+    pub fn with_attachments(mut self, attachments: Vec<Content>) -> Self {
+        self.attachments = attachments;
+        self
     }
 
     /// Create a structured success envelope with `ok=true` and `data`.
@@ -97,6 +117,7 @@ impl ToolResult {
         Self {
             output: Value::Object(envelope).to_string(),
             is_error: false,
+            attachments: Vec::new(),
         }
     }
 
@@ -138,6 +159,7 @@ impl ToolResult {
             })
             .to_string(),
             is_error: true,
+            attachments: Vec::new(),
         }
     }
 
@@ -169,6 +191,7 @@ impl ToolResult {
         Self {
             output: Value::Object(envelope).to_string(),
             is_error: true,
+            attachments: Vec::new(),
         }
     }
 

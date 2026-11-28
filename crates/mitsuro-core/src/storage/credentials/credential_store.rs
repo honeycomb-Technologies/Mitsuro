@@ -178,8 +178,10 @@ impl CredentialStore {
         }
         match limit.filter(|&value| value >= MIN_STORED_CONTEXT_WINDOW) {
             Some(value) => {
-                self.keys
-                    .insert(Self::context_window_storage_key(&provider), value.to_string());
+                self.keys.insert(
+                    Self::context_window_storage_key(&provider),
+                    value.to_string(),
+                );
             }
             None => self.remove_context_window(&provider),
         }
@@ -187,7 +189,8 @@ impl CredentialStore {
 
     /// Remove any saved context window cap for a local provider.
     pub fn remove_context_window(&mut self, provider: &ProviderId) {
-        self.keys.remove(&Self::context_window_storage_key(provider));
+        self.keys
+            .remove(&Self::context_window_storage_key(provider));
     }
 
     /// Resolve the active context window cap for a local provider from stored

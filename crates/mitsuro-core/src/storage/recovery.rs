@@ -6,10 +6,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::agent::loop_events::LoopStopReason;
-use crate::tools::registry::PermissionMode;
+use crate::tools::registry::{tool_call_is_replay_safe, PermissionMode};
 
 pub const REDACTED_ARGUMENT_VALUE: &str = "[REDACTED]";
 const MAX_ARGUMENT_STRING_CHARS: usize = 2_048;
+
+/// Maximum consecutive crash restarts without a forward durable checkpoint
+/// before automatic recovery parks the session (`RestartLimitExceeded`).
+pub const MAX_CONSECUTIVE_CRASH_RESTARTS: u32 = 5;
+
+/// Recovery action for an individual tool call interrupted by a crash/restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRecoveryDisposition {
+    /// Tool is read-only/idempotent and may be safely replayed from scratch.
+    ReplaySafe,
+    /// Tool may have external side effects and must surface as interrupted
+    /// rather than being automatically re-executed.
+    InterruptedUnsafe,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +43,7 @@ pub enum RecoveryNonResumableReason {
     PendingToolCall,
     ToolExecutionInProgress,
     AwaitingHumanInput,
+    RestartLimitExceeded,
 }
 
 impl RecoveryNonResumableReason {
@@ -47,6 +63,9 @@ impl RecoveryNonResumableReason {
             }
             Self::AwaitingHumanInput => {
                 "Mitsuro did not auto-resume because it is waiting for human input."
+            }
+            Self::RestartLimitExceeded => {
+                "Mitsuro parked automatic recovery after repeated crash restarts without forward progress."
             }
         }
     }
@@ -272,6 +291,11 @@ pub struct SessionRecoveryState {
     /// persists the provider-facing ToolResult/user message before running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation_claim: Option<ContinuationClaimSnapshot>,
+    /// Number of consecutive crash-recovery attempts made without committing a
+    /// new forward checkpoint. Reaching `MAX_CONSECUTIVE_CRASH_RESTARTS` parks
+    /// automatic recovery with `RestartLimitExceeded`.
+    #[serde(default)]
+    pub consecutive_crash_restarts: u32,
 }
 
 impl SessionRecoveryState {
@@ -311,6 +335,7 @@ impl SessionRecoveryState {
             permission_mode: None,
             execution_tool_allowlist: None,
             continuation_claim: None,
+            consecutive_crash_restarts: 0,
         }
     }
 
@@ -358,6 +383,58 @@ impl SessionRecoveryState {
 
     pub fn pending_tool_calls(&self) -> &[RecoveryToolCall] {
         &self.partial_assistant.tool_calls
+    }
+
+    /// Classify each interrupted pending tool call as replay-safe or unsafe.
+    pub fn interrupted_tool_dispositions(
+        &self,
+    ) -> Vec<(&RecoveryToolCall, ToolRecoveryDisposition)> {
+        self.partial_assistant
+            .tool_calls
+            .iter()
+            .map(|call| {
+                let disposition = if tool_call_is_replay_safe(&call.name, &call.arguments.value) {
+                    ToolRecoveryDisposition::ReplaySafe
+                } else {
+                    ToolRecoveryDisposition::InterruptedUnsafe
+                };
+                (call, disposition)
+            })
+            .collect()
+    }
+
+    /// True when at least one interrupted tool call is recorded and every one
+    /// of them is explicitly replay-safe (pure read-only/idempotent).
+    pub fn all_pending_tools_replay_safe(&self) -> bool {
+        !self.partial_assistant.tool_calls.is_empty()
+            && self
+                .partial_assistant
+                .tool_calls
+                .iter()
+                .all(|call| tool_call_is_replay_safe(&call.name, &call.arguments.value))
+    }
+
+    /// Record a crash-recovery restart attempt. Returns `true` if automatic
+    /// recovery may still proceed, or `false` once `MAX_CONSECUTIVE_CRASH_RESTARTS`
+    /// is reached and the snapshot is parked with `RestartLimitExceeded`.
+    pub fn record_crash_restart(&mut self) -> bool {
+        self.consecutive_crash_restarts = self.consecutive_crash_restarts.saturating_add(1);
+        if self.consecutive_crash_restarts >= MAX_CONSECUTIVE_CRASH_RESTARTS {
+            self.decision = RecoveryDecision::NonResumable {
+                reason: RecoveryNonResumableReason::RestartLimitExceeded,
+            };
+            return false;
+        }
+        true
+    }
+
+    pub fn is_parked_for_restart_limit(&self) -> bool {
+        matches!(
+            self.decision,
+            RecoveryDecision::NonResumable {
+                reason: RecoveryNonResumableReason::RestartLimitExceeded
+            }
+        )
     }
 
     pub fn notice(&self) -> String {
@@ -761,5 +838,86 @@ mod tests {
 
         let serialized = serde_json::to_string(&tasks).expect("tasks serialize");
         assert!(!serialized.contains("secret-token-value"));
+    }
+
+    #[test]
+    fn interrupted_tool_dispositions_distinguish_replay_safe_from_mutating_calls() {
+        let partial = PartialAssistantState {
+            tool_calls: vec![
+                RecoveryToolCall::from_call_parts("call-1", "read", &json!({"file_path": "a.rs"})),
+                RecoveryToolCall::from_call_parts("call-2", "grep", &json!({"pattern": "fn"})),
+                RecoveryToolCall::from_call_parts(
+                    "call-3",
+                    "tool_search",
+                    &json!({"action": "execute", "tool": "git", "arguments": {"action": "status"}}),
+                ),
+            ],
+            ..Default::default()
+        };
+        let state = SessionRecoveryState::new(
+            RecoveryStatus::ToolExecuting,
+            None,
+            None,
+            partial,
+            RecoveryDecision::Resumable {
+                latest_user_objective: "inspect repo".into(),
+            },
+        );
+        assert!(state.all_pending_tools_replay_safe());
+        assert!(state
+            .interrupted_tool_dispositions()
+            .iter()
+            .all(|(_, d)| *d == ToolRecoveryDisposition::ReplaySafe));
+
+        let mixed = SessionRecoveryState::new(
+            RecoveryStatus::ToolExecuting,
+            None,
+            None,
+            PartialAssistantState {
+                tool_calls: vec![
+                    RecoveryToolCall::from_call_parts(
+                        "call-1",
+                        "read",
+                        &json!({"file_path": "a.rs"}),
+                    ),
+                    RecoveryToolCall::from_call_parts(
+                        "call-2",
+                        "bash",
+                        &json!({"command": "rm -rf /tmp/x"}),
+                    ),
+                ],
+                ..Default::default()
+            },
+            RecoveryDecision::NonResumable {
+                reason: RecoveryNonResumableReason::ToolExecutionInProgress,
+            },
+        );
+        assert!(!mixed.all_pending_tools_replay_safe());
+        let dispositions = mixed.interrupted_tool_dispositions();
+        assert_eq!(dispositions[0].1, ToolRecoveryDisposition::ReplaySafe);
+        assert_eq!(
+            dispositions[1].1,
+            ToolRecoveryDisposition::InterruptedUnsafe
+        );
+    }
+
+    #[test]
+    fn crash_loop_guard_parks_session_at_restart_limit() {
+        let mut state = SessionRecoveryState::new(
+            RecoveryStatus::Streaming,
+            None,
+            None,
+            PartialAssistantState::default(),
+            RecoveryDecision::Resumable {
+                latest_user_objective: "finish task".into(),
+            },
+        );
+        for _ in 0..(MAX_CONSECUTIVE_CRASH_RESTARTS - 1) {
+            assert!(state.record_crash_restart());
+            assert!(!state.is_parked_for_restart_limit());
+        }
+        assert!(!state.record_crash_restart());
+        assert!(state.is_parked_for_restart_limit());
+        assert!(state.notice().contains("repeated crash restarts"));
     }
 }

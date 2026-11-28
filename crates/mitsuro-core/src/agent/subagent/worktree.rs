@@ -80,8 +80,11 @@ impl WorktreeHandle {
         }
 
         let worktree_str = worktree_path.to_string_lossy().into_owned();
-        run_git(&repo_root, &["worktree", "add", "--detach", &worktree_str, "HEAD"])
-            .with_context(|| format!("git worktree add {}", worktree_path.display()))?;
+        run_git(
+            &repo_root,
+            &["worktree", "add", "--detach", &worktree_str, "HEAD"],
+        )
+        .with_context(|| format!("git worktree add {}", worktree_path.display()))?;
 
         let child_working_dir = match relative_subdir {
             Some(rel) if worktree_path.join(&rel).is_dir() => worktree_path.join(rel),
@@ -113,8 +116,9 @@ impl WorktreeHandle {
     }
 
     fn inspect_and_finalize_blocking(self) -> Result<WorktreeDiffSummary> {
-        let status = run_git(&self.worktree_path, &["status", "--porcelain"])
-            .unwrap_or_default();
+        // An unreadable worktree is not a clean worktree. Preserve it when
+        // git cannot establish that cleanup would be safe.
+        let status = run_git(&self.worktree_path, &["status", "--porcelain"])?;
         let changed_files: Vec<String> = status
             .lines()
             .filter_map(|line| {
@@ -215,11 +219,7 @@ fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
     while end > 0 && !value.is_char_boundary(end) {
         end -= 1;
     }
-    format!(
-        "{}\n... [diff truncated at {} bytes]",
-        &value[..end],
-        end
-    )
+    format!("{}\n... [diff truncated at {} bytes]", &value[..end], end)
 }
 
 #[cfg(test)]

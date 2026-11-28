@@ -1141,8 +1141,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn leading_whitespace_between_thinking_and_tool_call_is_suppressed_and_trimmed_before_answer()
-    {
+    async fn leading_whitespace_between_thinking_and_tool_call_is_suppressed_and_trimmed_before_answer(
+    ) {
         // 1. Tool-call turn with `\n\n` emitted after thinking must emit zero TextDelta and keep result.text empty.
         let (api_tx, api_rx) = mpsc::unbounded_channel();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();

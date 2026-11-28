@@ -684,6 +684,11 @@ impl LoopInputInbox {
         true
     }
 
+    pub(crate) fn has_pending_steering(&mut self) -> bool {
+        self.collect_ready();
+        !self.steering.is_empty()
+    }
+
     pub(crate) fn take_steering(&mut self) -> Vec<PendingSteering> {
         self.steering.drain(..).collect()
     }

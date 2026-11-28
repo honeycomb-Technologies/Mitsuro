@@ -10,7 +10,7 @@ use std::sync::Arc;
 use mitsuro_core::agent::LoopInput;
 use mitsuro_core::ai::types::Content;
 use mitsuro_core::process::{ProcessCompletionEvent, ProcessRegistry, ProcessStatus};
-use mitsuro_core::storage::Database;
+use mitsuro_core::storage::{Database, SessionWaitKind, SessionWaitStore};
 use mitsuro_core::SessionManager;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -23,6 +23,23 @@ pub async fn install_process_completion_wake(
     process_registry: Arc<ProcessRegistry>,
     state: AppState,
 ) {
+    if let Ok(db) = Database::new(&state.db_path) {
+        match SessionWaitStore::new(&db)
+            .expire_orphaned_process_waits("Server restarted before background process completed")
+        {
+            Ok(expired) if !expired.is_empty() => {
+                tracing::info!(
+                    count = expired.len(),
+                    "Expired orphaned durable process waits from prior server instance"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "Failed to expire orphaned durable process waits");
+            }
+        }
+    }
+
     let (tx, mut rx) = mpsc::unbounded_channel::<ProcessCompletionEvent>();
     process_registry.set_completion_sender(tx).await;
 
@@ -51,11 +68,13 @@ async fn handle_process_completion(
     let pending_id = format!("proc-wake-{}", Uuid::new_v4());
     let content_json = serde_json::to_string(&content)?;
 
-    SessionManager::new(Database::new(&state.db_path)?).queue_pending_steering(
-        session_id,
-        &pending_id,
-        &content_json,
-    )?;
+    let db = Database::new(&state.db_path)?;
+    let _ = SessionWaitStore::new(&db).complete_by_target(
+        SessionWaitKind::Process,
+        &event.process_id,
+        None,
+    );
+    SessionManager::new(db).queue_pending_steering(session_id, &pending_id, &content_json)?;
 
     let sender = state.session_inputs.read().await.get(session_id).cloned();
     if let Some(sender) = sender {

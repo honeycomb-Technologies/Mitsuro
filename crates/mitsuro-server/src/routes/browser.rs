@@ -792,30 +792,39 @@ async fn launch_browser_session(record: &Arc<SessionRecord>, id: &str, url: &str
         COMMAND_TIMEOUT,
     )
     .await;
-    match launch_result {
-        Ok(_) => {
-            let stream = run_cli(
-                record,
-                vec!["stream".into(), "status".into()],
-                None,
-                COMMAND_TIMEOUT,
-            )
-            .await;
-            let mut state = record.state.write().await;
-            state.termination = RuntimeTerminationState::MayBeLive;
-            state.public.status = BrowserSessionStatus::Ready;
-            state.public.updated_at = chrono::Utc::now().to_rfc3339();
-            match stream.and_then(|value| {
-                find_stream_port(&value)
-                    .ok_or_else(|| "stream port missing from runtime response".into())
-            }) {
-                Ok(port) => {
-                    state.stream_port = Some(port);
-                    state.public.stream_url = Some(format!("/api/browser/{id}/stream"));
-                }
-                Err(error) => {
-                    state.public.last_error = Some(format!("Live stream unavailable: {error}"))
-                }
+    let mut initial_navigation_error: Option<String> = None;
+    let launch_ready = match launch_result {
+        Ok(_) => true,
+        Err(error) if url != "about:blank" => {
+            // If the initial target page failed to connect (for example a stopped local
+            // dev server port), keep the browser tab alive on about:blank so the user
+            // still gets a live stream and can navigate to another address immediately.
+            let fallback_commands = serde_json::to_vec(&vec![
+                vec!["open", "about:blank"],
+                vec!["set", "device", "iPhone 12"],
+                vec!["set", "viewport", "390", "700", "3"],
+            ])
+            .ok();
+            let fallback_ok = match fallback_commands {
+                Some(commands) => run_cli(
+                    record,
+                    vec!["batch".into(), "--bail".into()],
+                    Some(commands),
+                    COMMAND_TIMEOUT,
+                )
+                .await
+                .is_ok(),
+                None => false,
+            };
+            if fallback_ok {
+                initial_navigation_error = Some(error);
+                true
+            } else {
+                let mut state = record.state.write().await;
+                state.public.status = BrowserSessionStatus::Error;
+                state.public.last_error = Some(error);
+                state.public.updated_at = chrono::Utc::now().to_rfc3339();
+                false
             }
         }
         Err(error) => {
@@ -823,6 +832,40 @@ async fn launch_browser_session(record: &Arc<SessionRecord>, id: &str, url: &str
             state.public.status = BrowserSessionStatus::Error;
             state.public.last_error = Some(error);
             state.public.updated_at = chrono::Utc::now().to_rfc3339();
+            false
+        }
+    };
+    if launch_ready {
+        let stream = run_cli(
+            record,
+            vec!["stream".into(), "status".into()],
+            None,
+            COMMAND_TIMEOUT,
+        )
+        .await;
+        let mut state = record.state.write().await;
+        state.termination = RuntimeTerminationState::MayBeLive;
+        state.public.status = BrowserSessionStatus::Ready;
+        state.public.updated_at = chrono::Utc::now().to_rfc3339();
+        if initial_navigation_error.is_some() {
+            state.public.url = Some("about:blank".to_string());
+        }
+        match stream.and_then(|value| {
+            find_stream_port(&value)
+                .ok_or_else(|| "stream port missing from runtime response".into())
+        }) {
+            Ok(port) => {
+                state.stream_port = Some(port);
+                state.public.stream_url = Some(format!("/api/browser/{id}/stream"));
+                state.public.last_error = initial_navigation_error;
+            }
+            Err(error) => {
+                state.public.last_error = Some(
+                    initial_navigation_error
+                        .map(|nav| format!("{nav} (live stream unavailable: {error})"))
+                        .unwrap_or_else(|| format!("Live stream unavailable: {error}")),
+                );
+            }
         }
     }
 }
@@ -1728,7 +1771,16 @@ fn canonicalize_browser_project_dir(
             "Failed to canonicalize Browser workspace root: {error}"
         ))
     })?;
-    if !canonical.starts_with(canonical_root) {
+    let canonical_base = base_dir.canonicalize().ok();
+    let within_root = canonical.starts_with(&canonical_root);
+    // Support server workspaces mounted via a symlink under the allowed root
+    // (for example `~/Work -> /mnt/data/Work`), already verified by
+    // `resolve_scoped_workspace_path`, while still rejecting symlink escapes
+    // pointing outside both `allowed_root` and `base_dir`.
+    let within_base = canonical_base
+        .as_ref()
+        .is_some_and(|base| canonical.starts_with(base));
+    if !within_root && !within_base {
         return Err(AppError::BadRequest(
             "Browser project directory must be within the allowed workspace root".to_string(),
         ));
@@ -1881,6 +1933,41 @@ mod tests {
                 Err(AppError::BadRequest(_))
             ));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_project_scope_allows_mounted_symlink_working_dir_but_rejects_escape() {
+        let temp = tempfile::tempdir().expect("temp");
+        let home = temp.path().join("home");
+        let mount = temp.path().join("mnt-data-work");
+        let repo = mount.join("Mitsuro");
+        let sub = repo.join("apps");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&mount, home.join("Work")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("escape")).unwrap();
+
+        let default_dir = canonicalize_browser_project_dir(None, &repo, &home)
+            .expect("mounted symlink working_dir should be allowed");
+        assert_eq!(
+            PathBuf::from(default_dir),
+            repo.canonicalize().expect("canonical repo")
+        );
+
+        let nested = canonicalize_browser_project_dir(Some("apps"), &repo, &home)
+            .expect("subdirectory inside mounted working_dir should be allowed");
+        assert_eq!(
+            PathBuf::from(nested),
+            sub.canonicalize().expect("canonical sub")
+        );
+
+        assert!(matches!(
+            canonicalize_browser_project_dir(Some("escape"), &repo, &home),
+            Err(AppError::BadRequest(_))
+        ));
     }
 
     #[test]
@@ -2054,7 +2141,12 @@ mod tests {
                 let id = format!("capacity-{owner_id}-{index}");
                 let record = test_browser_record(&id, owner.clone(), root.path());
                 let runtime = Arc::clone(&runtime);
-                async move { (id.clone(), insert_bounded_session(&runtime, &id, record).await) }
+                async move {
+                    (
+                        id.clone(),
+                        insert_bounded_session(&runtime, &id, record).await,
+                    )
+                }
             })
             .collect::<Vec<_>>();
         let results = futures::future::join_all(candidates).await;

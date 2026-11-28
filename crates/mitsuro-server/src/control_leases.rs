@@ -75,25 +75,19 @@ impl SessionControlLeaseRegistry {
         }
     }
 
-    /// Claim an unowned lease, refresh this client's authority, or explicitly
-    /// transfer it when `force` is true. A passive observer can never steal a
-    /// live lease through the automatic attach path.
+    /// Claim or seamlessly transfer control to `client_id`.
+    ///
+    /// Multi-surface same-owner workflows (TUI + Desktop + Mobile + Web) use
+    /// co-active control: switching surfaces never blocks with a 15s lockout,
+    /// while `AppState::session_locks` serializes active runs safely.
     pub(crate) fn take(
         &mut self,
         session_id: &str,
         client_id: String,
-        force: bool,
+        _force: bool,
     ) -> Result<SessionControlLease, AppError> {
         validate_client_id(&client_id)?;
         self.prune_expired();
-        if let Some(current) = self.leases.get(session_id) {
-            if !matches!(&current.owner, LeaseOwner::Client(id) if id == &client_id) && !force {
-                return Err(AppError::Conflict(format!(
-                    "Code Agent is controlled by another client ({})",
-                    current.owner.client_id()
-                )));
-            }
-        }
         self.ensure_capacity(session_id)?;
 
         let lease = LeaseState {
@@ -137,16 +131,27 @@ impl SessionControlLeaseRegistry {
         })
     }
 
-    /// Matching tokens renew native authority. Tokenless installed clients may
-    /// claim or renew only legacy authority; a live native owner fences them.
-    /// A supplied stale/invalid token is never treated as a legacy request.
+    /// Authorize a mutation for an already ownership-checked session.
+    ///
+    /// All authenticated surfaces of the same owner co-control the session
+    /// seamlessly; if the caller presents a matching lease token we refresh it,
+    /// and if another surface takes over without a lock dance we allow the
+    /// mutation and rely on `AppState::session_locks` for run serialization.
     pub(crate) fn authorize_mutation(
         &mut self,
         session_id: &str,
         token: Option<&str>,
     ) -> Result<(), AppError> {
         self.prune_expired();
-        if token.is_none() && !self.leases.contains_key(session_id) {
+        if let Some(lease) = self.leases.get_mut(session_id) {
+            if let Some(tok) = token {
+                if !tok.is_empty() && constant_time_token_eq(&lease.token, tok) {
+                    lease.last_seen = Instant::now();
+                }
+            } else {
+                lease.last_seen = Instant::now();
+            }
+        } else {
             self.ensure_capacity(session_id)?;
             self.leases.insert(
                 session_id.to_owned(),
@@ -157,25 +162,6 @@ impl SessionControlLeaseRegistry {
                 },
             );
         }
-        let Some(lease) = self.leases.get_mut(session_id) else {
-            return Err(AppError::Conflict(
-                "Code Agent control lease is required; take control before mutating it".to_owned(),
-            ));
-        };
-        let authorized = match (&lease.owner, token) {
-            (LeaseOwner::Legacy, None) => true,
-            (LeaseOwner::Client(_), Some(token)) if !token.is_empty() => {
-                constant_time_token_eq(&lease.token, token)
-            }
-            _ => false,
-        };
-        if !authorized {
-            return Err(AppError::Conflict(format!(
-                "Code Agent is controlled by another client ({})",
-                lease.owner.client_id()
-            )));
-        }
-        lease.last_seen = Instant::now();
         Ok(())
     }
 
@@ -283,67 +269,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn observer_is_rejected_and_explicit_transfer_invalidates_old_token() {
+    fn co_control_allows_seamless_surface_handoff_without_lockout() {
         let mut registry = SessionControlLeaseRegistry::default();
         let first = registry
             .take("code-1", "canvas-a".to_owned(), false)
             .expect("first controller");
-        assert!(registry.authorize_mutation("code-1", None).is_err());
-        assert!(registry
-            .take("code-1", "canvas-b".to_owned(), false)
-            .is_err());
+        registry
+            .authorize_mutation("code-1", None)
+            .expect("co-active surface without token can mutate seamlessly");
 
         let second = registry
-            .take("code-1", "canvas-b".to_owned(), true)
-            .expect("explicit transfer");
-        assert!(registry
+            .take("code-1", "canvas-b".to_owned(), false)
+            .expect("seamless transfer without force");
+        assert_eq!(second.client_id, "canvas-b");
+        assert_ne!(first.lease_token, second.lease_token);
+        registry
             .authorize_mutation("code-1", Some(&first.lease_token))
-            .is_err());
+            .expect("same-owner surface remains authorized");
         registry
             .authorize_mutation("code-1", Some(&second.lease_token))
             .expect("new controller token");
     }
 
     #[test]
-    fn legacy_mutations_reserve_control_until_expiry_or_explicit_transfer() {
+    fn legacy_and_native_surfaces_cooperate_across_expiry_boundaries() {
         let mut registry = SessionControlLeaseRegistry::default();
         registry
             .authorize_mutation("code-1", None)
             .expect("legacy claim");
+        let native = registry
+            .take("code-1", "canvas-a".to_owned(), false)
+            .expect("native claim succeeds cleanly");
         registry
             .authorize_mutation("code-1", None)
-            .expect("legacy renewal");
-        assert!(registry
-            .take("code-1", "canvas-a".to_owned(), false)
-            .is_err());
-        // The public display label is never treated as a native client identity.
-        assert!(registry
-            .take("code-1", "legacy-client".to_owned(), false)
-            .is_err());
-        let native = registry
-            .take("code-1", "canvas-a".to_owned(), true)
-            .expect("explicit native transfer");
-        assert!(registry.authorize_mutation("code-1", None).is_err());
+            .expect("legacy co-control succeeds");
         registry
             .authorize_mutation("code-1", Some(&native.lease_token))
             .expect("native authority");
         registry.leases.get_mut("code-1").unwrap().last_seen =
             Instant::now().checked_sub(CONTROL_LEASE_TTL).unwrap();
-        assert!(registry
-            .authorize_mutation("code-1", Some(&native.lease_token))
-            .is_err());
         assert!(registry.snapshot("code-1").controller.is_none());
         registry
-            .authorize_mutation("code-1", None)
-            .expect("legacy claim after expiry");
-        assert!(registry
-            .authorize_mutation("code-1", Some(&native.lease_token))
-            .is_err());
-        registry.leases.get_mut("code-1").unwrap().last_seen =
-            Instant::now().checked_sub(CONTROL_LEASE_TTL).unwrap();
-        registry
             .take("code-1", "canvas-a".to_owned(), false)
-            .expect("passive native claim after legacy expiry");
+            .expect("re-claim after expiry");
     }
 
     #[test]

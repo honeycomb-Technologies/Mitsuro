@@ -49,6 +49,11 @@ impl AiClientConfig {
         }
     }
 
+    /// Resolve the non-streaming Google Gemini endpoint URL (`:generateContent`).
+    pub fn google_non_streaming_url(&self) -> String {
+        crate::ai::opencode_catalog::non_streaming_google_url(&self.api_url())
+    }
+
     /// Get the provider ID
     pub fn provider_id(&self) -> ProviderId {
         self.provider_id
@@ -239,6 +244,55 @@ impl AiClientConfig {
         }
     }
 
+    /// Create config for OpenCode Go or OpenCode Console from a model slug.
+    pub fn for_opencode(provider: ProviderId, model: &str) -> Self {
+        use crate::ai::format_detection::detect_api_format;
+        use crate::ai::models::resolve_model_metadata;
+
+        debug_assert!(provider.is_opencode());
+        let api_format = detect_api_format(provider, model);
+        let metadata = resolve_model_metadata(provider, model, api_format);
+        Self::for_opencode_with_metadata(&metadata)
+    }
+
+    /// Create OpenCode Go / OpenCode Console transport from an exact catalog row.
+    ///
+    /// Routes each model to its native protocol-split path under `/inference/go`
+    /// or `/inference` and pairs it with the exact auth header expected by that
+    /// dialect (`Bearer` for OpenAI, `x-api-key` for Anthropic, `x-goog-api-key`
+    /// for Google Gemini).
+    pub fn for_opencode_with_metadata(metadata: &crate::ai::models::ModelMetadata) -> Self {
+        use crate::ai::opencode_catalog::{endpoint_url_for_format, gateway_root_for_provider};
+        use crate::ai::providers::get_provider;
+
+        let provider = metadata.provider;
+        debug_assert!(provider.is_opencode());
+        let api_format = metadata.api_format;
+        let root = gateway_root_for_provider(provider);
+        let base_url = endpoint_url_for_format(&root, api_format, &metadata.id);
+        let auth_header = match api_format {
+            ApiFormat::Anthropic => AuthHeader::XApiKey,
+            ApiFormat::Google => AuthHeader::GoogleApiKey,
+            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => AuthHeader::Bearer,
+        };
+        let mut custom_headers = get_provider(provider)
+            .map(|config| config.custom_headers.clone())
+            .unwrap_or_default();
+        custom_headers
+            .entry("x-opencode-client".to_string())
+            .or_insert_with(|| "mitsuro".to_string());
+
+        Self {
+            model: metadata.id.clone(),
+            max_tokens: metadata.max_output.max(256),
+            base_url: Some(base_url),
+            auth_header,
+            provider_id: provider,
+            api_format,
+            custom_headers,
+        }
+    }
+
     /// Create config for a local or self-hosted OpenAI-compatible provider
     /// (Exo, Ollama, LM Studio, llama.cpp, vLLM, or custom OpenAI-compatible).
     pub fn for_local_provider(
@@ -344,5 +398,66 @@ mod tests {
         );
 
         assert_eq!(url, "https://proxy.example/v1/responses");
+    }
+
+    #[test]
+    fn opencode_configs_route_each_protocol_with_matching_auth_header() {
+        let go_chat = AiClientConfig::for_opencode(ProviderId::OpenCodeGo, "glm-5.3");
+        assert_eq!(go_chat.provider_id, ProviderId::OpenCodeGo);
+        assert_eq!(go_chat.api_format, ApiFormat::OpenAI);
+        assert_eq!(
+            go_chat.auth_header,
+            crate::ai::providers::AuthHeader::Bearer
+        );
+        assert_eq!(
+            go_chat.base_url.as_deref(),
+            Some("https://opencode.ai/inference/go/openai/v1/chat/completions")
+        );
+        assert_eq!(
+            go_chat
+                .custom_headers
+                .get("x-opencode-client")
+                .map(String::as_str),
+            Some("mitsuro")
+        );
+
+        let console_claude = AiClientConfig::for_opencode(ProviderId::OpenCode, "claude-opus-5-5");
+        assert_eq!(console_claude.api_format, ApiFormat::Anthropic);
+        assert_eq!(
+            console_claude.auth_header,
+            crate::ai::providers::AuthHeader::XApiKey
+        );
+        assert_eq!(
+            console_claude.base_url.as_deref(),
+            Some("https://opencode.ai/inference/anthropic/v1/messages")
+        );
+
+        let console_gpt = AiClientConfig::for_opencode(ProviderId::OpenCode, "gpt-6.1-sol");
+        assert_eq!(console_gpt.api_format, ApiFormat::OpenAIResponses);
+        assert_eq!(
+            console_gpt.auth_header,
+            crate::ai::providers::AuthHeader::Bearer
+        );
+        assert_eq!(
+            console_gpt.base_url.as_deref(),
+            Some("https://opencode.ai/inference/openai/v1/responses")
+        );
+
+        let console_gemini = AiClientConfig::for_opencode(ProviderId::OpenCode, "gemini-3.8-flash");
+        assert_eq!(console_gemini.api_format, ApiFormat::Google);
+        assert_eq!(
+            console_gemini.auth_header,
+            crate::ai::providers::AuthHeader::GoogleApiKey
+        );
+        assert_eq!(
+            console_gemini.base_url.as_deref(),
+            Some(
+                "https://opencode.ai/inference/google/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse"
+            )
+        );
+        assert_eq!(
+            console_gemini.google_non_streaming_url(),
+            "https://opencode.ai/inference/google/v1beta/models/gemini-3.8-flash:generateContent"
+        );
     }
 }

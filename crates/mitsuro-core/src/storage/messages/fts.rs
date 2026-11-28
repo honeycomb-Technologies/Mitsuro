@@ -132,27 +132,40 @@ pub(crate) fn upsert_message_fts_on_conn(
     content_json: &str,
     created_at: &str,
 ) -> Result<()> {
-    conn.execute(
-        "DELETE FROM messages_fts WHERE message_id = ?1",
-        [message_id],
-    )?;
     let Some(text) = extract_searchable_message_text(role, content_json) else {
+        conn.prepare_cached("DELETE FROM messages_fts WHERE rowid = ?1")?
+            .execute([message_id])?;
         return Ok(());
     };
-    conn.execute(
-        "INSERT INTO messages_fts (message_id, session_id, role, content_text, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![message_id, session_id, role, text, created_at],
-    )?;
+    // Index writes can run after the canonical commit. Check that the row
+    // still exists in the same statement so a racing deletion cannot leave
+    // an orphaned hit. REPLACE uses FTS5's integer rowid lookup.
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO messages_fts (rowid, message_id, session_id, role, content_text, created_at)
+         SELECT ?1, ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM messages WHERE id=?1)",
+    )?.execute(params![message_id, session_id, role, text, created_at])?;
     Ok(())
 }
 
-/// Remove all FTS5 rows for a session (used before replacing session messages).
-pub(crate) fn delete_session_fts_on_conn(conn: &Connection, session_id: &str) -> Result<()> {
-    conn.execute(
-        "DELETE FROM messages_fts WHERE session_id = ?1",
-        [session_id],
+/// Stream source rows in primary-key order. Only the current message (not
+/// the corpus or even a page of attachment-heavy messages) is materialized.
+pub(crate) fn rebuild_message_fts_on_conn(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM messages_fts", [])?;
+    let mut source = conn.prepare(
+        "SELECT id, session_id, role, content, created_at FROM messages
+         WHERE role IN ('user', 'assistant') ORDER BY id",
     )?;
+    let mut rows = source.query([])?;
+    while let Some(row) = rows.next()? {
+        upsert_message_fts_on_conn(
+            conn,
+            row.get(0)?,
+            row.get_ref(1)?.as_str()?,
+            row.get_ref(2)?.as_str()?,
+            row.get_ref(3)?.as_str()?,
+            row.get_ref(4)?.as_str()?,
+        )?;
+    }
     Ok(())
 }
 
@@ -245,6 +258,61 @@ mod tests {
     use crate::storage::{MessageStore, SessionManager};
     use serde_json::json;
     use tempfile::TempDir;
+
+    #[test]
+    fn upgrades_legacy_fts_rowids_and_keeps_delete_and_retries_keyed() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("fts-upgrade.db");
+        {
+            let manager = SessionManager::new(Database::new(&path).unwrap());
+            let sid = manager
+                .create_session_for_user("history", None, None, None)
+                .unwrap();
+            let db = manager.db();
+            let conn = db.conn();
+            // Include thousands of messages and gaps in canonical IDs. Simulate
+            // an already populated v88 projection with independent rowids.
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2048)
+                INSERT INTO messages(id,session_id,role,content,created_at)
+                SELECT i*2,?1,'user','[{\"type\":\"text\",\"text\":\"original\"}]','now' FROM n",
+                [sid],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "DELETE FROM schema_version WHERE version >= 90;
+                INSERT INTO messages_fts(rowid,message_id,session_id,role,content_text,created_at)
+                SELECT id/2,id,session_id,role,'stale',created_at FROM messages;",
+            )
+            .unwrap();
+        }
+        let db = Database::new(&path).unwrap();
+        let conn = db.conn();
+        let count = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(
+            count("SELECT COUNT(*) FROM messages_fts WHERE rowid=message_id"),
+            2048
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'stale'"),
+            0
+        );
+        let text = r#"[{"type":"text","text":"revised"}]"#;
+        for _ in 0..2 {
+            upsert_message_fts_on_conn(conn, 2, "sample", "user", text, "now").unwrap();
+        }
+        assert_eq!(
+            count("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'revised'"),
+            1
+        );
+        conn.execute("DELETE FROM messages WHERE id=2", []).unwrap();
+        upsert_message_fts_on_conn(conn, 2, "sample", "user", text, "now").unwrap();
+        assert_eq!(
+            count("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'revised'"),
+            0
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM messages_fts"), 2047);
+    }
 
     #[test]
     fn fts5_indexes_and_searches_across_threads_with_owner_isolation() {

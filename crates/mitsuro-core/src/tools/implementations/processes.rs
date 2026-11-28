@@ -268,9 +268,7 @@ async fn wait_for_ready(
         );
     }
     if pattern.is_some() && process_id.is_none() {
-        return ToolResult::invalid_parameters(
-            "'wait_ready' with 'pattern' requires 'process_id'",
-        );
+        return ToolResult::invalid_parameters("'wait_ready' with 'pattern' requires 'process_id'");
     }
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
@@ -293,7 +291,10 @@ async fn wait_for_ready(
                 let (tail, truncated) = bounded_output_for_model(output.0, output.1);
                 return ToolResult::error_with_details(
                     "process_exited_before_ready",
-                    format!("Process exited with status '{}' before ready", info.display_status()),
+                    format!(
+                        "Process exited with status '{}' before ready",
+                        info.display_status()
+                    ),
                     Some(json!({
                         "process_id": pid,
                         "status": info.display_status(),

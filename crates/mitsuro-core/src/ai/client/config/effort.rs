@@ -122,7 +122,7 @@ fn supports_grok_xhigh_reasoning(model_id: &str) -> bool {
     if major >= 5 {
         return true;
     }
-    major == 4 && nums.next().is_some_and(|minor| minor >= 6 && minor < 20)
+    major == 4 && nums.next().is_some_and(|minor| (6..20).contains(&minor))
 }
 
 #[cfg(test)]

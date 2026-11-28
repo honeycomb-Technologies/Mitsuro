@@ -18,7 +18,8 @@ use mitsuro_core::agent::{LoopEvent, OrchestratorServices, RunProvenance, RunSpe
 use mitsuro_core::ai::client::CallOptions;
 use mitsuro_core::ai::types::{Content, ModelMessage, Role};
 use mitsuro_core::storage::{
-    Database, ProjectSettings, Schedule, ScheduleStore, SessionType, WorkMode, WorkspaceMode,
+    Database, ProjectSettings, Schedule, ScheduleStore, SessionType, SessionWaitStore, WorkMode,
+    WorkspaceMode,
 };
 use mitsuro_core::tools::registry::{filter_code_tools_for_mode, PermissionMode};
 use mitsuro_core::SessionManager;
@@ -115,6 +116,32 @@ impl SchedulerService {
             tokio::spawn(async move {
                 run_claimed_schedule(state, schedule).await;
             });
+        }
+
+        // Also claim due unified durable timer waits (`session_waits` kind = 'timer').
+        match Database::new(&state.db_path).and_then(|db| {
+            SessionWaitStore::new(&db).claim_due_timers(Utc::now(), CLAIM_BATCH_LIMIT)
+        }) {
+            Ok(due_waits) => {
+                for wait in due_waits {
+                    let state = state.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) =
+                            crate::wait_wake::deliver_session_wait_wake(&state, &wait).await
+                        {
+                            tracing::warn!(
+                                wait_id = %wait.wait_id,
+                                session_id = %wait.session_id,
+                                %error,
+                                "Failed to deliver due durable timer wait wake"
+                            );
+                        }
+                    });
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Failed to claim due session timer waits");
+            }
         }
     }
 }
@@ -308,8 +335,7 @@ async fn execute_scheduled_session(
     let final_error = match stop_reason {
         Some(LoopStopReason::Completed) => None,
         Some(reason) => Some(
-            last_error
-                .unwrap_or_else(|| format!("Scheduled run stopped with status {:?}", reason)),
+            last_error.unwrap_or_else(|| format!("Scheduled run stopped with status {:?}", reason)),
         ),
         None => last_error.or_else(|| Some("Scheduled run ended unexpectedly".to_string())),
     };
@@ -353,7 +379,12 @@ async fn execute_scheduled_session(
     );
 }
 
-fn record_outcome(state: &AppState, schedule_id: &str, session_id: Option<&str>, error: Option<&str>) {
+fn record_outcome(
+    state: &AppState,
+    schedule_id: &str,
+    session_id: Option<&str>,
+    error: Option<&str>,
+) {
     if let Err(err) = Database::new(&state.db_path)
         .and_then(|db| ScheduleStore::new(db).record_run_outcome(schedule_id, session_id, error))
     {

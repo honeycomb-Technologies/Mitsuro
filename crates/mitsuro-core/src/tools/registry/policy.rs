@@ -237,7 +237,20 @@ pub struct ToolPolicy {
     pub requires_supervised_approval: bool,
     pub retry_timeout_once: bool,
     pub allowed_in_plan_mode: bool,
+    /// Whether an interrupted execution of this tool can be safely replayed
+    /// from scratch on crash recovery without duplicating external side effects.
+    pub replay_safe: bool,
     pub timeout_override: Option<Duration>,
+}
+
+/// Whether a tool belongs to the standard direct hot-wire coding surface.
+pub fn is_standard_direct_wire_tool(name: &str) -> bool {
+    STANDARD_EDIT_WRITE_TOOLS.contains(&name)
+}
+
+/// Whether a concrete tool call is safe to auto-replay after a process crash.
+pub fn tool_call_is_replay_safe(name: &str, params: &Value) -> bool {
+    tool_policy_for_call(name, params).replay_safe
 }
 
 /// Runtime authorization result for a concrete tool call.
@@ -268,6 +281,7 @@ impl ToolPolicy {
             requires_supervised_approval: false,
             retry_timeout_once: true,
             allowed_in_plan_mode: true,
+            replay_safe: true,
             timeout_override: None,
         }
     }
@@ -278,6 +292,7 @@ impl ToolPolicy {
             requires_supervised_approval: false,
             retry_timeout_once: false,
             allowed_in_plan_mode: true,
+            replay_safe: false,
             timeout_override: Some(timeout_override),
         }
     }
@@ -288,6 +303,7 @@ impl ToolPolicy {
             requires_supervised_approval: false,
             retry_timeout_once: false,
             allowed_in_plan_mode: true,
+            replay_safe: false,
             timeout_override: None,
         }
     }
@@ -298,6 +314,7 @@ impl ToolPolicy {
             requires_supervised_approval: true,
             retry_timeout_once: false,
             allowed_in_plan_mode: true,
+            replay_safe: false,
             timeout_override: None,
         }
     }
@@ -308,6 +325,7 @@ impl ToolPolicy {
             requires_supervised_approval: true,
             retry_timeout_once: false,
             allowed_in_plan_mode: false,
+            replay_safe: false,
             timeout_override: None,
         }
     }
@@ -318,6 +336,7 @@ impl ToolPolicy {
             requires_supervised_approval: true,
             retry_timeout_once: false,
             allowed_in_plan_mode: false,
+            replay_safe: false,
             timeout_override: Some(timeout_override),
         }
     }

@@ -269,7 +269,7 @@ impl DelegationNudgeTracker {
 
         self.nudged = true;
         Some(format!(
-            "[BROAD OBSERVATION CHECKPOINT]\nThe parent has completed {} consecutive observation turns across {} repository areas. If the remaining investigation is substantial and separable, consider one named `agent` child with precise bounded instructions. Set `run_in_background=true` only when that field is available on the current Agent tool surface; in that case, continue independent work while the child runs. Otherwise run the named child in the foreground and use its result before continuing. Continue productive direct investigation when it best serves the user's scope. If the evidence is sufficient, synthesize or act directly. Do not delegate merely to satisfy this checkpoint.",
+            "[BROAD OBSERVATION CHECKPOINT]\nThe parent has completed {} consecutive observation turns across {} repository areas. If the remaining investigation is substantial and separable, consider delegating via `spawn_agent` with precise bounded instructions. Set `background: true` to continue independent work while the child runs with completion wake, or run in the foreground and integrate its result before continuing. Continue productive direct investigation when it best serves the user's scope. If the evidence is sufficient, synthesize or act directly. Do not delegate merely to satisfy this checkpoint.",
             self.consecutive_observation_turns,
             self.observed_areas.len(),
         ))
@@ -984,11 +984,9 @@ mod tests {
                 assert!(nudge.is_none());
             } else {
                 let nudge = nudge.expect("broad sustained observation should nudge");
-                assert!(nudge.contains("named `agent` child"));
-                assert!(
-                    nudge.contains("`run_in_background=true` only when that field is available")
-                );
-                assert!(nudge.contains("run the named child in the foreground"));
+                assert!(nudge.contains("`spawn_agent`"));
+                assert!(nudge.contains("`background: true`"));
+                assert!(nudge.contains("run in the foreground"));
             }
         }
 

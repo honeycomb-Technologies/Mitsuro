@@ -96,7 +96,11 @@ impl Tool for ProjectsTool {
                 Err(err) => ToolResult::error(format!("failed to list projects: {err}")),
             },
             "get" => {
-                let Some(id) = params.project_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+                let Some(id) = params
+                    .project_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                else {
                     return ToolResult::invalid_parameters("'get' requires project_id");
                 };
                 match store.get(id, owner) {
@@ -142,7 +146,11 @@ impl Tool for ProjectsTool {
                         "Cannot update projects while in Plan mode",
                     );
                 }
-                let Some(id) = params.project_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+                let Some(id) = params
+                    .project_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                else {
                     return ToolResult::invalid_parameters("'update' requires project_id");
                 };
                 if id == SYSTEM_PROJECT_ID {
@@ -183,7 +191,11 @@ impl Tool for ProjectsTool {
                         "Cannot delete projects while in Plan mode",
                     );
                 }
-                let Some(id) = params.project_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+                let Some(id) = params
+                    .project_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                else {
                     return ToolResult::invalid_parameters("'delete' requires project_id");
                 };
                 match store.delete(id, owner) {

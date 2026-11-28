@@ -28,6 +28,39 @@ impl RemoteAccessConfig {
         }
     }
 
+    /// Read-only lookup for auto-started/desktop-managed servers: honors an
+    /// already-persisted `enabled = true` remote-access configuration without
+    /// creating the database or writing any preference rows when disabled or
+    /// unconfigured.
+    pub fn load_persisted_readonly(db_path: &std::path::Path) -> Result<Self> {
+        if !db_path.exists() {
+            return Ok(Self::disabled_ephemeral());
+        }
+        let db = Database::new(db_path)?;
+        let preferences = Preferences::new(db);
+        let enabled = preferences
+            .get(REMOTE_ACCESS_ENABLED_KEY)
+            .map(|value| value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if !enabled {
+            return Ok(Self::disabled_ephemeral());
+        }
+        match preferences.get(REMOTE_ACCESS_TOKEN_KEY) {
+            Some(token) if !token.trim().is_empty() => Ok(Self {
+                enabled: true,
+                token,
+            }),
+            _ => Ok(Self::disabled_ephemeral()),
+        }
+    }
+
+    /// Ensure a canonical remote-access token exists in memory before persisting.
+    pub fn ensure_token(&mut self) {
+        if self.token.trim().is_empty() {
+            self.token = generate_token();
+        }
+    }
+
     pub fn load_or_create(db_path: &std::path::Path) -> Result<Self> {
         let db = Database::new(db_path)?;
         let preferences = Preferences::new(db);

@@ -591,8 +591,10 @@ impl CallOptions {
             remove_ai_tool_named(&mut options.tools, "web_fetch");
         }
 
-        if !(matches!(provider, ProviderId::OpenAI | ProviderId::Grok)
-            && matches!(api_format, ApiFormat::OpenAIResponses))
+        if !(matches!(
+            provider,
+            ProviderId::OpenAI | ProviderId::Grok | ProviderId::OpenCodeGo | ProviderId::OpenCode
+        ) && matches!(api_format, ApiFormat::OpenAIResponses))
         {
             options.codex_parallel_tool_calls = false;
         }
@@ -626,11 +628,7 @@ impl CallOptions {
     ///
     /// Returns `None` for non-Exo transports, non-toggle Exo models, or callers that
     /// left thinking unspecified (preserving the Exo model card's default).
-    pub fn exo_enable_thinking(
-        &self,
-        provider: ProviderId,
-        api_format: ApiFormat,
-    ) -> Option<bool> {
+    pub fn exo_enable_thinking(&self, provider: ProviderId, api_format: ApiFormat) -> Option<bool> {
         if provider != ProviderId::Exo || api_format != ApiFormat::OpenAI {
             return None;
         }
