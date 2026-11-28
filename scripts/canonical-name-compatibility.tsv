@@ -350,6 +350,7 @@ content	crates/mitsuro-core/src/storage/sessions/types.rs	64	    #[serde(alias =
 content	crates/mitsuro-core/src/storage/sessions/types.rs	85	            "hive" | "mako" => Ok(SessionType::Hive),
 content	crates/mitsuro-core/src/storage/sessions/types.rs	99	            serde_json::from_str::<SessionType>(r#""mako""#).unwrap(),
 content	crates/mitsuro-core/src/storage/sessions/types.rs	102	        assert_eq!(SessionType::from_str("mako").unwrap(), SessionType::Hive);
+content	crates/mitsuro-core/src/updater/managed.rs	30	const COMPAT_CLI_BINARY: &str = "krusty";
 content	crates/mitsuro-server/src/routes/chat/session.rs	457	        // Preserve the legacy KRUSTY_PROVIDER + custom-slug bootstrap path.
 content	crates/mitsuro-server/src/routes/chat/tests.rs	44	    let db_path = temp_dir.join("krusty.db");
 content	crates/mitsuro-server/src/routes/sessions/tests.rs	47	    let db_path = temp_dir.join("krusty.db");

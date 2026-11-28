@@ -27,7 +27,8 @@ use super::UpdateStatus;
 const MAX_RELEASE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const SYSTEMD_UNITS: &[&str] = &["mitsuro-serve.service"];
 const REQUIRED_BINARIES: &[&str] = &["mitsuro"];
-const OPTIONAL_BINARIES: &[&str] = &["agent-browser"];
+const COMPAT_CLI_BINARY: &str = "krusty";
+const OPTIONAL_BINARIES: &[&str] = &[COMPAT_CLI_BINARY, "agent-browser"];
 
 pub async fn apply_managed_release_update(
     version: &str,
@@ -111,7 +112,13 @@ pub async fn apply_managed_release_update_to(
     let release_dir = stage_release(install, &release_id, &extracted, &archive_sha)?;
 
     let lock = InstallLock::acquire(&install.install_dir)?;
-    if let Err(error) = activate_release(install, &release_id, &previous_target, &progress_tx) {
+    if let Err(error) = activate_release(
+        install,
+        &release_id,
+        &previous_target,
+        extracted.compat_cli.is_some(),
+        &progress_tx,
+    ) {
         warn!("Release activation failed: {error}");
         let _ = restore_current_link(&install.current_link, &previous_target);
         let _ = restart_active_units(install);
@@ -131,6 +138,7 @@ pub async fn apply_managed_release_update_to(
 
 struct ExtractedRelease {
     mitsuro: Vec<u8>,
+    compat_cli: Option<Vec<u8>>,
     agent_browser: Option<Vec<u8>>,
     systemd: Vec<(String, Vec<u8>)>,
 }
@@ -139,6 +147,7 @@ fn extract_unix_release(bytes: &[u8]) -> Result<ExtractedRelease> {
     let decoder = GzDecoder::new(bytes);
     let mut archive = Archive::new(decoder);
     let mut mitsuro = None;
+    let mut compat_cli = None;
     let mut agent_browser = None;
     let mut systemd = Vec::new();
 
@@ -167,6 +176,7 @@ fn extract_unix_release(bytes: &[u8]) -> Result<ExtractedRelease> {
 
         match name.as_str() {
             "mitsuro" => mitsuro = Some(contents),
+            COMPAT_CLI_BINARY => compat_cli = Some(contents),
             "agent-browser" => agent_browser = Some(contents),
             name if name.starts_with("systemd/") => {
                 let unit = name.trim_start_matches("systemd/");
@@ -183,6 +193,7 @@ fn extract_unix_release(bytes: &[u8]) -> Result<ExtractedRelease> {
     let _ = (REQUIRED_BINARIES, OPTIONAL_BINARIES);
     Ok(ExtractedRelease {
         mitsuro,
+        compat_cli,
         agent_browser,
         systemd,
     })
@@ -232,6 +243,9 @@ fn stage_release(
     }
     fs::create_dir_all(&stage)?;
     write_mode(&stage.join("mitsuro"), &extracted.mitsuro, 0o555)?;
+    if let Some(compat_cli) = &extracted.compat_cli {
+        write_mode(&stage.join(COMPAT_CLI_BINARY), compat_cli, 0o555)?;
+    }
     if let Some(browser) = &extracted.agent_browser {
         write_mode(&stage.join("agent-browser"), browser, 0o555)?;
     }
@@ -275,10 +289,11 @@ fn activate_release(
     install: &ManagedInstall,
     release_id: &str,
     previous_target: &str,
+    has_compat_cli: bool,
     progress_tx: &mpsc::UnboundedSender<UpdateStatus>,
 ) -> Result<()> {
     let _ = previous_target;
-    publish_command_links(install)?;
+    publish_command_links(install, has_compat_cli)?;
     atomic_symlink(
         &format!(".mitsuro-releases/{release_id}"),
         &install.current_link,
@@ -296,19 +311,27 @@ fn activate_release(
     Ok(())
 }
 
-fn publish_command_links(install: &ManagedInstall) -> Result<()> {
-    let dest = install.install_dir.join("mitsuro");
-    let target = ".mitsuro-current/mitsuro";
+fn publish_command_links(install: &ManagedInstall, has_compat_cli: bool) -> Result<()> {
+    publish_command_link(install, "mitsuro")?;
+    if has_compat_cli {
+        publish_command_link(install, COMPAT_CLI_BINARY)?;
+    }
+    Ok(())
+}
+
+fn publish_command_link(install: &ManagedInstall, command: &str) -> Result<()> {
+    let dest = install.install_dir.join(command);
+    let target = format!(".mitsuro-current/{command}");
     if dest.exists() || dest.symlink_metadata().is_ok() {
         if dest.is_symlink()
             || dest
                 .symlink_metadata()
                 .is_ok_and(|m| m.file_type().is_symlink())
         {
-            atomic_symlink(target, &dest)?;
+            atomic_symlink(&target, &dest)?;
         }
     } else {
-        atomic_symlink(target, &dest)?;
+        atomic_symlink(&target, &dest)?;
     }
     Ok(())
 }
@@ -520,17 +543,66 @@ fn human_bytes(bytes: u64) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use flate2::{write::GzEncoder, Compression};
     use std::os::unix::fs::symlink;
+    use tar::{Builder, Header};
 
     fn sample_release() -> ExtractedRelease {
         ExtractedRelease {
             mitsuro: b"mitsuro-bin".to_vec(),
+            compat_cli: Some(b"compat-shim".to_vec()),
             agent_browser: None,
             systemd: SYSTEMD_UNITS
                 .iter()
                 .map(|name| ((*name).to_string(), format!("{name}-unit").into_bytes()))
                 .collect(),
         }
+    }
+
+    fn build_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = Builder::new(encoder);
+        for (path, data) in entries {
+            let mut header = Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, *path, *data)
+                .expect("append entry");
+        }
+        builder
+            .into_inner()
+            .expect("finish tar")
+            .finish()
+            .expect("finish gzip")
+    }
+
+    #[test]
+    fn extracts_release_archive_with_compatibility_alias_and_agent_browser() {
+        let compat_member = format!("./{COMPAT_CLI_BINARY}");
+        let archive = build_tar_gz(&[
+            ("./mitsuro", b"mitsuro-bin"),
+            (compat_member.as_str(), b"compat-shim"),
+            ("./agent-browser", b"atlas-bin"),
+        ]);
+
+        let extracted = extract_unix_release(&archive).expect("archive should extract");
+        assert_eq!(extracted.mitsuro, b"mitsuro-bin");
+        assert_eq!(extracted.compat_cli.as_deref(), Some(&b"compat-shim"[..]));
+        assert_eq!(extracted.agent_browser.as_deref(), Some(&b"atlas-bin"[..]));
+        assert!(extracted.systemd.is_empty());
+    }
+
+    #[test]
+    fn rejects_unexpected_archive_members() {
+        let archive = build_tar_gz(&[("./mitsuro", b"mitsuro-bin"), ("./rogue", b"bad")]);
+        let error = extract_unix_release(&archive)
+            .err()
+            .expect("rogue member must be rejected");
+        assert!(error
+            .to_string()
+            .contains("Unexpected archive member 'rogue'"));
     }
 
     #[test]
@@ -554,16 +626,27 @@ mod tests {
             systemd_managed: false,
         };
         let release_id = "v9.9.9-test-abc";
-        stage_release(&install, release_id, &sample_release(), "abc").expect("stage");
-        activate_release(&install, release_id, ".mitsuro-releases/old", &{
-            let (tx, _rx) = mpsc::unbounded_channel();
-            tx
-        })
+        let release = sample_release();
+        stage_release(&install, release_id, &release, "abc").expect("stage");
+        activate_release(
+            &install,
+            release_id,
+            ".mitsuro-releases/old",
+            release.compat_cli.is_some(),
+            &{
+                let (tx, _rx) = mpsc::unbounded_channel();
+                tx
+            },
+        )
         .expect("activate");
 
         assert_eq!(
             fs::read_link(install.current_link).unwrap(),
             PathBuf::from(format!(".mitsuro-releases/{release_id}"))
+        );
+        assert_eq!(
+            fs::read_link(install_dir.join(COMPAT_CLI_BINARY)).unwrap(),
+            PathBuf::from(format!(".mitsuro-current/{COMPAT_CLI_BINARY}"))
         );
         assert_eq!(
             fs::read(
@@ -574,6 +657,16 @@ mod tests {
             )
             .unwrap(),
             b"mitsuro-bin"
+        );
+        assert_eq!(
+            fs::read(
+                install_dir
+                    .join(".mitsuro-releases")
+                    .join(release_id)
+                    .join(COMPAT_CLI_BINARY)
+            )
+            .unwrap(),
+            b"compat-shim"
         );
     }
 
