@@ -628,7 +628,7 @@ fn build_artifacts_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                         .center_y()
                         .child(icon(artifact_kind_icon(art.kind), 14.0).color(kind_col))
                         .child(
-                            text(art.title.clone())
+                            text(art.title)
                                 .font(k.ty.ui_medium)
                                 .color(m.foreground)
                                 .truncate()
@@ -648,7 +648,7 @@ fn build_artifacts_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                         ),
                 )
                 .child(
-                    text(art.summary.clone())
+                    text(art.summary)
                         .font(k.ty.small)
                         .color(m.muted_foreground)
                         .wrap(),
@@ -663,7 +663,7 @@ fn build_artifacts_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 );
             }
             meta_row = meta_row.child(spacer()).child(
-                text(art.created_at.clone())
+                text(art.created_at)
                     .font(k.ty.small)
                     .color(m.muted_foreground),
             );

@@ -321,7 +321,7 @@ fn extract_fenced_artifacts(turn_id: &str, markdown: &str, out: &mut Vec<Artifac
         let lang_label = if lang.is_empty() {
             kind.badge().to_lowercase()
         } else {
-            lang.clone()
+            lang
         };
 
         out.push(ArtifactRecord {

@@ -32,7 +32,8 @@ pub fn config_dir() -> PathBuf {
 
 /// Cargo builds integration-test dependencies without `cfg(test)`, so the
 /// compile-time flag alone cannot protect the real user config directory. Test
-/// harness executables have a stable `target/<profile>/deps/<name>-<hash>`
+/// harness executables have either the classic `target/<profile>/deps/<name>-<hash>`
+/// shape or Cargo 1.100+'s `target/<profile>/build/<pkg>/<hash>/out/<name>-<hash>`
 /// shape; rustdoc uses a `rustdoctest*` temporary directory.
 fn running_under_cargo_test() -> bool {
     if cfg!(test) {
@@ -42,6 +43,10 @@ fn running_under_cargo_test() -> bool {
     std::env::current_exe()
         .map(|path| executable_looks_like_test_harness(&path))
         .unwrap_or(false)
+}
+
+fn is_cargo_hex_hash(segment: &str) -> bool {
+    segment.len() >= 16 && segment.chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
 fn executable_looks_like_test_harness(executable: &Path) -> bool {
@@ -55,11 +60,10 @@ fn executable_looks_like_test_harness(executable: &Path) -> bool {
         return true;
     }
 
-    let Some(parent_name) = executable
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-    else {
+    let Some(parent) = executable.parent() else {
+        return false;
+    };
+    let Some(parent_name) = parent.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
     let Some(stem) = executable.file_stem().and_then(|stem| stem.to_str()) else {
@@ -68,8 +72,30 @@ fn executable_looks_like_test_harness(executable: &Path) -> bool {
     let Some((_, hash)) = stem.rsplit_once('-') else {
         return false;
     };
+    if !is_cargo_hex_hash(hash) {
+        return false;
+    }
 
-    parent_name == "deps" && hash.len() >= 16 && hash.chars().all(|ch| ch.is_ascii_hexdigit())
+    if parent_name == "deps" {
+        return true;
+    }
+
+    // Cargo 1.100+ build-dir layout: `.../build/<unit>/<hash>/out/<name>-<hash>`
+    if parent_name == "out" {
+        let hash_dir = parent
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str());
+        let build_dir = parent
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str());
+        return hash_dir.is_some_and(is_cargo_hex_hash) && build_dir == Some("build");
+    }
+
+    false
 }
 
 fn isolated_test_config_dir() -> PathBuf {
@@ -367,5 +393,21 @@ mod tests {
                 .join("reviewer")
                 .join("SOUL.md")
         );
+    }
+
+    #[test]
+    fn test_harness_detection_covers_classic_and_build_dir_layouts() {
+        assert!(executable_looks_like_test_harness(Path::new(
+            "/repo/target/debug/deps/path_isolation-93c6099c5f22b44b"
+        )));
+        assert!(executable_looks_like_test_harness(Path::new(
+            "/repo/target/debug/build/mitsuro-core/93c6099c5f22b44b/out/path_isolation-93c6099c5f22b44b"
+        )));
+        assert!(!executable_looks_like_test_harness(Path::new(
+            "/repo/target/release/mitsuro"
+        )));
+        assert!(!executable_looks_like_test_harness(Path::new(
+            "/usr/local/bin/mitsuro-0123456789abcdef"
+        )));
     }
 }
