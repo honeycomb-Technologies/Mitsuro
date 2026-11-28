@@ -201,8 +201,10 @@ Deno.test("stress controls remain native automation targets", async () => {
   );
 
   assert(
-    header.includes('accessibilityLabel={`Switch to ${item.label}`}'),
-    "all mobile modes must remain independently addressable during native stress automation",
+    header.includes('accessibilityLabel="Open threads"')
+      && header.includes('accessibilityLabel="Open toolbox"')
+      && !header.includes("Switch to Chat"),
+    "the mobile header must expose threads and toolbox controls without the retired Chat/Code mode switcher",
   );
   assert(
     !header.includes("modeLayoutTransition")
@@ -210,13 +212,13 @@ Deno.test("stress controls remain native automation targets", async () => {
       && !header.includes("FadeOut")
       && !header.includes("entering=")
       && !header.includes("exiting="),
-    "mode text must swap in one native layout transaction instead of cross-fading competing labels",
+    "header chrome must avoid cross-fading competing labels during layout transactions",
   );
   assert(
     header.includes('maxWidth: "100%"')
       && header.includes("flexShrink: 1")
       && header.includes("numberOfLines={1}"),
-    "the mobile mode island must shrink cleanly instead of pushing edge controls off-screen",
+    "the mobile header title pill must shrink cleanly instead of pushing edge controls off-screen",
   );
   assert(
     bottomSheet.includes("accessibilityHint=\"Tap or drag down\"")
@@ -263,5 +265,69 @@ Deno.test("connect deep links have a real route", async () => {
   assert(
     layout.includes('name="connect"'),
     "the root stack must register the connect landing screen",
+  );
+});
+
+Deno.test("Android glass, Skia overlays, drawer, and toolbox keep O(1) lifecycle invariants", async () => {
+  const adaptiveMaterial = await Deno.readTextFile(
+    new URL("../components/ui/AdaptiveMaterial.tsx", import.meta.url).pathname,
+  );
+  const transcript = await Deno.readTextFile(
+    new URL("../components/chat/ChatTranscript.tsx", import.meta.url).pathname,
+  );
+  const accordion = await Deno.readTextFile(
+    new URL("../components/chat/AccordionControls.tsx", import.meta.url).pathname,
+  );
+  const bottomSheet = await Deno.readTextFile(
+    new URL("../components/sheets/AppBottomSheet.tsx", import.meta.url).pathname,
+  );
+  const drawer = await Deno.readTextFile(
+    new URL("../components/chat/SessionDrawer.tsx", import.meta.url).pathname,
+  );
+  const connections = await Deno.readTextFile(
+    new URL("../components/toolbox/ToolboxConnections.tsx", import.meta.url).pathname,
+  );
+  const settingsScreen = await Deno.readTextFile(
+    new URL("../app/(tabs)/settings.tsx", import.meta.url).pathname,
+  );
+
+  assert(
+    adaptiveMaterial.includes("MitsuroGlassLensView") &&
+      adaptiveMaterial.includes("paused={blurTarget.suspended}"),
+    "Android glass lenses must sample the shared backdrop target and pause when covered",
+  );
+  assert(
+    transcript.includes("MitsuroBackdropTargetView") &&
+      (transcript.match(/<BlurTargetView/g)?.length ?? 0) <= 1,
+    "ChatTranscript must keep one permanent backdrop target across empty and populated threads",
+  );
+  assert(
+    accordion.includes("usePouringWindow") &&
+      accordion.includes("verticalGooeyActive") &&
+      accordion.includes("providerGooeyActive") &&
+      accordion.includes("attachGooeyActive"),
+    "FAB Skia gooey canvases must unmount once settled at rest",
+  );
+  assert(
+    bottomSheet.includes("opacity: progress.value > 0.001 ? 1 : 0"),
+    "AppBottomSheet must not animate fractional full-screen opacity saveLayers",
+  );
+  assert(
+    !drawer.includes("createRef(") &&
+      drawer.includes("SessionDrawerContent") &&
+      drawer.includes("PROJECT_ACTIVITY_SETTLE_DELAY_MS"),
+    "SessionDrawer must unmount closed work, avoid per-render createRef, and defer git fetches past the open spring",
+  );
+  assert(
+    !connections.includes("  function ToggleRow(") &&
+      !connections.includes("  function ConnectionSection(") &&
+      connections.includes("const ToggleRow = memo(") &&
+      connections.includes("SKILLS_PAGE_SIZE"),
+    "ToolboxConnections must keep row components at module scope and page skills",
+  );
+  assert(
+    settingsScreen.includes("useIsFocused") &&
+      settingsScreen.includes("active={isFocused}"),
+    "Settings tab must gate background refreshes on focus",
   );
 });

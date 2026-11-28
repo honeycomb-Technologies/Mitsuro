@@ -13,30 +13,39 @@ type LayerProps = {
   orientation?: GooeyOrientation;
 };
 
-/**
- * Defer the Skia surface one frame so a FAB tap cannot create it
- * on the same JS turn as the accordion open. Core stays behind the flag.
- */
+let cachedImpl: ComponentType<LayerProps> | null = null;
+let preloadPromise: Promise<ComponentType<LayerProps> | null> | null = null;
+
+function loadGooeyCore(): Promise<ComponentType<LayerProps> | null> {
+  if (cachedImpl) return Promise.resolve(cachedImpl);
+  if (!preloadPromise) {
+    preloadPromise = import('./FabGooeyLayerCore')
+      .then((mod) => {
+        cachedImpl = mod.FabGooeyLayer;
+        return cachedImpl;
+      })
+      .catch(() => null);
+  }
+  return preloadPromise;
+}
+
+if (FAB_GOOEY_ENABLED) {
+  void loadGooeyCore();
+}
+
 export function FabGooeyLayer(props: LayerProps) {
-  const [Impl, setImpl] = useState<ComponentType<LayerProps> | null>(null);
+  const [Impl, setImpl] = useState<ComponentType<LayerProps> | null>(() => cachedImpl);
 
   useEffect(() => {
-    if (!FAB_GOOEY_ENABLED) return;
+    if (!FAB_GOOEY_ENABLED || Impl) return;
     let cancelled = false;
-    const frame = requestAnimationFrame(() => {
-      void import('./FabGooeyLayerCore')
-        .then((mod) => {
-          if (!cancelled) setImpl(() => mod.FabGooeyLayer);
-        })
-        .catch(() => {
-          // Accordion icons still work without the silhouette.
-        });
+    void loadGooeyCore().then((resolved) => {
+      if (!cancelled && resolved) setImpl(() => resolved);
     });
     return () => {
       cancelled = true;
-      cancelAnimationFrame(frame);
     };
-  }, []);
+  }, [Impl]);
 
   if (!FAB_GOOEY_ENABLED || !Impl) return null;
   return <Impl {...props} />;

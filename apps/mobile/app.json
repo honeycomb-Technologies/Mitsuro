@@ -53,6 +53,14 @@
           "microphonePermission": "Allow Mitsuro to use the microphone for voice input",
           "speechRecognitionPermission": "Allow Mitsuro to use speech recognition for voice input"
         }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
       ]
     ],
     "experiments": {

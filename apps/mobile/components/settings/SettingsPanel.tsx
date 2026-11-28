@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Pressable, ScrollView, Text, View } from "react-native";
 import {
 	Bell,
@@ -252,13 +252,29 @@ export function SettingsPanel({
 		}
 	}, [client]);
 
+	const refreshInFlightRef = useRef<Promise<void> | null>(null);
+	const lastAutoRefreshAtRef = useRef(0);
+
 	const refreshOperationalState = useCallback(async () => {
 		if (!client || !isConnected) return;
-		await Promise.all([
+		if (refreshInFlightRef.current) {
+			return refreshInFlightRef.current;
+		}
+		const run = Promise.all([
 			loadProviders(),
 			loadSkills(),
 			loadPreview(),
-		]);
+		])
+			.then(() => {
+				lastAutoRefreshAtRef.current = Date.now();
+			})
+			.finally(() => {
+				if (refreshInFlightRef.current === run) {
+					refreshInFlightRef.current = null;
+				}
+			});
+		refreshInFlightRef.current = run;
+		return run;
 	}, [
 		client,
 		isConnected,
@@ -269,6 +285,7 @@ export function SettingsPanel({
 
 	useEffect(() => {
 		if (!active || !client || !isConnected) return;
+		if (Date.now() - lastAutoRefreshAtRef.current < 15_000) return;
 		void refreshOperationalState();
 	}, [active, client, isConnected, refreshOperationalState]);
 
@@ -420,6 +437,7 @@ export function SettingsPanel({
 					setProviderMessage(`${result.name} API key saved.`);
 				}
 				setProviderForms((current) => ({ ...current, [providerId]: "" }));
+				await client.refreshModels().catch(() => null);
 				await loadProviders();
 			} catch (err) {
 				setProviderMessage(
@@ -452,6 +470,7 @@ export function SettingsPanel({
 						? `${provider.name} disconnected.`
 						: `${provider?.name ?? providerId} API key removed.`,
 				);
+				await client.refreshModels().catch(() => null);
 				await loadProviders();
 			} catch (err) {
 				setProviderMessage(
@@ -498,6 +517,7 @@ export function SettingsPanel({
 					if (status.has_token) {
 						setProviderMessage(`${flow.provider} OAuth connected.`);
 						setActiveOAuthFlow(null);
+						await client.refreshModels().catch(() => null);
 						await loadProviders();
 					} else {
 						setProviderMessage(`${flow.provider} OAuth is still pending.`);
@@ -526,6 +546,7 @@ export function SettingsPanel({
 			setProviderMessage(`${activeOAuthFlow.provider} OAuth connected.`);
 			setActiveOAuthFlow(null);
 			setOauthCode("");
+			await client.refreshModels().catch(() => null);
 			await loadProviders();
 		} catch (err) {
 			setProviderMessage(toErrorMessage(err, "Failed to exchange OAuth code."));
@@ -546,6 +567,7 @@ export function SettingsPanel({
 					setActiveOAuthFlow(null);
 					setOauthCode("");
 				}
+				await client.refreshModels().catch(() => null);
 				await loadProviders();
 			} catch (err) {
 				setProviderMessage(
@@ -557,6 +579,26 @@ export function SettingsPanel({
 		},
 		[activeOAuthFlow?.provider, client, loadProviders],
 	);
+
+	const handleRefreshModels = useCallback(async () => {
+		if (!client) return;
+		setProviderBusyKey("refresh:models");
+		setProviderMessage(null);
+		try {
+			const catalog = await client.refreshModels();
+			await loadProviders();
+			const count = catalog.models.length;
+			setProviderMessage(
+				`Model catalog refreshed (${count} model${count === 1 ? "" : "s"} available).`,
+			);
+		} catch (err) {
+			setProviderMessage(
+				toErrorMessage(err, "Failed to refresh model catalog."),
+			);
+		} finally {
+			setProviderBusyKey(null);
+		}
+	}, [client, loadProviders]);
 
 	const handleUpdatePreviewToggle = useCallback(
 		async (patch: PreviewSettingsPatch) => {
@@ -722,6 +764,7 @@ export function SettingsPanel({
 					onExchangeOAuthCode={() => void handleExchangeOAuthCode()}
 					onRevokeOAuth={(providerId) => void handleRevokeOAuth(providerId)}
 					onOauthCodeChange={setOauthCode}
+					onRefreshModels={() => void handleRefreshModels()}
 				/>
 			</SettingsDisclosure>
 

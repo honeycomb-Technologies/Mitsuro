@@ -166,6 +166,8 @@ export interface SendMessageOptions {
   workspaceMode?: WorkspaceMode;
   sessionType?: SessionType;
   targetBranch?: string | null;
+  /** Optional live draft key to clear atomically on the server when sent. */
+  draftKey?: string;
   /** Client-only ownership hint. Never serialized into the chat request. */
   hiveConversationKind?: "worker_dm" | "primary_hive";
   /**
@@ -315,6 +317,21 @@ export interface SessionStoreState {
   refreshDelegationState: (sessionId: string) => void;
   startPresenceHeartbeat: (sessionId: string) => void;
   stopPresenceHeartbeat: (sessionId?: string | null) => void;
+  /** Real-time `/ws/sync` ingestion hooks (no-ops when sessionId does not match). */
+  applyRemoteSessionSynced: (
+    msg: Extract<import("@mitsuro/api").SyncServerMessage, { type: "session_synced" }>,
+  ) => void;
+  applyRemoteUserMessage: (sessionId: string, content: unknown) => void;
+  applyRemoteAgentEvent: (
+    sessionId: string,
+    event: import("@mitsuro/api").StreamEvent,
+  ) => void;
+  applyRemoteApprovalResolved: (
+    sessionId: string,
+    toolCallId: string,
+    approved: boolean,
+  ) => void;
+  applyRemoteSessionStateChanged: (sessionId: string, agentState: string) => void;
   cleanup: () => void;
 }
 

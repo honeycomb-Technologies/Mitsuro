@@ -60,11 +60,14 @@ const SEARCH_TOOL_NAMES = new Set([
   "list",
   "list_files",
   "search",
+  "web_search",
+  "tool_search",
 ]);
 
 const EXPLORATION_TOOL_NAMES = new Set([
   ...SEARCH_TOOL_NAMES,
   "read",
+  "web_fetch",
 ]);
 
 const DIFF_PEEK_ROWS = 12;
@@ -201,13 +204,14 @@ function classifyToolFamily(toolCall: ToolCall): ToolFamily {
 
 function isDelegatedName(
   normalized: string,
-  args?: Record<string, unknown>,
+  _args?: Record<string, unknown>,
 ): boolean {
   if (
     normalized === "explore" ||
     normalized === "plan" ||
     normalized === "verify" ||
-    normalized === "build"
+    normalized === "build" ||
+    normalized === "spawn_agent"
   ) {
     return true;
   }
@@ -270,9 +274,20 @@ function buildLabel(
   if (family === "search") {
     const normalized = name.toLowerCase();
     if (normalized === "list_files") return "list";
+    if (normalized === "web_search") return "web search";
+    if (normalized === "tool_search") return "tool search";
+    return normalized;
+  }
+  if (family === "explore") {
+    const normalized = name.toLowerCase();
+    if (normalized === "web_fetch") return "web fetch";
     return normalized;
   }
   if (family === "delegated") {
+    if (name === "spawn_agent") {
+      const mode = args.mode === "write" ? "write" : "read";
+      return delegatedName || `${mode} agent`;
+    }
     if (name === "agent") {
       return firstString(args.name, delegatedName, args.agent_type) || "agent";
     }
@@ -314,12 +329,21 @@ function buildSummary(
     );
   }
 
+  if (family === "explore") {
+    return (
+      firstString(args.url, args.file_path, args.path, args.query) ||
+      toolCall.output?.split("\n")[0] ||
+      "result"
+    );
+  }
+
   if (family === "delegated") {
     const delegated = toolCall.delegated;
     return (
       delegated?.message ||
       delegated?.investigationSummary ||
       delegated?.humanReview ||
+      firstString(args.task) ||
       firstString(args.instructions) ||
       firstString(args.prompt) ||
       toolCall.output ||
@@ -333,7 +357,7 @@ function buildSummary(
   }
 
   return (
-    firstString(args.action, args.query, args.path, args.pattern) ||
+    firstString(args.url, args.action, args.query, args.path, args.pattern) ||
     toolCall.output?.split("\n")[0] ||
     formatToolLabel(toolCall.name)
   );
@@ -371,9 +395,27 @@ function buildMeta(
 
   if (family === "delegated") {
     const delegated = toolCall.delegated;
+    const isSpawnAgent = toolCall.name.toLowerCase() === "spawn_agent";
+    const spawnMode = isSpawnAgent
+      ? (toolCall.arguments?.mode === "write" ? "write" : "read")
+      : undefined;
+    const spawnModel = isSpawnAgent &&
+      typeof toolCall.arguments?.model === "string" &&
+      toolCall.arguments.model.trim() &&
+      toolCall.arguments.model !== "inherit"
+      ? toolCall.arguments.model.trim()
+      : undefined;
+    const spawnWorktree = isSpawnAgent && toolCall.arguments?.worktree === true
+      ? "worktree"
+      : undefined;
+    const spawnBackground = isSpawnAgent && toolCall.arguments?.background === true
+      ? "background"
+      : undefined;
     const rawCapabilities = Array.isArray(toolCall.arguments?.capabilities)
       ? toolCall.arguments.capabilities
-      : toolCall.delegated?.capabilities ?? [];
+      : !isSpawnAgent
+        ? toolCall.delegated?.capabilities ?? []
+        : [];
     const capabilities = rawCapabilities
       ? rawCapabilities.filter(
           (value): value is string => typeof value === "string" && value.trim().length > 0,
@@ -386,17 +428,29 @@ function buildMeta(
       || delegated?.stage === "cancelled"
       ? delegated.stage
       : delegated?.groupState ?? delegated?.outcome ?? delegated?.stage;
+    const primaryAgent = delegated?.agents?.[0];
+    const spawnStats = isSpawnAgent && primaryAgent && (primaryAgent.toolCount > 0 || primaryAgent.tokens > 0)
+      ? [
+          primaryAgent.toolCount > 0 ? `${primaryAgent.toolCount} tools` : undefined,
+          primaryAgent.tokens > 0 ? `${Math.round(primaryAgent.tokens / 100) / 10}k tok` : undefined,
+        ].filter(Boolean).join(" · ")
+      : undefined;
     return [
+      spawnMode,
+      spawnModel,
+      spawnWorktree,
+      spawnBackground,
       capabilityLabel,
       delegatedStateLabel,
-      delegated?.agentCount !== undefined
+      spawnStats,
+      !isSpawnAgent && delegated?.agentCount !== undefined
         ? `${delegated.agentCount} agent${delegated.agentCount === 1 ? "" : "s"}`
         : undefined,
-      delegated?.activeTargets ? `${delegated.activeTargets} running` : undefined,
+      !isSpawnAgent && delegated?.activeTargets ? `${delegated.activeTargets} running` : undefined,
       delegated?.waitingTargets ? `${delegated.waitingTargets} waiting for capacity` : undefined,
       delegated?.integratingTargets ? `${delegated.integratingTargets} integrating` : undefined,
       delegated?.pendingTargets ? `${delegated.pendingTargets} queued` : undefined,
-      delegated?.completedTargets ? `${delegated.completedTargets} settled` : undefined,
+      !isSpawnAgent && delegated?.completedTargets ? `${delegated.completedTargets} settled` : undefined,
       delegated?.degradedAgents ? `${delegated.degradedAgents} degraded` : undefined,
       delegated?.cancelledAgents ? `${delegated.cancelledAgents} cancelled` : undefined,
       delegated?.failedAgents ? `${delegated.failedAgents} failed` : undefined,

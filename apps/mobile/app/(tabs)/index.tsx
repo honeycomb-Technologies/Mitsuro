@@ -12,6 +12,7 @@ import {
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { router, useLocalSearchParams } from "expo-router";
+import { useIsFocused } from "@react-navigation/native";
 import { Toolbox } from "lucide-react-native";
 import * as Haptics from "../../platform/haptics";
 import { useThemeContext } from "../../hooks/useTheme";
@@ -32,7 +33,10 @@ import { SessionDrawer } from "../../components/chat/SessionDrawer";
 import { DesktopShell } from "../../components/layout/DesktopShell";
 import { ToolboxPanel } from "../../components/ToolboxPanel";
 import { MobileAppHeader } from "../../components/navigation/MobileAppHeader";
-import { AdaptiveMaterialMotionGate } from "../../components/ui/AdaptiveMaterial";
+import {
+  AdaptiveMaterialBlurTargetProvider,
+  AdaptiveMaterialMotionGate,
+} from "../../components/ui/AdaptiveMaterial";
 import { StreamSideEffectsCoordinator } from "../../components/chat/StreamSideEffectsCoordinator";
 import { modeForHorizontalSwipe } from "../../components/navigation/modeSwipe";
 import { createLatestIntentScheduler } from "../../components/navigation/latestIntentScheduler";
@@ -42,7 +46,11 @@ import { useSplashState } from "../../hooks/useSplashState";
 import { useEntranceAnimation } from "../../hooks/useEntranceAnimation";
 import Animated, { runOnJS } from "react-native-reanimated";
 
-import type { SessionResponse, SessionType } from "@mitsuro/api";
+import {
+  draftKeyForContext,
+  type SessionResponse,
+  type SessionType,
+} from "@mitsuro/api";
 import type {
   Attachment as SessionAttachment,
   PermissionMode,
@@ -110,6 +118,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     messageId?: string | string[];
     reportId?: string | string[];
   }>();
+  const isFocused = useIsFocused();
   const { theme } = useThemeContext();
   const { client, isConnected } = useConnection();
   const { isDesktop } = useBreakpoint();
@@ -117,8 +126,8 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
   const { splashDone } = useSplashState();
   const entrance = useEntranceAnimation(splashDone);
 
-  const [requestedMode, setRequestedMode] = useState<SessionType>("chat");
-  const [activeMode, setActiveMode] = useState<SessionType>("chat");
+  const [requestedMode, setRequestedMode] = useState<SessionType>("code");
+  const [activeMode, setActiveMode] = useState<SessionType>("code");
   const activeModeRef = useRef(activeMode);
   activeModeRef.current = activeMode;
   const finishModeSwitchSpanRef = useRef<(() => number | null) | null>(null);
@@ -220,6 +229,8 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
   const toolboxOpen = isDesktop
     ? desktopToolboxOpen
     : activeSheet === "toolbox";
+  const backdropSuspended = drawerOpen || toolboxOpen || !isFocused;
+  const screenActive = isFocused && !drawerOpen && !toolboxOpen;
   useEffect(() => {
     if (!toolboxOpen) return;
     finishToolboxOpenSpanRef.current?.();
@@ -263,6 +274,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     sessionsStore,
     modeStores: stores.modes,
     sessions,
+    liveSync: stores.liveSync,
   });
 
   const selectedModelInfo = useMemo(
@@ -283,11 +295,20 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
       return;
     }
     const current = sessionStore.getState();
+    const sameModelInfo =
+      current.modelInfo === selectedModelInfo ||
+      (current.modelInfo !== null &&
+        current.modelInfo.id === selectedModelInfo.id &&
+        current.modelInfo.provider === selectedModelInfo.provider &&
+        current.modelInfo.context_window === selectedModelInfo.context_window &&
+        current.modelInfo.supports_thinking === selectedModelInfo.supports_thinking &&
+        current.modelInfo.supports_tools === selectedModelInfo.supports_tools &&
+        current.modelInfo.supports_vision === selectedModelInfo.supports_vision);
     if (
       current.model === model &&
       modelKeysEqual(current.modelKey, selectedModelInfo.key ?? null) &&
       current.modelProvider === (selectedModelInfo.provider ?? null) &&
-      JSON.stringify(current.modelInfo) === JSON.stringify(selectedModelInfo)
+      sameModelInfo
     ) {
       return;
     }
@@ -338,18 +359,8 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
 
   const handleNotificationNavigate = useCallback(
     async (_route: string, params?: Record<string, string>) => {
-      const focus = params?.focus;
       const targetSessionId = params?.sessionId;
-      const targetSession = targetSessionId
-        ? sessions.find((candidate) => candidate.id === targetSessionId)
-        : null;
-      const focusedSessionType =
-        focus === "chat" || focus === "code" ? focus : null;
-      const targetType: SessionType = targetSession?.session_type === "chat"
-        ? "chat"
-        : targetSession?.session_type === "code"
-        ? "code"
-        : focusedSessionType ?? activeMode;
+      const targetType: SessionType = "code";
 
       setActiveTab(tabForSessionType(targetType));
       if (!targetSessionId) {
@@ -364,7 +375,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
         void sessionsStore.getState().loadSessions();
       }
     },
-    [activeMode, sessions, sessionsStore, setActiveTab, stores.modes],
+    [sessionsStore, setActiveTab, stores.modes],
   );
 
   useEffect(() => {
@@ -479,6 +490,11 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     stopCurrentStream();
   }, [stopCurrentStream]);
 
+  const composerDraftKey = useMemo(
+    () => draftKeyForContext(sessionId, workspaceDirectory),
+    [sessionId, workspaceDirectory],
+  );
+
   const handleChatBarSend = useCallback(
     async (content: string, attachments: ChatBarAttachment[] = []) => {
       const normalizedAttachments = attachments.map((attachment) => ({
@@ -486,9 +502,12 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
         mimeType: attachment.mimeType ?? "application/octet-stream",
       })) as SessionAttachment[];
 
-      await handleSend(content, normalizedAttachments);
+      await handleSend(content, normalizedAttachments, {
+        assertCurrent: () => {},
+        sendOptions: { draftKey: composerDraftKey },
+      });
     },
-    [handleSend],
+    [composerDraftKey, handleSend],
   );
 
   const handleRenameSession = useCallback(() => {
@@ -640,6 +659,76 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     ],
   );
 
+  const handleOpenThreads = useCallback(() => {
+    setActiveSheet("threads");
+  }, []);
+  const handleCloseDrawer = useCallback(() => {
+    setDrawerOpen(false);
+  }, [setDrawerOpen]);
+  const handleMobileHeaderHeightChange = useCallback((nextHeight: number) => {
+    setMobileHeaderHeight((current) =>
+      current === nextHeight ? current : nextHeight
+    );
+  }, []);
+  const handleErrorBannerHeightChange = useCallback((nextHeight: number) => {
+    setErrorBannerHeight((current) =>
+      current === nextHeight ? current : nextHeight
+    );
+  }, []);
+  const handleThinkingChange = useCallback(
+    (level: ThinkingLevel) => {
+      sessionStore.getState().setThinkingLevel(level);
+    },
+    [sessionStore],
+  );
+  const handlePermissionModeToggle = useCallback(() => {
+    sessionStore.getState().togglePermissionMode();
+  }, [sessionStore]);
+  const handleWorkModeToggle = useCallback(() => {
+    const state = sessionStore.getState();
+    state.setMode(state.mode === "build" ? "plan" : "build");
+  }, [sessionStore]);
+  const handleOpenSettingsSheet = useCallback(() => {
+    setActiveSheet(null);
+    router.navigate("/(tabs)/settings");
+  }, []);
+  const handleOpenSettingsDesktop = useCallback(() => {
+    router.navigate("/(tabs)/settings");
+  }, []);
+  const handleOpenHiveRun = useCallback(
+    (id: string) => {
+      void handleOpenSessionById(id);
+    },
+    [handleOpenSessionById],
+  );
+  const handleOpenProject = useCallback(
+    (path: string, branch?: string | null) => {
+      void openProjectInCode(path, branch);
+    },
+    [openProjectInCode],
+  );
+  const handleNewSessionForType = useCallback(
+    (type: SessionType) => {
+      void handleNewSession(type);
+    },
+    [handleNewSession],
+  );
+  const handleNewCodeSession = useCallback(() => {
+    void handleNewSession("code");
+  }, [handleNewSession]);
+  const handleNewSessionWithDir = useCallback(
+    (path: string) => {
+      void handleDirectorySelected(path);
+    },
+    [handleDirectorySelected],
+  );
+  const handleDesktopTabChange = useCallback(
+    (index: number) => {
+      handleModeChange(sessionTypeForTab(index));
+    },
+    [handleModeChange],
+  );
+
   const topBar = isDesktop
     ? (
       <Animated.View
@@ -714,12 +803,9 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
           mode={requestedMode}
           title={requestedModeDisplayTitle}
           onModeChange={handleModeChange}
-          onOpenThreads={() => setActiveSheet("threads")}
+          onOpenThreads={handleOpenThreads}
           onOpenToolbox={handleToolboxOpen}
-          onHeightChange={(nextHeight) =>
-            setMobileHeaderHeight((current) =>
-              current === nextHeight ? current : nextHeight
-            )}
+          onHeightChange={handleMobileHeaderHeightChange}
           onTitlePress={requestedMode === activeMode &&
               sessionId &&
               requestedModeDisplayTitle &&
@@ -732,34 +818,37 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
 
   const sharedComposer = (
     <Animated.View
+      pointerEvents="box-none"
       style={[
-        entrance.settled
-          ? null
-          : entrance.bottomBarStyle,
-        { overflow: "visible", zIndex: 300 },
+        {
+          position: "absolute",
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+          overflow: "visible",
+          zIndex: 300,
+        },
+        entrance.settled ? null : entrance.bottomBarStyle,
       ]}
     >
       <ChatBar
-        draftKey={activeMode}
+        draftKey={composerDraftKey}
+        sessionId={sessionId}
         onSend={handleChatBarSend}
         onStop={handleStop}
         onHeightChange={setComposerReserveHeight}
         isStreaming={isStreaming}
         disabled={!isConnected}
         thinkingLevel={thinkingLevel as ThinkingLevel}
-        onThinkingChange={(level) =>
-          sessionStore.getState().setThinkingLevel(level)}
+        onThinkingChange={handleThinkingChange}
         permissionMode={permissionMode as PermissionMode}
-        onPermissionModeToggle={() =>
-          sessionStore.getState().togglePermissionMode()}
+        onPermissionModeToggle={handlePermissionModeToggle}
         fastModeEnabled={fastModeEnabled}
         fastModeSupported={fastModeSupported}
         onFastModeToggle={handleFastModeToggle}
         mode={mode}
-        onModeToggle={() =>
-          sessionStore
-            .getState()
-            .setMode(mode === "build" ? "plan" : "build")}
+        onModeToggle={handleWorkModeToggle}
         onModelSelect={handleModelSelect}
         model={model}
         modelKey={modelKey}
@@ -769,6 +858,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
         targetBranch={workspaceTargetBranch}
         tokenCount={tokenCount}
         onOverlayOpenChange={setBottomControlsOpen}
+        screenActive={screenActive}
         contentMaxWidth={isDesktop ? desktopChatMaxWidth : undefined}
       />
     </Animated.View>
@@ -793,18 +883,14 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
         sessionType={activeMode}
         activeToolCallId={activeToolCallId}
         bottomPadding={composerReserveHeight}
-        topFadeHeight={isDesktop ? undefined : mobileHeaderHeight + 128}
+        topFadeHeight={isDesktop ? undefined : mobileHeaderHeight + 36}
         topFadeOffset={isDesktop ? undefined : 0}
         topContentPadding={isDesktop ? undefined : mobileHeaderHeight + 16}
         hideJumpToLatest={bottomControlsOpen}
         showPlanTracker={true}
         hidePlanTracker={bottomControlsOpen}
         errorBannerHeight={errorBannerHeight}
-        onErrorBannerHeightChange={(nextHeight) => {
-          setErrorBannerHeight((current) =>
-            current === nextHeight ? current : nextHeight
-          );
-        }}
+        onErrorBannerHeightChange={handleErrorBannerHeightChange}
         onApproveTool={handleApproveTranscriptTool}
         onDenyTool={handleDenyTranscriptTool}
         onSubmitToolResult={handleSubmitTranscriptTool}
@@ -933,29 +1019,28 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
   );
 
   const mobileContent = (
-    <SafeAreaView
-      style={[styles.container, { backgroundColor: t.background }]}
-      edges={["top"]}
-    >
-      {topBar}
-      {mobileConversationSurface}
-      {sharedComposer}
-      <ToolboxPanel
-        variant="overlay"
-        visible={toolboxOpen}
-        onClose={handleToolboxClose}
-        activeTab={toolboxTab}
-        onTabChange={setToolboxTab}
-        sessionType={activeMode}
-        projectDirectory={workspaceDirectory}
-        onOpenSettings={() => {
-          setActiveSheet(null);
-          router.navigate("/(tabs)/settings");
-        }}
-        onOpenHiveRun={(id) => void handleOpenSessionById(id)}
-        onOpenProject={(path, branch) => void openProjectInCode(path, branch)}
-      />
-    </SafeAreaView>
+    <AdaptiveMaterialBlurTargetProvider suspended={backdropSuspended}>
+      <SafeAreaView
+        style={[styles.container, { backgroundColor: t.background }]}
+        edges={["top"]}
+      >
+        {mobileConversationSurface}
+        {topBar}
+        {sharedComposer}
+        <ToolboxPanel
+          variant="overlay"
+          visible={toolboxOpen}
+          onClose={handleToolboxClose}
+          activeTab={toolboxTab}
+          onTabChange={setToolboxTab}
+          sessionType={activeMode}
+          projectDirectory={workspaceDirectory}
+          onOpenSettings={handleOpenSettingsSheet}
+          onOpenHiveRun={handleOpenHiveRun}
+          onOpenProject={handleOpenProject}
+        />
+      </SafeAreaView>
+    </AdaptiveMaterialBlurTargetProvider>
   );
 
   const renameModal = (
@@ -1036,12 +1121,12 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
       sessions={sessions}
       activeSessionId={sessionId}
       onSelectSession={handleOpenSession}
-      onNewSession={() => void handleNewSession("chat")}
-      onNewSessionWithDir={(path) => void handleDirectorySelected(path)}
+      onNewSession={handleNewCodeSession}
+      onNewSessionWithDir={handleNewSessionWithDir}
       onDeleteSession={handleDeleteSession}
-      onOpenSettings={() => router.navigate("/(tabs)/settings")}
+      onOpenSettings={handleOpenSettingsDesktop}
       activeTab={activeTab}
-      onTabChange={(index) => handleModeChange(sessionTypeForTab(index))}
+      onTabChange={handleDesktopTabChange}
     >
       <AdaptiveMaterialMotionGate safe={entrance.materialSafe}>
         <StreamSideEffectsCoordinator
@@ -1054,22 +1139,19 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
         {!isDesktop && (
           <SessionDrawer
             isOpen={drawerOpen}
-            onClose={() => setDrawerOpen(false)}
+            onClose={handleCloseDrawer}
             sessions={sessions}
             activeSessionId={sessionId}
             onSelectSession={handleOpenSession}
-            onNewSession={(type) => void handleNewSession(type)}
-            onNewSessionWithDir={(path) => void handleDirectorySelected(path)}
+            onNewSession={handleNewSessionForType}
+            onNewSessionWithDir={handleNewSessionWithDir}
             onDeleteSession={handleDeleteSession}
             onSetSessionPinned={handleSetSessionPinned}
             onSetSessionArchived={handleSetSessionArchived}
             onSetProjectPinned={handleSetProjectPinned}
             onSetProjectArchived={handleSetProjectArchived}
             onDeleteProjectSessions={handleDeleteProjectSessions}
-            onOpenSettings={() => {
-              setDrawerOpen(false);
-              router.navigate("/(tabs)/settings");
-            }}
+            onOpenSettings={handleOpenSettingsSheet}
             activeMode={activeMode}
           />
         )}

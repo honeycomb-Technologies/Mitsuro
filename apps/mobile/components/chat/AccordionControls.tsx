@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -14,6 +15,7 @@ import {
   StyleSheet,
   type GestureResponderEvent,
   type LayoutChangeEvent,
+  type ViewStyle,
 } from 'react-native';
 import {
   AdaptiveMaterial,
@@ -22,24 +24,31 @@ import {
 import { FabGooeyLayer } from './FabGooeyLayer';
 import {
   FAB_GAP,
+  FAB_INTERACTION_MS,
   FAB_MATERIAL_CROSSFADE_MS,
   FAB_PILL,
   FAB_POUR_CLOSE_MS,
+  FAB_POUR_CLOSE_STAGGER_MS,
   FAB_POUR_GLYPH_REVEAL_END,
   FAB_POUR_GLYPH_SETTLE_Y,
   FAB_POUR_OPEN_SPRING,
   FAB_POUR_OPEN_STAGGER_MS,
+  FAB_POUR_SETTLE_MS,
+  FAB_REORDER_LONG_PRESS_MS,
   FAB_STEP,
   GOOEY_PAD,
   MAX_GOOEY_PILLS,
   gooeyCanvasHeight,
   gooeyCanvasWidth,
   gooeyFill,
+  gooeyGlassFill,
   pillTravelY,
 } from './fabGooey';
 import * as Haptics from '../../platform/haptics';
 import Animated, {
+  type AnimatedStyle,
   type SharedValue,
+  Easing,
   useSharedValue,
   useAnimatedStyle,
   useAnimatedScrollHandler,
@@ -50,7 +59,14 @@ import Animated, {
   runOnJS,
   Extrapolation,
 } from 'react-native-reanimated';
-import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import {
+  Gesture,
+  GestureDetector,
+  ScrollView as GestureScrollView,
+} from 'react-native-gesture-handler';
+
+const AnimatedGestureScrollView =
+  Animated.createAnimatedComponent(GestureScrollView);
 import {
   Brain,
   Hammer,
@@ -136,14 +152,14 @@ const THINKING_ICON_ALPHA: Record<ThinkingLevel, string> = {
 
 /** Shared surface/glyph spring. Native glass exists only in fixed endpoints. */
 const MAX_PILL_INDEX = 5;
-/** Readable cascade — 20ms read as one pop. */
+/** Unified crisp cascade across every FAB branch (open & close). */
 const OPEN_STAGGER_MS = FAB_POUR_OPEN_STAGGER_MS;
-const CLOSE_STAGGER_MS = 46;
-/** Keep the scroll rail still until the last opening spring has visibly settled. */
-const PILL_OPEN_SETTLE_MS = 440;
+const CLOSE_STAGGER_MS = FAB_POUR_CLOSE_STAGGER_MS;
+/** Unified settle duration matching FAB_POUR_OPEN_SPRING. */
+const PILL_OPEN_SETTLE_MS = FAB_POUR_SETTLE_MS;
 /** Glyph fade-out before that traveling pill unmounts. */
 const ATTACH_ACTION_COUNT = 3;
-const DOCK_FADE_WIDTH = 34;
+const DOCK_FADE_WIDTH = 24;
 const MODEL_BUTTON_GAP = 10;
 const PROVIDER_PILL_SIZE = 56;
 // Keep every branch on the same 66pt center-to-center rhythm so its visible
@@ -155,8 +171,8 @@ const PROVIDER_CONTENT_PADDING_RIGHT = MODEL_BUTTON_GAP - PROVIDER_PILL_GAP / 2;
 const PROVIDER_DOCK_HEIGHT = 72;
 const PROVIDER_AUTO_SCROLL_EDGE_WIDTH = 52;
 const PROVIDER_AUTO_SCROLL_MAX_STEP = 18;
-const PROVIDER_REORDER_SPRING_CONFIG = { damping: 24, stiffness: 420, mass: 0.55 };
-const PROVIDER_REORDER_LONG_PRESS_MS = 460;
+const PROVIDER_REORDER_SPRING_CONFIG = { damping: 22, stiffness: 380, mass: 0.6 };
+const PROVIDER_REORDER_LONG_PRESS_MS = FAB_REORDER_LONG_PRESS_MS;
 const NATIVE_MATERIAL_COMMIT_MS = Platform.OS === 'ios' ? 20 : 0;
 const usePourMotionEffect = Platform.OS === 'ios' ? useLayoutEffect : useEffect;
 
@@ -186,6 +202,36 @@ function useDeferredPresence(present: boolean, unmountMs: number): boolean {
 }
 
 /**
+ * Mounts each Skia gooey metaball Canvas ONLY during active open/close travel
+ * and unmounts it once settled at rest (when GOOEY_SKSL outputs transparent
+ * half4(0.0) anyway). Eliminates idle Android TextureView surfaces.
+ */
+function usePouringWindow(
+  active: boolean,
+  openMs: number,
+  closeMs: number,
+): boolean {
+  const [pouring, setPouring] = useState(active);
+  const initializedRef = useRef(false);
+
+  useEffect(() => {
+    if (!initializedRef.current) {
+      initializedRef.current = true;
+      if (!active) {
+        setPouring(false);
+        return;
+      }
+    }
+    setPouring(true);
+    const durationMs = (active ? openMs : closeMs) + 48;
+    const timer = setTimeout(() => setPouring(false), durationMs);
+    return () => clearTimeout(timer);
+  }, [active, closeMs, openMs]);
+
+  return pouring;
+}
+
+/**
  * Staggered presence for every branch of the FAB. The optional iOS 26 global
  * host reads these same SharedValues and moves persistent native glass shapes.
  * Unsupported runtimes retain the reviewed graphite/Skia traveler and fixed
@@ -212,7 +258,7 @@ function usePourMotion({
 }): {
   progress: SharedValue<number>;
   materialActive: boolean;
-  coverStyle: ReturnType<typeof useAnimatedStyle>;
+  coverStyle: AnimatedStyle<ViewStyle>;
 } {
   const fallbackProgress = useSharedValue(0);
   const fallbackCoverOpacity = useSharedValue(1);
@@ -265,10 +311,14 @@ function usePourMotion({
     const beginRetraction = () => {
       retractTimer = setTimeout(() => {
         if (generation !== generationRef.current) return;
-        progress.value = withTiming(0, { duration: FAB_POUR_CLOSE_MS }, (finished) => {
-          if (!finished) return;
-          runOnJS(finishClose)(generation);
-        });
+        progress.value = withTiming(
+          0,
+          { duration: FAB_POUR_CLOSE_MS, easing: Easing.out(Easing.cubic) },
+          (finished) => {
+            if (!finished) return;
+            runOnJS(finishClose)(generation);
+          },
+        );
       }, closeDelayMs);
     };
 
@@ -332,7 +382,7 @@ function usePourMotion({
     };
   }, [coverOpacity, isOpen, materialActive, materialAllowed]);
 
-  const coverStyle = useAnimatedStyle(() => ({
+  const coverStyle = useAnimatedStyle((): ViewStyle => ({
     opacity: coverOpacity.value,
   }));
 
@@ -473,6 +523,7 @@ function AccordionPill({
   isOpen,
   onPress,
   active = false,
+  accentColor,
   sideContent,
   disabled = false,
   compact = false,
@@ -488,6 +539,7 @@ function AccordionPill({
   isOpen: boolean;
   onPress: () => void;
   active?: boolean;
+  accentColor?: string;
   sideContent?: ReactNode;
   disabled?: boolean;
   /** When true, only as wide as the pill (no full-width row stretch). */
@@ -511,29 +563,48 @@ function AccordionPill({
       !nativeGlassActive && Platform.OS === 'ios' && materialMotionSafe,
   });
 
-  const travelStyle = useAnimatedStyle(() => ({
-    transform: [
-      {
-        translateY: interpolate(
-          progress.value,
-          [0, 1],
-          [pillTravelY(index), 0],
-        ),
-      },
-    ],
-  }));
+  const isAndroidPill = Platform.OS === 'android';
+  const travelStyle = useAnimatedStyle(() => {
+    const p = progress.value;
+    if (isAndroidPill) {
+      return {
+        opacity: interpolate(p, [0, 0.12], [0, 1], Extrapolation.CLAMP),
+        transform: [
+          {
+            translateY: interpolate(p, [0, 1], [pillTravelY(index), 0]),
+          },
+          {
+            scale: interpolate(p, [0, 0.25, 1], [0.86, 1, 1], Extrapolation.CLAMP),
+          },
+        ],
+      };
+    }
+    return {
+      transform: [
+        {
+          translateY: interpolate(
+            p,
+            [0, 1],
+            [pillTravelY(index), 0],
+          ),
+        },
+      ],
+    };
+  }, [index, isAndroidPill]);
 
   const g = theme.colors.glass;
+  const activeTint = accentColor ?? theme.colors.pulse;
 
   return (
     <View
+      pointerEvents="box-none"
       style={[
         compact ? styles.pillOuterCompact : styles.pillOuter,
         styles.pointerBoxNone,
       ]}
     >
       {sideContent}
-      {nativeGlassActive ? null : (
+      {nativeGlassActive || isAndroidPill ? null : (
         <AdaptiveMaterial
           active={isOpen && materialActive}
           borderRadius={18}
@@ -557,19 +628,39 @@ function AccordionPill({
             style={[
               styles.pillFace,
               {
+                overflow: 'hidden',
                 backgroundColor: nativeGlassActive
                   ? 'transparent'
-                  : Platform.OS === 'ios'
+                  : Platform.OS === 'ios' || isAndroidPill
                   ? 'transparent'
                   : gooeyFill(theme.scheme),
                 borderColor: active
-                  ? theme.colors.thinking + '80'
+                  ? `${activeTint}99`
                   : nativeGlassActive
                     ? 'transparent'
                     : g.borderLight,
               },
             ]}
           >
+            {isAndroidPill && !nativeGlassActive ? (
+              <AdaptiveMaterial
+                active
+                borderRadius={18}
+                tone="regular"
+                blurIntensity={42}
+                fallbackColor={gooeyFill(theme.scheme)}
+                liquidGlassOnly
+              />
+            ) : null}
+            {active && !nativeGlassActive ? (
+              <View
+                pointerEvents="none"
+                style={[
+                  StyleSheet.absoluteFill,
+                  { borderRadius: 17, backgroundColor: `${activeTint}1c` },
+                ]}
+              />
+            ) : null}
             {Platform.OS === 'ios' && !nativeGlassActive ? (
               <Animated.View
                 pointerEvents="none"
@@ -624,17 +715,35 @@ function InlineActionPill({
       !nativeGlassActive && Platform.OS === 'ios' && materialMotionSafe,
   });
 
-  const travelStyle = useAnimatedStyle(() => ({
-    transform: [{
-      translateX: interpolate(
-        progress.value,
-        [0, 1],
-        [(index + 1) * FAB_STEP, 0],
-      ),
-    }],
-  }));
+  const isAndroidInline = Platform.OS === 'android';
+  const travelStyle = useAnimatedStyle(() => {
+    const p = progress.value;
+    if (isAndroidInline) {
+      return {
+        opacity: interpolate(p, [0, 0.12], [0, 1], Extrapolation.CLAMP),
+        transform: [
+          {
+            translateX: interpolate(p, [0, 1], [(index + 1) * FAB_STEP, 0]),
+          },
+          {
+            scale: interpolate(p, [0, 0.25, 1], [0.86, 1, 1], Extrapolation.CLAMP),
+          },
+        ],
+      };
+    }
+    return {
+      transform: [{
+        translateX: interpolate(
+          p,
+          [0, 1],
+          [(index + 1) * FAB_STEP, 0],
+        ),
+      }],
+    };
+  }, [index, isAndroidInline]);
 
   const g = theme.colors.glass;
+  const pillRadius = size >= 56 ? 18 : 14;
 
   return (
     <View
@@ -644,10 +753,10 @@ function InlineActionPill({
         { width: size, height: size },
       ]}
     >
-      {nativeGlassActive ? null : (
+      {nativeGlassActive || isAndroidInline ? null : (
         <AdaptiveMaterial
           active={isOpen && materialActive}
-          borderRadius={size >= 56 ? 18 : 14}
+          borderRadius={pillRadius}
           tone="regular"
           fallbackColor={gooeyFill(theme.scheme)}
           liquidGlassOnly
@@ -669,12 +778,13 @@ function InlineActionPill({
               styles.inlinePill,
               styles.fabSurface,
               {
+                overflow: 'hidden',
                 width: size,
                 height: size,
-                borderRadius: size >= 56 ? 18 : 14,
+                borderRadius: pillRadius,
                 backgroundColor: nativeGlassActive
                   ? 'transparent'
-                  : Platform.OS === 'ios'
+                  : Platform.OS === 'ios' || isAndroidInline
                   ? 'transparent'
                   : gooeyFill(theme.scheme),
                 borderColor: active
@@ -685,13 +795,23 @@ function InlineActionPill({
               },
             ]}
           >
+            {isAndroidInline && !nativeGlassActive ? (
+              <AdaptiveMaterial
+                active
+                borderRadius={pillRadius}
+                tone="regular"
+                blurIntensity={42}
+                fallbackColor={gooeyFill(theme.scheme)}
+                liquidGlassOnly
+              />
+            ) : null}
             {Platform.OS === 'ios' && !nativeGlassActive ? (
               <Animated.View
                 pointerEvents="none"
                 style={[
                   styles.graphiteCover,
                   {
-                    borderRadius: size >= 56 ? 18 : 14,
+                    borderRadius: pillRadius,
                     backgroundColor: gooeyFill(theme.scheme),
                   },
                   coverStyle,
@@ -782,7 +902,7 @@ function ProviderDockPill({
 
   useEffect(() => {
     if (editProgressProp) return;
-    editProgress.value = withTiming(editMode ? 1 : 0, { duration: 150 });
+    editProgress.value = withTiming(editMode ? 1 : 0, { duration: FAB_INTERACTION_MS });
   }, [editMode, editProgress, editProgressProp]);
 
   useEffect(() => {
@@ -842,7 +962,7 @@ function ProviderDockPill({
   const resetLocalDragState = useCallback(() => {
     touchDragActiveRef.current = false;
     rawDragX.value = 0;
-    dragging.value = withTiming(0, { duration: 90 });
+    dragging.value = withTiming(0, { duration: FAB_INTERACTION_MS });
     sharedDragX.value = withSpring(0, PROVIDER_REORDER_SPRING_CONFIG);
   }, [dragging, rawDragX, sharedDragX]);
 
@@ -928,6 +1048,7 @@ function ProviderDockPill({
 
     return {
       zIndex,
+      opacity: interpolate(revealProgress.value, [0, 0.12], [0, 1], Extrapolation.CLAMP),
       transform: [
         {
           translateX: revealTravel + (
@@ -936,7 +1057,10 @@ function ProviderDockPill({
         },
         { translateY: lift + dragLift },
         {
-          scale: 1 + editProgress.value * 0.02 + dragging.value * 0.05,
+          scale:
+            interpolate(revealProgress.value, [0, 0.25, 1], [0.86, 1, 1], Extrapolation.CLAMP) +
+            editProgress.value * 0.02 +
+            dragging.value * 0.05,
         },
         { rotate: `${tilt}deg` },
       ],
@@ -979,17 +1103,38 @@ function ProviderDockPill({
             styles.providerDockPill,
             styles.fabSurface,
             {
-              backgroundColor: nativeGlassActive
-                ? 'transparent'
-                : gooeyFill(theme.scheme),
+              overflow: 'hidden',
+              backgroundColor:
+                nativeGlassActive || Platform.OS === 'android'
+                  ? 'transparent'
+                  : gooeyFill(theme.scheme),
               borderColor: editMode || active
-                ? theme.colors.thinking + '70'
+                ? `${theme.colors.pulse}99`
                 : nativeGlassActive
                   ? 'transparent'
                   : g.borderLight,
             },
           ]}
         >
+          {Platform.OS === 'android' && !nativeGlassActive ? (
+            <AdaptiveMaterial
+              active
+              borderRadius={18}
+              tone="regular"
+              blurIntensity={42}
+              fallbackColor={gooeyFill(theme.scheme)}
+              liquidGlassOnly
+            />
+          ) : null}
+          {active && !nativeGlassActive ? (
+            <View
+              pointerEvents="none"
+              style={[
+                StyleSheet.absoluteFill,
+                { borderRadius: 17, backgroundColor: `${theme.colors.pulse}1c` },
+              ]}
+            />
+          ) : null}
           <FabGlyph progress={revealProgress}>{children}</FabGlyph>
         </View>
       </Pressable>
@@ -1045,6 +1190,7 @@ export function AccordionControls({
   const enableProviderReorder = !isDesktop && providerFilters.length > 1;
   const providerScrollRef = useRef<ScrollView>(null);
   const providerDockOpenRef = useRef(false);
+  const didAlignProviderDockRef = useRef(false);
   const providerEditExitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const providerDraggingRef = useRef(false);
   const providerAutoScrollFrameRef = useRef<number | null>(null);
@@ -1057,7 +1203,6 @@ export function AccordionControls({
   const [providerEditMode, setProviderEditMode] = useState(false);
   const [providerDragging, setProviderDragging] = useState(false);
   const [providerPourOpen, setProviderPourOpen] = useState(false);
-  const [providerPourSettled, setProviderPourSettled] = useState(false);
   const providerDragIndex = glassMotion.providerDragIndex;
   const providerDropIndex = glassMotion.providerDropIndex;
   const providerDragX = glassMotion.providerDragX;
@@ -1074,7 +1219,7 @@ export function AccordionControls({
   useEffect(() => {
     glassMotion.providerEditProgress.value = withTiming(
       providerEditMode ? 1 : 0,
-      { duration: 150 },
+      { duration: FAB_INTERACTION_MS },
     );
   }, [glassMotion.providerEditProgress, providerEditMode]);
 
@@ -1271,22 +1416,22 @@ export function AccordionControls({
     progress: modelPopoverProgress,
     coverOpacity: modelPopoverCoverOpacity,
     materialAllowed:
-      !nativeGlassActive && Platform.OS === 'ios' && materialMotionSafe,
+      !nativeGlassActive &&
+      (Platform.OS === 'ios' || Platform.OS === 'android') &&
+      materialMotionSafe,
     onMaterialActiveChange: onModelPopoverMaterialActiveChange,
   });
 
   useEffect(() => {
     clearProviderPourSchedule();
-    setProviderPourSettled(false);
 
     if (!providerDockOpen) {
       providerDockOpenRef.current = false;
+      didAlignProviderDockRef.current = false;
       setProviderEditMode(false);
       clearProviderEditExitTimer();
       resetProviderDockDragState();
-      // A scrolled provider rail must rejoin the model trigger from its aligned
-      // end position. Give ScrollView one frame to apply the no-animation snap
-      // before the shared close progress begins.
+      // Snap scrolled rail back to the model trigger edge before retracting.
       alignProviderDockToEnd();
       providerViewportClip.value = 0;
       if (!providerPourOpen) return clearProviderPourSchedule;
@@ -1298,30 +1443,19 @@ export function AccordionControls({
     }
 
     providerDockOpenRef.current = true;
-    if (providerPourOpen) {
-      providerViewportClip.value = 0;
-      alignProviderDockToEnd();
+    providerViewportClip.value = 0;
+    setProviderPourOpen(true);
+    providerPourFrameRef.current = requestAnimationFrame(() => {
+      providerPourFrameRef.current = null;
+      if (!didAlignProviderDockRef.current) {
+        didAlignProviderDockRef.current = true;
+        alignProviderDockToEnd();
+      }
+      measureProviderDock();
       providerPourSettleTimerRef.current = setTimeout(() => {
         providerPourSettleTimerRef.current = null;
-        setProviderPourSettled(true);
         providerViewportClip.value = 1;
       }, pourOpenDurationMs(providerFilters.length));
-      return clearProviderPourSchedule;
-    }
-
-    providerViewportClip.value = 0;
-    providerPourFrameRef.current = requestAnimationFrame(() => {
-      alignProviderDockToEnd();
-      measureProviderDock();
-      providerPourFrameRef.current = requestAnimationFrame(() => {
-        providerPourFrameRef.current = null;
-        setProviderPourOpen(true);
-        providerPourSettleTimerRef.current = setTimeout(() => {
-          providerPourSettleTimerRef.current = null;
-          setProviderPourSettled(true);
-          providerViewportClip.value = 1;
-        }, pourOpenDurationMs(providerFilters.length));
-      });
     });
     return clearProviderPourSchedule;
   }, [
@@ -1350,7 +1484,12 @@ export function AccordionControls({
       width,
       estimateProviderContentWidth(),
     );
-    if (providerDockOpenRef.current && !providerDraggingRef.current) {
+    if (
+      providerDockOpenRef.current &&
+      !providerDraggingRef.current &&
+      !didAlignProviderDockRef.current
+    ) {
+      didAlignProviderDockRef.current = true;
       const metrics = providerScrollMetricsRef.current;
       metrics.x = Math.max(0, metrics.contentWidth - metrics.width);
       providerScrollX.value = metrics.x;
@@ -1386,7 +1525,7 @@ export function AccordionControls({
   });
 
   const handleProviderDragStart = useCallback((_providerId: string, _index: number, absoluteX: number) => {
-    if (!providerPourSettled) return;
+    if (!providerDockOpenRef.current) return;
     clearProviderEditExitTimer();
     providerDraggingRef.current = true;
     providerAutoScrollPointerXRef.current = absoluteX;
@@ -1401,7 +1540,7 @@ export function AccordionControls({
     measureProviderDock();
     scheduleProviderAutoScroll();
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-  }, [clearProviderEditExitTimer, estimateProviderContentWidth, measureProviderDock, providerDragScrollDelta, providerPourSettled, scheduleProviderAutoScroll]);
+  }, [clearProviderEditExitTimer, estimateProviderContentWidth, measureProviderDock, providerDragScrollDelta, scheduleProviderAutoScroll]);
 
   const handleProviderDragFinalize = useCallback(() => {
     resetProviderDockDragState();
@@ -1438,14 +1577,18 @@ export function AccordionControls({
     setProviderEditMode(false);
   }, [clearProviderEditExitTimer, onProviderFiltersReorder, providerFilters, resetProviderDockDragState]);
 
-  const swipeDown = Gesture.Pan()
-    .activeOffsetY(15)
-    .failOffsetX([-20, 20])
-    .onEnd((event) => {
-      if (event.translationY > 40 && isOpen) {
-        runOnJS(onToggle)();
-      }
-    });
+  const swipeDown = useMemo(
+    () =>
+      Gesture.Pan()
+        .activeOffsetY(15)
+        .failOffsetX([-20, 20])
+        .onEnd((event) => {
+          if (event.translationY > 40 && isOpen) {
+            runOnJS(onToggle)();
+          }
+        }),
+    [isOpen, onToggle],
+  );
 
   const desktopFiltersOpen = isDesktop && providerDockOpen;
   const desktopFilterCount = providerFilters.length;
@@ -1473,21 +1616,41 @@ export function AccordionControls({
   const mergePillCount = maxPillIndex + 1;
   const gooeyPillCount = mergePillCount;
   const providerBranchCount = Math.min(providerFilters.length, MAX_GOOEY_PILLS);
+  const verticalGooeyActive = usePouringWindow(
+    isOpen,
+    pourOpenDurationMs(gooeyPillCount),
+    pourCloseDurationMs(gooeyPillCount),
+  );
+  const providerGooeyActive = usePouringWindow(
+    providerPourOpen,
+    pourOpenDurationMs(providerBranchCount),
+    pourCloseDurationMs(providerBranchCount),
+  );
+  const attachGooeyActive = usePouringWindow(
+    attachActionsOpen,
+    pourOpenDurationMs(ATTACH_ACTION_COUNT),
+    pourCloseDurationMs(ATTACH_ACTION_COUNT),
+  );
   const sideColumnHeight = mergePillCount * 56 + Math.max(0, mergePillCount - 1) * 10;
+  const activeGooeyFill =
+    Platform.OS === 'android'
+      ? gooeyGlassFill(theme.scheme)
+      : gooeyFill(theme.scheme);
 
   return (
-    <View style={[styles.container, styles.pointerBoxNone]}>
-      <View style={[styles.chromeRow, styles.pointerBoxNone]}>
+    <View pointerEvents="box-none" style={[styles.container, styles.pointerBoxNone]}>
+      <View pointerEvents="box-none" style={[styles.chromeRow, styles.pointerBoxNone]}>
         {pillsMounted ? (
           <View
+            pointerEvents="box-none"
             style={[
               styles.sideColumn,
               styles.pointerBoxNone,
               { height: sideColumnHeight },
             ]}
           >
-            <View style={[styles.sideRow, styles.pointerBoxNone]}>
-              {nativeProviderGlassActive ? null : (
+            <View pointerEvents="box-none" style={[styles.sideRow, styles.pointerBoxNone]}>
+              {!nativeProviderGlassActive && providerDockMounted && providerGooeyActive ? (
                 <View
                   pointerEvents="none"
                   style={[
@@ -1509,14 +1672,14 @@ export function AccordionControls({
                     <FabGooeyLayer
                       progresses={providerProgresses}
                       pillCount={providerBranchCount}
-                      fill={gooeyFill(theme.scheme)}
+                      fill={activeGooeyFill}
                       orientation="horizontal"
                     />
                   </View>
                 </View>
-              )}
+              ) : null}
               {isDesktop ? (
-                <View style={[styles.desktopModelRow, styles.pointerBoxNone]}>
+                <View pointerEvents="box-none" style={[styles.desktopModelRow, styles.pointerBoxNone]}>
                   {desktopFiltersMounted
                     ? providerFilters.map((provider, visualIndex) => {
                         const active = selectedProviderFilter === provider.id;
@@ -1542,15 +1705,16 @@ export function AccordionControls({
                 </View>
               ) : (
                 <Animated.View
+                  pointerEvents={providerPourOpen ? 'auto' : 'none'}
                   style={[
                     styles.modelFilterDock,
                     {
-                      pointerEvents: providerPourOpen ? "box-none" : "none",
+                      pointerEvents: providerPourOpen ? 'auto' : 'none',
                     },
                   ]}
                 >
-                  <Animated.ScrollView
-                    ref={providerScrollRef}
+                  <AnimatedGestureScrollView
+                    ref={providerScrollRef as never}
                     horizontal
                     bounces={false}
                     alwaysBounceHorizontal={false}
@@ -1558,7 +1722,7 @@ export function AccordionControls({
                     nestedScrollEnabled
                     keyboardShouldPersistTaps="always"
                     overScrollMode="never"
-                    scrollEnabled={providerDockOpen && providerPourSettled && !providerDragging}
+                    scrollEnabled={providerDockOpen && !providerDragging}
                     showsHorizontalScrollIndicator={false}
                     scrollEventThrottle={16}
                     onLayout={handleProviderScrollLayout}
@@ -1578,8 +1742,8 @@ export function AccordionControls({
                         itemCount={providerFilters.length}
                         isOpen={providerPourOpen}
                         active={selectedProviderFilter === provider.id}
-                        editMode={enableProviderReorder && providerPourSettled && providerEditMode}
-                        canReorder={enableProviderReorder && providerPourSettled}
+                        editMode={enableProviderReorder && providerDockOpen && providerEditMode}
+                        canReorder={enableProviderReorder && providerDockOpen}
                         dragIndex={providerDragIndex}
                         dropIndex={providerDropIndex}
                         sharedDragX={providerDragX}
@@ -1606,12 +1770,12 @@ export function AccordionControls({
                         );
                       })
                       : null}
-                  </Animated.ScrollView>
+                  </AnimatedGestureScrollView>
                 </Animated.View>
               )}
             </View>
-            <View style={[styles.sideRow, styles.pointerBoxNone]}>
-              {nativeGlassActive ? null : (
+            <View pointerEvents="box-none" style={[styles.sideRow, styles.pointerBoxNone]}>
+              {!nativeGlassActive && attachActionsMounted && attachGooeyActive ? (
                 <View
                   pointerEvents="none"
                   style={[
@@ -1633,17 +1797,18 @@ export function AccordionControls({
                     <FabGooeyLayer
                       progresses={attachProgresses}
                       pillCount={ATTACH_ACTION_COUNT}
-                      fill={gooeyFill(theme.scheme)}
+                      fill={activeGooeyFill}
                       orientation="horizontal"
                     />
                   </View>
                 </View>
-              )}
+              ) : null}
               <View
+                pointerEvents={attachPickerOpen ? 'box-none' : 'none'}
                 style={[
                   styles.attachActions,
                   {
-                    pointerEvents: attachPickerOpen ? "box-none" : "none",
+                    pointerEvents: attachPickerOpen ? 'box-none' : 'none',
                   },
                 ]}
               >
@@ -1689,7 +1854,7 @@ export function AccordionControls({
           </View>
         ) : null}
         <View pointerEvents="box-none" style={styles.mergeColumn}>
-          {nativeGlassActive ? null : (
+          {!nativeGlassActive && pillsMounted && verticalGooeyActive ? (
             <View
               pointerEvents="none"
               style={[
@@ -1705,10 +1870,10 @@ export function AccordionControls({
               <FabGooeyLayer
                 progresses={pillProgresses}
                 pillCount={gooeyPillCount}
-                fill={gooeyFill(theme.scheme)}
+                fill={activeGooeyFill}
               />
             </View>
-          )}
+          ) : null}
           <GestureDetector gesture={swipeDown}>
             <View style={styles.mergePills}>
               {pillsMounted ? (
@@ -1718,6 +1883,7 @@ export function AccordionControls({
             isOpen={isOpen}
             onPress={handleModel}
             active={!modelManagedByHive && modelPickerOpen}
+            accentColor={t.pulse}
             disabled={modelManagedByHive}
             compact
             maxIndex={maxPillIndex}
@@ -1732,8 +1898,8 @@ export function AccordionControls({
           >
             <Bot
               size={24}
-              color={fabAccent}
-              strokeWidth={1.6}
+              color={!modelManagedByHive && modelPickerOpen ? t.pulse : fabAccent}
+              strokeWidth={1.7}
             />
           </AccordionPill>
 
@@ -1742,6 +1908,7 @@ export function AccordionControls({
             isOpen={isOpen}
             onPress={handleAttach}
             active={attachPickerOpen}
+            accentColor={t.pulse}
             compact
             maxIndex={maxPillIndex}
             progress={pillProgresses[attachPillIndex]}
@@ -1750,8 +1917,8 @@ export function AccordionControls({
           >
             <Paperclip
               size={24}
-              color={fabAccent}
-              strokeWidth={1.6}
+              color={attachPickerOpen ? t.pulse : fabAccent}
+              strokeWidth={1.7}
             />
           </AccordionPill>
 
@@ -1760,6 +1927,8 @@ export function AccordionControls({
               index={3}
               isOpen={isOpen}
               onPress={handleMode}
+              active={mode === 'plan'}
+              accentColor={t.warning}
               compact
               maxIndex={maxPillIndex}
               progress={pillProgresses[3]}
@@ -1768,9 +1937,9 @@ export function AccordionControls({
               accessibilityHint="Switch between Build and Plan"
             >
               {mode === 'build' ? (
-                <Hammer size={24} color={fabAccent} strokeWidth={1.6} />
+                <Hammer size={24} color={fabAccent} strokeWidth={1.7} />
               ) : (
-                <Compass size={24} color={fabAccent} strokeWidth={1.6} />
+                <Compass size={24} color={t.warning} strokeWidth={1.8} />
               )}
             </AccordionPill>
           ) : null}
@@ -1779,6 +1948,8 @@ export function AccordionControls({
             index={2}
             isOpen={isOpen}
             onPress={handlePermissionMode}
+            active={permissionMode === 'supervised'}
+            accentColor={t.success}
             compact
             maxIndex={maxPillIndex}
             progress={pillProgresses[2]}
@@ -1787,9 +1958,9 @@ export function AccordionControls({
             accessibilityHint="Switch permission mode"
           >
             {permissionMode === 'supervised' ? (
-              <ShieldCheck size={24} color={fabAccent} strokeWidth={1.6} />
+              <ShieldCheck size={24} color={t.success} strokeWidth={1.8} />
             ) : (
-              <ShieldOff size={24} color={fabAccent} strokeWidth={1.6} />
+              <ShieldOff size={24} color={fabAccent} strokeWidth={1.7} />
             )}
           </AccordionPill>
 
@@ -1799,6 +1970,7 @@ export function AccordionControls({
             onPress={handleFastMode}
             disabled={!fastModeSupported}
             active={fastModeSupported && fastModeEnabled}
+            accentColor={t.warning}
             compact
             maxIndex={maxPillIndex}
             progress={pillProgresses[1]}
@@ -1808,8 +1980,14 @@ export function AccordionControls({
           >
             <Zap
               size={24}
-              color={fastModeSupported ? fabAccent : `${fabAccent}66`}
-              strokeWidth={1.6}
+              color={
+                !fastModeSupported
+                  ? `${fabAccent}55`
+                  : fastModeEnabled
+                    ? t.warning
+                    : fabAccent
+              }
+              strokeWidth={fastModeEnabled ? 1.9 : 1.7}
             />
           </AccordionPill>
 
@@ -1818,6 +1996,8 @@ export function AccordionControls({
             isOpen={isOpen}
             onPress={handleThinking}
             disabled={!thinkingSupported}
+            active={thinkingSupported && thinkingLevel !== 'off'}
+            accentColor={t.pulse}
             compact
             maxIndex={maxPillIndex}
             progress={pillProgresses[0]}
@@ -1828,8 +2008,17 @@ export function AccordionControls({
           >
             <Brain
               size={24}
-              color={thinkingSupported ? thinkingColor : `${fabAccent}66`}
-              strokeWidth={1.6}
+              color={
+                !thinkingSupported
+                  ? `${fabAccent}55`
+                  : thinkingLevel === 'high' ||
+                      thinkingLevel === 'xhigh' ||
+                      thinkingLevel === 'max' ||
+                      thinkingLevel === 'ultra'
+                    ? t.pulse
+                    : thinkingColor
+              }
+              strokeWidth={1.7}
             />
           </AccordionPill>
                 </>

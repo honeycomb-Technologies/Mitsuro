@@ -78,6 +78,27 @@ Deno.test("conversation avatars prefer durable provider identity and recognize G
     "anthropic",
     "legacy model strings remain identifiable",
   );
+
+  const openCodeGo = session("opencode-go", "2026-08-16T10:00:00Z", {
+    model: "glm-5.3",
+    model_key: {
+      provider: "opencode_go",
+      model_id: "glm-5.3",
+      api_format: "open_ai",
+    },
+  });
+  const openCodeConsole = session("opencode-console", "2026-08-16T10:00:00Z", {
+    model: "claude-opus-5-5",
+    model_key: {
+      provider: "opencode",
+      model_id: "claude-opus-5-5",
+      api_format: "anthropic",
+    },
+  });
+  assertEquals(sessionProviderKey(openCodeGo), "opencode_go", "OpenCode Go key recognized");
+  assertEquals(sessionProviderLabel(openCodeGo), "OpenCode Go", "OpenCode Go label");
+  assertEquals(sessionProviderKey(openCodeConsole), "opencode", "OpenCode Console key recognized");
+  assertEquals(sessionProviderLabel(openCodeConsole), "OpenCode Console", "OpenCode Console label");
 });
 
 Deno.test("project directory falls back to the working directory and General", () => {

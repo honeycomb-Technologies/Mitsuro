@@ -57,6 +57,11 @@ type SessionSelectionIntent = {
   force?: boolean;
 };
 
+/** Interactive mobile sessions consolidated into unified Code mode. */
+function interactiveModeForSession(sessionType?: SessionType): SessionType {
+  return sessionType === "hive" ? "hive" : "code";
+}
+
 function showActionMessage(title: string, message: string) {
   if (Platform.OS === "web") {
     if (typeof window !== "undefined") {
@@ -208,7 +213,8 @@ export function useSessionActions({
 
   const bootstrapSession = useCallback(
     async (session: SessionResponse) => {
-      const target = modeStores[session.session_type];
+      const targetMode = interactiveModeForSession(session.session_type);
+      const target = modeStores[targetMode];
       const currentState = target.session.getState();
       const currentModel = currentState.model;
       const currentModelInfo = currentState.modelInfo;
@@ -278,7 +284,9 @@ export function useSessionActions({
         return null;
       }
 
-      const targetType = requestedType ?? sessionTypeForTab(activeTab);
+      const targetType = interactiveModeForSession(
+        requestedType ?? sessionTypeForTab(activeTab),
+      );
       const targetStore = modeStores[targetType].session;
       const creationCoordinator = sessionCreationCoordinatorRef.current;
       sessionSelectionSchedulerRef.current?.cancel();
@@ -445,16 +453,17 @@ export function useSessionActions({
 
   const loadSession = useCallback(
     async (session: SessionResponse) => {
-      sessionCreationCoordinatorRef.current.invalidate(session.session_type);
+      const targetType = interactiveModeForSession(session.session_type);
+      sessionCreationCoordinatorRef.current.invalidate(targetType);
       // Close drawer and switch mode immediately so the gesture feels instant.
-      lastSessionIdByTypeRef.current[session.session_type] = session.id;
+      lastSessionIdByTypeRef.current[targetType] = session.id;
       setDrawerOpen(false);
-      setActiveTab(tabForSessionType(session.session_type));
+      setActiveTab(tabForSessionType(targetType));
       // loadSession already detaches stream callbacks for the leaving session.
       // Avoid an extra detachSession() which can thrash presence/poll state.
       scheduleSessionSelection({
         id: session.id,
-        sessionType: session.session_type,
+        sessionType: targetType,
       });
     },
     [
@@ -470,7 +479,7 @@ export function useSessionActions({
     async (id: string) => {
       setDrawerOpen(false);
       const target = sessions.find((session) => session.id === id);
-      const targetType = target?.session_type ?? "hive";
+      const targetType = interactiveModeForSession(target?.session_type);
       sessionCreationCoordinatorRef.current.invalidate(targetType);
       lastSessionIdByTypeRef.current[targetType] = id;
       setActiveTab(tabForSessionType(targetType));

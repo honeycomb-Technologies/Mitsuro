@@ -38,6 +38,7 @@ import type { ColorScheme } from "@mitsuro/ui";
 import * as Haptics from "../../platform/haptics";
 import { openURL } from "../../platform/linking";
 import { useThemeContext } from "../../hooks/useTheme";
+import { ProviderLogo, hasProviderLogoSvg } from "../brand";
 import { GlassCard } from "../ui/GlassCard";
 import {
   ActiveOAuthFlow,
@@ -266,6 +267,7 @@ export function ProvidersSection({
   onExchangeOAuthCode,
   onRevokeOAuth,
   onOauthCodeChange,
+  onRefreshModels,
 }: {
   isConnected: boolean;
   providersLoading: boolean;
@@ -286,6 +288,7 @@ export function ProvidersSection({
   onExchangeOAuthCode: () => void;
   onRevokeOAuth: (providerId: string) => void;
   onOauthCodeChange: (value: string) => void;
+  onRefreshModels?: () => void;
 }) {
   const { theme } = useThemeContext();
   const t = theme.colors;
@@ -323,6 +326,30 @@ export function ProvidersSection({
           }
           style={styles.subsectionHeader}
         >
+          <View
+            style={[
+              styles.providerLogoBadge,
+              {
+                backgroundColor: g.background,
+                borderColor: ready ? t.border : g.border,
+              },
+            ]}
+          >
+            {hasProviderLogoSvg(provider.id) ? (
+              <ProviderLogo
+                providerId={provider.id}
+                label={provider.name}
+                color={ready ? t.foreground : t.mutedForeground}
+                size={16}
+              />
+            ) : (
+              <Cpu
+                size={15}
+                color={ready ? t.foreground : t.mutedForeground}
+                strokeWidth={1.8}
+              />
+            )}
+          </View>
           <View style={styles.rowContent}>
             <Text style={[styles.rowTitle, { color: t.foreground }]}>{provider.name}</Text>
             {isLocal && (provider.base_url || provider.default_base_url) ? (
@@ -415,7 +442,9 @@ export function ProvidersSection({
                 placeholder={
                   isLocal
                     ? "Optional bearer token for remote/protected server"
-                    : `Set ${provider.name} key`
+                    : provider.id === "opencode_go" || provider.id === "opencode"
+                      ? "oc_sk_... (OpenCode Console API key)"
+                      : `Set ${provider.name} key`
                 }
                 placeholderTextColor={`${t.mutedForeground}60`}
                 autoCapitalize="none"
@@ -501,11 +530,30 @@ export function ProvidersSection({
                 providerMessage?.includes("saved") ||
                 providerMessage?.includes("connected") ||
                 providerMessage?.includes("disconnected") ||
-                providerMessage?.includes("revoked")
+                providerMessage?.includes("revoked") ||
+                providerMessage?.includes("refreshed")
                   ? "info"
                   : "error"
               }
             />
+            {onRefreshModels ? (
+              <View style={styles.actionsWrap}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Refresh model catalog"
+                  disabled={providerBusyKey === "refresh:models"}
+                  onPress={onRefreshModels}
+                  style={[styles.smallActionBtn, { borderColor: t.border }]}
+                >
+                  <RefreshCw size={14} color={t.foreground} strokeWidth={1.8} />
+                  <Text style={[styles.smallActionText, { color: t.foreground }]}>
+                    {providerBusyKey === "refresh:models"
+                      ? "Refreshing models…"
+                      : "Refresh models"}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
             {cloudProviders.map(renderProviderRow)}
             {localProviders.length > 0 ? (
               <>

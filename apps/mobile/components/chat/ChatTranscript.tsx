@@ -13,14 +13,23 @@ import {
   Keyboard,
   NativeScrollEvent,
   NativeSyntheticEvent,
+  Platform,
   Pressable,
+  processColor,
   StyleSheet,
   View,
 } from "react-native";
 import { ArrowDown } from "lucide-react-native";
 import { LinearGradient } from "../../platform/linear-gradient";
-import { BlurView } from "../../platform/blur";
-import { AdaptiveMaterial } from "../ui/AdaptiveMaterial";
+import { BlurTargetView, BlurView } from "../../platform/blur";
+import {
+  HAS_MITSURO_ANDROID_BACKDROP_BLUR,
+  MitsuroBackdropTargetView,
+} from "../../modules/mitsuro-backdrop-blur";
+import {
+  AdaptiveMaterial,
+  useAdaptiveMaterialBlurTarget,
+} from "../ui/AdaptiveMaterial";
 import { useBreakpoint } from "../../hooks/useBreakpoint";
 import { useThemeContext } from "../../hooks/useTheme";
 import { MessageBubble } from "./MessageBubble";
@@ -824,20 +833,109 @@ function ChatTranscriptComponent({
     sessionId,
   ]);
 
-  if (messages.length === 0) {
-    return (
-      <Pressable style={styles.empty} onPress={Keyboard.dismiss}>
-        {isLoading ? <ConversationSkeleton /> : emptyState}
-      </Pressable>
-    );
-  }
+  const isAndroid = Platform.OS === "android";
+  const blurTarget = useAdaptiveMaterialBlurTarget();
+  const hasMessages = messages.length > 0;
+  const useSharedAndroidBackdrop =
+    HAS_MITSURO_ANDROID_BACKDROP_BLUR && Boolean(blurTarget);
+  const backdropClearColor = useMemo(() => {
+    const processed = processColor(t.background);
+    return typeof processed === "number" ? processed : undefined;
+  }, [t.background]);
 
-  return (
-    <View style={styles.flex}>
+  const keyExtractor = useCallback((row: TranscriptMessageRow) => row.id, []);
+
+  const handleScrollBeginDrag = useCallback(() => {
+    isUserDraggingRef.current = true;
+    historyRevealArmedRef.current = true;
+    cancelBottomAnchor();
+    if (scrollOffsetRef.current <= SCROLL_FOLLOW_THRESHOLD) {
+      revealOlderHistory();
+    }
+    Keyboard.dismiss();
+  }, [cancelBottomAnchor, revealOlderHistory]);
+
+  const handleScrollEndDrag = useCallback(() => {
+    isUserDraggingRef.current = false;
+    updateNearBottom();
+    flushAutoScroll();
+  }, [flushAutoScroll, updateNearBottom]);
+
+  const handleMomentumScrollEnd = useCallback(() => {
+    isUserDraggingRef.current = false;
+    updateNearBottom();
+    flushAutoScroll();
+  }, [flushAutoScroll, updateNearBottom]);
+
+  const handleListLayout = useCallback(
+    (event: { nativeEvent: { layout: { height: number } } }) => {
+      markFirstPaintReady();
+      const nextHeight = event.nativeEvent.layout.height;
+      if (nextHeight !== listHeightRef.current) {
+        listHeightRef.current = nextHeight;
+        maintainBottomAfterGeometryChange();
+      }
+    },
+    [maintainBottomAfterGeometryChange, markFirstPaintReady],
+  );
+
+  const handleContentSizeChange = useCallback(
+    (_width: number, height: number) => {
+      markFirstPaintReady();
+      if (height === contentHeightRef.current) return;
+      contentHeightRef.current = height;
+      maintainBottomAfterGeometryChange();
+    },
+    [maintainBottomAfterGeometryChange, markFirstPaintReady],
+  );
+
+  const handleScrollToIndexFailed = useCallback(
+    ({ index }: { index: number }) => {
+      const clampedIndex = Math.max(
+        0,
+        Math.min(index, Math.max(transcriptRows.length - 1, 0)),
+      );
+      requestAnimationFrame(() => {
+        if (transcriptRows.length === 0) {
+          flatListRef.current?.scrollToEnd({ animated: true });
+          return;
+        }
+        flatListRef.current?.scrollToIndex({
+          index: clampedIndex,
+          animated: true,
+          viewPosition: 0.35,
+        });
+      });
+    },
+    [transcriptRows.length],
+  );
+
+  const listContentContainerStyle = useMemo(
+    () => [
+      styles.list,
+      isDesktop && styles.listDesktop,
+      {
+        paddingTop: listTopPadding,
+        paddingBottom: listBottomPadding,
+      },
+    ],
+    [isDesktop, listBottomPadding, listTopPadding],
+  );
+
+  useLayoutEffect(() => {
+    if (!isAndroid || useSharedAndroidBackdrop || !blurTarget) return;
+    blurTarget.notifyBlurTargetReady();
+  }, [blurTarget, isAndroid, useSharedAndroidBackdrop]);
+
+  const backdropContent = !hasMessages ? (
+    <Pressable style={styles.empty} onPress={Keyboard.dismiss}>
+      {isLoading ? <ConversationSkeleton /> : emptyState}
+    </Pressable>
+  ) : (
       <FlatList
         ref={flatListRef}
         data={transcriptRows}
-        keyExtractor={(row) => row.id}
+        keyExtractor={keyExtractor}
         // Completed messages are isolated from live tail stream ticks.
         extraData={liveFooterRow?.id ?? "no-live"}
         // Keep three viewports on either side mounted. The previous one-row,
@@ -847,30 +945,17 @@ function ChatTranscriptComponent({
         maxToRenderPerBatch={6}
         initialNumToRender={8}
         updateCellsBatchingPeriod={32}
+        // Native Android content-only alpha fading edges: fades scrolling text
+        // cleanly at top & bottom without tinting or banding the background.
+        fadingEdgeLength={isAndroid ? { start: 72, end: 112 } : undefined}
         // removeClippedSubviews is a known native crash source on iOS New
         // Architecture with nested message/tool cells and absolute chrome.
         removeClippedSubviews={false}
-        onScrollBeginDrag={() => {
-          isUserDraggingRef.current = true;
-          historyRevealArmedRef.current = true;
-          cancelBottomAnchor();
-          if (scrollOffsetRef.current <= SCROLL_FOLLOW_THRESHOLD) {
-            revealOlderHistory();
-          }
-          Keyboard.dismiss();
-        }}
-        onScrollEndDrag={() => {
-          isUserDraggingRef.current = false;
-          updateNearBottom();
-          flushAutoScroll();
-        }}
-        onMomentumScrollEnd={() => {
-          isUserDraggingRef.current = false;
-          updateNearBottom();
-          flushAutoScroll();
-        }}
+        onScrollBeginDrag={handleScrollBeginDrag}
+        onScrollEndDrag={handleScrollEndDrag}
+        onMomentumScrollEnd={handleMomentumScrollEnd}
         onScroll={handleListScroll}
-        scrollEventThrottle={16}
+        scrollEventThrottle={32}
         contentOffset={{
           x: 0,
           y: restoredScrollStateRef.current?.offset ?? 0,
@@ -881,115 +966,108 @@ function ChatTranscriptComponent({
           ? undefined
           : { minIndexForVisible: 0 }}
         style={styles.flex}
-        contentContainerStyle={[
-          styles.list,
-          isDesktop && styles.listDesktop,
-          {
-            paddingTop: listTopPadding,
-            paddingBottom: listBottomPadding,
-          },
-        ]}
-        onLayout={(event) => {
-          markFirstPaintReady();
-          const nextHeight = event.nativeEvent.layout.height;
-          if (nextHeight !== listHeightRef.current) {
-            listHeightRef.current = nextHeight;
-            maintainBottomAfterGeometryChange();
-          }
-        }}
-        onContentSizeChange={(_width, height) => {
-          markFirstPaintReady();
-          if (height === contentHeightRef.current) return;
-          contentHeightRef.current = height;
-          maintainBottomAfterGeometryChange();
-        }}
-        onScrollToIndexFailed={({ index }) => {
-          const clampedIndex = Math.max(
-            0,
-            Math.min(index, Math.max(transcriptRows.length - 1, 0)),
-          );
-          requestAnimationFrame(() => {
-            if (transcriptRows.length === 0) {
-              flatListRef.current?.scrollToEnd({ animated: true });
-              return;
-            }
-            flatListRef.current?.scrollToIndex({
-              index: clampedIndex,
-              animated: true,
-              viewPosition: 0.35,
-            });
-          });
-        }}
+        contentContainerStyle={listContentContainerStyle}
+        onLayout={handleListLayout}
+        onContentSizeChange={handleContentSizeChange}
+        onScrollToIndexFailed={handleScrollToIndexFailed}
         keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       />
+  );
 
-      <View
-        style={[
-          styles.edgeMask,
-          styles.edgeMaskTop,
-          styles.ignorePointerEvents,
-          { height: topFadeHeight, top: topFadeOffset },
-        ]}
-      >
-        {isDesktop
-          ? (
-            <BlurView
-              intensity={18}
-              tint={blurTint}
+  // One permanent backdrop target wraps empty and populated states alike so
+  // switching threads never unmounts native blur targets or remounts glass.
+  return (
+    <View style={[styles.flex, { backgroundColor: t.background }]}>
+      {useSharedAndroidBackdrop && blurTarget ? (
+        <MitsuroBackdropTargetView
+          targetKey={blurTarget.targetKey}
+          blurRadius={18}
+          clearColor={backdropClearColor}
+          paused={blurTarget.suspended}
+          style={[styles.flex, { backgroundColor: t.background }]}
+        >
+          {backdropContent}
+        </MitsuroBackdropTargetView>
+      ) : isAndroid && blurTarget ? (
+        <BlurTargetView
+          ref={blurTarget.ref}
+          style={[styles.flex, { backgroundColor: t.background }]}
+        >
+          {backdropContent}
+        </BlurTargetView>
+      ) : backdropContent}
+
+      {!hasMessages || isAndroid ? null : (
+        <>
+          <View
+            style={[
+              styles.edgeMask,
+              styles.edgeMaskTop,
+              styles.ignorePointerEvents,
+              { height: topFadeHeight, top: topFadeOffset },
+            ]}
+          >
+            {isDesktop
+              ? (
+                <BlurView
+                  intensity={18}
+                  tint={blurTint}
+                  style={StyleSheet.absoluteFill}
+                />
+              )
+              : null}
+            <LinearGradient
+              colors={isDesktop
+                ? [t.background, `${t.background}b8`, `${t.background}00`]
+                : [
+                  t.background,
+                  `${t.background}c8`,
+                  `${t.background}18`,
+                  `${t.background}00`,
+                ]}
+              locations={isDesktop ? [0, 0.42, 1] : [0, 0.28, 0.58, 1]}
+              start={{ x: 0.5, y: 0 }}
+              end={{ x: 0.5, y: 1 }}
               style={StyleSheet.absoluteFill}
             />
-          )
-          : null}
-        <LinearGradient
-          colors={isDesktop
-            ? [t.background, `${t.background}b8`, `${t.background}00`]
-            : [
-              t.background,
-              `${t.background}c8`,
-              `${t.background}18`,
-              `${t.background}00`,
+          </View>
+          <View
+            style={[
+              styles.edgeMask,
+              styles.edgeMaskBottom,
+              styles.ignorePointerEvents,
+              { height: bottomScrimHeight, bottom: bottomScrimOffset },
             ]}
-          locations={isDesktop ? [0, 0.42, 1] : [0, 0.28, 0.58, 1]}
-          start={{ x: 0.5, y: 0 }}
-          end={{ x: 0.5, y: 1 }}
-          style={StyleSheet.absoluteFill}
-        />
-      </View>
-      <View
-        style={[
-          styles.edgeMask,
-          styles.edgeMaskBottom,
-          styles.ignorePointerEvents,
-          { height: bottomScrimHeight, bottom: bottomScrimOffset },
-        ]}
-      >
-        {isDesktop
-          ? (
-            <BlurView
-              intensity={28}
-              tint={blurTint}
+          >
+            {isDesktop
+              ? (
+                <BlurView
+                  intensity={28}
+                  tint={blurTint}
+                  style={StyleSheet.absoluteFill}
+                />
+              )
+              : null}
+            <LinearGradient
+              colors={isDesktop
+                ? [`${t.background}00`, `${t.background}d0`, t.background]
+                : [
+                  `${t.background}00`,
+                  `${t.background}20`,
+                  `${t.background}d8`,
+                  t.background,
+                ]}
+              locations={isDesktop ? undefined : [0, 0.36, 0.7, 1]}
+              start={{ x: 0.5, y: 0 }}
+              end={{ x: 0.5, y: 1 }}
               style={StyleSheet.absoluteFill}
             />
-          )
-          : null}
-        <LinearGradient
-          colors={isDesktop
-            ? [`${t.background}00`, `${t.background}d0`, t.background]
-            : [
-              `${t.background}00`,
-              `${t.background}20`,
-              `${t.background}d8`,
-              t.background,
-            ]}
-          locations={isDesktop ? undefined : [0, 0.36, 0.7, 1]}
-          start={{ x: 0.5, y: 0 }}
-          end={{ x: 0.5, y: 1 }}
-          style={StyleSheet.absoluteFill}
-        />
-      </View>
-      {showJumpToLatest
+          </View>
+        </>
+      )}
+      {hasMessages && showJumpToLatest
         ? (
           <View
             style={[
@@ -1057,6 +1135,39 @@ const TranscriptMessageRowView = memo(function TranscriptMessageRowView({
   onSubmitToolResult,
   onPlanConfirm,
 }: TranscriptMessageRowViewProps) {
+  const handleApprove = useCallback(
+    (toolCallId: string) => {
+      if (sessionId && onApproveTool) {
+        onApproveTool(sessionId, toolCallId);
+      }
+    },
+    [onApproveTool, sessionId],
+  );
+  const handleDeny = useCallback(
+    (toolCallId: string) => {
+      if (sessionId && onDenyTool) {
+        onDenyTool(sessionId, toolCallId);
+      }
+    },
+    [onDenyTool, sessionId],
+  );
+  const handleSubmit = useCallback(
+    (toolCallId: string, result: string) => {
+      if (sessionId && onSubmitToolResult) {
+        return onSubmitToolResult(sessionId, toolCallId, result);
+      }
+    },
+    [onSubmitToolResult, sessionId],
+  );
+  const handleConfirm = useCallback(
+    (toolCallId: string, choice: "execute" | "abandon") => {
+      if (sessionId && onPlanConfirm) {
+        return onPlanConfirm(sessionId, toolCallId, choice);
+      }
+    },
+    [onPlanConfirm, sessionId],
+  );
+
   return (
     <View
       style={[
@@ -1071,19 +1182,10 @@ const TranscriptMessageRowView = memo(function TranscriptMessageRowView({
         isStreaming={isStreaming}
         isThinking={isThinking}
         activeToolCallId={activeToolCallId}
-        onApproveTool={sessionId && onApproveTool
-          ? (toolCallId) => onApproveTool(sessionId, toolCallId)
-          : undefined}
-        onDenyTool={sessionId && onDenyTool
-          ? (toolCallId) => onDenyTool(sessionId, toolCallId)
-          : undefined}
-        onSubmitToolResult={sessionId && onSubmitToolResult
-          ? (toolCallId, result) =>
-            onSubmitToolResult(sessionId, toolCallId, result)
-          : undefined}
-        onPlanConfirm={sessionId && onPlanConfirm
-          ? (toolCallId, choice) => onPlanConfirm(sessionId, toolCallId, choice)
-          : undefined}
+        onApproveTool={sessionId && onApproveTool ? handleApprove : undefined}
+        onDenyTool={sessionId && onDenyTool ? handleDeny : undefined}
+        onSubmitToolResult={sessionId && onSubmitToolResult ? handleSubmit : undefined}
+        onPlanConfirm={sessionId && onPlanConfirm ? handleConfirm : undefined}
       />
     </View>
   );

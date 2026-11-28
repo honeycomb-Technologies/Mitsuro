@@ -196,6 +196,12 @@ function applyStoredContentBlock(
       ? `${parsed.thinking}\n\n${thinkingContent}`
       : thinkingContent;
     appendThinkingRenderPart(parsed, thinkingContent);
+  } else if (block.type === 'redacted_thinking') {
+    const redactedNotice = '[Extended reasoning redacted by provider]';
+    if (!parsed.thinking) {
+      parsed.thinking = redactedNotice;
+      appendThinkingRenderPart(parsed, redactedNotice);
+    }
   } else if (block.type === 'image') {
     const attachment = parseImageAttachment(block, imageIndex);
     if (attachment) {
@@ -359,6 +365,7 @@ export function processStoredMessages(
   }
 
   for (const message of rawMessages) {
+    if (message.role === 'tool') continue;
     const parsed = parseStoredMessage(message, toolResults);
     appendParsedStoredMessage(result, parsed, previousByFingerprint);
   }
@@ -463,6 +470,11 @@ export async function processStoredMessagesCooperatively(
   }
 
   for (const message of rawMessages) {
+    if (message.role === 'tool') {
+      const next = checkpoint();
+      if (next !== true && !await next) return cancelledResult();
+      continue;
+    }
     const parsed = createParsedStoredMessage(message);
     const contentArray = Array.isArray(message.content) ? message.content : [];
     let imageIndex = 0;

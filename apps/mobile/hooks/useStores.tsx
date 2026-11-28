@@ -5,13 +5,18 @@ import {
   useEffect,
   useState,
 } from "react";
+import { AppState } from "react-native";
 import {
+  createDraftsStore,
+  createLiveSyncController,
   createPlanStore,
   createSessionsStore,
   createSessionStore,
   createWorkspaceStore,
 } from "@mitsuro/state";
 import type {
+  DraftsStoreState,
+  LiveSyncController,
   MitsuroStorage,
   PlanStoreState,
   SessionsStoreState,
@@ -30,9 +35,12 @@ type SessionsStore = ReturnType<typeof createSessionsStore>;
 type SessionStore = ReturnType<typeof createSessionStore>;
 type WorkspaceStore = ReturnType<typeof createWorkspaceStore>;
 type PlanStore = ReturnType<typeof createPlanStore>;
+type DraftsStore = ReturnType<typeof createDraftsStore>;
 
 interface StoresContextValue {
   sessions: SessionsStore;
+  drafts: DraftsStore;
+  liveSync: LiveSyncController;
   modes: Record<SessionType, ModeStores>;
   /** Compatibility aliases for shared/non-mode-aware surfaces. */
   session: SessionStore;
@@ -113,8 +121,17 @@ function buildStores(client: MitsuroClient, storage: MitsuroStorage) {
     },
     {} as Record<SessionType, ModeStores>,
   );
+  const drafts = createDraftsStore();
+  const liveSync = createLiveSyncController({
+    client: sessionClient,
+    drafts,
+    sessions,
+    modeStores: modes,
+  });
   return {
     sessions,
+    drafts,
+    liveSync,
     modes,
     // These aliases keep older shared components working. Mode-aware chat
     // surfaces use the hooks below with an explicit mode.
@@ -225,11 +242,27 @@ export function StoresProvider({
   useEffect(() => {
     if (!stores) return;
     void stores.sessions.getState().loadSessions();
+    if (AppState.currentState === "active") {
+      stores.liveSync.connect();
+    }
+    const appStateSub = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        stores.liveSync.connect();
+      } else {
+        stores.liveSync.disconnect();
+      }
+    });
+    return () => {
+      appStateSub.remove();
+      stores.liveSync.disconnect();
+    };
   }, [stores]);
 
   useEffect(() => {
     return () => {
       if (!stores) return;
+      stores.liveSync.disconnect();
+      stores.drafts.getState().reset();
       for (const mode of ["chat", "code", "hive"] as const) {
         stores.modes[mode].session.getState().cleanup();
       }
@@ -284,6 +317,17 @@ export function usePlanStore<T>(
 ): T {
   const store = useRequiredStoresContext().modes[mode].plan;
   return useStore(store, selector);
+}
+
+export function useDraftsStore<T>(
+  selector: (state: DraftsStoreState) => T,
+): T {
+  const store = useRequiredStoresContext().drafts;
+  return useStore(store, selector);
+}
+
+export function useLiveSync(): LiveSyncController | null {
+  return useStoresContext()?.liveSync ?? null;
 }
 
 export function useStores() {

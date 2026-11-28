@@ -1,5 +1,5 @@
 import type { ChatMessage, ChatRenderPart, ToolCall } from "@mitsuro/api";
-import { isHiddenToolName } from "./toolPresentation";
+import { isExplorationToolName, isHiddenToolName } from "./toolPresentation";
 import {
   smoothInterruptedText,
   type AssistantVisualSegment,
@@ -20,6 +20,7 @@ const INTERNAL_TOOL_NAMES = new Set([
 
 export function isDelegatedTool(toolCall: ToolCall): boolean {
   return (
+    toolCall.name === "spawn_agent" ||
     toolCall.name === "agent" ||
     toolCall.name === "explore" ||
     toolCall.name === "plan" ||
@@ -76,6 +77,53 @@ function legacyRenderParts(
   }
 
   return parts;
+}
+
+function isClusterableExplorationTool(toolCall: ToolCall): boolean {
+  return (
+    isExplorationToolName(toolCall.name) &&
+    toolCall.status !== "awaiting_approval" &&
+    toolCall.status !== "error"
+  );
+}
+
+function clusterConsecutiveExploration(
+  segments: AssistantVisualSegment[],
+): AssistantVisualSegment[] {
+  const result: AssistantVisualSegment[] = [];
+  let pending: ToolCall[] = [];
+  let pendingFirstId = "";
+
+  const flushPending = () => {
+    if (pending.length === 0) return;
+    if (pending.length === 1) {
+      result.push({
+        type: "tool",
+        id: pendingFirstId,
+        toolCall: pending[0]!,
+      });
+    } else {
+      result.push({
+        type: "exploration",
+        id: `explore-cluster-${pending[0]!.id}`,
+        tools: pending,
+      });
+    }
+    pending = [];
+    pendingFirstId = "";
+  };
+
+  for (const segment of segments) {
+    if (segment.type === "tool" && isClusterableExplorationTool(segment.toolCall)) {
+      if (pending.length === 0) pendingFirstId = segment.id;
+      pending.push(segment.toolCall);
+      continue;
+    }
+    flushPending();
+    result.push(segment);
+  }
+  flushPending();
+  return result;
 }
 
 export function assistantVisualSegments(
@@ -148,6 +196,7 @@ export function assistantVisualSegments(
   }
 
   // Rejoin "we only" + tool + "skimmed." into one prose block, keeping the tool
-  // after the completed sentence instead of splitting words across it.
-  return smoothInterruptedText(segments);
+  // after the completed sentence instead of splitting words across it, then
+  // fold consecutive quiet exploration steps into a compact expandable cluster.
+  return clusterConsecutiveExploration(smoothInterruptedText(segments));
 }

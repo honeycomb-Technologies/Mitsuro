@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -816,19 +817,34 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
     [notificationLevel],
   );
 
-  const value: NotificationContextValue = {
-    pushToken,
-    nativeDeviceToken,
-    notificationLevel,
-    registrationState,
-    lastRegistrationError,
-    pendingActionCount,
-    changeNotificationLevel,
-    submitToolApprovalAction,
-    notifyToolApproval,
-    notifyStreamComplete,
-    notifyHiveUpdate,
-  };
+  const value = useMemo<NotificationContextValue>(
+    () => ({
+      pushToken,
+      nativeDeviceToken,
+      notificationLevel,
+      registrationState,
+      lastRegistrationError,
+      pendingActionCount,
+      changeNotificationLevel,
+      submitToolApprovalAction,
+      notifyToolApproval,
+      notifyStreamComplete,
+      notifyHiveUpdate,
+    }),
+    [
+      changeNotificationLevel,
+      lastRegistrationError,
+      nativeDeviceToken,
+      notificationLevel,
+      notifyHiveUpdate,
+      notifyStreamComplete,
+      notifyToolApproval,
+      pendingActionCount,
+      pushToken,
+      registrationState,
+      submitToolApprovalAction,
+    ],
+  );
 
   return (
     <NotificationContext.Provider value={value}>

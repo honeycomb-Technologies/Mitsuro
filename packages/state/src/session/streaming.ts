@@ -345,7 +345,87 @@ export function createStreamCallbacks(
 		updateLastAssistantMessage();
 	}
 
+	function upsertToolCall(
+		id: string,
+		name: string,
+		updater?: (toolCall: ToolCall) => ToolCall,
+	) {
+		const existing = ref.current.toolCalls || [];
+		const index = existing.findIndex((toolCall) => toolCall.id === id);
+		if (index >= 0) {
+			const nextToolCalls = [...existing];
+			nextToolCalls[index] = updater
+				? updater(nextToolCalls[index])
+				: nextToolCalls[index];
+			ref.current.toolCalls = nextToolCalls;
+			appendToolRenderPart(ref, id);
+			updateLastAssistantMessage();
+			return;
+		}
+		const delegatedKind = resolveDelegatedKind(name);
+		const created: ToolCall = {
+			id,
+			name,
+			delegated: delegatedKind
+				? createDelegatedArtifactState(delegatedKind)
+				: undefined,
+			status: "running",
+		};
+		ref.current.toolCalls = [
+			...existing,
+			updater ? updater(created) : created,
+		];
+		appendToolRenderPart(ref, id);
+		updateLastAssistantMessage();
+	}
+
+	function formatServerToolPayload(payload: unknown): string {
+		if (typeof payload === "string") return payload;
+		if (Array.isArray(payload)) {
+			const lines = payload
+				.slice(0, 12)
+				.map((entry) => {
+					if (!entry || typeof entry !== "object") return String(entry ?? "");
+					const rec = entry as Record<string, unknown>;
+					const title = typeof rec.title === "string" ? rec.title.trim() : "";
+					const url = typeof rec.url === "string" ? rec.url.trim() : "";
+					if (title && url) return `${title} — ${url}`;
+					return title || url || JSON.stringify(rec);
+				})
+				.filter(Boolean);
+			return lines.join("\n") || `${payload.length} results`;
+		}
+		if (payload && typeof payload === "object") {
+			const rec = payload as Record<string, unknown>;
+			const url = typeof rec.url === "string" ? rec.url.trim() : "";
+			const title = typeof rec.title === "string" ? rec.title.trim() : "";
+			const content =
+				typeof rec.content === "string"
+					? rec.content
+					: typeof rec.text === "string"
+						? rec.text
+						: "";
+			const header = [title, url].filter(Boolean).join(" — ");
+			if (header && content) return `${header}\n\n${content}`.slice(0, MAX_LIVE_TOOL_OUTPUT_LENGTH);
+			if (content) return content.slice(0, MAX_LIVE_TOOL_OUTPUT_LENGTH);
+			if (header) return header;
+		}
+		try {
+			return JSON.stringify(payload, null, 2).slice(0, MAX_LIVE_TOOL_OUTPUT_LENGTH);
+		} catch {
+			return String(payload ?? "");
+		}
+	}
+
 	return {
+		onSessionId: (sessionId) => {
+			if (!sessionId || ownedSessionId !== null) return;
+			ownedSessionId = sessionId;
+			onSessionOwnershipChange?.(sessionId);
+			set({ sessionId });
+			sessionsStore.getState().loadSessions();
+		},
+
 		onTextDelta: (delta, citations) => {
 			noteFirstEvent();
 			if (pendingThinkingDelta || pendingToolOutputDeltas.size > 0) {
@@ -365,6 +445,25 @@ export function createStreamCallbacks(
 			scheduleStreamFlush();
 		},
 
+		onThinkingComplete: (thinking, _signature) => {
+			noteFirstEvent();
+			flushPendingDeltas();
+			if (thinking.trim().length > 0 && !ref.current.thinking?.trim()) {
+				ref.current.thinking = appendBounded(
+					"",
+					thinking,
+					MAX_LIVE_THINKING_CONTENT_LENGTH,
+				);
+				appendThinkingRenderPart(ref, thinking);
+				updateLastAssistantMessage(() => ({
+					isThinking: false,
+					thinkingContent: ref.current.thinking || "",
+				}));
+				return;
+			}
+			set({ isThinking: false });
+		},
+
 		onToolCallStart: (id, name) => {
 			noteFirstEvent();
 			flushPendingDeltas();
@@ -372,20 +471,7 @@ export function createStreamCallbacks(
 				appendToolRenderPart(ref, id);
 				return;
 			}
-			const delegatedKind = resolveDelegatedKind(name);
-			ref.current.toolCalls = [
-				...(ref.current.toolCalls || []),
-				{
-					id,
-					name,
-					delegated: delegatedKind
-						? createDelegatedArtifactState(delegatedKind)
-						: undefined,
-					status: "running",
-				},
-			];
-			appendToolRenderPart(ref, id);
-			updateLastAssistantMessage();
+			upsertToolCall(id, name);
 		},
 
 		onToolCallPreparing: (id, _name, receivedBytes) => {
@@ -397,9 +483,9 @@ export function createStreamCallbacks(
 			}));
 		},
 
-		onToolCallComplete: (id, _name, args) => {
+		onToolCallComplete: (id, name, args) => {
 			flushPendingDeltas();
-			mapToolCalls(id, (toolCall) => {
+			upsertToolCall(id, name, (toolCall) => {
 				const delegatedKind = resolveDelegatedKind(
 					toolCall.name,
 					args,
@@ -417,6 +503,170 @@ export function createStreamCallbacks(
 						: toolCall.delegated,
 				};
 			});
+		},
+
+		onToolExecuting: (id, name) => {
+			noteFirstEvent();
+			flushPendingDeltas();
+			upsertToolCall(id, name, (toolCall) => ({
+				...toolCall,
+				description: undefined,
+				status: toolCall.status === "awaiting_approval" ? toolCall.status : "running",
+			}));
+		},
+
+		onServerToolStart: (id, name) => {
+			noteFirstEvent();
+			flushPendingDeltas();
+			upsertToolCall(id, name, (toolCall) => ({
+				...toolCall,
+				status: "running",
+			}));
+		},
+
+		onServerToolComplete: (id, name) => {
+			flushPendingDeltas();
+			upsertToolCall(id, name, (toolCall) => ({
+				...toolCall,
+				status: toolCall.status === "error" ? "error" : "success",
+			}));
+		},
+
+		onWebSearchResults: (toolUseId, results) => {
+			flushPendingDeltas();
+			upsertToolCall(toolUseId, "web_search", (toolCall) => ({
+				...toolCall,
+				output: formatServerToolPayload(results),
+				status: toolCall.status === "error" ? "error" : "success",
+			}));
+		},
+
+		onWebFetchResult: (toolUseId, content) => {
+			flushPendingDeltas();
+			upsertToolCall(toolUseId, "web_fetch", (toolCall) => ({
+				...toolCall,
+				output: formatServerToolPayload(content),
+				status: toolCall.status === "error" ? "error" : "success",
+			}));
+		},
+
+		onServerToolError: (toolUseId, errorCode) => {
+			flushPendingDeltas();
+			mapToolCalls(toolUseId, (toolCall) => ({
+				...toolCall,
+				output: errorCode || "Server tool error",
+				status: "error",
+			}));
+		},
+
+		onAwaitingInput: (toolCallId, toolName) => {
+			noteFirstEvent();
+			flushPendingDeltas();
+			upsertToolCall(toolCallId, toolName, (toolCall) => ({
+				...toolCall,
+				status: "pending",
+			}));
+		},
+
+		onAgentBackgroundStarted: (delegatedRunId, agentType, description) => {
+			noteFirstEvent();
+			flushPendingDeltas();
+			const toolCalls = ref.current.toolCalls || [];
+			const targetIndex = toolCalls.findLastIndex(
+				(call) =>
+					call.delegatedRunId === delegatedRunId
+					|| call.delegated?.delegatedRunId === delegatedRunId
+					|| (call.name === "spawn_agent" && call.status === "running"),
+			);
+			if (targetIndex < 0) return;
+			const target = toolCalls[targetIndex];
+			const kind = resolveDelegatedKind(
+				target.name,
+				target.arguments,
+				agentType === "write" ? "build" : "explore",
+			) ?? "explore";
+			const nextCalls = [...toolCalls];
+			nextCalls[targetIndex] = {
+				...target,
+				delegatedRunId,
+				status: "running",
+				delegated: mergeDelegatedArtifactState(target.delegated, {
+					kind,
+					delegatedRunId,
+					stage: "running",
+					message: description,
+					agents: [
+						{
+							taskId: `session:${delegatedRunId}`,
+							name: target.delegated?.name ?? `${agentType} agent`,
+							status: "running",
+							toolCount: 0,
+							tokens: 0,
+							currentAction: description.slice(0, 120),
+							linesAdded: 0,
+							linesRemoved: 0,
+						},
+					],
+					filesExamined: [],
+					errors: [],
+					agentCount: 1,
+				}),
+			};
+			ref.current.toolCalls = nextCalls;
+			updateLastAssistantMessage();
+		},
+
+		onAgentBackgroundCompleted: (delegatedRunId, agentType, success, summary) => {
+			noteFirstEvent();
+			flushPendingDeltas();
+			const toolCalls = ref.current.toolCalls || [];
+			const targetIndex = toolCalls.findLastIndex(
+				(call) =>
+					call.delegatedRunId === delegatedRunId
+					|| call.delegated?.delegatedRunId === delegatedRunId
+					|| (call.name === "spawn_agent" && call.status === "running"),
+			);
+			if (targetIndex < 0) return;
+			const target = toolCalls[targetIndex];
+			const kind = resolveDelegatedKind(
+				target.name,
+				target.arguments,
+				agentType === "write" ? "build" : "explore",
+			) ?? "explore";
+			const nextCalls = [...toolCalls];
+			nextCalls[targetIndex] = {
+				...target,
+				delegatedRunId,
+				status: success ? "success" : "error",
+				output: summary || target.output,
+				delegated: mergeDelegatedArtifactState(target.delegated, {
+					kind,
+					delegatedRunId,
+					stage: success ? "complete" : "failed",
+					outcome: success ? "success" : "failed",
+					message: summary,
+					investigationSummary: summary,
+					agents: [
+						{
+							taskId: `session:${delegatedRunId}`,
+							name: target.delegated?.name ?? `${agentType} agent`,
+							status: success ? "complete" : "failed",
+							success,
+							toolCount: target.delegated?.agents[0]?.toolCount ?? 0,
+							tokens: target.delegated?.agents[0]?.tokens ?? 0,
+							currentAction: summary.slice(0, 120),
+							completionSummary: summary,
+							linesAdded: 0,
+							linesRemoved: 0,
+						},
+					],
+					filesExamined: [],
+					errors: success ? [] : [summary],
+					agentCount: 1,
+				}),
+			};
+			ref.current.toolCalls = nextCalls;
+			updateLastAssistantMessage();
 		},
 
 		onToolResult: (id, output, isError) => {
@@ -440,15 +690,18 @@ export function createStreamCallbacks(
 						)
 					: toolCall.delegated;
 				const status: ToolCall["status"] =
-					delegated?.outcome === "partial"
-						? "partial"
-						: delegated?.outcome === "failed" || delegated?.outcome === "cancelled"
-							? "error"
-							: isError
+					delegated?.stage === "running" && !isError
+						? "running"
+						: delegated?.outcome === "partial"
+							? "partial"
+							: delegated?.outcome === "failed" || delegated?.outcome === "cancelled"
 								? "error"
-								: "success";
+								: isError
+									? "error"
+									: "success";
 				return {
 					...toolCall,
+					delegatedRunId: delegated?.delegatedRunId ?? toolCall.delegatedRunId,
 					output: formatToolOutputForDisplay(
 						toolCall.name,
 						output,

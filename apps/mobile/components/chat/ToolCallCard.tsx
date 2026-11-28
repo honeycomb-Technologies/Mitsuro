@@ -1,7 +1,6 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import { View, Text, Pressable, StyleSheet } from "react-native";
 import {
-  Check,
   X,
   Clock,
   ChevronDown,
@@ -34,7 +33,7 @@ import type { ToolCall } from "@mitsuro/api";
 
 function isAgentLaunch(toolCall: ToolCall): boolean {
   const name = toolCall.name.toLowerCase();
-  if (["explore", "plan", "verify", "build"].includes(name)) return true;
+  if (["explore", "plan", "verify", "build", "spawn_agent"].includes(name)) return true;
   if (name !== "agent") return false;
   const action = typeof toolCall.arguments?.action === "string"
     ? toolCall.arguments.action.toLowerCase()
@@ -123,6 +122,7 @@ export const ToolCallCard = memo(function ToolCallCard({
     !compact &&
     (expanded || toolCall.status === "awaiting_approval");
 
+  const familyAccent = toolFamilyAccent(presentation.family, t);
   const titleColor =
     toolCall.status === "error"
       ? presentation.isPolicyRedirect
@@ -132,7 +132,7 @@ export const ToolCallCard = memo(function ToolCallCard({
         ? t.warning
       : toolCall.status === "running"
         ? t.foreground
-        : t.mutedForeground;
+        : familyAccent;
 
   const canToggle =
     presentation.canExpand || presentation.showDiffPeek || Boolean(toolCall.output);
@@ -144,10 +144,14 @@ export const ToolCallCard = memo(function ToolCallCard({
         showElevated
           ? [
               styles.detailedCard,
-              { borderColor: t.border, backgroundColor: t.card },
+              { borderColor: `${familyAccent}38`, backgroundColor: t.surface },
             ]
-          : styles.compactCard,
-        compact && styles.clusterCard,
+          : compact
+            ? styles.clusterCard
+            : [
+                styles.compactCard,
+                { borderColor: t.border, backgroundColor: t.surface },
+              ],
       ]}
     >
       <Pressable
@@ -449,6 +453,27 @@ export function sameToolCallPresentation(left: ToolCall, right: ToolCall): boole
   );
 }
 
+function toolFamilyAccent(
+  family: ToolPresentation["family"],
+  colors: ReturnType<typeof useThemeContext>["theme"]["colors"],
+): string {
+  switch (family) {
+    case "bash":
+      return colors.warning;
+    case "edit":
+    case "write":
+      return colors.success;
+    case "read":
+    case "search":
+    case "explore":
+      return colors.thinking;
+    case "delegated":
+      return colors.pulse;
+    default:
+      return colors.mutedForeground;
+  }
+}
+
 function StatusIcon({
   toolCall,
   presentation,
@@ -458,11 +483,18 @@ function StatusIcon({
   presentation: ToolPresentation;
   colors: ReturnType<typeof useThemeContext>["theme"]["colors"];
 }) {
+  const familyAccent = toolFamilyAccent(presentation.family, colors);
   switch (toolCall.status) {
     case "running":
-      return <ToolGlyph family={presentation.family} name={toolCall.name} color={colors.thinking} />;
+      return <ToolGlyph family={presentation.family} name={toolCall.name} color={colors.pulse} />;
     case "success":
-      return <Check size={14} color={colors.success} strokeWidth={2.5} />;
+      return (
+        <ToolGlyph
+          family={presentation.family}
+          name={toolCall.name}
+          color={familyAccent}
+        />
+      );
     case "error":
       if (presentation.isPolicyRedirect) {
         return <CornerDownRight size={14} color={colors.warning} strokeWidth={2} />;
@@ -483,7 +515,7 @@ function StatusIcon({
         <ToolGlyph
           family={presentation.family}
           name={toolCall.name}
-          color={colors.mutedForeground}
+          color={familyAccent}
         />
       );
   }
@@ -523,7 +555,9 @@ function metaColor(
   }
   if (presentation.isPolicyRedirect) return { color: colors.warning };
   if (presentation.family === "bash" && presentation.meta?.includes("exit")) {
-    return { color: colors.error };
+    return {
+      color: /\bexit\s+0\b/.test(presentation.meta) ? colors.success : colors.error,
+    };
   }
   return { color: colors.mutedForeground };
 }
@@ -558,18 +592,22 @@ function extractReportId(toolCall: ToolCall): string | null {
 
 const styles = StyleSheet.create({
   card: {
-    marginVertical: 2,
+    marginVertical: 3,
   },
   compactCard: {
-    paddingVertical: 4,
-    paddingHorizontal: 0,
+    paddingVertical: 8,
+    paddingHorizontal: 11,
+    borderRadius: 11,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   detailedCard: {
-    borderRadius: 10,
+    borderRadius: 12,
     borderWidth: StyleSheet.hairlineWidth,
-    padding: 10,
+    padding: 12,
   },
   clusterCard: {
+    paddingVertical: 4,
+    paddingHorizontal: 0,
     marginVertical: 1,
   },
   header: {

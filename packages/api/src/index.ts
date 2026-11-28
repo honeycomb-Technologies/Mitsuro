@@ -8,3 +8,4 @@ export {
 	type MitsuroRequestDiagnosticOutcome,
 } from './client';
 export * from './thinking';
+export * from './sync';

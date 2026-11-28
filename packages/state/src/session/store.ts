@@ -271,6 +271,11 @@ export function createSessionStore(
   } | null = null;
 
   let localStreamGeneration: number | null = null;
+  let remoteSyncStream: {
+    sessionId: string;
+    ref: AssistantMessageRef;
+    callbacks: StreamCallbacks;
+  } | null = null;
   const stoppedStreamGenerations = new Set<number>();
   const deferredCanonicalReloads = new Set<string>();
   const queuedSuccessorClaims = new Map<string, string>();
@@ -626,6 +631,11 @@ export function createSessionStore(
     | "refreshDelegationState"
     | "startPresenceHeartbeat"
     | "stopPresenceHeartbeat"
+    | "applyRemoteSessionSynced"
+    | "applyRemoteUserMessage"
+    | "applyRemoteAgentEvent"
+    | "applyRemoteApprovalResolved"
+    | "applyRemoteSessionStateChanged"
     | "cleanup"
   > = {
     sessionId: null,
@@ -829,19 +839,22 @@ export function createSessionStore(
 
     function createRecoveringStreamCallbacks(
       callbacks: StreamCallbacks,
-      sessionId: string | null,
+      sessionId: string | null | (() => string | null),
       recoveryRef: { promise: Promise<boolean> | null },
     ): StreamCallbacks {
       return {
         ...callbacks,
         onError: (error) => {
-          if (!sessionId) {
+          const resolvedSessionId = typeof sessionId === "function"
+            ? sessionId()
+            : sessionId;
+          if (!resolvedSessionId) {
             callbacks.onError(error);
             return;
           }
 
           if (!recoveryRef.promise) {
-            recoveryRef.promise = recoverAfterStreamInterruption(sessionId)
+            recoveryRef.promise = recoverAfterStreamInterruption(resolvedSessionId)
               .then(
                 (recovered) => {
                   if (!recovered) {
@@ -2264,12 +2277,17 @@ export function createSessionStore(
                   isStreamGenerationCurrent() && get().sessionId === sessionId,
                 expectedSessionId: pollingSessionId,
                 onSessionOwnershipChange: (sessionId) => {
+                  const wasUnbound = streamOwnedSessionId === null;
                   streamOwnedSessionId = sessionId;
+                  if (wasUnbound && isStreamAttached()) {
+                    get().startStatePolling(sessionId);
+                  }
                 },
                 onFirstEvent: finishConnectSpan,
                 onDelegationEvent: () => {
-                  if (pollingSessionId) {
-                    get().refreshDelegationState(pollingSessionId);
+                  const targetSessionId = streamOwnedSessionId ?? pollingSessionId;
+                  if (targetSessionId) {
+                    get().refreshDelegationState(targetSessionId);
                   }
                 },
                 onWorkerResponseBoundaryChange: (boundary) => {
@@ -2306,7 +2324,7 @@ export function createSessionStore(
                 consumeCanonicalReload: (sessionId) =>
                   deferredCanonicalReloads.delete(sessionId),
               }),
-              pollingSessionId,
+              () => streamOwnedSessionId,
               streamRecovery,
             ),
             streamGeneration,
@@ -2317,13 +2335,17 @@ export function createSessionStore(
         const callbacks: StreamCallbacks = {
           ...guardedCallbacks,
           onFinish: (sessionId, stopReason) => {
-            if (sessionId !== streamOwnedSessionId) {
+            if (
+              streamOwnedSessionId !== null &&
+              sessionId !== streamOwnedSessionId
+            ) {
               terminalStreamError = new Error(
                 "The stream finished for a different conversation.",
               );
               guardedCallbacks.onError(terminalStreamError.message);
               return;
             }
+            streamOwnedSessionId ??= sessionId;
             if (isStreamAttached()) {
               if (chatIdempotencyKey && !workerRequestAccepted) {
                 terminalStreamError = new Error(
@@ -2446,6 +2468,7 @@ export function createSessionStore(
               ? undefined
               : state.permissionMode,
             mode: effectiveSessionType === "code" ? state.mode : undefined,
+            draft_key: sendOptions?.draftKey,
           };
 
           if (state.sessionId && effectiveSessionType === "hive") {
@@ -3224,17 +3247,43 @@ export function createSessionStore(
               get().sessionId !== sessionId
             ) return;
             const recovery = queuedRecoveryForSession(sessionId);
-            set((state) => ({
-              messages: recovery.messages(state.messages),
-              queuedMessages: mergeQueuedPayloads(
+            set((state) => {
+              const nextMessages = recovery.messages(state.messages);
+              const nextQueuedMessages = mergeQueuedPayloads(
                 recovery.queuedMessages,
                 state.queuedMessages,
-              ),
-              queuedRecoveryBlocked: recovery.blocked,
-              error: recovery.blocked
+              );
+              const nextError = recovery.blocked
                 ? QUEUED_RECOVERY_UNCERTAIN_MESSAGE
-                : state.error,
-            }));
+                : state.error;
+              const sameMessages =
+                nextMessages === state.messages ||
+                (nextMessages.length === state.messages.length &&
+                  nextMessages.every(
+                    (message, idx) => message === state.messages[idx],
+                  ));
+              const sameQueued =
+                nextQueuedMessages.length === state.queuedMessages.length &&
+                nextQueuedMessages.every(
+                  (item, idx) => item === state.queuedMessages[idx],
+                );
+              if (
+                sameMessages &&
+                sameQueued &&
+                recovery.blocked === state.queuedRecoveryBlocked &&
+                nextError === state.error
+              ) {
+                return state;
+              }
+              return {
+                messages: sameMessages ? state.messages : nextMessages,
+                queuedMessages: sameQueued
+                  ? state.queuedMessages
+                  : nextQueuedMessages,
+                queuedRecoveryBlocked: recovery.blocked,
+                error: nextError,
+              };
+            });
           }).catch(() => {
             if (
               selectionGeneration === sessionSelectionGeneration &&
@@ -3438,6 +3487,27 @@ export function createSessionStore(
                   const nextMode = serverState?.mode ?? nextSnapshot.mode;
                   const nextPermissionMode = serverState?.permission_mode ??
                     nextSnapshot.permissionMode;
+                  const rawNextMessages = hydratedQueuedRecovery.messages(
+                    hydratedMessages,
+                  );
+                  const nextMessages =
+                    rawNextMessages.length === s.messages.length &&
+                      rawNextMessages.every(
+                        (message, idx) => message === s.messages[idx],
+                      )
+                      ? s.messages
+                      : rawNextMessages;
+                  const rawNextQueued = mergeQueuedPayloads(
+                    hydratedQueuedRecovery.queuedMessages,
+                    s.queuedMessages,
+                  );
+                  const nextQueuedMessages =
+                    rawNextQueued.length === s.queuedMessages.length &&
+                      rawNextQueued.every(
+                        (item, idx) => item === s.queuedMessages[idx],
+                      )
+                      ? s.queuedMessages
+                      : rawNextQueued;
                   return {
                     ...s,
                     sessionId: nextSnapshot.sessionId,
@@ -3466,13 +3536,8 @@ export function createSessionStore(
                       : previousSessionId === nextSnapshot.sessionId
                       ? s.error
                       : null,
-                    messages: hydratedQueuedRecovery.messages(
-                      hydratedMessages,
-                    ),
-                    queuedMessages: mergeQueuedPayloads(
-                      hydratedQueuedRecovery.queuedMessages,
-                      s.queuedMessages,
-                    ),
+                    messages: nextMessages,
+                    queuedMessages: nextQueuedMessages,
                     queuedRecoveryBlocked: hydratedQueuedRecovery.blocked,
                     isLoading: false,
                     isStreaming: isActiveSessionAgentState(
@@ -4468,10 +4533,184 @@ export function createSessionStore(
         stopPresenceTransport(sessionId);
       },
 
+      // -- real-time /ws/sync ingestion ---------------------------------------
+
+      applyRemoteSessionSynced(msg) {
+        if (disposed || get().sessionId !== msg.session_id) return;
+        const serverState: ApiSessionStateResponse = {
+          id: msg.session_id,
+          agent_state: msg.agent_state,
+          started_at: null,
+          last_event_at: null,
+          mode: msg.mode === "plan" ? "plan" : "build",
+          permission_mode:
+            msg.permission_mode === "supervised" ? "supervised" : "autonomous",
+          recovery: msg.recovery ?? null,
+          pending_interactions: msg.pending_interactions,
+          live_partial_assistant: msg.live_partial_assistant ?? null,
+          agent_stream_generation: msg.agent_stream_generation,
+          agent_stream_sequence: msg.agent_stream_sequence,
+        };
+        rememberServerState(msg.session_id, serverState);
+        applySessionSnapshot(
+          msg.session_id,
+          serverState,
+          true,
+          set,
+          get,
+          planStore,
+          { metadataOnly: isLocalStreamAttached() },
+        );
+      },
+
+      applyRemoteUserMessage(sessionId, content) {
+        if (disposed || get().sessionId !== sessionId || isLocalStreamAttached()) {
+          return;
+        }
+        let text = "";
+        if (typeof content === "string") {
+          text = content.trim();
+        } else if (Array.isArray(content)) {
+          text = content
+            .map((block: unknown) => {
+              if (
+                block &&
+                typeof block === "object" &&
+                (block as { type?: unknown }).type === "text" &&
+                typeof (block as { text?: unknown }).text === "string"
+              ) {
+                return (block as { text: string }).text;
+              }
+              return "";
+            })
+            .filter(Boolean)
+            .join("\n\n")
+            .trim();
+        }
+        if (!text) return;
+
+        remoteSyncStream = null;
+        set((state) => {
+          const recent = state.messages.slice(-2);
+          const duplicate = recent.some(
+            (m) => m.role === "user" && m.content.trim() === text,
+          );
+          if (duplicate) {
+            return { isStreaming: true, error: null };
+          }
+          const userRow: ChatMessage = {
+            id: createChatMessageId("sync-user"),
+            role: "user",
+            content: text,
+          };
+          const assistantRow = createStreamingAssistantMessage();
+          return {
+            messages: [
+              ...finalizeTransientAssistantMessages(state.messages),
+              userRow,
+              assistantRow,
+            ],
+            isStreaming: true,
+            isLoading: false,
+            error: null,
+          };
+        });
+      },
+
+      applyRemoteAgentEvent(sessionId, event) {
+        if (disposed || get().sessionId !== sessionId || isLocalStreamAttached()) {
+          return;
+        }
+        if (!remoteSyncStream || remoteSyncStream.sessionId !== sessionId) {
+          const existingMessages = get().messages;
+          const tail = existingMessages[existingMessages.length - 1];
+          const existingStreaming =
+            tail &&
+            tail.role === "assistant" &&
+            (tail.kind === "streaming" || tail.kind === "live_partial")
+              ? { ...tail, kind: "streaming" as const }
+              : createStreamingAssistantMessage();
+          const ref: AssistantMessageRef = { current: existingStreaming };
+          const callbacks = createStreamCallbacks(ref, set, get, {
+            planStore,
+            sessionsStore,
+            persistSessionMode: persistMode,
+            isActive: () =>
+              !disposed &&
+              get().sessionId === sessionId &&
+              !isLocalStreamAttached(),
+            isSessionCurrent: (sid) => !disposed && get().sessionId === sid,
+            expectedSessionId: sessionId,
+          });
+          remoteSyncStream = { sessionId, ref, callbacks };
+          if (!get().isStreaming) {
+            set({ isStreaming: true, isLoading: false, error: null });
+          }
+        }
+        const active = remoteSyncStream;
+        client.dispatchStreamEvent(event, active.callbacks);
+        if (event.type === "finish" || event.type === "error") {
+          remoteSyncStream = null;
+        }
+      },
+
+      applyRemoteApprovalResolved(sessionId, toolCallId, approved) {
+        if (disposed || get().sessionId !== sessionId) return;
+        set((state) => {
+          let changed = false;
+          const messages = state.messages.map((message) => {
+            if (!message.toolCalls?.length) return message;
+            let tcChanged = false;
+            const toolCalls = message.toolCalls.map((tc) => {
+              if (
+                tc.id === toolCallId &&
+                tc.status === "awaiting_approval"
+              ) {
+                tcChanged = true;
+                changed = true;
+                return {
+                  ...tc,
+                  status: (approved ? "running" : "error") as typeof tc.status,
+                };
+              }
+              return tc;
+            });
+            return tcChanged ? { ...message, toolCalls } : message;
+          });
+          return changed ? { messages } : state;
+        });
+      },
+
+      applyRemoteSessionStateChanged(sessionId, agentState) {
+        if (disposed || get().sessionId !== sessionId || isLocalStreamAttached()) {
+          return;
+        }
+        const active = isActiveSessionAgentState(agentState);
+        if (active) {
+          if (!get().isStreaming) {
+            set({ isStreaming: true, isLoading: false });
+          }
+        } else if (isTerminalSessionAgentState(agentState) || agentState === "idle") {
+          remoteSyncStream = null;
+          if (get().isStreaming) {
+            set((state) => ({
+              isStreaming: false,
+              isLoading: false,
+              isThinking: false,
+              thinkingContent: "",
+              messages: pruneEmptyAssistantMessages(
+                finalizeTransientAssistantMessages(state.messages),
+              ),
+            }));
+          }
+        }
+      },
+
       // -- cleanup ------------------------------------------------------------
 
       cleanup() {
         disposed = true;
+        remoteSyncStream = null;
         queuedSuccessorRecovery.dispose();
         sessionSelectionGeneration += 1;
         streamAttachmentGeneration += 1;

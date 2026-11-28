@@ -8,3 +8,10 @@ export {
 } from "./mitsuro-mark";
 export { MitsuroLogo } from "./mitsuro-logo";
 export { MitsuroWordmark } from "./mitsuro-wordmark";
+export {
+  ProviderLogo,
+  hasProviderLogoSvg,
+  normalizeProviderKey,
+  providerInitials,
+  type ProviderLogoProps,
+} from "./provider-logo";

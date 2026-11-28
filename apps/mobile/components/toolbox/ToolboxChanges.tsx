@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -38,11 +38,22 @@ export function ToolboxChanges({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
+  const requestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestIdRef.current += 1;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     if (!client || !visible) {
       return;
     }
+    const requestId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -50,18 +61,22 @@ export function ToolboxChanges({
         client.getGitStatus(projectDirectory ?? undefined),
         client.getGitChanges(projectDirectory ?? undefined),
       ]);
+      if (!mountedRef.current || requestId !== requestIdRef.current) return;
       setStatus(nextStatus);
       setFiles(nextChanges.files);
       setDiffs({});
       setExpandedPath(null);
     } catch (nextError) {
+      if (!mountedRef.current || requestId !== requestIdRef.current) return;
       setError(
         nextError instanceof Error
           ? nextError.message
           : "Unable to load repository changes.",
       );
     } finally {
-      setLoading(false);
+      if (mountedRef.current && requestId === requestIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [client, projectDirectory, visible]);
 
@@ -86,20 +101,31 @@ export function ToolboxChanges({
           file.path,
           projectDirectory ?? undefined,
         );
+        if (!mountedRef.current) return;
         setDiffs((current) => ({ ...current, [file.path]: diff }));
       } catch (nextError) {
+        if (!mountedRef.current) return;
         setDiffError(
           nextError instanceof Error ? nextError.message : "Unable to load this diff.",
         );
       } finally {
-        setDiffLoadingPath(null);
+        if (mountedRef.current) setDiffLoadingPath(null);
       }
     },
     [client, diffs, expandedPath, projectDirectory],
   );
 
-  const totalAdditions = files.reduce((sum, file) => sum + file.additions, 0);
-  const totalDeletions = files.reduce((sum, file) => sum + file.deletions, 0);
+  const { totalAdditions, totalDeletions } = useMemo(
+    () =>
+      files.reduce(
+        (acc, file) => ({
+          totalAdditions: acc.totalAdditions + file.additions,
+          totalDeletions: acc.totalDeletions + file.deletions,
+        }),
+        { totalAdditions: 0, totalDeletions: 0 },
+      ),
+    [files],
+  );
 
   return (
     <ScrollView

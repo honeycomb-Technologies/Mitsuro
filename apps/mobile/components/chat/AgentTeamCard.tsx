@@ -109,13 +109,40 @@ export const AgentTeamCard = memo(function AgentTeamCard({
     .join(" · ");
 
   const openAgent = (taskId: string, name: string) => {
-    if (!sessionId || !groupId) return;
+    if (!sessionId) return;
+    if (taskId.startsWith("session:")) {
+      const childSessionId = taskId.slice("session:".length).trim();
+      if (!childSessionId) return;
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      router.push({
+        pathname: "/agent/[sessionId]/[groupId]/[taskId]",
+        params: {
+          sessionId,
+          groupId: "child-session",
+          taskId: childSessionId,
+          name,
+          fromParent: "1",
+        },
+      } as never);
+      return;
+    }
+    if (!groupId) return;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     router.push({
       pathname: "/agent/[sessionId]/[groupId]/[taskId]",
       params: { sessionId, groupId, taskId, name, fromParent: "1" },
     } as never);
   };
+
+  const isSingleSpawnAgent = toolCall.name.toLowerCase() === "spawn_agent";
+  const spawnBadges = isSingleSpawnAgent
+    ? [
+        toolCall.arguments?.worktree === true ? "worktree" : undefined,
+        toolCall.arguments?.background === true ? "background" : undefined,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
 
   return (
     <View style={styles.root}>
@@ -126,25 +153,28 @@ export const AgentTeamCard = memo(function AgentTeamCard({
           strokeWidth={1.9}
         />
         <Text selectable style={[styles.title, { color: t.foreground }]}>
-          Agents
+          {isSingleSpawnAgent ? "Agent" : "Agents"}
         </Text>
         <Text
           selectable
           numberOfLines={1}
           style={[styles.summary, { color: t.mutedForeground }]}
         >
-          {summary || stateLabel(groupState)}
+          {[spawnBadges, summary || stateLabel(groupState)].filter(Boolean).join(" · ")}
         </Text>
       </View>
 
       <View style={styles.agentList}>
         {delegated.agents.map((agent) => {
           const state = agent.taskState || agent.status;
+          const isChildSession = agent.taskId.startsWith("session:");
           const canOpen = Boolean(
             sessionId &&
-            groupId &&
-            agent.taskId !== "main" &&
-            !agent.taskId.startsWith("declared:"),
+            (isChildSession || (
+              groupId &&
+              agent.taskId !== "main" &&
+              !agent.taskId.startsWith("declared:")
+            )),
           );
           const color =
             state === "complete"
@@ -156,6 +186,20 @@ export const AgentTeamCard = memo(function AgentTeamCard({
                   : state === "running"
                     ? t.info
                     : t.mutedForeground;
+          const metrics =
+            agent.toolCount > 0 || agent.tokens > 0
+              ? [
+                  agent.toolCount > 0 ? `${agent.toolCount} tools` : undefined,
+                  agent.tokens > 0
+                    ? `${Math.max(1, Math.round(agent.tokens / 100) / 10)}k tok`
+                    : undefined,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+              : "";
+          const subtitle = [agent.currentAction || stateLabel(state), metrics]
+            .filter(Boolean)
+            .join(" · ");
           return (
             <Pressable
               key={agent.taskId}
@@ -182,7 +226,7 @@ export const AgentTeamCard = memo(function AgentTeamCard({
                   numberOfLines={1}
                   style={[styles.activity, { color: t.mutedForeground }]}
                 >
-                  {agent.currentAction || stateLabel(state)}
+                  {subtitle}
                 </Text>
               </View>
               <View style={styles.stateCell}>

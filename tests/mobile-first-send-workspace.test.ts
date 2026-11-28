@@ -96,6 +96,7 @@ test('code first-send with a selected workspace streams a new code session with 
     thinking_enabled: 'medium',
     permission_mode: 'autonomous',
     mode: 'build',
+    draft_key: undefined,
   });
 });
 

@@ -1,4 +1,4 @@
-import { type ComponentProps, memo } from "react";
+import { type ComponentProps, memo, useCallback } from "react";
 import {
   FlatList,
   Platform,
@@ -14,6 +14,10 @@ import { modelKeysEqual } from "@mitsuro/state";
 import { AdaptiveMaterial } from "../ui/AdaptiveMaterial";
 
 const RADIUS = 18;
+const MODEL_LIST_TOP_PADDING = 8;
+const MODEL_ROW_HEIGHT = 58;
+const MODEL_ROW_GAP = 4;
+const MODEL_ROW_STRIDE = MODEL_ROW_HEIGHT + MODEL_ROW_GAP;
 /**
  * The accordion responder spans the full composer width so its provider dock
  * can extend left of the FAB column. Keep the model list above that responder:
@@ -58,6 +62,72 @@ function isSelectedModel(item: ModelInfo, selected: ModelInfo | null): boolean {
   return item.id === selected.id && item.provider === selected.provider;
 }
 
+interface ModelRowProps {
+  item: ModelInfo;
+  selected: boolean;
+  foreground: string;
+  mutedForeground: string;
+  thinking: string;
+  backgroundPressed: string;
+  onSelectModel: (model: ModelInfo) => void;
+}
+
+const ModelRow = memo(function ModelRow({
+  item,
+  selected,
+  foreground,
+  mutedForeground,
+  thinking,
+  backgroundPressed,
+  onSelectModel,
+}: ModelRowProps) {
+  const handlePress = useCallback(() => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    onSelectModel(item);
+  }, [item, onSelectModel]);
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected }}
+      onPress={handlePress}
+      style={({ pressed }) => [
+        styles.modelItem,
+        pressed && { backgroundColor: backgroundPressed },
+      ]}
+    >
+      <View style={styles.modelRow}>
+        <View style={styles.modelInfo}>
+          <Text
+            style={[styles.modelName, { color: foreground }]}
+            numberOfLines={1}
+          >
+            {item.display_name}
+          </Text>
+          <Text
+            style={[styles.modelMeta, { color: mutedForeground }]}
+            numberOfLines={1}
+          >
+            {item.provider}
+          </Text>
+        </View>
+        {selected ? (
+          <Text style={[styles.modelCheck, { color: thinking }]}>✓</Text>
+        ) : null}
+      </View>
+    </Pressable>
+  );
+});
+
+const getModelItemLayout = (
+  _data: ArrayLike<ModelInfo> | null | undefined,
+  index: number,
+) => ({
+  length: MODEL_ROW_STRIDE,
+  offset: MODEL_LIST_TOP_PADDING + MODEL_ROW_STRIDE * index,
+  index,
+});
+
 function ChatBarModelPopoverComponent({
   interactive,
   modelPopoverHeight,
@@ -77,6 +147,28 @@ function ChatBarModelPopoverComponent({
   selectedModel,
   onSelectModel,
 }: ChatBarModelPopoverProps) {
+  const renderModelItem = useCallback(
+    ({ item }: { item: ModelInfo }) => (
+      <ModelRow
+        item={item}
+        selected={isSelectedModel(item, selectedModel)}
+        foreground={foreground}
+        mutedForeground={mutedForeground}
+        thinking={thinking}
+        backgroundPressed={backgroundPressed}
+        onSelectModel={onSelectModel}
+      />
+    ),
+    [
+      backgroundPressed,
+      foreground,
+      mutedForeground,
+      onSelectModel,
+      selectedModel,
+      thinking,
+    ],
+  );
+
   if (modelPopoverHeight <= 0) return null;
 
   return (
@@ -90,9 +182,10 @@ function ChatBarModelPopoverComponent({
     >
       {nativeGlassActive ? null : (
         <AdaptiveMaterial
-          active={materialActive}
+          active={Platform.OS === "android" ? modelPopoverHeight > 0 : materialActive}
           borderRadius={RADIUS}
           tone="elevated"
+          blurIntensity={52}
           fallbackColor={surfaceColor}
           liquidGlassOnly
           respectMotionGate
@@ -107,7 +200,7 @@ function ChatBarModelPopoverComponent({
             modelPopoverCoverStyle,
           ]}
         />
-      ) : (
+      ) : Platform.OS !== "android" ? (
         <View
           pointerEvents="none"
           style={[
@@ -115,7 +208,7 @@ function ChatBarModelPopoverComponent({
             { borderRadius: RADIUS, backgroundColor: surfaceColor },
           ]}
         />
-      )}
+      ) : null}
       <Animated.View
         style={[
           styles.modelPopover,
@@ -128,52 +221,20 @@ function ChatBarModelPopoverComponent({
           <FlatList
             data={filteredModels}
             keyExtractor={modelRowKey}
+            getItemLayout={getModelItemLayout}
             style={styles.modelList}
             contentContainerStyle={styles.modelListContent}
             extraData={selectedModel}
+            windowSize={5}
+            initialNumToRender={10}
+            maxToRenderPerBatch={10}
+            updateCellsBatchingPeriod={24}
             nestedScrollEnabled
             removeClippedSubviews={false}
             keyboardShouldPersistTaps="handled"
             keyboardDismissMode="none"
             showsVerticalScrollIndicator={false}
-            renderItem={({ item }: { item: ModelInfo }) => {
-              const selected = isSelectedModel(item, selectedModel);
-              return (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{ selected }}
-                  onPress={() => {
-                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                    onSelectModel(item);
-                  }}
-                  style={({ pressed }) => [
-                    styles.modelItem,
-                    pressed && { backgroundColor: backgroundPressed },
-                  ]}
-                >
-                  <View style={styles.modelRow}>
-                    <View style={styles.modelInfo}>
-                      <Text
-                        style={[styles.modelName, { color: foreground }]}
-                        numberOfLines={1}
-                      >
-                        {item.display_name}
-                      </Text>
-                      <Text
-                        style={[styles.modelMeta, { color: mutedForeground }]}
-                      >
-                        {item.provider}
-                      </Text>
-                    </View>
-                    {selected && (
-                      <Text style={[styles.modelCheck, { color: thinking }]}>
-                        ✓
-                      </Text>
-                    )}
-                  </View>
-                </Pressable>
-              );
-            }}
+            renderItem={renderModelItem}
           />
         </Animated.View>
       </Animated.View>
@@ -202,14 +263,15 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
   },
   modelListContent: {
-    paddingTop: 8,
+    paddingTop: MODEL_LIST_TOP_PADDING,
     paddingBottom: 10,
   },
   modelItem: {
+    height: MODEL_ROW_HEIGHT,
     paddingHorizontal: 14,
-    paddingVertical: 12,
+    justifyContent: "center",
     borderRadius: 12,
-    marginBottom: 4,
+    marginBottom: MODEL_ROW_GAP,
   },
   modelRow: { flexDirection: "row", alignItems: "center" },
   modelInfo: { flex: 1 },

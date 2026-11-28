@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import {
   Platform,
   Pressable,
@@ -6,10 +6,11 @@ import {
   View,
 } from "react-native";
 import {
-  Archive,
   Cable,
+  CalendarClock,
   FileCode2,
   Globe2,
+  Layers,
   TerminalSquare,
   X,
   type LucideIcon,
@@ -24,7 +25,8 @@ import { ToolboxTerminal } from "./toolbox/ToolboxTerminal";
 import { ToolboxBrowser } from "./toolbox/ToolboxBrowser";
 import { ToolboxChanges } from "./toolbox/ToolboxChanges";
 import { ToolboxConnections } from "./toolbox/ToolboxConnections";
-import { ReportsContent } from "./ReportsViewer";
+import { ToolboxSchedules } from "./toolbox/ToolboxSchedules";
+import { ArtifactsContent } from "./artifacts/ArtifactsContent";
 
 interface ToolTab {
   label: string;
@@ -33,16 +35,21 @@ interface ToolTab {
 
 const TOOL_TABS: Record<SessionType, ToolTab[]> = {
   chat: [
-    { label: "Library", icon: Archive },
+    { label: "Artifacts", icon: Layers },
+    { label: "Schedules", icon: CalendarClock },
     { label: "Connections", icon: Cable },
   ],
   code: [
     { label: "Browser", icon: Globe2 },
     { label: "Terminal", icon: TerminalSquare },
     { label: "Changes", icon: FileCode2 },
+    { label: "Schedules", icon: CalendarClock },
+    { label: "Artifacts", icon: Layers },
+    { label: "Connections", icon: Cable },
   ],
   hive: [
-    { label: "Library", icon: Archive },
+    { label: "Artifacts", icon: Layers },
+    { label: "Schedules", icon: CalendarClock },
     { label: "Connections", icon: Cable },
   ],
 };
@@ -63,7 +70,7 @@ interface ToolboxPanelProps {
   variant?: "dock" | "overlay";
 }
 
-export function ToolboxPanel({
+export const ToolboxPanel = memo(function ToolboxPanel({
   visible,
   onClose,
   activeTab,
@@ -71,6 +78,7 @@ export function ToolboxPanel({
   sessionType,
   projectDirectory,
   onOpenSettings,
+  onOpenHiveRun,
   variant,
 }: ToolboxPanelProps) {
   const { theme } = useThemeContext();
@@ -80,6 +88,16 @@ export function ToolboxPanel({
   const isDock = mode === "dock";
   const tabs = TOOL_TABS[sessionType];
   const showTabRail = true;
+  // Mount stateful WebView / Terminal tabs lazily on first visit, and keep
+  // pure list tabs mounted ONLY while visible + active.
+  const [browserVisited, setBrowserVisited] = useState(false);
+  const [terminalVisited, setTerminalVisited] = useState(false);
+
+  useEffect(() => {
+    if (!visible || sessionType !== "code") return;
+    if (activeTab === 0 && !browserVisited) setBrowserVisited(true);
+    if (activeTab === 1 && !terminalVisited) setTerminalVisited(true);
+  }, [activeTab, browserVisited, sessionType, terminalVisited, visible]);
 
   useEffect(() => {
     if (activeTab >= tabs.length) {
@@ -127,13 +145,17 @@ export function ToolboxPanel({
             onPress={() => handleTabChange(index)}
             style={[
               styles.tabButton,
-              active && { backgroundColor: t.glass.backgroundElevated },
+              active && {
+                backgroundColor: `${t.pulse}24`,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: `${t.pulse}48`,
+              },
             ]}
           >
             <Icon
               size={18}
-              color={active ? t.foreground : t.mutedForeground}
-              strokeWidth={active ? 2.1 : 1.8}
+              color={active ? t.pulse : t.mutedForeground}
+              strokeWidth={active ? 2.15 : 1.8}
             />
           </Pressable>
         );
@@ -163,36 +185,77 @@ export function ToolboxPanel({
 
   let body;
   if (sessionType === "code") {
-    // Keep browser/terminal mounted while the toolbox is open so tab switches
-    // only hide them. Destroying WebViews on every switch looked like a reopen.
+    // Keep browser/terminal warm after first visit so tab switches only hide
+    // them, while pure list tabs mount only while visible and selected.
     body = (
       <View style={styles.body}>
-        <View style={[styles.tabContent, activeTab !== 0 && styles.hidden]}>
-          <ToolboxBrowser visible={visible && activeTab === 0} />
-        </View>
-        <View style={[styles.tabContent, activeTab !== 1 && styles.hidden]}>
-          <ToolboxTerminal visible={visible && activeTab === 1} />
-        </View>
-        <View style={[styles.tabContent, activeTab !== 2 && styles.hidden]}>
-          <ToolboxChanges
-            visible={visible && activeTab === 2}
-            projectDirectory={projectDirectory}
-          />
-        </View>
+        {browserVisited ? (
+          <View style={[styles.tabContent, activeTab !== 0 && styles.hidden]}>
+            <ToolboxBrowser visible={visible && activeTab === 0} />
+          </View>
+        ) : null}
+        {terminalVisited ? (
+          <View style={[styles.tabContent, activeTab !== 1 && styles.hidden]}>
+            <ToolboxTerminal visible={visible && activeTab === 1} />
+          </View>
+        ) : null}
+        {visible && activeTab === 2 ? (
+          <View style={styles.tabContent}>
+            <ToolboxChanges
+              visible
+              projectDirectory={projectDirectory}
+            />
+          </View>
+        ) : null}
+        {visible && activeTab === 3 ? (
+          <View style={styles.tabContent}>
+            <ToolboxSchedules
+              visible
+              projectDirectory={projectDirectory}
+              onOpenSession={onOpenHiveRun}
+            />
+          </View>
+        ) : null}
+        {visible && activeTab === 4 ? (
+          <View style={styles.tabContent}>
+            <ArtifactsContent visible />
+          </View>
+        ) : null}
+        {visible && activeTab === 5 ? (
+          <View style={styles.tabContent}>
+            <ToolboxConnections
+              visible
+              onOpenSettings={onOpenSettings}
+            />
+          </View>
+        ) : null}
       </View>
     );
   } else {
     body = (
       <View style={styles.body}>
-        <View style={[styles.tabContent, activeTab !== 0 && styles.hidden]}>
-          <ReportsContent visible={visible && activeTab === 0} />
-        </View>
-        <View style={[styles.tabContent, activeTab !== 1 && styles.hidden]}>
-          <ToolboxConnections
-            visible={visible && activeTab === 1}
-            onOpenSettings={onOpenSettings}
-          />
-        </View>
+        {visible && activeTab === 0 ? (
+          <View style={styles.tabContent}>
+            <ArtifactsContent visible />
+          </View>
+        ) : null}
+        {visible && activeTab === 1 ? (
+          <View style={styles.tabContent}>
+            <ToolboxSchedules
+              visible
+              projectDirectory={projectDirectory}
+              onOpenSession={onOpenHiveRun}
+            />
+          </View>
+        ) : null}
+        {visible && activeTab === 2 ? (
+          <View style={styles.tabContent}>
+            <ToolboxConnections
+              visible
+              onOpenSettings={onOpenSettings}
+            />
+          </View>
+        ) : null}
       </View>
     );
   }
@@ -230,7 +293,7 @@ export function ToolboxPanel({
       {content}
     </AppBottomSheet>
   );
-}
+});
 
 const styles = StyleSheet.create({
   dockPanel: {

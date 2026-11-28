@@ -8,6 +8,8 @@ export type SessionProviderKey =
   | "xai"
   | "minimax"
   | "openrouter"
+  | "opencode_go"
+  | "opencode"
   | "zai"
   | "exo"
   | "ollama"
@@ -71,6 +73,8 @@ export function sessionProviderKey(
     .toLowerCase()
     .replace(/[^a-z0-9]/g, "");
   if (raw.includes("openrouter")) return "openrouter";
+  if (raw.includes("opencodego")) return "opencode_go";
+  if (raw.includes("opencode")) return "opencode";
   if (raw.includes("openaicompatible")) return "openai_compatible";
   if (raw.includes("openai")) return "openai";
   if (raw.includes("anthropic") || raw.includes("claude")) return "anthropic";
@@ -99,6 +103,10 @@ export function sessionProviderLabel(
       return "MiniMax";
     case "openrouter":
       return "OpenRouter";
+    case "opencode_go":
+      return "OpenCode Go";
+    case "opencode":
+      return "OpenCode Console";
     case "zai":
       return "Z.AI";
     case "exo":
@@ -144,13 +152,23 @@ export function formatThreadMetric(value: number): string {
   return `${compact.replace(/\.0$/, "")}k`;
 }
 
+function matchesSessionMode(
+  session: SessionResponse,
+  type: SessionType,
+): boolean {
+  if (type === "code") {
+    return session.session_type !== "hive";
+  }
+  return session.session_type === type;
+}
+
 export function chronologicalSessions(
   sessions: SessionResponse[],
   type: SessionType,
 ): SessionResponse[] {
   return sessions
     .filter(
-      (session) => session.session_type === type && !session.archived_at,
+      (session) => matchesSessionMode(session, type) && !session.archived_at,
     )
     .slice()
     .sort(compareThreadOrder);
@@ -223,7 +241,7 @@ export function archivedSessions(
 ): SessionResponse[] {
   return sessions
     .filter(
-      (session) => session.session_type === type && Boolean(session.archived_at),
+      (session) => matchesSessionMode(session, type) && Boolean(session.archived_at),
     )
     .slice()
     .sort((left, right) => {
@@ -239,7 +257,7 @@ export function codeProjectThreadGroups(
   const grouped = new Map<string, SessionResponse[]>();
 
   for (const session of sessions) {
-    if (session.session_type !== "code" || session.archived_at) {
+    if (!matchesSessionMode(session, "code") || session.archived_at) {
       continue;
     }
     const directory = sessionProjectDirectory(session);
@@ -311,7 +329,7 @@ export function codeDirectoryToAutoExpand(
 
   const active = sessions.find(
     (session) =>
-      session.id === activeSessionId && session.session_type === "code",
+      session.id === activeSessionId && matchesSessionMode(session, "code"),
   );
   if (!active) {
     return null;

@@ -27,6 +27,7 @@ import type {
   DelegationTaskStateResponse,
   ToolCall,
 } from "@mitsuro/api";
+import { processStoredMessages } from "@mitsuro/state";
 import { useConnection } from "../../hooks/useConnection";
 import { useThemeContext } from "../../hooks/useTheme";
 import { ChatTranscript } from "./ChatTranscript";
@@ -212,8 +213,12 @@ export function AgentConversationScreen({
   const { client } = useConnection();
   const { theme } = useThemeContext();
   const t = theme.colors;
+  const isChildSession = groupId === "child-session";
   const [task, setTask] = useState<DelegationTaskStateResponse | null>(null);
   const [events, setEvents] = useState<DelegationEventResponse[]>([]);
+  const [childSessionTitle, setChildSessionTitle] = useState<string | null>(null);
+  const [childSessionMessages, setChildSessionMessages] = useState<ChatMessage[]>([]);
+  const [childSessionActive, setChildSessionActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const slideY = useSharedValue(-sheetHeight);
@@ -302,11 +307,58 @@ export function AgentConversationScreen({
     useCallback(() => {
       let cancelled = false;
       const controller = new AbortController();
+      let pollTimer: ReturnType<typeof setTimeout> | null = null;
 
       if (!client) {
         setError("Unable to connect to this Agent conversation");
         setIsLoading(false);
         return () => controller.abort();
+      }
+
+      if (isChildSession) {
+        const loadChildSession = async () => {
+          try {
+            const [sessionData, sessionState] = await Promise.all([
+              client.getSession(taskId),
+              client.getSessionState(taskId, { signal: controller.signal }).catch(() => null),
+            ]);
+            if (cancelled) return;
+            const parsed = processStoredMessages(sessionData.messages);
+            const activeState =
+              sessionState?.agent_state === "streaming" ||
+              sessionState?.agent_state === "running" ||
+              sessionState?.agent_state === "tool_executing";
+            setChildSessionTitle(sessionData.session.title || null);
+            setChildSessionMessages((previous) =>
+              processStoredMessages(sessionData.messages, previous).length > 0
+                ? processStoredMessages(sessionData.messages, previous)
+                : parsed,
+            );
+            setChildSessionActive(activeState);
+            setError(null);
+            setIsLoading(false);
+            if (activeState && !cancelled) {
+              pollTimer = setTimeout(() => {
+                void loadChildSession();
+              }, 2000);
+            }
+          } catch (loadError) {
+            if (cancelled || controller.signal.aborted) return;
+            setError(
+              loadError instanceof Error
+                ? loadError.message
+                : "Unable to load Agent conversation",
+            );
+            setIsLoading(false);
+          }
+        };
+
+        void loadChildSession();
+        return () => {
+          cancelled = true;
+          controller.abort();
+          if (pollTimer) clearTimeout(pollTimer);
+        };
       }
 
       const acceptEvent = (event: DelegationEventResponse) => {
@@ -376,13 +428,24 @@ export function AgentConversationScreen({
         controller.abort();
         unsubscribe();
       };
-    }, [client, groupId, sessionId, taskId]),
+    }, [client, groupId, isChildSession, sessionId, taskId]),
   );
 
-  const messages = useMemo(() => conversationMessages(events), [events]);
-  const name = task?.task_key || fallbackName || "Hive Worker";
-  const state = task?.state || (isLoading ? "loading" : "unknown");
-  const active = ACTIVE_TASK_STATES.has(state);
+  const messages = useMemo(
+    () => (isChildSession ? childSessionMessages : conversationMessages(events)),
+    [childSessionMessages, events, isChildSession],
+  );
+  const name = isChildSession
+    ? childSessionTitle || fallbackName || "Agent"
+    : task?.task_key || fallbackName || "Agent";
+  const state = isChildSession
+    ? childSessionActive
+      ? "running"
+      : isLoading
+        ? "loading"
+        : "complete"
+    : task?.state || (isLoading ? "loading" : "unknown");
+  const active = isChildSession ? childSessionActive : ACTIVE_TASK_STATES.has(state);
   const activeToolCallId =
     messages
       .flatMap((message) => message.toolCalls ?? [])

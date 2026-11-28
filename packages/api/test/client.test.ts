@@ -425,4 +425,57 @@ describe("MitsuroClient schedules", () => {
 			"/api/schedules/sched-1",
 		]);
 	});
+
+	it("calls model refresh, projects, thread search, queue, tasks, tree, and waits endpoints", async () => {
+		const calls: string[] = [];
+		const client = new MitsuroClient({
+			baseUrl: "http://mitsuro.test",
+			fetchImpl: (async (input, init) => {
+				const url = new URL(String(input));
+				const method = init?.method ?? "GET";
+				calls.push(`${method} ${url.pathname}${url.search}`);
+				if (url.pathname.endsWith("/control") && method === "GET") {
+					return Response.json({ error: "Not required" }, { status: 409 });
+				}
+				if (method === "DELETE") {
+					return new Response(null, { status: 204 });
+				}
+				return Response.json({ ok: true, models: [], default_model: null, projects: [], hits: [], items: [], tasks: [], waits: [], nodes: [], active_branch_ids: [], leaf_ids: [] });
+			}) as typeof fetch,
+		});
+
+		await client.refreshModels();
+		await client.listProjects();
+		await client.createProject({ name: "Mitsuro", root_path: "/repo" });
+		await client.searchThreads("compaction", { projectId: "proj-1", limit: 10 });
+		await client.listQueuedInputs("sess-1", { activeOnly: true });
+		await client.enqueueSessionInput("sess-1", { content: "follow up" });
+		await client.cancelQueuedInput("sess-1", "q-1");
+		await client.listThreadTasks("sess-1");
+		await client.createThreadTask("sess-1", { title: "Verify mobile" });
+		await client.getSessionTree("sess-1");
+		await client.switchSessionBranch("sess-1", { target_message_id: 42 });
+		await client.listSessionWaits("sess-1", { pendingOnly: true });
+		await client.createSessionWait("sess-1", { kind: "timer", wake_at: "2026-12-01T00:00:00Z" });
+		await client.fireSessionWait("sess-1", "w-1", { reason: "manual" });
+		await client.cancelSessionWait("sess-1", "w-1");
+
+		expect(calls.filter((call) => !call.includes("/control"))).toEqual([
+			"POST /api/models/refresh",
+			"GET /api/projects",
+			"POST /api/projects",
+			"GET /api/threads/search?q=compaction&project_id=proj-1&limit=10",
+			"GET /api/sessions/sess-1/queue?active_only=true",
+			"POST /api/sessions/sess-1/queue",
+			"DELETE /api/sessions/sess-1/queue/q-1",
+			"GET /api/sessions/sess-1/tasks",
+			"POST /api/sessions/sess-1/tasks",
+			"GET /api/sessions/sess-1/tree",
+			"POST /api/sessions/sess-1/tree/switch",
+			"GET /api/sessions/sess-1/waits?pending_only=true",
+			"POST /api/sessions/sess-1/waits",
+			"POST /api/sessions/sess-1/waits/w-1/fire",
+			"DELETE /api/sessions/sess-1/waits/w-1",
+		]);
+	});
 });

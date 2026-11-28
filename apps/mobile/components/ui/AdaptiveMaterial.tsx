@@ -2,10 +2,16 @@ import {
   createContext,
   memo,
   type ReactNode,
+  type RefObject,
+  useCallback,
   useContext,
+  useMemo,
+  useRef,
+  useState,
 } from "react";
 import {
   Platform,
+  processColor,
   type StyleProp,
   StyleSheet,
   View,
@@ -16,6 +22,10 @@ import { useReduceTransparency } from "../../hooks/useReduceTransparency";
 import { useThemeContext } from "../../hooks/useTheme";
 import { BlurView } from "../../platform/blur";
 import {
+  HAS_MITSURO_ANDROID_BACKDROP_BLUR,
+  MitsuroGlassLensView,
+} from "../../modules/mitsuro-backdrop-blur";
+import {
   resolveAdaptiveMaterialBlurIntensity,
   resolveAdaptiveMaterialMode,
   resolveAdaptiveMaterialOverlayColor,
@@ -24,9 +34,68 @@ import {
 
 const platform = Platform.OS;
 
+function toNativeColor(color: string | undefined): number | undefined {
+  if (!color) return undefined;
+  const processed = processColor(color);
+  return typeof processed === "number" ? processed : undefined;
+}
+
 export type { AdaptiveMaterialTone } from "./adaptiveMaterialPolicy";
 
 const AdaptiveMaterialMotionSafeContext = createContext(true);
+
+export interface AdaptiveMaterialBlurTargetValue {
+  ref: RefObject<View | null>;
+  targetKey: string;
+  suspended: boolean;
+  targetVersion: number;
+  notifyBlurTargetReady: () => void;
+}
+
+const AdaptiveMaterialBlurTargetContext =
+  createContext<AdaptiveMaterialBlurTargetValue | null>(null);
+
+export function AdaptiveMaterialBlurTargetProvider({
+  children,
+  targetKey = "chat-backdrop",
+  suspended = false,
+}: {
+  children: ReactNode;
+  targetKey?: string;
+  suspended?: boolean;
+}) {
+  const targetRef = useRef<View | null>(null);
+  const lastNotifiedRef = useRef<View | null>(null);
+  const [targetVersion, setTargetVersion] = useState(0);
+
+  const notifyBlurTargetReady = useCallback(() => {
+    const node = targetRef.current;
+    if (!node || node === lastNotifiedRef.current) return;
+    lastNotifiedRef.current = node;
+    setTargetVersion((version) => version + 1);
+  }, []);
+
+  const value = useMemo<AdaptiveMaterialBlurTargetValue>(
+    () => ({
+      ref: targetRef,
+      targetKey,
+      suspended,
+      targetVersion,
+      notifyBlurTargetReady,
+    }),
+    [notifyBlurTargetReady, suspended, targetKey, targetVersion],
+  );
+
+  return (
+    <AdaptiveMaterialBlurTargetContext.Provider value={value}>
+      {children}
+    </AdaptiveMaterialBlurTargetContext.Provider>
+  );
+}
+
+export function useAdaptiveMaterialBlurTarget(): AdaptiveMaterialBlurTargetValue | null {
+  return useContext(AdaptiveMaterialBlurTargetContext);
+}
 
 export function AdaptiveMaterialMotionGate({
   safe,
@@ -62,7 +131,8 @@ interface AdaptiveMaterialProps {
   interactive?: boolean;
   /**
    * Use native Liquid Glass when it is available, but preserve the supplied
-   * solid fallback everywhere else. This keeps Android and web pixel-stable.
+   * solid fallback everywhere else. On Android with a wired BlurTargetView,
+   * real RenderEffect backdrop blur provides the matching Liquid Glass surface.
    */
   liquidGlassOnly?: boolean;
   /** Opt in when this endpoint can inherit a bounded ancestor transform. */
@@ -87,14 +157,31 @@ function AdaptiveMaterialComponent({
 }: AdaptiveMaterialProps) {
   const { theme } = useThemeContext();
   const reduceTransparency = useReduceTransparency();
+  const blurTarget = useAdaptiveMaterialBlurTarget();
   const t = theme.colors;
+  const isDark = theme.scheme === "dark";
+
+  const useSharedAndroidBackdrop =
+    HAS_MITSURO_ANDROID_BACKDROP_BLUR &&
+    !reduceTransparency &&
+    Boolean(blurTarget);
+
+  const hasAndroidBackdropTarget =
+    useSharedAndroidBackdrop ||
+    (platform === "android" &&
+      !reduceTransparency &&
+      Boolean(blurTarget && blurTarget.targetVersion > 0 && blurTarget.ref.current));
+
   const materialMode = resolveAdaptiveMaterialMode({
     platform,
     reduceTransparency,
     glassApiAvailable: false,
     liquidGlassAvailable: false,
   });
-  const resolvedMaterialMode = liquidGlassOnly ? "solid" : materialMode;
+
+  const resolvedMaterialMode =
+    liquidGlassOnly && !hasAndroidBackdropTarget ? "solid" : materialMode;
+
   const materialSurfaces = {
     glassBackground: t.glass.background,
     glassBackgroundElevated: t.glass.backgroundElevated,
@@ -127,20 +214,100 @@ function AdaptiveMaterialComponent({
   if (!active) return null;
 
   if (resolvedMaterialMode === "blur") {
+    // Match Mitsuro Graphite Brass tokens (`rgba(14, 14, 17, ...)`): clear dark
+    // graphite glass that blends with `#0e0e11` instead of milky gray frost.
+    const androidGlassTint =
+      tone === "strong"
+        ? t.glass.backgroundPressed
+        : tone === "elevated"
+          ? t.glass.backgroundElevated
+          : t.glass.background;
+
+    const rimBorderColor = isDark
+      ? "rgba(154, 130, 165, 0.16)"
+      : "rgba(255, 255, 255, 0.46)";
+    const topRimColor = isDark
+      ? "rgba(232, 229, 234, 0.12)"
+      : "rgba(255, 255, 255, 0.72)";
+
+    // O(1) shared Android RenderNode glass lens: samples the single downscaled
+    // blurred backdrop target and draws Graphite tint + specular rim in one
+    // native Canvas pass (zero per-pill blur passes, zero leaked listeners).
+    if (useSharedAndroidBackdrop && blurTarget) {
+      return (
+        <MitsuroGlassLensView
+          testID={testID}
+          targetKey={blurTarget.targetKey}
+          tintColor={toNativeColor(androidGlassTint)}
+          fallbackColor={toNativeColor(solidColor)}
+          borderColor={toNativeColor(rimBorderColor)}
+          topRimColor={toNativeColor(topRimColor)}
+          cornerRadius={borderRadius ?? 0}
+          paused={blurTarget.suspended}
+          pointerEvents="none"
+          style={materialStyle}
+        />
+      );
+    }
+
+    const specularRimStyle = {
+      borderRadius: borderRadius ?? 0,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: rimBorderColor,
+      borderTopWidth: 1,
+      borderTopColor: topRimColor,
+    };
+
+    const androidBlurIntensity =
+      tone === "strong"
+        ? 44
+        : tone === "elevated"
+          ? 38
+          : 30;
+
     return (
-      <View testID={testID} style={materialStyle}>
+      <View testID={testID} pointerEvents="none" style={materialStyle}>
         <BlurView
-          intensity={resolvedBlurIntensity}
-          tint={theme.scheme === "dark"
-            ? "systemChromeMaterialDark"
-            : "systemChromeMaterialLight"}
-          // Android has no UIGlassContainerEffect. Use Material chrome tints
-          // here; dimezis backdrop blur stays off unless a BlurTarget is wired.
-          blurMethod={platform === "android" ? "none" : undefined}
+          key={hasAndroidBackdropTarget ? `android-blur-${blurTarget!.targetVersion}` : "blur-static"}
+          intensity={hasAndroidBackdropTarget ? androidBlurIntensity : resolvedBlurIntensity}
+          tint={
+            isDark
+              ? "systemChromeMaterialDark"
+              : "systemChromeMaterialLight"
+          }
+          blurTarget={hasAndroidBackdropTarget ? blurTarget!.ref : undefined}
+          blurReductionFactor={hasAndroidBackdropTarget ? 6 : undefined}
+          blurMethod={
+            platform === "android"
+              ? hasAndroidBackdropTarget
+                ? "dimezisBlurViewSdk31Plus"
+                : "none"
+              : undefined
+          }
           style={StyleSheet.absoluteFill}
         />
-        {overlayColor === undefined ? null : (
+        {hasAndroidBackdropTarget ? (
+          <>
+            <View
+              pointerEvents="none"
+              style={[
+                StyleSheet.absoluteFill,
+                styles.ignorePointerEvents,
+                { backgroundColor: androidGlassTint },
+              ]}
+            />
+            <View
+              pointerEvents="none"
+              style={[
+                StyleSheet.absoluteFill,
+                styles.ignorePointerEvents,
+                specularRimStyle,
+              ]}
+            />
+          </>
+        ) : overlayColor === undefined ? null : (
           <View
+            pointerEvents="none"
             style={[
               StyleSheet.absoluteFill,
               styles.ignorePointerEvents,
@@ -155,6 +322,7 @@ function AdaptiveMaterialComponent({
   return (
     <View
       testID={testID}
+      pointerEvents="none"
       style={[materialStyle, { backgroundColor: solidColor }]}
     />
   );

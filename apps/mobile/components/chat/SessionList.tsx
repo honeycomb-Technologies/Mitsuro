@@ -116,16 +116,10 @@ export function SessionList({
     } catch { /* keep current view */ }
   }, [client]);
 
-  const chatSessions = useMemo(() =>
-    sessions.filter(s => s.session_type === 'chat')
-      .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()),
-    [sessions]
-  );
-
-  const groupSessionsByDirectory = (type: SessionResponse['session_type']) => {
+  const unifiedDirGroups = useMemo(() => {
     const groups = new Map<string, SessionResponse[]>();
     for (const s of sessions) {
-      if (s.session_type !== type) continue;
+      if (s.session_type === 'hive') continue;
       const dir = s.project_dir ?? s.working_dir ?? 'Neutral';
       const list = groups.get(dir) ?? [];
       list.push(s);
@@ -139,9 +133,7 @@ export function SessionList({
       if (b === 'Neutral') return 1;
       return a.localeCompare(b);
     });
-  };
-
-  const codeDirGroups = useMemo(() => groupSessionsByDirectory('code'), [sessions]);
+  }, [sessions]);
   const toggleDir = (dir: string) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setExpandedDirs(prev => {
@@ -177,7 +169,7 @@ export function SessionList({
 
   const renderDirAccordion = (groups: [string, SessionResponse[]][], folderColor: string) =>
     groups.length === 0
-      ? <Text style={[styles.emptyText, { color: t.mutedForeground }]}>No sessions</Text>
+      ? <Text style={[styles.emptyText, { color: t.mutedForeground }]}>No threads yet</Text>
       : groups.map(([dir, dirSessions]) => {
           const expanded = expandedDirs.has(dir);
           return (
@@ -200,12 +192,8 @@ export function SessionList({
   return (
     <View style={styles.container}>
       <ScrollView style={styles.listArea} showsVerticalScrollIndicator={false}>
-        <Text style={[styles.sectionLabel, { color: t.mutedForeground }]}>Conversations</Text>
-        {chatSessions.length === 0
-          ? <Text style={[styles.sectionEmpty, { color: t.mutedForeground }]}>No conversations</Text>
-          : chatSessions.map(renderSessionItem)}
-        <Text style={[styles.sectionLabel, styles.codeSection, { color: t.mutedForeground }]}>Code</Text>
-        {renderDirAccordion(codeDirGroups, t.thinking)}
+        <Text style={[styles.sectionLabel, { color: t.mutedForeground }]}>Threads</Text>
+        {renderDirAccordion(unifiedDirGroups, t.thinking)}
       </ScrollView>
 
       {/* Inline directory picker */}

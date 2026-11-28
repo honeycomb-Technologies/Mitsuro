@@ -2,6 +2,9 @@ import { normalizeCitations } from "./citations";
 import type {
 	AgentMemory,
 	AgentControlState,
+	AgentStreamCursor,
+	AgentStreamEnvelope,
+	BranchSwitchResult,
 	BrowserAction,
 	BrowserActionResponse,
 	BrowserAgentRequest,
@@ -11,9 +14,13 @@ import type {
 	BrowserSessionListResponse,
 	ChatRequest,
 	CreateBrowserSessionRequest,
+	CreateProjectRequest,
 	CreateScheduleInput,
+	CreateSessionWaitRequest,
+	CreateThreadTaskRequest,
 	DelegatedProgressEvent,
 	DelegationEventResponse,
+	EnqueueInputRequest,
 	GitBranchesResponse,
 	GitChangesResponse,
 	GitFileDiffResponse,
@@ -32,18 +39,27 @@ import type {
 	PortListResponse,
 	PreviewSettings,
 	PreviewSettingsPatch,
+	ProjectDto,
+	ProjectListResponse,
 	PromoteReportToMemoryResponse,
 	ProviderStatus,
+	QueuedInputDto,
+	QueuedInputListResponse,
+	ReplaceThreadTasksRequest,
 	Report,
 	ReportSummary,
 	RunScheduleResponse,
 	Schedule,
 	ScheduleListResponse,
 	ServerAccessResponse,
+	SessionDraftDto,
 	SessionPresenceResponse,
 	SessionResponse,
 	SessionStateResponse,
+	SessionTree,
 	SessionType,
+	SessionWait,
+	SessionWaitListResponse,
 	SessionWithMessagesResponse,
 	SimpleOkResponse,
 	SkillInfo,
@@ -51,15 +67,23 @@ import type {
 	SteerResponse,
 	StreamCallbacks,
 	StreamEvent,
+	SwitchBranchRequest,
 	TakeBrowserControlResponse,
 	TakeAgentControlResponse,
+	ThreadSearchResponse,
+	ThreadTaskDto,
+	ThreadTaskListResponse,
 	ToolResultRequest,
 	TreeEntry,
+	UpdateDraftRequest,
+	UpdateProjectRequest,
 	UpdateScheduleInput,
+	UpdateThreadTaskRequest,
 	UsageMetrics,
 	WorkflowCommand,
 	WorkflowMutation,
 	WorkflowSnapshot,
+	WorkspaceContinuityResponse,
 	WorkspaceMode,
 } from "./types";
 
@@ -90,6 +114,8 @@ export function normalizeUsageMetrics(event: UsageStreamEvent): UsageMetrics {
 
 const STREAM_ACTIVITY_TIMEOUT = 240_000;
 const MITSURO_CONTROL_LEASE_HEADER = "X-Mitsuro-Control-Lease";
+const MITSURO_CLIENT_ID_HEADER = "X-Mitsuro-Client-Id";
+const MITSURO_SURFACE_HEADER = "X-Mitsuro-Surface";
 const MAX_COMPATIBILITY_AGENT_LEASES = 512;
 
 function monotonicNow(): number {
@@ -169,6 +195,10 @@ function apiErrorMessage(body: string, fallback: string): string {
 export interface MitsuroClientConfig {
 	baseUrl: string;
 	token?: string;
+	/** Optional stable surface identifier ("ios", "android", "web", etc.). */
+	surface?: string;
+	/** Optional explicit client ID for live sync & origin attribution. */
+	clientId?: string;
 	/** Custom fetch implementation for environments without streaming support (e.g. React Native). */
 	fetchImpl?: typeof fetch;
 	/** Content-free request lifecycle observer for app-owned diagnostics. */
@@ -204,7 +234,8 @@ export class MitsuroClient {
 	private delegationEventListeners = new Set<
 		(event: DelegationEventResponse) => void
 	>();
-	private readonly agentControlClientId = createAgentControlClientId();
+	private readonly agentControlClientId: string;
+	private readonly surface: string;
 	private readonly agentControlLeases = new Map<string, string>();
 	private readonly agentControlClaims = new Map<
 		string,
@@ -214,8 +245,35 @@ export class MitsuroClient {
 	constructor(config: MitsuroClientConfig) {
 		this.baseUrl = config.baseUrl.replace(/\/+$/, "");
 		this.token = config.token;
+		this.agentControlClientId =
+			config.clientId?.trim() || createAgentControlClientId();
+		this.surface = config.surface?.trim() || "web";
 		this.fetchFn = config.fetchImpl ?? globalThis.fetch.bind(globalThis);
 		this.requestObserver = config.requestObserver;
+	}
+
+	getClientId(): string {
+		return this.agentControlClientId;
+	}
+
+	getSurface(): string {
+		return this.surface;
+	}
+
+	getSyncWebSocketUrl(): string {
+		const wsBase = this.baseUrl.startsWith("https://")
+			? `wss://${this.baseUrl.slice("https://".length)}`
+			: this.baseUrl.startsWith("http://")
+				? `ws://${this.baseUrl.slice("http://".length)}`
+				: `ws://${this.baseUrl}`;
+		const suffix = this.token
+			? `?token=${encodeURIComponent(this.token)}`
+			: "";
+		return `${wsBase}/ws/sync${suffix}`;
+	}
+
+	dispatchStreamEvent(event: StreamEvent, callbacks: StreamCallbacks): void {
+		this.handleEvent(event, callbacks);
 	}
 
 	/**
@@ -233,6 +291,8 @@ export class MitsuroClient {
 	private headers(): Record<string, string> {
 		const h: Record<string, string> = {
 			"Content-Type": "application/json",
+			[MITSURO_CLIENT_ID_HEADER]: this.agentControlClientId,
+			[MITSURO_SURFACE_HEADER]: this.surface,
 		};
 		if (this.token) {
 			h["Authorization"] = `Bearer ${this.token}`;
@@ -296,24 +356,21 @@ export class MitsuroClient {
 				typeof summary.controller.expires_at !== "string"))) {
 			throw new MitsuroApiError(summaryResponse.status, "Invalid Agent control response", summaryText);
 		}
-		if (summary.controller) {
-			if (summary.controller.client_id !== this.agentControlClientId) {
-				throw new MitsuroApiError(
-					409,
-					`Code Agent is controlled by another client (${summary.controller.client_id})`,
-					"",
-				);
-			}
+		if (summary.controller?.client_id === this.agentControlClientId) {
 			const cached = this.agentControlLeases.get(sessionId);
 			if (cached) return cached;
 		}
 
+		// Seamless same-owner co-control: adopt control cleanly when switching surfaces.
 		const takeResponse = await this.apiFetch(path, {
 			method: "POST",
 			headers: this.headers(),
 			body: JSON.stringify({
 				client_id: this.agentControlClientId,
-				force: false,
+				force: Boolean(
+					summary.controller &&
+						summary.controller.client_id !== this.agentControlClientId,
+				),
 			}),
 		});
 		if (!takeResponse.ok) {
@@ -487,6 +544,43 @@ export class MitsuroClient {
 	}
 
 	// Sessions
+	async getWorkspaceContinuity(
+		workingDir?: string | null,
+	): Promise<WorkspaceContinuityResponse> {
+		const params = new URLSearchParams();
+		if (workingDir?.trim()) {
+			params.set("working_dir", workingDir.trim());
+		}
+		const query = params.toString();
+		return this.request(`/sessions/continuity${query ? `?${query}` : ""}`);
+	}
+
+	async getSessionDraft(sessionId: string): Promise<SessionDraftDto> {
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/draft`,
+		);
+	}
+
+	async putSessionDraft(
+		sessionId: string,
+		request: UpdateDraftRequest,
+	): Promise<SessionDraftDto> {
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/draft`,
+			{
+				method: "PUT",
+				body: JSON.stringify(request),
+			},
+		);
+	}
+
+	async deleteSessionDraft(sessionId: string): Promise<SessionDraftDto> {
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/draft`,
+			{ method: "DELETE" },
+		);
+	}
+
 	async getSessions(options?: { includeArchived?: boolean }): Promise<SessionResponse[]> {
 		const params = new URLSearchParams();
 		if (options?.includeArchived) {
@@ -612,6 +706,10 @@ export class MitsuroClient {
 		return this.request("/models");
 	}
 
+	async refreshModels(): Promise<ModelsResponse> {
+		return this.request("/models/refresh", { method: "POST" });
+	}
+
 	async setCurrentModel(
 		model: string | null,
 		modelKey?: ModelKey | null,
@@ -623,6 +721,203 @@ export class MitsuroClient {
 				model_key: modelKey ?? undefined,
 			}),
 		});
+	}
+
+	// Projects
+	async listProjects(): Promise<ProjectListResponse> {
+		return this.request("/projects");
+	}
+
+	async createProject(input: CreateProjectRequest): Promise<ProjectDto> {
+		return this.request("/projects", {
+			method: "POST",
+			body: JSON.stringify(input),
+		});
+	}
+
+	async getProject(id: string): Promise<ProjectDto> {
+		return this.request(`/projects/${encodeURIComponent(id)}`);
+	}
+
+	async updateProject(
+		id: string,
+		input: UpdateProjectRequest,
+	): Promise<ProjectDto> {
+		return this.request(`/projects/${encodeURIComponent(id)}`, {
+			method: "PATCH",
+			body: JSON.stringify(input),
+		});
+	}
+
+	async deleteProject(id: string): Promise<void> {
+		await this.request(`/projects/${encodeURIComponent(id)}`, {
+			method: "DELETE",
+		});
+	}
+
+	// Cross-thread FTS5 search
+	async searchThreads(
+		query: string,
+		options?: { projectId?: string; limit?: number; signal?: AbortSignal },
+	): Promise<ThreadSearchResponse> {
+		const params = new URLSearchParams({ q: query });
+		if (options?.projectId) params.set("project_id", options.projectId);
+		if (options?.limit !== undefined) {
+			params.set("limit", String(Math.max(1, Math.trunc(options.limit))));
+		}
+		return this.request(`/threads/search?${params}`, {
+			signal: options?.signal,
+		});
+	}
+
+	// Session Follow-up Queue
+	async listQueuedInputs(
+		sessionId: string,
+		options?: { activeOnly?: boolean },
+	): Promise<QueuedInputListResponse> {
+		const query = options?.activeOnly ? "?active_only=true" : "";
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/queue${query}`,
+		);
+	}
+
+	async enqueueSessionInput(
+		sessionId: string,
+		request: EnqueueInputRequest,
+	): Promise<QueuedInputDto> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
+		return this.request(`/sessions/${encodeURIComponent(sessionId)}/queue`, {
+			method: "POST",
+			headers: controlHeaders,
+			body: JSON.stringify(request),
+		});
+	}
+
+	async cancelQueuedInput(sessionId: string, inputId: string): Promise<void> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
+		await this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(inputId)}`,
+			{
+				method: "DELETE",
+				headers: controlHeaders,
+			},
+		);
+	}
+
+	// Per-thread Task Checklist
+	async listThreadTasks(sessionId: string): Promise<ThreadTaskListResponse> {
+		return this.request(`/sessions/${encodeURIComponent(sessionId)}/tasks`);
+	}
+
+	async createThreadTask(
+		sessionId: string,
+		input: CreateThreadTaskRequest,
+	): Promise<ThreadTaskDto> {
+		return this.request(`/sessions/${encodeURIComponent(sessionId)}/tasks`, {
+			method: "POST",
+			body: JSON.stringify(input),
+		});
+	}
+
+	async replaceThreadTasks(
+		sessionId: string,
+		input: ReplaceThreadTasksRequest,
+	): Promise<ThreadTaskListResponse> {
+		return this.request(`/sessions/${encodeURIComponent(sessionId)}/tasks`, {
+			method: "PUT",
+			body: JSON.stringify(input),
+		});
+	}
+
+	async updateThreadTask(
+		sessionId: string,
+		taskId: string,
+		input: UpdateThreadTaskRequest,
+	): Promise<ThreadTaskDto> {
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}`,
+			{
+				method: "PATCH",
+				body: JSON.stringify(input),
+			},
+		);
+	}
+
+	async deleteThreadTask(sessionId: string, taskId: string): Promise<void> {
+		await this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}`,
+			{ method: "DELETE" },
+		);
+	}
+
+	// Conversation Tree & Branching
+	async getSessionTree(sessionId: string): Promise<SessionTree> {
+		return this.request(`/sessions/${encodeURIComponent(sessionId)}/tree`);
+	}
+
+	async switchSessionBranch(
+		sessionId: string,
+		request: SwitchBranchRequest,
+	): Promise<BranchSwitchResult> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/tree/switch`,
+			{
+				method: "POST",
+				headers: controlHeaders,
+				body: JSON.stringify(request),
+			},
+		);
+	}
+
+	// Durable Session Waits
+	async listSessionWaits(
+		sessionId: string,
+		options?: { pendingOnly?: boolean },
+	): Promise<SessionWaitListResponse> {
+		const query = options?.pendingOnly ? "?pending_only=true" : "";
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/waits${query}`,
+		);
+	}
+
+	async createSessionWait(
+		sessionId: string,
+		request: CreateSessionWaitRequest,
+	): Promise<SessionWait> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
+		return this.request(`/sessions/${encodeURIComponent(sessionId)}/waits`, {
+			method: "POST",
+			headers: controlHeaders,
+			body: JSON.stringify(request),
+		});
+	}
+
+	async cancelSessionWait(sessionId: string, waitId: string): Promise<void> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
+		await this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/waits/${encodeURIComponent(waitId)}`,
+			{
+				method: "DELETE",
+				headers: controlHeaders,
+			},
+		);
+	}
+
+	async fireSessionWait(
+		sessionId: string,
+		waitId: string,
+		payload?: unknown,
+	): Promise<SessionWait> {
+		const controlHeaders = await this.agentMutationHeaders(sessionId);
+		return this.request(
+			`/sessions/${encodeURIComponent(sessionId)}/waits/${encodeURIComponent(waitId)}/fire`,
+			{
+				method: "POST",
+				headers: controlHeaders,
+				body: payload === undefined ? undefined : JSON.stringify({ payload }),
+			},
+		);
 	}
 
 	// Git
@@ -1253,6 +1548,44 @@ export class MitsuroClient {
 		);
 	}
 
+	async observeSessionStream(
+		sessionId: string,
+		callbacks: StreamCallbacks,
+		options?: {
+			afterGeneration?: number;
+			afterSequence?: number;
+			onCursor?: (cursor: AgentStreamCursor) => void;
+			signal?: AbortSignal;
+		},
+	): Promise<void> {
+		const params = new URLSearchParams();
+		if (options?.afterGeneration !== undefined) {
+			params.set(
+				"after_generation",
+				String(Math.max(0, Math.trunc(options.afterGeneration))),
+			);
+		}
+		if (options?.afterSequence !== undefined) {
+			params.set(
+				"after_sequence",
+				String(Math.max(0, Math.trunc(options.afterSequence))),
+			);
+		}
+		const encoded = params.toString();
+		const path = `/sessions/${encodeURIComponent(sessionId)}/stream${encoded ? `?${encoded}` : ""}`;
+		return this.streamSSERequest(
+			path,
+			"GET",
+			undefined,
+			callbacks,
+			options?.signal,
+			{
+				envelopeMode: { onCursor: options?.onCursor },
+				allowCleanEndWithoutTerminal: true,
+			},
+		);
+	}
+
 	private async streamSSERequest(
 		path: string,
 		method: "GET" | "POST",
@@ -1262,6 +1595,8 @@ export class MitsuroClient {
 		options?: {
 			idempotencyKey?: string;
 			headers?: Record<string, string>;
+			envelopeMode?: { onCursor?: (cursor: AgentStreamCursor) => void };
+			allowCleanEndWithoutTerminal?: boolean;
 		},
 	): Promise<void> {
 		const diagnosticName = "api.stream";
@@ -1317,6 +1652,11 @@ export class MitsuroClient {
 			httpStatusClass(response.status),
 		);
 
+		const headerSessionId = response.headers?.get?.("x-session-id")?.trim();
+		if (headerSessionId) {
+			callbacks.onSessionId?.(headerSessionId);
+		}
+
 		let terminalEventSeen = false;
 		let errorReported = false;
 		const trackedCallbacks: StreamCallbacks = {
@@ -1333,7 +1673,11 @@ export class MitsuroClient {
 			},
 		};
 		const reportPrematureEnd = () => {
-			if (!signal?.aborted && !terminalEventSeen) {
+			if (
+				!signal?.aborted &&
+				!terminalEventSeen &&
+				!options?.allowCleanEndWithoutTerminal
+			) {
 				trackedCallbacks.onError(
 					"Stream ended before the server reported completion. Recovering the session state.",
 				);
@@ -1344,10 +1688,17 @@ export class MitsuroClient {
 		if (!reader) {
 			const fallbackText = await response.text().catch(() => "");
 			if (!fallbackText) {
-				trackedCallbacks.onError("No response body");
+				if (!options?.allowCleanEndWithoutTerminal) {
+					trackedCallbacks.onError("No response body");
+				}
 				return;
 			}
-			this.processSSEChunk(fallbackText, trackedCallbacks, true);
+			this.processSSEChunk(
+				fallbackText,
+				trackedCallbacks,
+				true,
+				options?.envelopeMode,
+			);
 			reportPrematureEnd();
 			return;
 		}
@@ -1377,11 +1728,18 @@ export class MitsuroClient {
 				buffer = this.processSSEChunk(
 					buffer + decoder.decode(value, { stream: true }),
 					trackedCallbacks,
+					false,
+					options?.envelopeMode,
 				);
 			}
 
 			buffer += decoder.decode();
-			this.processSSEChunk(buffer, trackedCallbacks, true);
+			this.processSSEChunk(
+				buffer,
+				trackedCallbacks,
+				true,
+				options?.envelopeMode,
+			);
 			reportPrematureEnd();
 		} catch (err) {
 			if (signal?.aborted) return;
@@ -1399,6 +1757,7 @@ export class MitsuroClient {
 		chunk: string,
 		callbacks: StreamCallbacks,
 		flush = false,
+		envelopeMode?: { onCursor?: (cursor: AgentStreamCursor) => void },
 	): string {
 		let remainder = chunk;
 		const eventBoundary = /\r?\n\r?\n/;
@@ -1406,19 +1765,27 @@ export class MitsuroClient {
 		while (true) {
 			const match = eventBoundary.exec(remainder);
 			if (!match) break;
-			this.processSSEEvent(remainder.slice(0, match.index), callbacks);
+			this.processSSEEvent(
+				remainder.slice(0, match.index),
+				callbacks,
+				envelopeMode,
+			);
 			remainder = remainder.slice(match.index + match[0].length);
 		}
 
 		if (flush && remainder) {
-			this.processSSEEvent(remainder, callbacks);
+			this.processSSEEvent(remainder, callbacks, envelopeMode);
 			return "";
 		}
 
 		return remainder;
 	}
 
-	private processSSEEvent(block: string, callbacks: StreamCallbacks): void {
+	private processSSEEvent(
+		block: string,
+		callbacks: StreamCallbacks,
+		envelopeMode?: { onCursor?: (cursor: AgentStreamCursor) => void },
+	): void {
 		const data: string[] = [];
 		for (const rawLine of block.split(/\r?\n/)) {
 			if (!rawLine || rawLine.startsWith(":")) continue;
@@ -1435,8 +1802,25 @@ export class MitsuroClient {
 		if (!payload) return;
 
 		try {
-			const event = JSON.parse(payload) as StreamEvent;
-			this.handleEvent(event, callbacks);
+			const parsed = JSON.parse(payload) as StreamEvent | AgentStreamEnvelope;
+			if (
+				envelopeMode &&
+				parsed &&
+				typeof parsed === "object" &&
+				"generation" in parsed &&
+				"sequence" in parsed &&
+				"event" in parsed &&
+				typeof parsed.generation === "number" &&
+				typeof parsed.sequence === "number"
+			) {
+				envelopeMode.onCursor?.({
+					generation: parsed.generation,
+					sequence: parsed.sequence,
+				});
+				this.handleEvent(parsed.event, callbacks);
+				return;
+			}
+			this.handleEvent(parsed as StreamEvent, callbacks);
 		} catch {
 			// A malformed event is isolated to its own SSE record. The next
 			// record remains parseable and can still complete the stream.
@@ -1451,8 +1835,15 @@ export class MitsuroClient {
 			case "text_delta_with_citations":
 				callbacks.onTextDelta(event.delta, normalizeCitations(event.citations));
 				break;
-			case "thinking_delta":
-				callbacks.onThinkingDelta(event.thinking);
+			case "thinking_delta": {
+				const chunk = event.thinking ?? event.delta ?? "";
+				if (chunk.length > 0) {
+					callbacks.onThinkingDelta(chunk);
+				}
+				break;
+			}
+			case "thinking_complete":
+				callbacks.onThinkingComplete?.(event.thinking, event.signature);
 				break;
 			case "tool_call_start":
 				callbacks.onToolCallStart(event.id, event.name);
@@ -1467,11 +1858,32 @@ export class MitsuroClient {
 			case "tool_call_complete":
 				callbacks.onToolCallComplete(event.id, event.name, event.arguments);
 				break;
+			case "tool_executing":
+				callbacks.onToolExecuting?.(event.id, event.name);
+				break;
 			case "tool_result":
 				callbacks.onToolResult(event.id, event.output, event.is_error);
 				break;
 			case "tool_output_delta":
 				callbacks.onToolOutputDelta(event.id, event.delta);
+				break;
+			case "server_tool_start":
+				callbacks.onServerToolStart?.(event.id, event.name);
+				break;
+			case "server_tool_complete":
+				callbacks.onServerToolComplete?.(event.id, event.name);
+				break;
+			case "web_search_results":
+				callbacks.onWebSearchResults?.(event.tool_use_id, event.results);
+				break;
+			case "web_fetch_result":
+				callbacks.onWebFetchResult?.(event.tool_use_id, event.content);
+				break;
+			case "server_tool_error":
+				callbacks.onServerToolError?.(event.tool_use_id, event.error_code);
+				break;
+			case "awaiting_input":
+				callbacks.onAwaitingInput?.(event.tool_call_id, event.tool_name);
 				break;
 			case "delegated_progress":
 				callbacks.onDelegatedProgress?.(event as DelegatedProgressEvent);
@@ -1485,6 +1897,21 @@ export class MitsuroClient {
 					}
 				}
 				callbacks.onDelegationEvent?.(event.event);
+				break;
+			case "agent_background_started":
+				callbacks.onAgentBackgroundStarted?.(
+					event.delegated_run_id,
+					event.agent_type,
+					event.description,
+				);
+				break;
+			case "agent_background_completed":
+				callbacks.onAgentBackgroundCompleted?.(
+					event.delegated_run_id,
+					event.agent_type,
+					event.success,
+					event.summary,
+				);
 				break;
 			case "tool_approval_required":
 				callbacks.onToolApprovalRequired?.(

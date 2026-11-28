@@ -352,13 +352,25 @@ function parseToolEnvelope(
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return null;
     }
+    const inner =
+      parsed.result && typeof parsed.result === "object" && !Array.isArray(parsed.result)
+        ? (parsed.result as Record<string, unknown>)
+        : parsed;
     const data =
-      parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data)
-        ? (parsed.data as Record<string, unknown>)
+      inner.data && typeof inner.data === "object" && !Array.isArray(inner.data)
+        ? (inner.data as Record<string, unknown>)
         : undefined;
     return {
-      diff: firstString(parsed.diff),
-      summary: firstString(data?.message, parsed.summary),
+      diff: firstString(
+        data?.diff,
+        data?.diff_preview,
+        data?.patch,
+        inner.diff,
+        inner.diff_preview,
+        inner.patch,
+        parsed.diff,
+      ),
+      summary: firstString(data?.message, inner.message, inner.summary, parsed.summary),
     };
   } catch {
     return null;
@@ -394,13 +406,21 @@ function convertApplyPatchToUnified(patch?: string): string | undefined {
     const addPath = header.startsWith("*** Add File: ")
       ? header.slice("*** Add File: ".length).trim()
       : undefined;
+    const deletePath = header.startsWith("*** Delete File: ")
+      ? header.slice("*** Delete File: ".length).trim()
+      : undefined;
 
-    if (!updatePath && !addPath) {
+    if (!updatePath && !addPath && !deletePath) {
       index += 1;
       continue;
     }
 
     index += 1;
+    let movedToPath: string | undefined;
+    if (lines[index]?.trim().startsWith("*** Move to: ")) {
+      movedToPath = lines[index]!.trim().slice("*** Move to: ".length).trim();
+      index += 1;
+    }
     const body: string[] = [];
     while (index < lines.length && !lines[index]?.trim().startsWith("*** ")) {
       const line = lines[index] ?? "";
@@ -413,11 +433,12 @@ function convertApplyPatchToUnified(patch?: string): string | undefined {
     const additions = body.filter((line) => line.startsWith("+")).length;
     const deletions = body.filter((line) => line.startsWith("-")).length;
     const context = body.length - additions - deletions;
-    const path = updatePath ?? addPath ?? "file";
+    const sourcePath = updatePath ?? deletePath ?? addPath ?? "file";
+    const destPath = movedToPath ?? updatePath ?? addPath ?? "file";
     output.push(
-      addPath ? "--- /dev/null" : `--- a/${path}`,
-      `+++ b/${path}`,
-      `@@ -${addPath ? 0 : 1},${addPath ? 0 : deletions + context} +1,${additions + context} @@`,
+      addPath ? "--- /dev/null" : `--- a/${sourcePath}`,
+      deletePath ? "+++ /dev/null" : `+++ b/${destPath}`,
+      `@@ -${addPath ? 0 : 1},${addPath ? 0 : deletions + context} +${deletePath ? 0 : 1},${deletePath ? 0 : additions + context} @@`,
       ...body,
     );
   }

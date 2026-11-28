@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { AppState } from "react-native";
 
-import type { ModelInfo, ModelKey, SessionResponse, SessionType } from "@mitsuro/api";
 import {
+  draftKeyForContext,
+  type ModelInfo,
+  type ModelKey,
+  type SessionResponse,
+  type SessionType,
+  type WorkspaceContinuityResponse,
+} from "@mitsuro/api";
+import {
+  type LiveSyncController,
   modelKeysEqual,
   resolveUsableModel,
 } from "@mitsuro/state";
@@ -47,6 +55,7 @@ interface UseSessionControllerArgs {
   sessionsStore: SessionsStoreApi;
   modeStores: ModeStores;
   sessions: SessionResponse[];
+  liveSync?: LiveSyncController | null;
   /**
    * Optional external ref so action handlers can share the same
    * last-session-by-type map. When omitted, the controller owns one.
@@ -69,12 +78,16 @@ export function useSessionController({
   sessionsStore,
   modeStores,
   sessions,
+  liveSync = null,
   lastSessionIdByTypeRef: externalLastSessionIdByTypeRef,
 }: UseSessionControllerArgs) {
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [defaultModelId, setDefaultModelId] = useState<string | null>(null);
   const [defaultModelKey, setDefaultModelKey] = useState<ModelKey | null>(null);
   const [configuredProviders, setConfiguredProviders] = useState<string[]>([]);
+  const [continuity, setContinuity] = useState<WorkspaceContinuityResponse | null>(
+    () => liveSync?.getLastContinuity() ?? null,
+  );
 
   const sessionsRefreshInFlightRef = useRef(false);
   const persistedResolvedModelRef = useRef<string | null | undefined>(undefined);
@@ -255,15 +268,44 @@ export function useSessionController({
     setDefaultModelKey(selection.key ?? null);
   }, []);
 
-  // Connect warmup: list sessions once per connection. Model catalog refreshes
-  // must not turn into unrelated session-list reloads.
+  // Connect warmup: list sessions and fetch workspace continuity once per connection.
   useEffect(() => {
     if (!client || !isConnected) {
       return;
     }
 
     void sessionsStore.getState().loadSessions();
+    if (typeof client.getWorkspaceContinuity === "function") {
+      void client
+        .getWorkspaceContinuity()
+        .then((next) => setContinuity(next))
+        .catch(() => null);
+    }
   }, [client, isConnected, sessionsStore]);
+
+  // Keep continuity updated from `/ws/sync` Welcome frames and keep the live
+  // sync subscription bound to the active visible conversation (or draft key).
+  useEffect(() => {
+    if (!liveSync) return;
+    const unsubscribeContinuity = liveSync.subscribeContinuity((next) => {
+      setContinuity(next);
+    });
+    const activeSlot = modeStores[activeMode];
+    const syncTarget = () => {
+      const sid = activeSlot.session.getState().sessionId;
+      const dir = activeSlot.workspace.getState().directory;
+      const draftKey = draftKeyForContext(sid, dir);
+      liveSync.setActiveTarget(sid, draftKey, true);
+    };
+    syncTarget();
+    const unsubSession = activeSlot.session.subscribe(syncTarget);
+    const unsubWorkspace = activeSlot.workspace.subscribe(syncTarget);
+    return () => {
+      unsubscribeContinuity();
+      unsubSession();
+      unsubWorkspace();
+    };
+  }, [activeMode, liveSync, modeStores]);
 
   // Resolve only the visible mode model path. Background modes remain lazy.
   useEffect(() => {
@@ -378,28 +420,45 @@ export function useSessionController({
     if (targetId && (!sessionState.isLoading || sessionState.messages.length > 0)) {
       return;
     }
+    const matchesType = (candidate: SessionResponse) =>
+      type === "code"
+        ? candidate.session_type !== "hive"
+        : candidate.session_type === type;
+    const continuityRecommendedId = continuity?.recommended_session_id ?? null;
+    const continuityRecommended = continuityRecommendedId
+      ? sessions.find(
+          (candidate) =>
+            candidate.id === continuityRecommendedId && matchesType(candidate),
+        )
+      : null;
     const rememberedId = lastSessionIdByTypeRef.current[type];
     const remembered = rememberedId
       ? sessions.find(
           (candidate) =>
-            candidate.id === rememberedId && candidate.session_type === type,
+            candidate.id === rememberedId && matchesType(candidate),
         )
       : null;
     const persistedId = slot.workspace.getState().sessionId;
     const persisted = persistedId
       ? sessions.find(
           (candidate) =>
-            candidate.id === persistedId && candidate.session_type === type,
+            candidate.id === persistedId && matchesType(candidate),
         )
       : null;
     const recent = sessions
-      .filter((candidate) => candidate.session_type === type)
+      .filter((candidate) => matchesType(candidate))
       .sort(
         (left, right) =>
           new Date(right.updated_at).getTime() -
           new Date(left.updated_at).getTime(),
       )[0];
-    targetId = targetId ?? remembered?.id ?? persisted?.id ?? recent?.id ?? null;
+    targetId =
+      targetId ??
+      remembered?.id ??
+      continuityRecommended?.id ??
+      persisted?.id ??
+      recent?.id ??
+      null;
     const scheduledTargetId = targetId;
     if (
       !scheduledTargetId ||
@@ -432,6 +491,7 @@ export function useSessionController({
   }, [
     activeMode,
     client,
+    continuity,
     isConnected,
     lastSessionIdByTypeRef,
     modeStores,

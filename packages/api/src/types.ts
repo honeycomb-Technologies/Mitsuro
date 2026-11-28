@@ -594,6 +594,8 @@ export interface ChatRequest {
   /** Optional per-turn subset of the tools selected by server policy. */
   allowed_tools?: string[];
   mode?: SessionMode;
+  /** Optional pre-creation or session draft key to clear atomically on send. */
+  draft_key?: string;
 }
 
 export interface SteerRequest {
@@ -1018,7 +1020,7 @@ export interface UsageMetrics {
 export type StreamEvent =
   | { type: "text_delta"; delta: string }
   | { type: "text_delta_with_citations"; delta: string; citations: Citation[] }
-  | { type: "thinking_delta"; thinking: string }
+  | { type: "thinking_delta"; thinking?: string; delta?: string }
   | { type: "thinking_complete"; thinking: string; signature: string }
   | { type: "tool_call_start"; id: string; name: string }
   | {
@@ -1043,6 +1045,7 @@ export type StreamEvent =
   | { type: "web_search_results"; tool_use_id: string; results: unknown[] }
   | { type: "web_fetch_result"; tool_use_id: string; content: unknown }
   | { type: "server_tool_error"; tool_use_id: string; error_code: string }
+  | { type: "awaiting_input"; tool_call_id: string; tool_name: string }
   | { type: "plan_update"; items: PlanItem[] }
   | {
     type: "workflow_updated";
@@ -1088,6 +1091,30 @@ export type StreamEvent =
   | WorkerInputStagedEvent
   | WorkerResponseBoundaryEvent
   | { type: "turn_complete"; turn: number; has_more: boolean }
+  | { type: "run_budget_resolved"; max_turns?: number | null; source: unknown }
+  | { type: "provider_request_prepared"; turn: number; diagnostics: Record<string, unknown> }
+  | {
+    type: "microcompaction_applied";
+    turn: number;
+    generation: number;
+    message_count: number;
+    history_rewritten: boolean;
+    tool_inputs_rewritten: boolean;
+  }
+  | { type: "progress_guard"; telemetry: Record<string, unknown> }
+  | {
+    type: "agent_background_started";
+    delegated_run_id: string;
+    agent_type: string;
+    description: string;
+  }
+  | {
+    type: "agent_background_completed";
+    delegated_run_id: string;
+    agent_type: string;
+    success: boolean;
+    summary: string;
+  }
   | { type: "finish"; session_id: string; stop_reason: string }
   | { type: "error"; error: string }
   // Hive autonomous agent events
@@ -1116,9 +1143,22 @@ export type StreamEvent =
   }
   | { type: "teammate_cancelled"; name: string };
 
+export interface AgentStreamCursor {
+  generation: number;
+  sequence: number;
+}
+
+export interface AgentStreamEnvelope {
+  generation: number;
+  sequence: number;
+  event: StreamEvent;
+}
+
 export interface StreamCallbacks {
+  onSessionId?: (sessionId: string) => void;
   onTextDelta: (delta: string, citations?: Citation[]) => void;
   onThinkingDelta: (thinking: string) => void;
+  onThinkingComplete?: (thinking: string, signature: string) => void;
   onToolCallStart: (id: string, name: string) => void;
   onToolCallPreparing?: (
     id: string,
@@ -1130,10 +1170,28 @@ export interface StreamCallbacks {
     name: string,
     args: Record<string, unknown>,
   ) => void;
+  onToolExecuting?: (id: string, name: string) => void;
   onToolResult: (id: string, output: string, isError: boolean) => void;
   onToolOutputDelta: (id: string, delta: string) => void;
+  onServerToolStart?: (id: string, name: string) => void;
+  onServerToolComplete?: (id: string, name: string) => void;
+  onWebSearchResults?: (toolUseId: string, results: unknown[]) => void;
+  onWebFetchResult?: (toolUseId: string, content: unknown) => void;
+  onServerToolError?: (toolUseId: string, errorCode: string) => void;
+  onAwaitingInput?: (toolCallId: string, toolName: string) => void;
   onDelegatedProgress?: (event: DelegatedProgressEvent) => void;
   onDelegationEvent?: (event: DelegationEventResponse) => void;
+  onAgentBackgroundStarted?: (
+    delegatedRunId: string,
+    agentType: string,
+    description: string,
+  ) => void;
+  onAgentBackgroundCompleted?: (
+    delegatedRunId: string,
+    agentType: string,
+    success: boolean,
+    summary: string,
+  ) => void;
   onToolApprovalRequired?: (
     id: string,
     name: string,
@@ -1367,6 +1425,11 @@ export interface ModelInfo {
   id: string;
   display_name: string;
   provider: string;
+  provider_id?: string | null;
+  auth_scope?: string | null;
+  api_format?: string | null;
+  catalog_source?: string | null;
+  catalog_revision?: string | null;
   context_window: number;
   max_output: number;
   /** Legacy flag retained for compatibility; prefer supported_reasoning_levels. */
@@ -1660,3 +1723,398 @@ export interface Report extends ReportSummary {
   sources: string[];
   session_id: string;
 }
+
+// ============================================================================
+// Projects, Cross-Thread Search, Queue, Tasks, Tree & Durable Waits
+// ============================================================================
+
+export interface ProjectDto {
+  id: string;
+  name: string;
+  root_path?: string | null;
+  default_branch?: string | null;
+  settings: Record<string, unknown>;
+  is_system: boolean;
+  thread_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateProjectRequest {
+  name: string;
+  root_path?: string | null;
+  default_branch?: string | null;
+  settings?: Record<string, unknown>;
+}
+
+export interface UpdateProjectRequest {
+  name?: string;
+  root_path?: string | null;
+  default_branch?: string | null;
+  settings?: Record<string, unknown>;
+}
+
+export interface ProjectListResponse {
+  projects: ProjectDto[];
+}
+
+export interface ThreadSearchHitDto {
+  message_id: number;
+  session_id: string;
+  session_title: string;
+  project_id?: string | null;
+  project_dir?: string | null;
+  role: string;
+  snippet: string;
+  created_at: string;
+  rank: number;
+}
+
+export interface ThreadSearchResponse {
+  query: string;
+  hits: ThreadSearchHitDto[];
+}
+
+export type QueuedInputStatus =
+  | "queued"
+  | "processing"
+  | "completed"
+  | "cancelled";
+
+export interface QueuedInputDto {
+  id: string;
+  session_id: string;
+  client_turn_id?: string | null;
+  content: unknown;
+  status: QueuedInputStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EnqueueInputRequest {
+  content: unknown;
+  client_turn_id?: string | null;
+}
+
+export interface QueuedInputListResponse {
+  session_id: string;
+  items: QueuedInputDto[];
+}
+
+export type ThreadTaskStatus =
+  | "pending"
+  | "in_progress"
+  | "completed"
+  | "skipped";
+
+export interface ThreadTaskDto {
+  id: string;
+  session_id: string;
+  position: number;
+  title: string;
+  status: ThreadTaskStatus;
+  notes?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateThreadTaskRequest {
+  title: string;
+  status?: ThreadTaskStatus;
+  position?: number;
+  notes?: string | null;
+}
+
+export interface UpdateThreadTaskRequest {
+  title?: string;
+  status?: ThreadTaskStatus;
+  position?: number;
+  notes?: string | null;
+}
+
+export interface ReplaceThreadTasksRequest {
+  tasks: CreateThreadTaskRequest[];
+}
+
+export interface ThreadTaskListResponse {
+  session_id: string;
+  tasks: ThreadTaskDto[];
+}
+
+export interface SessionTreeNode {
+  id: number;
+  parent_message_id: number | null;
+  role: string;
+  entry_kind: string;
+  compaction_checkpoint_id: string | null;
+  preview: string;
+  created_at: string;
+  on_active_branch: boolean;
+  is_active_leaf: boolean;
+  is_branch_leaf: boolean;
+  depth: number;
+}
+
+export interface SessionTree {
+  session_id: string;
+  active_leaf_id: number | null;
+  active_branch_ids: number[];
+  leaf_ids: number[];
+  nodes: SessionTreeNode[];
+}
+
+export interface SwitchBranchRequest {
+  target_message_id: number;
+  summarize_abandoned?: boolean;
+  branch_summary?: string | null;
+}
+
+export interface BranchSwitchResult {
+  session_id: string;
+  previous_leaf_id: number | null;
+  active_leaf_id: number;
+  branch_summary_message_id: number | null;
+  active_message_count: number;
+}
+
+export type SessionWaitKind = "timer" | "child_run" | "process" | "webhook";
+export type SessionWaitStatus = "pending" | "fired" | "cancelled" | "failed";
+
+export interface SessionWait {
+  wait_id: string;
+  session_id: string;
+  kind: SessionWaitKind;
+  target_id: string | null;
+  wake_at: string | null;
+  payload_json: string;
+  status: SessionWaitStatus;
+  fired_at: string | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateSessionWaitRequest {
+  kind: SessionWaitKind;
+  target_id?: string | null;
+  wake_at?: string | null;
+  payload?: unknown;
+}
+
+export interface SessionWaitListResponse {
+  session_id: string;
+  waits: SessionWait[];
+}
+
+// ============================================================================
+// Live Multi-Surface Sync & Composer Drafts
+// ============================================================================
+
+export interface SessionDraftDto {
+  draft_key: string;
+  session_id?: string | null;
+  text: string;
+  revision: number;
+  cursor_offset?: number | null;
+  updated_by_client_id?: string | null;
+  updated_by_surface?: string | null;
+  updated_at?: string | null;
+}
+
+export interface UpdateDraftRequest {
+  text: string;
+  cursor_offset?: number | null;
+  base_revision?: number | null;
+  client_id?: string | null;
+  surface?: string | null;
+}
+
+export interface WorkspaceContinuityResponse {
+  recommended_session_id?: string | null;
+  recommendation_reason?: string | null;
+  global_active_session_id?: string | null;
+  global_active_surface?: string | null;
+  directory_session_id?: string | null;
+  live_session_ids: string[];
+  active_drafts: SessionDraftDto[];
+}
+
+export interface SyncSessionSummaryDto {
+  id: string;
+  title: string;
+  agent_state: string;
+  session_type: string;
+  mode: string;
+  permission_mode: string;
+  model?: string | null;
+  working_dir?: string | null;
+  project_dir?: string | null;
+  token_count: number;
+  pinned: boolean;
+  archived: boolean;
+  has_draft: boolean;
+  updated_at: string;
+}
+
+export interface SyncPresenceClientDto {
+  client_id: string;
+  surface: string;
+  capability: string;
+  typing: boolean;
+  last_seen_at: string;
+}
+
+export type SyncClientMessage =
+  | {
+      type: "hello";
+      client_id: string;
+      surface: string;
+      working_dir?: string | null;
+    }
+  | {
+      type: "subscribe_session";
+      session_id: string;
+      after_generation?: number;
+      after_sequence?: number;
+      focus?: boolean;
+    }
+  | {
+      type: "unsubscribe_session";
+      session_id: string;
+    }
+  | {
+      type: "subscribe_draft";
+      draft_key: string;
+    }
+  | {
+      type: "unsubscribe_draft";
+      draft_key: string;
+    }
+  | {
+      type: "update_draft";
+      draft_key: string;
+      session_id?: string | null;
+      text: string;
+      cursor_offset?: number | null;
+      base_revision?: number;
+      local_seq?: number;
+    }
+  | {
+      type: "set_active_session";
+      session_id: string;
+      working_dir?: string | null;
+    }
+  | {
+      type: "ping";
+    };
+
+export type SyncServerMessage =
+  | {
+      type: "welcome";
+      protocol_version: number;
+      client_id: string;
+      continuity: WorkspaceContinuityResponse;
+    }
+  | {
+      type: "session_synced";
+      session_id: string;
+      agent_state: string;
+      mode: string;
+      permission_mode: string;
+      model?: string | null;
+      live_partial_assistant?: PartialAssistantState | null;
+      pending_interactions: PendingInteractionSnapshot[];
+      recovery?: SessionRecoveryState | null;
+      draft?: SessionDraftDto | null;
+      queued_inputs: QueuedInputDto[];
+      tasks: ThreadTaskDto[];
+      presence: SyncPresenceClientDto[];
+      agent_stream_generation: number;
+      agent_stream_sequence: number;
+    }
+  | {
+      type: "draft_synced";
+      draft: SessionDraftDto;
+    }
+  | {
+      type: "draft_ack";
+      draft_key: string;
+      revision: number;
+      local_seq: number;
+    }
+  | {
+      type: "draft_updated";
+      draft: SessionDraftDto;
+    }
+  | {
+      type: "user_message_added";
+      session_id: string;
+      role: string;
+      content: unknown;
+      origin_client_id?: string | null;
+      origin_surface?: string | null;
+    }
+  | {
+      type: "agent_event";
+      session_id: string;
+      generation: number;
+      sequence: number;
+      event: StreamEvent;
+    }
+  | {
+      type: "approval_resolved";
+      session_id: string;
+      tool_call_id: string;
+      approved: boolean;
+    }
+  | {
+      type: "interaction_resolved";
+      session_id: string;
+      tool_call_id: string;
+      result: string;
+    }
+  | {
+      type: "session_state_changed";
+      session_id: string;
+      agent_state: string;
+    }
+  | {
+      type: "queue_updated";
+      session_id: string;
+      items: QueuedInputDto[];
+    }
+  | {
+      type: "tasks_updated";
+      session_id: string;
+      tasks: ThreadTaskDto[];
+    }
+  | {
+      type: "presence_updated";
+      session_id: string;
+      clients: SyncPresenceClientDto[];
+    }
+  | {
+      type: "session_created";
+      session: SyncSessionSummaryDto;
+    }
+  | {
+      type: "session_updated";
+      session: SyncSessionSummaryDto;
+    }
+  | {
+      type: "session_deleted";
+      session_id: string;
+    }
+  | {
+      type: "active_context_changed";
+      session_id: string;
+      working_dir?: string | null;
+      surface?: string | null;
+    }
+  | {
+      type: "pong";
+    }
+  | {
+      type: "error";
+      message: string;
+    };
