@@ -206,10 +206,10 @@ Deno.test("assistantVisualSegments condenses mixed tool steps and hides internal
     false,
   );
 
-  assertEquals(segments.length, 2, "all 3 visible tools should condense into 1 cluster + 1 text segment");
-  assertEquals(segments[0]?.type, "exploration", "first segment should be condensed tool cluster");
-  if (segments[0]?.type === "exploration") {
-    assertEquals(segments[0].tools.length, 3, "internal tool_search should be filtered out");
+  assertEquals(segments.length, 2, "all 3 visible tools should condense into 1 work_phase + 1 text segment");
+  assertEquals(segments[0]?.type, "work_phase", "first segment should be condensed work_phase accordion");
+  if (segments[0]?.type === "work_phase") {
+    assertEquals(segments[0].steps.length, 3, "internal tool_search should be filtered out");
   }
 });
 

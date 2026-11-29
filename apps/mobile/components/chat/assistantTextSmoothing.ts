@@ -1,4 +1,5 @@
 import { mergeCitations, type Citation, type ToolCall } from "@mitsuro/api";
+import type { WorkPhaseStep } from "./workPhaseModel";
 
 export type AssistantVisualSegment =
   | {
@@ -25,12 +26,21 @@ export type AssistantVisualSegment =
       type: "exploration";
       id: string;
       tools: ToolCall[];
+    }
+  | {
+      type: "work_phase";
+      id: string;
+      steps: WorkPhaseStep[];
     };
 
 function isSoftInterruption(segment: AssistantVisualSegment): boolean {
   // Only tool-like interruptions should rejoin split prose.
   // Thinking is a real phase boundary and must stay sticky.
-  return segment.type === "exploration" || segment.type === "tool";
+  return (
+    segment.type === "exploration" ||
+    segment.type === "tool" ||
+    segment.type === "work_phase"
+  );
 }
 
 function startsLikeNewBlock(content: string): boolean {

@@ -96,7 +96,7 @@ pub fn prepare_child_session(
     } else {
         WorkspaceMode::Neutral
     };
-    manager.create_child_session(
+    let child_id = manager.create_child_session(
         parent_session_id,
         &title,
         Some(model_id),
@@ -105,7 +105,19 @@ pub fn prepare_child_session(
         workspace_mode,
         user_id,
         permission_mode,
-    )
+    )?;
+    if !task.trim().is_empty() {
+        let content_json = serde_json::json!([{ "type": "text", "text": task }]).to_string();
+        if let Err(error) = manager.save_message(&child_id, "user", &content_json) {
+            tracing::warn!(
+                child_session_id = %child_id,
+                %error,
+                "Failed to persist initial child agent task message"
+            );
+        }
+    }
+    let _ = manager.set_agent_state(&child_id, "streaming");
+    Ok(child_id)
 }
 
 /// Execute one child agent through the canonical streaming `AgenticOrchestrator`.

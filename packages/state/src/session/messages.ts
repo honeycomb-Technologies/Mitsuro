@@ -386,7 +386,7 @@ export function processStoredMessages(
   }
 
   for (const message of rawMessages) {
-    if (message.role === 'tool') continue;
+    if (message.role === 'tool' || message.role.startsWith('pending_user:')) continue;
     const parsed = parseStoredMessage(message, toolResults);
     appendParsedStoredMessage(result, parsed, previousByFingerprint);
   }
@@ -491,7 +491,7 @@ export async function processStoredMessagesCooperatively(
   }
 
   for (const message of rawMessages) {
-    if (message.role === 'tool') {
+    if (message.role === 'tool' || message.role.startsWith('pending_user:')) {
       const next = checkpoint();
       if (next !== true && !await next) return cancelledResult();
       continue;

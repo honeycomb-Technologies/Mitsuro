@@ -1,4 +1,5 @@
 import type { ChatMessage } from "@mitsuro/api";
+import { coalesceAssistantTurnMessages } from "./coalesceTurnMessages";
 import {
   compactHistoricalMessage,
   isTurnInRichWindow,
@@ -199,9 +200,10 @@ function buildTurn(
   rich: boolean,
 ): TranscriptTurn | null {
   if (turnMessages.length === 0) return null;
+  const coalesced = coalesceAssistantTurnMessages(turnMessages);
   const displayMessages = rich
-    ? turnMessages
-    : turnMessages.map(compactHistoricalMessage);
+    ? coalesced
+    : coalesced.map(compactHistoricalMessage);
   return {
     id,
     messages: displayMessages,

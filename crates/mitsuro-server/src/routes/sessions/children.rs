@@ -162,6 +162,7 @@ pub(super) async fn list_session_children(
                 summary: snap
                     .summary
                     .or_else(|| completion.and_then(|c| c.summary.clone())),
+                recent_activity: snap.recent_activity,
                 updated_at,
             },
         );
@@ -214,6 +215,7 @@ pub(super) async fn list_session_children(
                 finished_at_ms: None,
                 stop_reason: completion.and_then(|c| c.stop_reason.clone()),
                 summary: completion.and_then(|c| c.summary.clone()),
+                recent_activity: Vec::new(),
                 updated_at: child.updated_at.to_rfc3339(),
             },
         );

@@ -1,17 +1,16 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { ActivityIndicator, Image, View, Text, Pressable, StyleSheet } from "react-native";
+import { Image, View, Text, Pressable, StyleSheet } from "react-native";
 import {
   Brain,
   ChevronDown,
   ChevronRight,
   Clock,
-  Search,
-  Wrench,
 } from "lucide-react-native";
 import { useThemeContext } from "../../hooks/useTheme";
 import { AssistantSegmentedContent } from "./AssistantSegmentedContent";
 import { MarkdownContent } from "./MarkdownContent";
 import { ToolCallCard } from "./ToolCallCard";
+import { WorkPhaseAccordion } from "./WorkPhaseAccordion";
 import { DotEchoIndicator } from "./DotEchoIndicator";
 import { ToolApprovalWidget } from "./ToolApprovalWidget";
 import { AskUserQuestionWidget } from "./AskUserQuestionWidget";
@@ -24,10 +23,7 @@ import {
   isQuestionTool,
   type AssistantVisualSegment,
 } from "./assistantRenderPlan";
-import {
-  presentTool,
-  shouldExpandToolByPolicy,
-} from "./toolPresentation";
+import { shouldExpandToolByPolicy } from "./toolPresentation";
 import type { ChatMessage, ChatMessageAttachment, ToolCall } from "@mitsuro/api";
 import { beginMitsuroPerformanceSpan, formatCitationSources, getMessageCopyText } from "@mitsuro/state";
 import * as Clipboard from "../../platform/clipboard";
@@ -172,11 +168,24 @@ export const MessageBubble = memo(function MessageBubble({
             }
           />
         );
+      case "work_phase":
+        return (
+          <WorkPhaseAccordion
+            key={segment.id}
+            steps={segment.steps}
+            sessionId={sessionId}
+            isStreaming={isLast && isStreaming}
+          />
+        );
       case "exploration":
         return (
-          <ToolClusterCard
+          <WorkPhaseAccordion
             key={segment.id}
-            tools={segment.tools}
+            steps={segment.tools.map((toolCall) => ({
+              kind: "tool" as const,
+              id: toolCall.id,
+              toolCall,
+            }))}
             sessionId={sessionId}
             isStreaming={isLast && isStreaming}
           />
@@ -308,130 +317,6 @@ export const MessageBubble = memo(function MessageBubble({
         prev.message.attachments === next.message.attachments
   )
 ));
-
-function ToolClusterCard({
-  tools,
-  sessionId,
-  isStreaming,
-}: {
-  tools: ToolCall[];
-  sessionId?: string | null;
-  isStreaming: boolean;
-}) {
-  const { theme } = useThemeContext();
-  const t = theme.colors;
-  const [expanded, setExpanded] = useState(false);
-  const presentations = useMemo(
-    () => tools.map((tool) => presentTool(tool, { isStreaming })),
-    [isStreaming, tools],
-  );
-  const runningTools = tools.filter((tool) => tool.status === "running");
-  const runningCount = runningTools.length;
-  const errorCount = tools.filter((tool) => tool.status === "error").length;
-  const isPureExploration = presentations.every(
-    (p) => p.family === "read" || p.family === "search" || p.family === "explore",
-  );
-  const labelCounts = new Map<string, number>();
-  for (const p of presentations) {
-    labelCounts.set(p.label, (labelCounts.get(p.label) ?? 0) + 1);
-  }
-  const summaryParts = [...labelCounts.entries()]
-    .slice(0, 3)
-    .map(([name, count]) => (count > 1 ? `${count} ${name}` : name));
-  const extraKinds = labelCounts.size > 3 ? `, +${labelCounts.size - 3}` : "";
-  const verb = isPureExploration ? "Explored" : "Ran";
-  const label =
-    runningCount > 0 && isStreaming
-      ? runningCount === 1
-        ? `Running ${presentTool(runningTools[0]!).label}…`
-        : `Running ${presentTool(runningTools[0]!).label} (+${runningCount - 1} more)…`
-      : tools.length === 1
-        ? presentations[0]!.label
-        : `${verb} ${tools.length} steps (${summaryParts.join(", ")}${extraKinds})`;
-  const detail = [
-    runningCount > 0 && !isStreaming ? `${runningCount} active` : null,
-    errorCount > 0 ? `${errorCount} failed` : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-
-  return (
-    <View style={styles.toolCluster}>
-      <Pressable
-        onPress={() => setExpanded((current) => !current)}
-        style={[
-          styles.toolClusterHeader,
-          {
-            backgroundColor: t.surface,
-            borderColor:
-              runningCount > 0
-                ? `${t.pulse}48`
-                : errorCount > 0
-                  ? `${t.error}40`
-                  : t.border,
-          },
-        ]}
-      >
-        {runningCount > 0 ? (
-          <ActivityIndicator size="small" color={t.pulse} />
-        ) : isPureExploration ? (
-          <Search size={14} color={t.thinking} strokeWidth={1.8} />
-        ) : (
-          <Wrench size={14} color={t.mutedForeground} strokeWidth={1.8} />
-        )}
-        <Text
-          numberOfLines={1}
-          style={[
-            styles.toolClusterTitle,
-            { color: runningCount > 0 ? t.foreground : t.mutedForeground },
-          ]}
-        >
-          {label}
-        </Text>
-        {detail ? (
-          <Text
-            style={[
-              styles.toolClusterDetail,
-              { color: errorCount > 0 ? t.error : t.pulse },
-            ]}
-          >
-            {detail}
-          </Text>
-        ) : null}
-        {expanded ? (
-          <ChevronDown size={14} color={t.mutedForeground} />
-        ) : (
-          <ChevronRight size={14} color={t.mutedForeground} />
-        )}
-      </Pressable>
-      {expanded ? (
-        <View
-          style={[
-            styles.toolClusterBody,
-            { borderLeftColor: `${t.thinking}44` },
-          ]}
-        >
-          {tools.map((toolCall) => {
-            const toolStreaming = isStreaming && toolCall.status === "running";
-            return (
-              <ToolCallCard
-                key={toolCall.id}
-                toolCall={toolCall}
-                sessionId={sessionId}
-                isStreaming={toolStreaming}
-                defaultExpanded={shouldExpandToolByPolicy(
-                  toolCall,
-                  toolStreaming,
-                )}
-                compact
-              />
-            );
-          })}
-        </View>
-      ) : null}
-    </View>
-  );
-}
 
 function MessageAttachments({
   attachments,
@@ -671,34 +556,6 @@ const styles = StyleSheet.create({
     fontWeight: "500",
     marginTop: -2,
     marginLeft: 2,
-  },
-  toolCluster: {
-    paddingVertical: 2,
-  },
-  toolClusterHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 11,
-    paddingVertical: 8,
-    borderRadius: 11,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  toolClusterTitle: {
-    flex: 1,
-    fontSize: 12.5,
-    fontWeight: "600",
-  },
-  toolClusterDetail: {
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  toolClusterBody: {
-    marginTop: 8,
-    marginLeft: 10,
-    paddingLeft: 12,
-    borderLeftWidth: 1.5,
-    gap: 6,
   },
   thinkingBlock: {
     paddingVertical: 4,

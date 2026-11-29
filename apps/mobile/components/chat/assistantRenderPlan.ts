@@ -4,6 +4,10 @@ import {
   smoothInterruptedText,
   type AssistantVisualSegment,
 } from "./assistantTextSmoothing";
+import {
+  extractThinkingHeading,
+  type WorkPhaseStep,
+} from "./workPhaseModel";
 
 export type { AssistantVisualSegment } from "./assistantTextSmoothing";
 
@@ -99,36 +103,42 @@ function isClusterableActivityTool(toolCall: ToolCall): boolean {
   return !isInteractiveOrStandaloneTool(toolCall);
 }
 
-function clusterConsecutiveTools(
+function groupWorkPhases(
   segments: AssistantVisualSegment[],
 ): AssistantVisualSegment[] {
   const result: AssistantVisualSegment[] = [];
-  let pending: ToolCall[] = [];
+  let pending: WorkPhaseStep[] = [];
   let pendingFirstId = "";
 
   const flushPending = () => {
     if (pending.length === 0) return;
-    if (pending.length === 1) {
-      result.push({
-        type: "tool",
-        id: pendingFirstId,
-        toolCall: pending[0]!,
-      });
-    } else {
-      result.push({
-        type: "exploration",
-        id: `explore-cluster-${pending[0]!.id}`,
-        tools: pending,
-      });
-    }
+    result.push({
+      type: "work_phase",
+      id: `work-phase-${pendingFirstId}`,
+      steps: pending,
+    });
     pending = [];
     pendingFirstId = "";
   };
 
   for (const segment of segments) {
-    if (segment.type === "tool" && isClusterableActivityTool(segment.toolCall)) {
+    if (segment.type === "thinking") {
       if (pending.length === 0) pendingFirstId = segment.id;
-      pending.push(segment.toolCall);
+      pending.push({
+        kind: "thought",
+        id: segment.id,
+        heading: extractThinkingHeading(segment.content),
+        content: segment.content,
+      });
+      continue;
+    }
+    if (segment.type === "tool" && isClusterableActivityTool(segment.toolCall)) {
+      if (pending.length === 0) pendingFirstId = segment.toolCall.id || segment.id;
+      pending.push({
+        kind: "tool",
+        id: segment.id,
+        toolCall: segment.toolCall,
+      });
       continue;
     }
     flushPending();
@@ -209,6 +219,7 @@ export function assistantVisualSegments(
 
   // Rejoin "we only" + tool + "skimmed." into one prose block, keeping the tool
   // after the completed sentence instead of splitting words across it, then
-  // fold consecutive tool steps into a compact expandable activity cluster.
-  return clusterConsecutiveTools(smoothInterruptedText(segments));
+  // fold contiguous thinking + non-interactive tool work into Amp-style
+  // collapsible work phases.
+  return groupWorkPhases(smoothInterruptedText(segments));
 }

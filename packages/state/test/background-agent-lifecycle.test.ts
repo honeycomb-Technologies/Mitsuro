@@ -162,3 +162,23 @@ Deno.test("processStoredMessages suppresses [BACKGROUND AGENT COMPLETE] bubbles 
   assertEquals(spawnCall?.delegated?.agents[0]?.toolCount, 5, "tool count should be populated");
   assertEquals(spawnCall?.delegated?.agents[0]?.tokens, 15595, "tokens should be populated");
 });
+
+Deno.test("processStoredMessages ignores internal pending_user wake rows", () => {
+  const messages = processStoredMessages([
+    {
+      role: "user",
+      content: [{ type: "text", text: "Run smoke test" }],
+    },
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "Smoke test passed." }],
+    },
+    {
+      role: "pending_user:proc-wake-123",
+      content: [{ type: "text", text: "[BACKGROUND PROCESS COMPLETE]\nprocess_id: abc" }],
+    },
+  ]);
+
+  assertEquals(messages.length, 2, "pending_user wake row must not appear in transcript");
+  assertEquals(messages[1]?.content, "Smoke test passed.", "final assistant reply remains intact");
+});
