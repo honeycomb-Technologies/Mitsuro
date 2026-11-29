@@ -1,5 +1,16 @@
 # mitsuro
 
+## 0.11.1 — 2026-11-29
+
+### Fixed
+
+- [ad5cd2a7](https://github.com/honeycomb-Technologies/Mitsuro/commit/ad5cd2a7925161a77bb51e69dc8f276b733c8fe4) Accept and stage the optional compatibility CLI alias binary in managed Unix release updates (`mitsuro update --apply`) instead of rejecting it as an unexpected archive member. — Thanks @BurgessTG!
+- [2de34a59](https://github.com/honeycomb-Technologies/Mitsuro/commit/2de34a593b5d18e297de9ef35c78fe63752970a4) Verify live Tailscale Serve status and allow `https://*.ts.net` CORS origins with a public `/` status page, add Desktop Connection Settings for Remote Access, Tailscale pairing links (`mitsuro://connect?...`), and safe local server restarts, verify bearer tokens in `@mitsuro/api` `bootstrapAuth()`, gracefully upgrade idle local servers on app updates and interface launch, and add `scripts/install-persistent-server.sh` for systemd user-service setup. — Thanks @BurgessTG!
+
+### Patch changes
+
+- Updated dependencies: mitsuro-core@0.11.1, mitsuro-protocol@0.11.1, mitsuro-server@0.11.1
+
 ## 0.11.0 — 2026-11-28
 
 ### Changed
