@@ -609,7 +609,20 @@ impl LayoutEngine {
         }
 
         let overlay = request.overlay.map(|overlay| {
-            let overlay_rect = centered_overlay(request.viewport, class);
+            let overlay_rect = if matches!(
+                overlay.kind,
+                crate::tui_v2::model::overlay::OverlayKind::DevicePairing
+            ) {
+                let max_w = request.viewport.width.saturating_sub(2).max(1);
+                let max_h = request.viewport.height.saturating_sub(2).max(1);
+                let width = max_w.min(104);
+                let height = max_h.min(36);
+                let x = request.viewport.x + request.viewport.width.saturating_sub(width) / 2;
+                let y = request.viewport.y + request.viewport.height.saturating_sub(height) / 2;
+                Rect::new(x, y, width, height)
+            } else {
+                centered_overlay(request.viewport, class)
+            };
             let focus = FocusTarget::Overlay {
                 overlay_id: overlay.id,
                 control_id: ControlId::new("root"),

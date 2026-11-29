@@ -35,6 +35,8 @@ pub enum OverlayKind {
     },
     /// Composer bracket attachment preview (file path, clipboard image, etc.).
     AttachmentPreview,
+    /// Confirmed QR code & comparison-code mobile device pairing modal (`/pair`).
+    DevicePairing,
 }
 
 impl OverlayKind {
@@ -52,6 +54,7 @@ impl OverlayKind {
             Self::FileArtifactInspector { .. } => "Artifact Inspector",
             Self::SubagentInspector { .. } => "Subagent",
             Self::AttachmentPreview => "Attachment",
+            Self::DevicePairing => "Pair Mobile Device",
         }
     }
 }

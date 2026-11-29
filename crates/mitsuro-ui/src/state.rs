@@ -256,6 +256,17 @@ pub enum UiCommand {
     RotateRemoteToken,
     CopyRemotePairingLink,
     RestartLocalServer,
+    RefreshDevicePairing,
+    CreateDevicePairingQr,
+    ApproveDevicePairing {
+        invitation_id: String,
+    },
+    CancelDevicePairing {
+        invitation_id: String,
+    },
+    RevokePairedDevice {
+        device_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -961,6 +972,17 @@ pub struct ServerRuntimeView {
     pub restarting: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DevicePairingView {
+    pub active_invitation: Option<mitsuro_protocol::PairingInvitationDto>,
+    pub active_qr: Option<mitsuro_protocol::QrMatrix>,
+    pub active_pair_uri: Option<String>,
+    pub pending: Vec<mitsuro_protocol::PendingDeviceDto>,
+    pub devices: Vec<mitsuro_protocol::PairedDeviceDto>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
 /// Unified Folder/Project group rendered in the collapsible sidebar tree.
 #[derive(Debug, Clone)]
 pub struct FolderGroup<'a> {
@@ -1069,6 +1091,7 @@ pub struct MitsuroUiState {
     pub server_url_input: TextEdit,
     pub server_access: Option<ServerAccessView>,
     pub server_runtime: ServerRuntimeView,
+    pub device_pairing: DevicePairingView,
     pub settings_notice: Option<String>,
 
     // Sidebar inline project add form
@@ -1214,6 +1237,7 @@ impl MitsuroUiState {
                 desktop_version: env!("CARGO_PKG_VERSION").to_string(),
                 ..ServerRuntimeView::default()
             },
+            device_pairing: DevicePairingView::default(),
             settings_notice: None,
             adding_project: false,
             new_project_name: TextEdit::new(""),

@@ -192,7 +192,10 @@ export function createLiveSyncController(deps: {
   };
 
   const syncClient = new MitsuroSyncClient({
-    getUrl: () => client.getSyncWebSocketUrl(),
+    getUrl: (signal) =>
+      typeof client.resolveSyncWebSocketUrl === "function"
+        ? client.resolveSyncWebSocketUrl(signal)
+        : client.getSyncWebSocketUrl(),
     clientId: client.getClientId(),
     surface: client.getSurface(),
     onMessage: handleMessage,

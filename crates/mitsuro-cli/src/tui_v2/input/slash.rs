@@ -18,6 +18,7 @@ pub enum SlashCommand {
     Dock,
     PlanGoal,
     Permissions,
+    Pair,
     Update,
 }
 
@@ -116,6 +117,11 @@ pub const DEFINITIONS: &[SlashDefinition] = &[
         primary: "/permissions",
         aliases: &["/perm"],
         description: "Toggle permission mode",
+    },
+    SlashDefinition {
+        primary: "/pair",
+        aliases: &["/qr", "/devices"],
+        description: "Pair a phone via QR code and manage paired devices",
     },
     SlashDefinition {
         primary: "/update",
@@ -280,6 +286,7 @@ pub fn parse(input: &str) -> SlashInput<'_> {
         "/dock" | "/plugin" | "/game" => SlashCommand::Dock,
         "/plan" | "/goal" => SlashCommand::PlanGoal,
         "/permissions" | "/perm" => SlashCommand::Permissions,
+        "/pair" | "/qr" | "/devices" => SlashCommand::Pair,
         "/update" => SlashCommand::Update,
         _ => {
             return SlashInput::Unknown { name, arguments };

@@ -38,12 +38,14 @@ use crate::AppState;
 const OUTBOUND_QUEUE_CAPACITY: usize = 512;
 const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 
-pub async fn handler(
+pub(crate) async fn handler(
+    identity: Option<axum::Extension<crate::device_access::DeviceIdentity>>,
     ws: WebSocketUpgrade,
     user: Option<CurrentUser>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state, user))
+    let guard = crate::device_access::DeviceConnectionGuard::new(&state, identity.map(|i| i.0));
+    ws.on_upgrade(move |socket| guard.run(handle_socket(socket, state, user)))
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState, user: Option<CurrentUser>) {
@@ -684,6 +686,7 @@ mod tests {
                 enabled: false,
                 token: String::new(),
             })),
+            device_access: Default::default(),
             active_agent_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             peak_rss_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             peak_virtual_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),

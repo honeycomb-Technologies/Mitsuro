@@ -3,6 +3,7 @@
 pub mod attachment_preview;
 pub mod command_palette;
 pub mod conversation;
+pub mod device_pairing;
 pub mod file_search;
 pub mod home;
 pub mod model_picker;

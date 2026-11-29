@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use mitsuro_protocol::{
-    CreateProjectRequest, EnqueueInputRequest, ProjectListResponse, QueuedInputListResponse,
-    SyncServerMessage, ThreadSearchResponse, ThreadTaskDto, ThreadTaskListResponse,
+    build_pairing_uri, CreateProjectRequest, EnqueueInputRequest, PairedDeviceDto,
+    PairingInvitationDto, PairingOverviewDto, ProjectListResponse, QrMatrix,
+    QueuedInputListResponse, SyncServerMessage, ThreadSearchResponse, ThreadTaskDto,
+    ThreadTaskListResponse,
 };
 use mitsuro_ui::{
     draft_key_for_context, ArtifactDetailView, ArtifactSummaryView, BrowseDirEntry, BrowserTabView,
@@ -761,6 +763,7 @@ pub fn spawn_worker(
                     .await;
                 let artifact_http = ArtifactHttpServer::start().await.ok().map(Arc::new);
                 let mut webview_ctrl = NativeWebViewController::new();
+                let mut pairing_poll_task: Option<tokio::task::JoinHandle<()>> = None;
 
                 // Background pre-warming (0ms impact on first paint):
                 // 1) Load AOT-cached / Cranelift-compiled `libghostty-vt` WASM so Terminal opens in < 1ms.
@@ -1387,6 +1390,276 @@ pub fn spawn_worker(
 
                     match cmd {
                         UiCommand::ConnectServer { .. } | UiCommand::RestartLocalServer => {}
+                        UiCommand::RefreshDevicePairing => {
+                            let _ = refresh_device_pairing(&client, url, &handle).await;
+                        }
+                        UiCommand::CreateDevicePairingQr => {
+                            if let Some(prev) = pairing_poll_task.take() {
+                                prev.abort();
+                            }
+                            let mut access = match client
+                                .get(format!("{url}/api/server/access"))
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    resp.json::<WireServerAccess>().await.ok()
+                                }
+                                _ => None,
+                            };
+                            if access
+                                .as_ref()
+                                .is_some_and(|a| !a.remote_access_enabled)
+                            {
+                                if let Ok(resp) = client
+                                    .patch(format!("{url}/api/server/access"))
+                                    .json(&json!({ "enabled": true }))
+                                    .send()
+                                    .await
+                                {
+                                    if resp.status().is_success() {
+                                        if let Ok(updated) = resp.json::<WireServerAccess>().await {
+                                            access = Some(updated);
+                                        }
+                                    }
+                                }
+                            }
+                            let origin = access
+                                .as_ref()
+                                .and_then(|a| {
+                                    a.remote_launch_url
+                                        .clone()
+                                        .or_else(|| a.tailscale.url.clone())
+                                })
+                                .unwrap_or_else(|| url.clone());
+                            if let Some(wire) = access {
+                                handle.update(move |s, _| {
+                                    let prev = s
+                                        .server_access
+                                        .as_ref()
+                                        .and_then(|a| a.revealed_token.clone());
+                                    s.server_access = Some(wire.into_view(prev));
+                                });
+                            }
+                            match client
+                                .post(format!("{url}/api/device-pairing/invitations"))
+                                .json(&json!({ "origin": origin }))
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    match resp.json::<PairingInvitationDto>().await {
+                                        Ok(inv) => {
+                                            let uri = build_pairing_uri(&inv.origin, &inv.secret);
+                                            match QrMatrix::encode(&uri) {
+                                                Ok(qr) => {
+                                                    let inv_id = inv.id.clone();
+                                                    let inv_exp = inv.expires_at;
+                                                    handle.update(move |s, _| {
+                                                        s.device_pairing.loading = false;
+                                                        s.device_pairing.error = None;
+                                                        s.device_pairing.active_invitation =
+                                                            Some(inv);
+                                                        s.device_pairing.active_qr = Some(qr);
+                                                        s.device_pairing.active_pair_uri =
+                                                            Some(uri);
+                                                    });
+                                                    let poll_client = client.clone();
+                                                    let poll_url = url.clone();
+                                                    let poll_handle = handle.clone();
+                                                    pairing_poll_task = Some(tokio::spawn(
+                                                        async move {
+                                                            let mut ticker = tokio::time::interval(
+                                                                Duration::from_millis(1500),
+                                                            );
+                                                            for _ in 0..90 {
+                                                                ticker.tick().await;
+                                                                let _ = refresh_device_pairing(
+                                                                    &poll_client,
+                                                                    &poll_url,
+                                                                    &poll_handle,
+                                                                )
+                                                                .await;
+                                                                let now_secs =
+                                                                    std::time::SystemTime::now()
+                                                                        .duration_since(
+                                                                            std::time::UNIX_EPOCH,
+                                                                        )
+                                                                        .map(|d| d.as_secs() as i64)
+                                                                        .unwrap_or(0);
+                                                                if now_secs >= inv_exp {
+                                                                    let expired_id = inv_id.clone();
+                                                                    poll_handle.update(move |s, _| {
+                                                                        if s.device_pairing
+                                                                            .active_invitation
+                                                                            .as_ref()
+                                                                            .is_some_and(|i| {
+                                                                                i.id == expired_id
+                                                                            })
+                                                                        {
+                                                                            s.device_pairing
+                                                                                .active_invitation =
+                                                                                None;
+                                                                            s.device_pairing
+                                                                                .active_qr = None;
+                                                                            s.device_pairing
+                                                                                .active_pair_uri =
+                                                                                None;
+                                                                        }
+                                                                    });
+                                                                    break;
+                                                                }
+                                                            }
+                                                        },
+                                                    ));
+                                                }
+                                                Err(err) => {
+                                                    handle.update(move |s, _| {
+                                                        s.device_pairing.loading = false;
+                                                        s.device_pairing.error = Some(err);
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let msg = format!("Invalid invitation payload: {err}");
+                                            handle.update(move |s, _| {
+                                                s.device_pairing.loading = false;
+                                                s.device_pairing.error = Some(msg);
+                                            });
+                                        }
+                                    }
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.device_pairing.loading = false;
+                                        s.device_pairing.error = Some(format!(
+                                            "Could not create pairing QR ({status}): {err}"
+                                        ));
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.device_pairing.loading = false;
+                                        s.device_pairing.error = Some(format!(
+                                            "Could not reach server for pairing QR: {msg}"
+                                        ));
+                                    });
+                                }
+                            }
+                        }
+                        UiCommand::ApproveDevicePairing { invitation_id } => {
+                            match client
+                                .post(format!(
+                                    "{url}/api/device-pairing/invitations/{invitation_id}/approve"
+                                ))
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    let device_name = resp
+                                        .json::<PairedDeviceDto>()
+                                        .await
+                                        .map(|d| d.name)
+                                        .unwrap_or_else(|_| "device".to_string());
+                                    if let Some(prev) = pairing_poll_task.take() {
+                                        prev.abort();
+                                    }
+                                    let cleared_id = invitation_id.clone();
+                                    handle.update(move |s, _| {
+                                        if s.device_pairing
+                                            .active_invitation
+                                            .as_ref()
+                                            .is_some_and(|i| i.id == cleared_id)
+                                        {
+                                            s.device_pairing.active_invitation = None;
+                                            s.device_pairing.active_qr = None;
+                                            s.device_pairing.active_pair_uri = None;
+                                        }
+                                        s.device_pairing.error = None;
+                                        s.settings_notice = Some(format!(
+                                            "Approved {device_name} — paired and ready."
+                                        ));
+                                    });
+                                    let _ = refresh_device_pairing(&client, url, &handle).await;
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.device_pairing.error = Some(format!(
+                                            "Could not approve device ({status}): {err}"
+                                        ));
+                                    });
+                                    let _ = refresh_device_pairing(&client, url, &handle).await;
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.device_pairing.error =
+                                            Some(format!("Approval request failed: {msg}"));
+                                    });
+                                }
+                            }
+                        }
+                        UiCommand::CancelDevicePairing { invitation_id } => {
+                            let _ = client
+                                .delete(format!(
+                                    "{url}/api/device-pairing/invitations/{invitation_id}"
+                                ))
+                                .send()
+                                .await;
+                            let cleared_id = invitation_id.clone();
+                            handle.update(move |s, _| {
+                                if s.device_pairing
+                                    .active_invitation
+                                    .as_ref()
+                                    .is_some_and(|i| i.id == cleared_id)
+                                {
+                                    s.device_pairing.active_invitation = None;
+                                    s.device_pairing.active_qr = None;
+                                    s.device_pairing.active_pair_uri = None;
+                                }
+                            });
+                            if let Some(prev) = pairing_poll_task.take() {
+                                prev.abort();
+                            }
+                            let _ = refresh_device_pairing(&client, url, &handle).await;
+                        }
+                        UiCommand::RevokePairedDevice { device_id } => {
+                            match client
+                                .delete(format!("{url}/api/device-pairing/devices/{device_id}"))
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    handle.update(|s, _| {
+                                        s.settings_notice =
+                                            Some("Paired device access revoked.".to_string());
+                                    });
+                                    let _ = refresh_device_pairing(&client, url, &handle).await;
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Failed to revoke device ({status}): {err}"
+                                        ));
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.settings_notice =
+                                            Some(format!("Failed to revoke device: {msg}"));
+                                    });
+                                }
+                            }
+                        }
                         UiCommand::SetRemoteAccess { enabled } => {
                             match client
                                 .patch(format!("{url}/api/server/access"))
@@ -2976,12 +3249,35 @@ async fn refresh_models(
     }
 }
 
+async fn refresh_device_pairing(
+    client: &reqwest::Client,
+    base_url: &str,
+    handle: &AppHandle<MitsuroUiState>,
+) -> Option<PairingOverviewDto> {
+    let resp = client
+        .get(format!("{base_url}/api/device-pairing"))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let overview = resp.json::<PairingOverviewDto>().await.ok()?;
+    let pending = overview.pending.clone();
+    let devices = overview.devices.clone();
+    handle.update(move |s, _| {
+        s.device_pairing.pending = pending;
+        s.device_pairing.devices = devices;
+    });
+    Some(overview)
+}
+
 async fn refresh_settings_data(
     client: &reqwest::Client,
     base_url: &str,
     handle: &AppHandle<MitsuroUiState>,
 ) {
-    let (creds_res, skills_res, mem_res, mcp_res, health_res, access_res, status_res) = tokio::join!(
+    let (creds_res, skills_res, mem_res, mcp_res, health_res, access_res, status_res, _) = tokio::join!(
         client.get(format!("{base_url}/api/credentials")).send(),
         client.get(format!("{base_url}/api/skills")).send(),
         client
@@ -2992,6 +3288,7 @@ async fn refresh_settings_data(
         client.get(format!("{base_url}/health")).send(),
         client.get(format!("{base_url}/api/server/access")).send(),
         client.get(format!("{base_url}/api/server/status")).send(),
+        refresh_device_pairing(client, base_url, handle),
     );
 
     let local_endpoint = is_local_url(base_url);

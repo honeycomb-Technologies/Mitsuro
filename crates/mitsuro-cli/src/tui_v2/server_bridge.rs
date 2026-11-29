@@ -193,6 +193,12 @@ pub enum TuiServerEvent {
         error: String,
     },
     SessionsRefreshed(Vec<RecentSession>),
+    DevicePairingInvitation {
+        invitation: mitsuro_protocol::PairingInvitationDto,
+    },
+    DevicePairingOverview(mitsuro_protocol::PairingOverviewDto),
+    DevicePairingNotice(String),
+    DevicePairingError(String),
 }
 
 /// Parameters for starting a server-backed chat turn from the TUI.
@@ -218,6 +224,7 @@ pub struct TuiServerBridge {
     sync_tx: mpsc::UnboundedSender<SyncCommand>,
     event_tx: mpsc::UnboundedSender<TuiServerEvent>,
     local_sse: LocalSseTracker,
+    pairing_poll_abort: Arc<Mutex<Option<AbortHandle>>>,
 }
 
 impl TuiServerBridge {
@@ -283,6 +290,7 @@ impl TuiServerBridge {
                 sync_tx,
                 event_tx,
                 local_sse: LocalSseTracker::default(),
+                pairing_poll_abort: Arc::new(Mutex::new(None)),
             },
             event_rx,
         ))
@@ -659,6 +667,279 @@ impl TuiServerBridge {
                 .json(&json!({ "title": title }))
                 .send()
                 .await;
+        });
+    }
+
+    pub fn stop_device_pairing_poll(&self) {
+        if let Ok(mut guard) = self.pairing_poll_abort.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    pub fn refresh_device_pairing(&self) {
+        let http = self.http.clone();
+        let base_url = self.base_url.clone();
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(resp) = http
+                .get(format!("{base_url}/api/device-pairing"))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(overview) = resp.json::<mitsuro_protocol::PairingOverviewDto>().await
+                    {
+                        let _ = event_tx.send(TuiServerEvent::DevicePairingOverview(overview));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Create a fresh 2-minute one-use pairing QR invitation and poll for phone claims.
+    pub fn create_device_pairing_invitation(&self) {
+        self.stop_device_pairing_poll();
+        let http = self.http.clone();
+        let base_url = self.base_url.clone();
+        let event_tx = self.event_tx.clone();
+        let poll_slot = Arc::clone(&self.pairing_poll_abort);
+        tokio::spawn(async move {
+            #[derive(Deserialize)]
+            struct AccessTailscale {
+                #[serde(default)]
+                url: Option<String>,
+            }
+            #[derive(Deserialize)]
+            struct AccessPayload {
+                #[serde(default)]
+                remote_access_enabled: bool,
+                #[serde(default)]
+                remote_launch_url: Option<String>,
+                tailscale: AccessTailscale,
+            }
+
+            let mut access = match http
+                .get(format!("{base_url}/api/server/access"))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => resp.json::<AccessPayload>().await.ok(),
+                _ => None,
+            };
+            if access.as_ref().is_some_and(|a| !a.remote_access_enabled) {
+                if let Ok(resp) = http
+                    .patch(format!("{base_url}/api/server/access"))
+                    .json(&json!({ "enabled": true }))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(updated) = resp.json::<AccessPayload>().await {
+                            access = Some(updated);
+                        }
+                    }
+                }
+            }
+            let origin = access
+                .and_then(|a| a.remote_launch_url.or(a.tailscale.url))
+                .unwrap_or_else(|| base_url.clone());
+
+            match http
+                .post(format!("{base_url}/api/device-pairing/invitations"))
+                .json(&json!({ "origin": origin }))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    match resp.json::<mitsuro_protocol::PairingInvitationDto>().await {
+                        Ok(invitation) => {
+                            let expires_at = invitation.expires_at;
+                            let _ = event_tx
+                                .send(TuiServerEvent::DevicePairingInvitation { invitation });
+                            let poll_http = http.clone();
+                            let poll_base = base_url.clone();
+                            let poll_tx = event_tx.clone();
+                            let handle = tokio::spawn(async move {
+                                let mut interval =
+                                    tokio::time::interval(Duration::from_millis(1500));
+                                for _ in 0..90 {
+                                    interval.tick().await;
+                                    if let Ok(resp) = poll_http
+                                        .get(format!("{poll_base}/api/device-pairing"))
+                                        .send()
+                                        .await
+                                    {
+                                        if resp.status().is_success() {
+                                            if let Ok(overview) = resp
+                                                .json::<mitsuro_protocol::PairingOverviewDto>()
+                                                .await
+                                            {
+                                                let _ = poll_tx.send(
+                                                    TuiServerEvent::DevicePairingOverview(overview),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    let now = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map_or(0, |d| d.as_secs() as i64);
+                                    if now >= expires_at {
+                                        break;
+                                    }
+                                }
+                            });
+                            if let Ok(mut guard) = poll_slot.lock() {
+                                if let Some(prev) = guard.replace(handle.abort_handle()) {
+                                    prev.abort();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = event_tx.send(TuiServerEvent::DevicePairingError(format!(
+                                "Invalid pairing response: {err}"
+                            )));
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    let _ = event_tx.send(TuiServerEvent::DevicePairingError(format!(
+                        "Could not create QR ({status}): {}",
+                        body.trim()
+                    )));
+                }
+                Err(err) => {
+                    let _ = event_tx.send(TuiServerEvent::DevicePairingError(format!(
+                        "Could not reach server: {err}"
+                    )));
+                }
+            }
+        });
+    }
+
+    pub fn approve_device_pairing(&self, invitation_id: String) {
+        self.stop_device_pairing_poll();
+        let http = self.http.clone();
+        let base_url = self.base_url.clone();
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            match http
+                .post(format!(
+                    "{base_url}/api/device-pairing/invitations/{invitation_id}/approve"
+                ))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let name = resp
+                        .json::<mitsuro_protocol::PairedDeviceDto>()
+                        .await
+                        .map(|d| d.name)
+                        .unwrap_or_else(|_| "device".to_owned());
+                    let _ = event_tx.send(TuiServerEvent::DevicePairingNotice(format!(
+                        "Approved {name} — device paired."
+                    )));
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    let _ = event_tx.send(TuiServerEvent::DevicePairingError(format!(
+                        "Approve failed ({status}): {}",
+                        body.trim()
+                    )));
+                }
+                Err(err) => {
+                    let _ = event_tx.send(TuiServerEvent::DevicePairingError(format!(
+                        "Approve request failed: {err}"
+                    )));
+                }
+            }
+            if let Ok(resp) = http
+                .get(format!("{base_url}/api/device-pairing"))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(overview) = resp.json::<mitsuro_protocol::PairingOverviewDto>().await
+                    {
+                        let _ = event_tx.send(TuiServerEvent::DevicePairingOverview(overview));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn cancel_device_pairing(&self, invitation_id: String) {
+        self.stop_device_pairing_poll();
+        let http = self.http.clone();
+        let base_url = self.base_url.clone();
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let _ = http
+                .delete(format!(
+                    "{base_url}/api/device-pairing/invitations/{invitation_id}"
+                ))
+                .send()
+                .await;
+            if let Ok(resp) = http
+                .get(format!("{base_url}/api/device-pairing"))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(overview) = resp.json::<mitsuro_protocol::PairingOverviewDto>().await
+                    {
+                        let _ = event_tx.send(TuiServerEvent::DevicePairingOverview(overview));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn revoke_paired_device(&self, device_id: String) {
+        let http = self.http.clone();
+        let base_url = self.base_url.clone();
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            match http
+                .delete(format!("{base_url}/api/device-pairing/devices/{device_id}"))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let _ = event_tx.send(TuiServerEvent::DevicePairingNotice(
+                        "Paired device access revoked.".to_owned(),
+                    ));
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    let _ = event_tx.send(TuiServerEvent::DevicePairingError(format!(
+                        "Revoke failed ({status}): {}",
+                        body.trim()
+                    )));
+                }
+                Err(err) => {
+                    let _ = event_tx.send(TuiServerEvent::DevicePairingError(format!(
+                        "Revoke request failed: {err}"
+                    )));
+                }
+            }
+            if let Ok(resp) = http
+                .get(format!("{base_url}/api/device-pairing"))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(overview) = resp.json::<mitsuro_protocol::PairingOverviewDto>().await
+                    {
+                        let _ = event_tx.send(TuiServerEvent::DevicePairingOverview(overview));
+                    }
+                }
+            }
         });
     }
 }
