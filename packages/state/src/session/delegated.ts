@@ -557,12 +557,20 @@ function buildSeedDelegatedAgents(
 function parseToolEnvelope(output: string): ParsedToolEnvelope | undefined {
   try {
     const parsed = JSON.parse(output) as Record<string, unknown>;
+    const unwrappedData =
+      parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data)
+        ? (parsed.data as Record<string, unknown>)
+        : parsed.result && typeof parsed.result === 'object' && !Array.isArray(parsed.result)
+          ? (parsed.result as Record<string, unknown>)
+          : parsed;
     return {
-      ok: typeof parsed.ok === 'boolean' ? parsed.ok : undefined,
-      data:
-        parsed.data && typeof parsed.data === 'object'
-          ? (parsed.data as Record<string, unknown>)
-          : parsed,
+      ok:
+        typeof parsed.ok === 'boolean'
+          ? parsed.ok
+          : typeof parsed.is_error === 'boolean'
+            ? !parsed.is_error
+            : undefined,
+      data: unwrappedData,
       error:
         parsed.error && typeof parsed.error === 'object'
           ? (parsed.error as { message?: string })
@@ -574,6 +582,217 @@ function parseToolEnvelope(output: string): ParsedToolEnvelope | undefined {
   } catch {
     return undefined;
   }
+}
+
+export interface ParsedChildCompletion {
+  childSessionId: string;
+  mode: string;
+  model: string;
+  status: string;
+  stopReason: string;
+  success: boolean;
+  toolCalls: number;
+  tokensUsed: number;
+  result: string;
+}
+
+const BACKGROUND_AGENT_COMPLETE_PREFIX = '[BACKGROUND AGENT COMPLETE]';
+
+/**
+ * Parse an internal `[BACKGROUND AGENT COMPLETE]` wake payload persisted with
+ * `role = "user"` for the LLM. UI transcripts must suppress this block as a
+ * human bubble and instead settle the corresponding `spawn_agent` entry.
+ */
+export function parseChildCompletionText(
+  text: string | null | undefined,
+): ParsedChildCompletion | undefined {
+  if (!text) return undefined;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith(BACKGROUND_AGENT_COMPLETE_PREFIX)) return undefined;
+
+  const rest = trimmed.slice(BACKGROUND_AGENT_COMPLETE_PREFIX.length);
+  const splitIdx = rest.indexOf('\n\n');
+  const headerBlock = splitIdx >= 0 ? rest.slice(0, splitIdx) : rest;
+  const bodyBlock = splitIdx >= 0 ? rest.slice(splitIdx + 2) : '';
+
+  let childSessionId = '';
+  let mode = '';
+  let model = '';
+  let status = '';
+  let stopReason = '';
+  let toolCalls = 0;
+  let tokensUsed = 0;
+
+  for (const rawLine of headerBlock.split('\n')) {
+    const line = rawLine.trim();
+    if (line.startsWith('child_session_id:')) {
+      childSessionId = line.slice('child_session_id:'.length).trim();
+    } else if (line.startsWith('mode:')) {
+      mode = line.slice('mode:'.length).trim();
+    } else if (line.startsWith('model:')) {
+      model = line.slice('model:'.length).trim();
+    } else if (line.startsWith('status:')) {
+      const raw = line.slice('status:'.length).trim();
+      const openParen = raw.indexOf('(');
+      if (openParen >= 0) {
+        status = raw.slice(0, openParen).trim();
+        stopReason = raw.slice(openParen + 1).replace(/\)\s*$/, '').trim();
+      } else {
+        status = raw;
+      }
+    } else if (line.startsWith('tool_calls:')) {
+      const parsed = Number.parseInt(line.slice('tool_calls:'.length).trim(), 10);
+      if (Number.isFinite(parsed) && parsed >= 0) toolCalls = parsed;
+    } else if (line.startsWith('tokens_used:')) {
+      const parsed = Number.parseInt(line.slice('tokens_used:'.length).trim(), 10);
+      if (Number.isFinite(parsed) && parsed >= 0) tokensUsed = parsed;
+    }
+  }
+
+  if (!childSessionId) return undefined;
+
+  let body = bodyBlock.trim();
+  if (body.startsWith('Result:')) {
+    body = body.slice('Result:'.length).trim();
+  } else if (body.startsWith('Error:')) {
+    body = body.slice('Error:'.length).trim();
+  }
+  const synthesizeIdx = body.indexOf('\n\nSynthesize these findings');
+  const result = (synthesizeIdx >= 0 ? body.slice(0, synthesizeIdx) : body).trim();
+  const normalizedStatus = status.toLowerCase();
+  const success = normalizedStatus === 'completed' || normalizedStatus === 'success';
+
+  return {
+    childSessionId,
+    mode,
+    model,
+    status: normalizedStatus || (success ? 'completed' : 'failed'),
+    stopReason,
+    success,
+    toolCalls,
+    tokensUsed,
+    result,
+  };
+}
+
+function settleSpawnAgentToolCall(
+  toolCall: ToolCall,
+  completion: ParsedChildCompletion,
+): ToolCall {
+  const kind =
+    resolveDelegatedKind(
+      toolCall.name,
+      toolCall.arguments,
+      completion.mode === 'write' ? 'build' : 'explore',
+    ) ?? 'explore';
+  const stage: DelegatedRunStage = completion.success
+    ? 'complete'
+    : completion.status === 'cancelled' || completion.stopReason === 'cancelled'
+      ? 'cancelled'
+      : 'failed';
+  const outcome: DelegatedArtifactState['outcome'] = completion.success
+    ? 'success'
+    : stage === 'cancelled'
+      ? 'cancelled'
+      : 'failed';
+  const agentName =
+    toolCall.delegated?.agents[0]?.name
+    || toolCall.delegated?.name
+    || defaultAgentName(kind, {
+      ...toolCall.arguments,
+      mode: completion.mode || toolCall.arguments?.mode,
+      model: completion.model || toolCall.arguments?.model,
+    });
+  const summary = completion.result || toolCall.delegated?.message || '';
+  return {
+    ...toolCall,
+    delegatedRunId: completion.childSessionId,
+    status: completion.success ? 'success' : 'error',
+    output: summary || toolCall.output,
+    delegated: mergeDelegatedArtifactState(toolCall.delegated, {
+      kind,
+      name: agentName,
+      delegatedRunId: completion.childSessionId,
+      stage,
+      outcome,
+      message: summary || undefined,
+      investigationSummary: summary || undefined,
+      agents: [
+        {
+          taskId: `session:${completion.childSessionId}`,
+          name: agentName,
+          status: stage === 'complete' ? 'complete' : stage === 'cancelled' ? 'cancelled' : 'failed',
+          success: completion.success,
+          toolCount: completion.toolCalls || toolCall.delegated?.agents[0]?.toolCount || 0,
+          tokens: completion.tokensUsed || toolCall.delegated?.agents[0]?.tokens || 0,
+          currentAction: summary ? summary.slice(0, 120) : undefined,
+          completionSummary: summary || undefined,
+          linesAdded: 0,
+          linesRemoved: 0,
+        },
+      ],
+      filesExamined: [],
+      errors: completion.success || !summary ? [] : [summary],
+      agentCount: 1,
+    }),
+  };
+}
+
+/**
+ * Settle the `spawn_agent` tool call matching `completion` inside a message
+ * list. Returns a new message array when a match was updated, or the original
+ * reference if nothing matched.
+ */
+export function settleBackgroundAgentInMessages(
+  messages: ChatMessage[],
+  completion: ParsedChildCompletion,
+): ChatMessage[] {
+  const matchesById = (call: ToolCall): boolean =>
+    call.delegatedRunId === completion.childSessionId
+    || call.delegated?.delegatedRunId === completion.childSessionId
+    || call.delegated?.agents.some(
+      (agent) => agent.taskId === `session:${completion.childSessionId}`,
+    ) === true;
+
+  // Pass 1: exact match by childSessionId (newest first).
+  for (let mIdx = messages.length - 1; mIdx >= 0; mIdx -= 1) {
+    const message = messages[mIdx];
+    const toolCalls = message?.toolCalls;
+    if (!toolCalls || toolCalls.length === 0) continue;
+    const tIdx = toolCalls.findIndex(matchesById);
+    if (tIdx >= 0) {
+      const nextToolCalls = [...toolCalls];
+      nextToolCalls[tIdx] = settleSpawnAgentToolCall(toolCalls[tIdx]!, completion);
+      const nextMessages = [...messages];
+      nextMessages[mIdx] = { ...message, toolCalls: nextToolCalls };
+      return nextMessages;
+    }
+  }
+
+  // Pass 2: fallback for pre-v0.11.4 persisted runs where `child_session_id`
+  // was stripped from the summarized `spawn_agent` tool_result. Match the
+  // oldest unsettled `spawn_agent` call that does not yet have a child ID.
+  for (let mIdx = 0; mIdx < messages.length; mIdx += 1) {
+    const message = messages[mIdx];
+    const toolCalls = message?.toolCalls;
+    if (!toolCalls || toolCalls.length === 0) continue;
+    const tIdx = toolCalls.findIndex(
+      (call) =>
+        call.name === 'spawn_agent'
+        && !call.delegatedRunId
+        && !call.delegated?.delegatedRunId
+        && !isTerminalDelegatedStage(call.delegated?.stage),
+    );
+    if (tIdx >= 0) {
+      const nextToolCalls = [...toolCalls];
+      nextToolCalls[tIdx] = settleSpawnAgentToolCall(toolCalls[tIdx]!, completion);
+      const nextMessages = [...messages];
+      nextMessages[mIdx] = { ...message, toolCalls: nextToolCalls };
+      return nextMessages;
+    }
+  }
+
+  return messages;
 }
 
 function conciseDelegatedOutput(
@@ -830,10 +1049,13 @@ export function parseDelegatedArtifactState(
     const childSessionId =
       typeof payload.child_session_id === 'string' && payload.child_session_id.trim()
         ? payload.child_session_id.trim()
-        : undefined;
+        : toolName === 'spawn_agent' && typeof payload.delegated_run_id === 'string' && payload.delegated_run_id.trim()
+          ? payload.delegated_run_id.trim()
+          : undefined;
     const isSpawnAgentBackground =
       payload.status === 'background_started'
-      || (payload.background === true && payload.status === 'running');
+      || (payload.background === true && payload.status === 'running')
+      || (toolName === 'spawn_agent' && payload.status === 'running');
     const spawnResponse =
       typeof payload.response === 'string' && payload.response.trim()
         ? payload.response.trim()

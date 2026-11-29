@@ -65,6 +65,45 @@ fn should_visit(entry: &DirEntry) -> bool {
     !GENERATED_DIRECTORY_NAMES.contains(&name.as_ref())
 }
 
+fn has_glob_meta(segment: &str) -> bool {
+    segment
+        .chars()
+        .any(|ch| matches!(ch, '*' | '?' | '[' | ']' | '{' | '}' | '!' | '\\'))
+}
+
+/// Extract a leading literal directory prefix from a glob pattern so large
+/// parent workspaces (e.g. `/mnt/data/Work` with pattern `lantern-leap/**`)
+/// narrow the directory walk instead of exhausting `MAX_VISITED_ENTRIES` on
+/// unrelated sibling repositories.
+fn narrow_walk_root(base_path: &Path, normalized_pattern: &str) -> PathBuf {
+    let segments: Vec<&str> = normalized_pattern
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    if segments.len() < 2 {
+        return base_path.to_path_buf();
+    }
+
+    let mut literal_prefix = PathBuf::new();
+    for segment in &segments[..segments.len() - 1] {
+        if *segment == ".." || has_glob_meta(segment) {
+            break;
+        }
+        literal_prefix.push(segment);
+    }
+
+    if literal_prefix.as_os_str().is_empty() {
+        return base_path.to_path_buf();
+    }
+
+    let candidate = base_path.join(literal_prefix);
+    if candidate.starts_with(base_path) {
+        candidate
+    } else {
+        base_path.to_path_buf()
+    }
+}
+
 fn search_files(
     base_path: &Path,
     pattern: &str,
@@ -72,14 +111,26 @@ fn search_files(
     max_visited_entries: usize,
     search_budget: Duration,
 ) -> Result<SearchOutcome, String> {
-    let matcher = GlobBuilder::new(pattern)
+    let normalized_pattern = pattern.trim_start_matches("./");
+    let matcher = GlobBuilder::new(normalized_pattern)
         .literal_separator(true)
         .backslash_escape(true)
         .build()
         .map_err(|error| format!("Invalid pattern: {error}"))?
         .compile_matcher();
 
-    let mut builder = WalkBuilder::new(base_path);
+    let walk_root = narrow_walk_root(base_path, normalized_pattern);
+    if walk_root != base_path && !walk_root.exists() {
+        return Ok(SearchOutcome {
+            matches: Vec::new(),
+            matched_count: 0,
+            visited_count: 0,
+            skipped_errors: 0,
+            stopped_reason: None,
+        });
+    }
+
+    let mut builder = WalkBuilder::new(&walk_root);
     builder
         .standard_filters(true)
         .hidden(false)
@@ -113,7 +164,7 @@ fn search_files(
         };
         visited_count += 1;
 
-        if entry.depth() == 0 {
+        if entry.path() == base_path {
             continue;
         }
         let relative_path = entry.path().strip_prefix(base_path).unwrap_or(entry.path());
@@ -325,6 +376,41 @@ mod tests {
 
         assert_eq!(outcome.stopped_reason, Some("entry_budget"));
         assert!(outcome.visited_count <= 5);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn literal_directory_prefix_narrows_walk_past_large_sibling_repos() {
+        let root = temp_dir("prefix-narrow");
+        fs::create_dir_all(root.join("aaa-huge-sibling")).unwrap();
+        for index in 0..80 {
+            fs::write(
+                root.join("aaa-huge-sibling")
+                    .join(format!("noise-{index}.txt")),
+                "",
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(root.join("lantern-leap")).unwrap();
+        fs::write(root.join("lantern-leap/art.js"), "export {}").unwrap();
+        fs::write(root.join("lantern-leap/index.html"), "<html></html>").unwrap();
+
+        // With an entry budget smaller than the sibling directory, a naive walk
+        // from `root` would exhaust the budget and return 0 matches.
+        let outcome =
+            search_files(&root, "lantern-leap/**", 100, 20, Duration::from_secs(1)).unwrap();
+
+        assert_eq!(outcome.stopped_reason, None);
+        assert!(outcome.matches.iter().any(|p| p.ends_with("lantern-leap/art.js")));
+        assert!(outcome.matches.iter().any(|p| p.ends_with("lantern-leap/index.html")));
+        assert!(outcome.visited_count < 20);
+
+        let missing =
+            search_files(&root, "nonexistent-dir/**", 100, 20, Duration::from_secs(1)).unwrap();
+        assert_eq!(missing.matched_count, 0);
+        assert_eq!(missing.visited_count, 0);
+        assert_eq!(missing.stopped_reason, None);
+
         fs::remove_dir_all(root).unwrap();
     }
 }

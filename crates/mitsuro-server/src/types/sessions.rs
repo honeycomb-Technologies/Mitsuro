@@ -230,6 +230,29 @@ pub struct SessionWithMessagesResponse {
     pub messages: Vec<MessageResponse>,
 }
 
+/// Parent-scoped summary of a contained delegated child agent session.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionChildAgentResponse {
+    pub child_session_id: String,
+    pub parent_session_id: String,
+    pub title: String,
+    pub task: String,
+    pub mode: String,
+    pub model: String,
+    pub background: bool,
+    pub worktree: bool,
+    /// Lifecycle status: "running" | "completed" | "failed" | "cancelled"
+    pub status: String,
+    pub current_tool: Option<String>,
+    pub tool_calls: usize,
+    pub tokens_used: usize,
+    pub started_at_ms: Option<u64>,
+    pub finished_at_ms: Option<u64>,
+    pub stop_reason: Option<String>,
+    pub summary: Option<String>,
+    pub updated_at: String,
+}
+
 /// Agent execution state for a session
 #[derive(Serialize)]
 pub struct SessionStateResponse {

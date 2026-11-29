@@ -12,6 +12,7 @@ import type { SessionType } from "@mitsuro/api";
 
 import { ChatTranscript } from "../chat/ChatTranscript";
 import { PlanTracker } from "../chat/PlanTracker";
+import { SessionAgentsDock } from "../chat/SessionAgentsDock";
 import { MitsuroWordmark } from "../brand";
 import { useSessionStore } from "../../hooks/useStores";
 import { useThemeContext } from "../../hooks/useTheme";
@@ -85,6 +86,7 @@ function ActiveConversationSurfaceComponent({
     useShallow((state) => ({
       sessionId: state.sessionId,
       messages: state.messages,
+      childAgents: state.childAgents,
       isStreaming: state.isStreaming,
       isThinking: state.isThinking,
       error: state.error,
@@ -98,6 +100,7 @@ function ActiveConversationSurfaceComponent({
 
   const sessionId = sessionView.sessionId ?? null;
   const messages = sessionView.messages ?? [];
+  const childAgents = sessionView.childAgents ?? [];
   const isStreaming = sessionView.isStreaming ?? false;
   const isThinking = sessionView.isThinking ?? false;
   const isLoading = sessionView.isLoading ?? false;
@@ -118,14 +121,19 @@ function ActiveConversationSurfaceComponent({
   }), [sessionId, messageCount, tailId, tailRole, isStreaming, isThinking]);
   const showTranscriptError = Boolean(error) && showErrorBanner;
   const [planTrackerHeight, setPlanTrackerHeight] = useState(0);
+  const [agentsDockHeight, setAgentsDockHeight] = useState(0);
   const [planTrackerMounted, setPlanTrackerMounted] = useState(
     !hidePlanTracker,
   );
   const planTrackerOpacity = useRef(
     new Animated.Value(hidePlanTracker ? 0 : 1),
   ).current;
-  const planTrackerGap = planTrackerHeight > 0 ? 10 : 0;
-  const conversationBottomPadding = bottomPadding + planTrackerHeight +
+  const floatingDockHeight =
+    planTrackerHeight +
+    agentsDockHeight +
+    (planTrackerHeight > 0 && agentsDockHeight > 0 ? 8 : 0);
+  const planTrackerGap = floatingDockHeight > 0 ? 10 : 0;
+  const conversationBottomPadding = bottomPadding + floatingDockHeight +
     planTrackerGap;
   // Keep collapsed goal/plan chips out of the Agent FAB column so the
   // accordion can sit in its original right/bottom alignment.
@@ -136,7 +144,10 @@ function ActiveConversationSurfaceComponent({
   }, [showPlanTracker]);
 
   useEffect(() => {
-    if (hidePlanTracker) setPlanTrackerHeight(0);
+    if (hidePlanTracker) {
+      setPlanTrackerHeight(0);
+      setAgentsDockHeight(0);
+    }
   }, [hidePlanTracker]);
 
   useEffect(() => {
@@ -185,7 +196,7 @@ function ActiveConversationSurfaceComponent({
         hideJumpToLatest={hideJumpToLatest}
       />
 
-      {showPlanTracker && planTrackerMounted
+      {planTrackerMounted
         ? (
           <Animated.View
             pointerEvents={hidePlanTracker ? "none" : "box-none"}
@@ -195,15 +206,26 @@ function ActiveConversationSurfaceComponent({
               right: planTrackerRightInset,
               bottom: bottomPadding + 8,
               zIndex: 40,
+              gap: 8,
               opacity: planTrackerOpacity,
             }}
           >
-            <PlanTracker
-              sessionType={sessionType}
+            <SessionAgentsDock
+              sessionId={sessionId}
+              childAgents={childAgents}
+              messages={messages}
               onHeightChange={hidePlanTracker
                 ? undefined
-                : setPlanTrackerHeight}
+                : setAgentsDockHeight}
             />
+            {showPlanTracker ? (
+              <PlanTracker
+                sessionType={sessionType}
+                onHeightChange={hidePlanTracker
+                  ? undefined
+                  : setPlanTrackerHeight}
+              />
+            ) : null}
           </Animated.View>
         )
         : null}

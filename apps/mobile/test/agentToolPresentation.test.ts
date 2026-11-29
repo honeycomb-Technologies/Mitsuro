@@ -1,4 +1,6 @@
-import { presentTool } from "../components/chat/toolPresentation";
+import { isHiddenToolCall, presentTool } from "../components/chat/toolPresentation.ts";
+import { assistantVisualSegments } from "../components/chat/assistantRenderPlan.ts";
+import { buildSessionAgentsDockModel } from "../components/chat/sessionAgentsDockModel.ts";
 
 declare const Deno: {
   test(name: string, fn: () => void | Promise<void>): void;
@@ -130,4 +132,137 @@ Deno.test("web_search, web_fetch, and tool_search classify into clean exploratio
   assertEquals(webFetch.summary, "https://docs.rs/axum", "web_fetch should show url");
   assertEquals(toolSearch.family, "search", "tool_search must use search family");
   assertEquals(toolSearch.label, "tool search", "tool_search label should be readable");
+});
+
+Deno.test("tool_search formats action/tool cleanly without leaking raw JSON and hides internal workspace plumbing", () => {
+  const describeInternal = {
+    id: "ts-int-1",
+    name: "tool_search",
+    arguments: { action: "describe", tool: "set_workspace_context" },
+    output: '{"data":{"allowed_in_plan_mode":true}}',
+    status: "success" as const,
+  };
+  assertEquals(
+    isHiddenToolCall(describeInternal),
+    true,
+    "internal set_workspace_context tool_search should be hidden from transcript",
+  );
+
+  const describeReal = presentTool({
+    id: "ts-real-1",
+    name: "tool_search",
+    arguments: { action: "describe", tool: "git_diff" },
+    output: '{"data":{"description":"Show diff"}}',
+    status: "success",
+  });
+  assertEquals(
+    describeReal.summary,
+    "describe git_diff",
+    "tool_search describe must show action and tool name instead of raw JSON",
+  );
+});
+
+Deno.test("assistantVisualSegments condenses mixed tool steps and hides internal tool_search", () => {
+  const segments = assistantVisualSegments(
+    {
+      id: "asst-1",
+      role: "assistant",
+      content: "Done building.",
+      toolCalls: [
+        {
+          id: "t1",
+          name: "tool_search",
+          arguments: { action: "execute", tool: "set_workspace_context" },
+          status: "success",
+        },
+        {
+          id: "t2",
+          name: "spawn_agent",
+          arguments: { task: "Create art.js", mode: "write", background: true },
+          status: "running",
+        },
+        {
+          id: "t3",
+          name: "write",
+          arguments: { file_path: "/work/lantern-leap/game.js" },
+          status: "success",
+        },
+        {
+          id: "t4",
+          name: "bash",
+          arguments: { command: "node --check game.js" },
+          status: "success",
+        },
+      ],
+      renderParts: [
+        { type: "tool", id: "tool-t1", toolCallId: "t1" },
+        { type: "tool", id: "tool-t2", toolCallId: "t2" },
+        { type: "tool", id: "tool-t3", toolCallId: "t3" },
+        { type: "tool", id: "tool-t4", toolCallId: "t4" },
+        { type: "text", id: "text-0", content: "Done building." },
+      ],
+    },
+    true,
+    false,
+  );
+
+  assertEquals(segments.length, 2, "all 3 visible tools should condense into 1 cluster + 1 text segment");
+  assertEquals(segments[0]?.type, "exploration", "first segment should be condensed tool cluster");
+  if (segments[0]?.type === "exploration") {
+    assertEquals(segments[0].tools.length, 3, "internal tool_search should be filtered out");
+  }
+});
+
+Deno.test("buildSessionAgentsDockModel merges live children with counter and running-first ordering", () => {
+  const dock = buildSessionAgentsDockModel(
+    [
+      {
+        child_session_id: "child-done",
+        parent_session_id: "parent-1",
+        title: "Build index.html",
+        task: "Build index.html",
+        mode: "write",
+        model: "inherit",
+        background: true,
+        worktree: false,
+        status: "completed",
+        current_tool: null,
+        tool_calls: 9,
+        tokens_used: 21188,
+        started_at_ms: 1000,
+        finished_at_ms: 2000,
+        stop_reason: "completed",
+        summary: "Updated index.html",
+        updated_at: "2026-11-29T08:06:44Z",
+      },
+      {
+        child_session_id: "child-live",
+        parent_session_id: "parent-1",
+        title: "Create art.js",
+        task: "Create art.js",
+        mode: "write",
+        model: "inherit",
+        background: true,
+        worktree: false,
+        status: "running",
+        current_tool: "write",
+        tool_calls: 5,
+        tokens_used: 15595,
+        started_at_ms: 1100,
+        finished_at_ms: null,
+        stop_reason: null,
+        summary: null,
+        updated_at: "2026-11-29T08:07:25Z",
+      },
+    ],
+    [],
+  );
+
+  assertEquals(dock?.totalCount, 2, "both children should be tracked");
+  assertEquals(dock?.runningCount, 1, "1 child should be running");
+  assertEquals(dock?.completedCount, 1, "1 child should be completed");
+  assertEquals(dock?.totalToolCalls, 14, "tool count should aggregate across children");
+  assertEquals(dock?.agents[0]?.childSessionId, "child-live", "running agent should sort first");
+  assertEquals(dock?.headline, "1 agent running", "headline should show active count");
+  assertEquals(dock?.counterLabel, "1/2 · 14 tools", "counter should show active ratio + tools");
 });

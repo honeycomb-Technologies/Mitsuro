@@ -36,6 +36,10 @@ export interface SessionsStoreState {
   selectSession: (id: string) => Promise<void>;
 }
 
+function isDelegatedChildSessionItem(session: Pick<SessionListItem, 'parent_session_id' | 'title'>): boolean {
+  return Boolean(session.parent_session_id) && /^Agent:\s/i.test(session.title ?? '');
+}
+
 function sessionsListSignature(sessions: SessionListItem[]): string {
   // Cheap structural fingerprint so soft polls do not replace identical arrays
   // and re-render every closed drawer / shell consumer.
@@ -88,7 +92,11 @@ export function createSessionsStore(
 
   const applyPendingToList = (sessions: SessionListItem[]): SessionListItem[] =>
     sessions
-      .filter((session) => !pendingRemovedIds.has(session.id))
+      .filter(
+        (session) =>
+          !pendingRemovedIds.has(session.id)
+          && !isDelegatedChildSessionItem(session),
+      )
       .map((session) => {
         if (!pendingArchiveById.has(session.id)) {
           return session;
@@ -207,7 +215,7 @@ export function createSessionsStore(
     },
 
     upsertSession(session: SessionListItem) {
-      if (pendingRemovedIds.has(session.id)) {
+      if (pendingRemovedIds.has(session.id) || isDelegatedChildSessionItem(session)) {
         return;
       }
       bumpListGeneration();

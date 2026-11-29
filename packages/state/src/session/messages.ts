@@ -4,7 +4,12 @@ import {
   MAX_MESSAGE_CONTENT_LENGTH,
   SUPPORTED_IMAGE_MIME_TYPES,
 } from './constants';
-import { formatToolOutputForDisplay, parseDelegatedArtifactState } from './delegated';
+import {
+  formatToolOutputForDisplay,
+  parseChildCompletionText,
+  parseDelegatedArtifactState,
+  settleBackgroundAgentInMessages,
+} from './delegated';
 import { buildStoredMessageId } from './transient';
 import type {
   Attachment,
@@ -222,13 +227,15 @@ function applyStoredContentBlock(
       block.input,
     );
     const status: ToolCall['status'] = toolResult
-      ? delegated?.outcome === 'partial'
-        ? 'partial'
-        : delegated?.outcome === 'failed' || delegated?.outcome === 'cancelled'
-          ? 'error'
-          : toolResult.isError
+      ? delegated?.stage === 'running' && !toolResult.isError
+        ? 'running'
+        : delegated?.outcome === 'partial'
+          ? 'partial'
+          : delegated?.outcome === 'failed' || delegated?.outcome === 'cancelled'
             ? 'error'
-            : 'success'
+            : toolResult.isError
+              ? 'error'
+              : 'success'
       : 'pending';
     parsed.toolCalls.push({
       id: block.id,
@@ -331,6 +338,20 @@ function appendParsedStoredMessage(
   const hasAttachments = (parsed.attachments?.length ?? 0) > 0;
   const hasCitations = parsed.renderParts?.some((part) => part.type === 'text' && part.citations?.length);
   if (!hasContent && !hasThinking && !hasToolCalls && !hasAttachments && !hasCitations) return;
+
+  // Internal `[BACKGROUND AGENT COMPLETE]` wakes are persisted as `role = "user"`
+  // for the LLM. Never project them as human chat bubbles; settle the matching
+  // `spawn_agent` tool call instead.
+  if (parsed.role === 'user' && !hasAttachments && !hasToolCalls && hasContent) {
+    const completion = parseChildCompletionText(parsed.content);
+    if (completion) {
+      const settled = settleBackgroundAgentInMessages(result, completion);
+      if (settled !== result) {
+        result.splice(0, result.length, ...settled);
+      }
+      return;
+    }
+  }
 
   if (previousByFingerprint.size > 0) {
     const fingerprint = messageStabilityFingerprint(parsed);

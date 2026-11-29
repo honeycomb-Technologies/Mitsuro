@@ -5742,8 +5742,44 @@ fn apply_sse_event(
         }
         "steering_injected" => {
             if let Some(msg) = event.get("message").and_then(Value::as_str) {
-                let text = msg.to_string();
-                selected.update(move |s, _| s.push_steered_user_message(&text));
+                if let Some(completion) = crate::projection::parse_child_completion_text(msg) {
+                    let id = completion.child_session_id.clone();
+                    let agent_type = if completion.mode.is_empty() {
+                        "agent".to_string()
+                    } else {
+                        completion.mode.clone()
+                    };
+                    let success = completion.success;
+                    let summary = completion.result.clone();
+                    let meta = if completion.tool_calls > 0 {
+                        format!(
+                            "{} · {} tools",
+                            if success { "done" } else { "failed" },
+                            completion.tool_calls
+                        )
+                    } else if success {
+                        "done".to_string()
+                    } else {
+                        "failed".to_string()
+                    };
+                    selected.update(move |s, _| {
+                        s.update_tool_call_with(&id, &agent_type, |tool| {
+                            tool.family = ToolFamily::Agent;
+                            tool.status = if success {
+                                ToolCallStatus::Completed
+                            } else {
+                                ToolCallStatus::Failed
+                            };
+                            if !summary.is_empty() {
+                                tool.output = Some(summary);
+                            }
+                            tool.meta = Some(meta);
+                        });
+                    });
+                } else {
+                    let text = msg.to_string();
+                    selected.update(move |s, _| s.push_steered_user_message(&text));
+                }
             }
         }
         "user_message" => {

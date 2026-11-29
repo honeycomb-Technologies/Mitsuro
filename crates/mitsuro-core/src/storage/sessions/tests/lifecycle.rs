@@ -534,3 +534,100 @@ fn test_delete_session() {
 
     assert!(session.is_none(), "Session should be deleted");
 }
+
+#[test]
+fn delegated_child_sessions_stay_isolated_from_top_level_lists_and_cascade_on_parent_delete() {
+    let (db, _temp) = create_test_db();
+    let user_id = "subagent-user";
+    create_test_user(&db, user_id);
+    let manager = SessionManager::new(db);
+
+    let parent_id = manager
+        .create_session_for_user_with_config(
+            "Main thread",
+            Some("gpt-5"),
+            Some("/tmp/project-a"),
+            Some("/tmp/project-a"),
+            WorkspaceMode::Selected,
+            Some(user_id),
+            None,
+            SessionType::Code,
+        )
+        .expect("create parent");
+
+    let child_id = manager
+        .create_child_session(
+            Some(&parent_id),
+            "Agent: Build art.js",
+            Some("gpt-5"),
+            Some("/tmp/project-a"),
+            Some("/tmp/project-a"),
+            WorkspaceMode::Selected,
+            Some(user_id),
+            PermissionMode::Autonomous,
+        )
+        .expect("create child");
+    manager
+        .set_agent_state(&child_id, "streaming")
+        .expect("mark child streaming");
+
+    let pinch_ctx = empty_pinch_context(&parent_id);
+    let pinched_id = manager
+        .create_linked_session(
+            "Continued thread",
+            &parent_id,
+            &pinch_ctx,
+            Some("gpt-5"),
+            Some("/tmp/project-a"),
+            None,
+            PermissionMode::Autonomous,
+        )
+        .expect("create pinch continuation");
+
+    assert!(manager.is_delegated_child_session(&child_id).unwrap());
+    assert!(!manager.is_delegated_child_session(&parent_id).unwrap());
+    assert!(!manager.is_delegated_child_session(&pinched_id).unwrap());
+
+    let listed_ids: Vec<String> = manager
+        .list_sessions_for_user(None, Some(user_id))
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(listed_ids.contains(&parent_id));
+    assert!(listed_ids.contains(&pinched_id));
+    assert!(
+        !listed_ids.contains(&child_id),
+        "delegated child must never appear in top-level session list"
+    );
+
+    let all_including_archived: Vec<String> = manager
+        .list_sessions_for_user_including_archived(None, Some(user_id))
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(!all_including_archived.contains(&child_id));
+
+    let active_ids: Vec<String> = manager
+        .list_active_sessions()
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert!(!active_ids.contains(&child_id));
+
+    let children = manager.list_child_sessions(&parent_id).unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].id, child_id);
+
+    // Deleting parent must cascade-delete delegated children while preserving
+    // standalone pinch continuations.
+    manager.delete_session(&parent_id).unwrap();
+    assert!(manager.get_session(&child_id).unwrap().is_none());
+    let preserved_pinch = manager
+        .get_session(&pinched_id)
+        .unwrap()
+        .expect("pinch target should survive parent delete");
+    assert_eq!(preserved_pinch.parent_session_id, None);
+}

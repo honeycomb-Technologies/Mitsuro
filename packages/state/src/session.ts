@@ -6,7 +6,10 @@ export { processStoredMessages } from './session/messages';
 export * from './session/queuedSuccessorRecovery';
 export {
   createDelegatedArtifactState,
+  parseChildCompletionText,
   resolveDelegatedKind,
+  settleBackgroundAgentInMessages,
+  type ParsedChildCompletion,
 } from './session/delegated';
 export {
   cycleThinkingLevel,

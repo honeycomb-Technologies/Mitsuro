@@ -430,15 +430,20 @@ pub(super) async fn update_session(
         .get_session(&id)?
         .ok_or_else(|| AppError::Internal("Failed to fetch updated session".to_string()))?;
 
-    let owner_user_id = current_user_id(user.as_ref()).map(ToOwned::to_owned);
-    let has_draft = state
-        .sync_hub
-        .has_non_empty_draft(&state.db_pool, &id, owner_user_id.as_deref())
-        .await;
-    state.sync_hub.emit_session_updated(
-        owner_user_id,
-        crate::sync_hub::session_info_to_sync_summary(&session, has_draft),
-    );
+    if !session_manager
+        .is_delegated_child_session(&id)
+        .unwrap_or(false)
+    {
+        let owner_user_id = current_user_id(user.as_ref()).map(ToOwned::to_owned);
+        let has_draft = state
+            .sync_hub
+            .has_non_empty_draft(&state.db_pool, &id, owner_user_id.as_deref())
+            .await;
+        state.sync_hub.emit_session_updated(
+            owner_user_id,
+            crate::sync_hub::session_info_to_sync_summary(&session, has_draft),
+        );
+    }
 
     Ok(Json(SessionResponse::from(session)))
 }

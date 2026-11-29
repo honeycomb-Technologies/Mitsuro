@@ -98,6 +98,7 @@ fn summarize_agent(parsed: &Value, is_error: bool) -> String {
         .unwrap_or("completed");
     let run_id = payload
         .get("delegated_run_id")
+        .or_else(|| payload.get("child_session_id"))
         .and_then(Value::as_str)
         .or_else(|| {
             run.and_then(|run| run.get("delegated_run_id"))
@@ -109,6 +110,7 @@ fn summarize_agent(parsed: &Value, is_error: bool) -> String {
     let detail = payload
         .get("investigation_summary")
         .or_else(|| payload.get("findings"))
+        .or_else(|| payload.get("response"))
         .or_else(|| payload.get("message"))
         .or_else(|| run.and_then(|run| run.get("human_review")))
         .or_else(|| {
@@ -204,7 +206,25 @@ fn summarize_agent_payload(payload: &Value) -> Value {
         "stage": payload.get("stage").and_then(Value::as_str),
         "terminal": payload.get("terminal").and_then(Value::as_bool),
         "timed_out": payload.get("timed_out").and_then(Value::as_bool),
-        "delegated_run_id": payload.get("delegated_run_id").and_then(Value::as_str),
+        "background": payload.get("background").and_then(Value::as_bool),
+        "child_session_id": payload.get("child_session_id").and_then(Value::as_str),
+        "mode": payload.get("mode").and_then(Value::as_str),
+        "model": payload.get("model").and_then(Value::as_str),
+        "stop_reason": payload.get("stop_reason").and_then(Value::as_str),
+        "tool_calls": payload.get("tool_calls").and_then(Value::as_u64),
+        "tokens_used": payload.get("tokens_used").and_then(Value::as_u64),
+        "response": payload
+            .get("response")
+            .and_then(Value::as_str)
+            .map(|value| truncate_utf8_head_tail(
+                value,
+                MAX_AGENT_FINDINGS_HEAD_CHARS,
+                MAX_AGENT_FINDINGS_TAIL_CHARS,
+            )),
+        "delegated_run_id": payload
+            .get("delegated_run_id")
+            .or_else(|| payload.get("child_session_id"))
+            .and_then(Value::as_str),
         "resumed_from_run_id": payload.get("resumed_from_run_id").and_then(Value::as_str),
         "agent_type": payload.get("agent_type").and_then(Value::as_str),
         "name": payload.get("name").and_then(Value::as_str),

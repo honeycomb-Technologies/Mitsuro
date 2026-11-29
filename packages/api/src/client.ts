@@ -59,6 +59,7 @@ import type {
 	Schedule,
 	ScheduleListResponse,
 	ServerAccessResponse,
+	SessionChildAgentResponse,
 	SessionDraftDto,
 	SessionPresenceResponse,
 	SessionResponse,
@@ -755,6 +756,25 @@ export class MitsuroClient {
 
 	async deleteSession(id: string): Promise<void> {
 		await this.request(`/sessions/${id}`, { method: "DELETE" });
+	}
+
+	async getSessionChildren(
+		id: string,
+		options?: { signal?: AbortSignal },
+	): Promise<SessionChildAgentResponse[]> {
+		try {
+			return await this.request(`/sessions/${id}/children`, {
+				signal: options?.signal,
+			});
+		} catch (error) {
+			if (
+				error instanceof Error &&
+				/\b404\b/.test(error.message)
+			) {
+				return [];
+			}
+			throw error;
+		}
 	}
 
 	async getSessionState(

@@ -2,6 +2,7 @@
 
 mod approvals;
 mod cancellation;
+mod children;
 mod continuity;
 mod control;
 mod crud;
@@ -24,6 +25,7 @@ use mitsuro_core::SessionManager;
 
 use self::approvals::tool_approval_for_session;
 use self::cancellation::cancel_session;
+use self::children::list_session_children;
 use self::continuity::{
     delete_session_draft, get_session_draft, get_workspace_continuity, put_session_draft,
 };
@@ -73,6 +75,7 @@ pub fn router() -> Router<AppState> {
                 .delete(delete_session_draft),
         )
         .route("/:id/state", get(get_session_state))
+        .route("/:id/children", get(list_session_children))
         .route("/:id/stream", get(observe_agent_stream))
         .route("/:id/workflow", get(get_workflow))
         .route("/:id/workflow/commands", post(execute_workflow_command))

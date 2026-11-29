@@ -77,6 +77,20 @@ export function isHiddenToolName(name: string): boolean {
   return HIDDEN_TOOL_NAMES.has(name);
 }
 
+export function isHiddenToolCall(toolCall: ToolCall): boolean {
+  if (HIDDEN_TOOL_NAMES.has(toolCall.name)) {
+    return true;
+  }
+  if (toolCall.name.toLowerCase() === "tool_search" && toolCall.status !== "error") {
+    const args = toolCall.arguments ?? {};
+    const targetTool = firstString(args.tool, args.name, args.query);
+    if (targetTool && HIDDEN_TOOL_NAMES.has(targetTool.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isExplorationToolName(name: string): boolean {
   return EXPLORATION_TOOL_NAMES.has(name.toLowerCase());
 }
@@ -322,11 +336,27 @@ function buildSummary(
   }
 
   if (family === "search") {
-    return (
-      firstString(args.pattern, args.path, args.query) ||
-      toolCall.output?.split("\n")[0] ||
-      "results"
-    );
+    if (toolCall.name.toLowerCase() === "tool_search") {
+      const targetTool = firstString(args.tool, args.name);
+      const action = firstString(args.action);
+      const query = firstString(args.query);
+      if (targetTool) {
+        return action && action !== "search" ? `${action} ${targetTool}` : targetTool;
+      }
+      if (query) return query;
+      return action || "tools";
+    }
+    const primary = firstString(args.pattern, args.path, args.query);
+    if (primary) return primary;
+    const outputFirstLine = toolCall.output?.split("\n")[0]?.trim();
+    if (
+      outputFirstLine &&
+      !outputFirstLine.startsWith("{") &&
+      !outputFirstLine.startsWith("[")
+    ) {
+      return outputFirstLine;
+    }
+    return "results";
   }
 
   if (family === "explore") {

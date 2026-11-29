@@ -18,8 +18,10 @@ import {
 	createDelegatedArtifactState,
 	formatToolOutputForDisplay,
 	mergeDelegatedArtifactState,
+	parseChildCompletionText,
 	parseDelegatedArtifactState,
 	resolveDelegatedKind,
+	settleBackgroundAgentInMessages,
 } from "./delegated";
 import {
 	createChatMessageId,
@@ -59,6 +61,7 @@ interface StreamCallbackDependencies {
 	onSessionOwnershipChange?: (sessionId: string) => void;
 	onFirstEvent?: () => void;
 	onDelegationEvent?: () => void;
+	onChildAgentsChanged?: () => void;
 	onWorkerResponseBoundaryChange?: (
 		boundary:
 			| { sessionId: string; runId: string }
@@ -157,6 +160,7 @@ export function createStreamCallbacks(
 		onSessionOwnershipChange,
 		onFirstEvent,
 		onDelegationEvent,
+		onChildAgentsChanged,
 		onWorkerResponseBoundaryChange,
 		deferCanonicalReload,
 		consumeCanonicalReload,
@@ -578,6 +582,41 @@ export function createStreamCallbacks(
 					|| call.delegated?.delegatedRunId === delegatedRunId
 					|| (call.name === "spawn_agent" && call.status === "running"),
 			);
+			const nowIso = new Date().toISOString();
+			const parentId = ownedSessionId ?? get().sessionId ?? "";
+			const nextChild: import("@mitsuro/api").SessionChildAgentResponse = {
+				child_session_id: delegatedRunId,
+				parent_session_id: parentId,
+				title: description.trim() || `${agentType} agent`,
+				task: description.trim() || `${agentType} agent`,
+				mode: agentType === "write" ? "write" : "read",
+				model: "inherit",
+				background: true,
+				worktree: false,
+				status: "running",
+				current_tool: null,
+				tool_calls: 0,
+				tokens_used: 0,
+				started_at_ms: Date.now(),
+				finished_at_ms: null,
+				stop_reason: null,
+				summary: null,
+				updated_at: nowIso,
+			};
+			set((state) => {
+				const existing = state.childAgents ?? [];
+				const idx = existing.findIndex(
+					(item) => item.child_session_id === delegatedRunId,
+				);
+				const updatedChildren =
+					idx >= 0
+						? existing.map((item, i) =>
+							i === idx ? { ...item, ...nextChild } : item,
+						)
+						: [nextChild, ...existing];
+				return { childAgents: updatedChildren };
+			});
+			onChildAgentsChanged?.();
 			if (targetIndex < 0) return;
 			const target = toolCalls[targetIndex];
 			const kind = resolveDelegatedKind(
@@ -619,6 +658,44 @@ export function createStreamCallbacks(
 		onAgentBackgroundCompleted: (delegatedRunId, agentType, success, summary) => {
 			noteFirstEvent();
 			flushPendingDeltas();
+			const settledStatus = success ? "completed" : "failed";
+			set((state) => {
+				const existing = state.childAgents ?? [];
+				const idx = existing.findIndex(
+					(item) => item.child_session_id === delegatedRunId,
+				);
+				const updatedChildren =
+					idx >= 0
+						? existing.map((item, i) =>
+							i === idx
+								? {
+									...item,
+									status: settledStatus as "completed" | "failed",
+									current_tool: null,
+									finished_at_ms: Date.now(),
+									summary: summary || item.summary,
+									updated_at: new Date().toISOString(),
+								}
+								: item,
+						)
+						: existing;
+				const settledMessages = settleBackgroundAgentInMessages(state.messages, {
+					childSessionId: delegatedRunId,
+					mode: agentType,
+					model: "",
+					status: settledStatus,
+					stopReason: "",
+					success,
+					toolCalls: existing[idx]?.tool_calls ?? 0,
+					tokensUsed: existing[idx]?.tokens_used ?? 0,
+					result: summary,
+				});
+				return {
+					childAgents: updatedChildren,
+					...(settledMessages !== state.messages ? { messages: settledMessages } : {}),
+				};
+			});
+			onChildAgentsChanged?.();
 			const toolCalls = ref.current.toolCalls || [];
 			const targetIndex = toolCalls.findLastIndex(
 				(call) =>
@@ -823,6 +900,47 @@ export function createStreamCallbacks(
 
 		onSteeringInjected: (pendingId, message) => {
 			flushPendingDeltas();
+			const completion = parseChildCompletionText(message);
+			if (completion) {
+				const settledStatus: "completed" | "failed" | "cancelled" = completion.success
+					? "completed"
+					: completion.status === "cancelled" || completion.stopReason === "cancelled"
+						? "cancelled"
+						: "failed";
+				set((state) => {
+					const settledMessages = settleBackgroundAgentInMessages(
+						state.messages,
+						completion,
+					);
+					const existing = state.childAgents ?? [];
+					const idx = existing.findIndex(
+						(item) => item.child_session_id === completion.childSessionId,
+					);
+					const updatedChildren =
+						idx >= 0
+							? existing.map((item, i) =>
+								i === idx
+									? {
+										...item,
+										status: settledStatus,
+										current_tool: null,
+										tool_calls: Math.max(item.tool_calls, completion.toolCalls),
+										tokens_used: Math.max(item.tokens_used, completion.tokensUsed),
+										finished_at_ms: item.finished_at_ms ?? Date.now(),
+										summary: completion.result || item.summary,
+										updated_at: new Date().toISOString(),
+									}
+									: item,
+							)
+							: existing;
+					return {
+						childAgents: updatedChildren,
+						...(settledMessages !== state.messages ? { messages: settledMessages } : {}),
+					};
+				});
+				onChildAgentsChanged?.();
+				return;
+			}
 			const id = pendingId
 				? `user-steering-${pendingId}`
 				: createChatMessageId("user-steering");

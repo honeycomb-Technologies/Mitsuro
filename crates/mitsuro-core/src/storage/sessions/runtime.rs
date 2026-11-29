@@ -10,6 +10,7 @@ const LIST_ACTIVE_SESSIONS_SQL_ALL: &str =
             agent_state, pinned_at, archived_at, agent_started_at, agent_last_event_at
              FROM sessions
              WHERE agent_state != 'idle'
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
                AND NOT EXISTS (
                    SELECT 1 FROM hive_group_worker_lanes lane
                    WHERE lane.session_id = sessions.id
@@ -20,6 +21,7 @@ const LIST_ACTIVE_SESSIONS_SQL_BY_USER: &str =
             agent_state, pinned_at, archived_at, agent_started_at, agent_last_event_at
              FROM sessions
              WHERE agent_state != 'idle' AND user_id = ?1
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
                AND NOT EXISTS (
                    SELECT 1 FROM hive_group_worker_lanes lane
                    WHERE lane.session_id = sessions.id
