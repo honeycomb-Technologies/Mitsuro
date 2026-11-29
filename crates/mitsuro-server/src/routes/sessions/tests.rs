@@ -2534,16 +2534,19 @@ async fn list_sessions_hides_children_and_children_endpoint_merges_live_and_pers
 
     // Register live telemetry for `live_child_id`.
     let cancel = AgentCancellation::new().child_token();
-    state.tool_registry.child_agent_registry().register_with_meta(
-        live_child_id.clone(),
-        Some(parent_id.clone()),
-        "Build art.js".to_string(),
-        mitsuro_core::agent::SpawnAgentMode::Write,
-        mitsuro_core::agent::SpawnAgentModel::Inherit,
-        true,
-        false,
-        cancel,
-    );
+    state
+        .tool_registry
+        .child_agent_registry()
+        .register_with_meta(
+            live_child_id.clone(),
+            Some(parent_id.clone()),
+            "Build art.js".to_string(),
+            mitsuro_core::agent::SpawnAgentMode::Write,
+            mitsuro_core::agent::SpawnAgentModel::Inherit,
+            true,
+            false,
+            cancel,
+        );
     state.tool_registry.child_agent_registry().record_activity(
         &live_child_id,
         Some(Some("write".to_string())),

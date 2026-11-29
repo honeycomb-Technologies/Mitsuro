@@ -780,8 +780,14 @@ mod tests {
             result.get("delegated_run_id").and_then(Value::as_str),
             Some("3655483a-5067-4de3-a753-40590278ea1b")
         );
-        assert_eq!(result.get("background").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            result.get("background").and_then(Value::as_bool),
+            Some(true)
+        );
         assert_eq!(result.get("mode").and_then(Value::as_str), Some("write"));
-        assert_eq!(result.get("status").and_then(Value::as_str), Some("running"));
+        assert_eq!(
+            result.get("status").and_then(Value::as_str),
+            Some("running")
+        );
     }
 }

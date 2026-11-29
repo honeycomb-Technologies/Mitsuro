@@ -70,7 +70,9 @@ impl SafetyHook {
             let outside_targets: Vec<&str> = operation
                 .redirect_targets
                 .iter()
-                .filter(|target| !target.is_empty() && ctx.sandboxed_resolve_new_path(target).is_err())
+                .filter(|target| {
+                    !target.is_empty() && ctx.sandboxed_resolve_new_path(target).is_err()
+                })
                 .map(String::as_str)
                 .collect();
 
@@ -536,10 +538,8 @@ mod tests {
 
     #[tokio::test]
     async fn safety_hook_allows_cat_redirect_to_tmp_when_workspace_root_excludes_tmp() {
-        let workspace = std::env::temp_dir().join(format!(
-            "mitsuro-safety-ws-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let workspace =
+            std::env::temp_dir().join(format!("mitsuro-safety-ws-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&workspace).unwrap();
         let hook = SafetyHook::new();
         let ctx = ToolContext {

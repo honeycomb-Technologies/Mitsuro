@@ -114,8 +114,8 @@ pub fn parse_child_completion_text(text: &str) -> Option<ParsedChildCompletion> 
         .unwrap_or(body)
         .trim()
         .to_string();
-    let success = status.eq_ignore_ascii_case("completed")
-        || status.eq_ignore_ascii_case("success");
+    let success =
+        status.eq_ignore_ascii_case("completed") || status.eq_ignore_ascii_case("success");
 
     Some(ParsedChildCompletion {
         child_session_id,
@@ -1326,10 +1326,8 @@ mod tests {
         ];
 
         let turns = messages_to_turns(&messages);
-        let user_turns: Vec<&ChatTurn> = turns
-            .iter()
-            .filter(|t| t.role == TurnRole::User)
-            .collect();
+        let user_turns: Vec<&ChatTurn> =
+            turns.iter().filter(|t| t.role == TurnRole::User).collect();
         assert_eq!(
             user_turns.len(),
             1,

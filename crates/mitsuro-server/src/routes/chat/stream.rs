@@ -229,10 +229,7 @@ async fn launch_chat_run_bridge(
                 sync_hub
                     .emit_session_state_changed(&session_id, user_id.clone(), &session.agent_state)
                     .await;
-                if !mgr
-                    .is_delegated_child_session(&session_id)
-                    .unwrap_or(false)
-                {
+                if !mgr.is_delegated_child_session(&session_id).unwrap_or(false) {
                     let has_draft = sync_hub
                         .has_non_empty_draft(&db_pool, &session_id, user_id.as_deref())
                         .await;
@@ -312,10 +309,7 @@ pub(super) async fn run_orchestrator_event_bridge(
                 } else if is_title_generated {
                     if let Ok(db) = db_pool.get() {
                         let mgr = SessionManager::new(db.into_inner());
-                        if !mgr
-                            .is_delegated_child_session(&session_id)
-                            .unwrap_or(false)
-                        {
+                        if !mgr.is_delegated_child_session(&session_id).unwrap_or(false) {
                             if let Ok(Some(session)) = mgr.get_session(&session_id) {
                                 let has_draft = hub
                                     .has_non_empty_draft(db_pool, &session_id, user_id.as_deref())

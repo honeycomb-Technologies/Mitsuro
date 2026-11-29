@@ -401,8 +401,14 @@ mod tests {
             search_files(&root, "lantern-leap/**", 100, 20, Duration::from_secs(1)).unwrap();
 
         assert_eq!(outcome.stopped_reason, None);
-        assert!(outcome.matches.iter().any(|p| p.ends_with("lantern-leap/art.js")));
-        assert!(outcome.matches.iter().any(|p| p.ends_with("lantern-leap/index.html")));
+        assert!(outcome
+            .matches
+            .iter()
+            .any(|p| p.ends_with("lantern-leap/art.js")));
+        assert!(outcome
+            .matches
+            .iter()
+            .any(|p| p.ends_with("lantern-leap/index.html")));
         assert!(outcome.visited_count < 20);
 
         let missing =

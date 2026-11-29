@@ -53,8 +53,7 @@ fn parse_persisted_completions(
         let (status_head, stop_reason) = match parsed.status.split_once('(') {
             Some((head, tail)) => (
                 head.trim(),
-                Some(tail.trim_end_matches(')').trim().to_string())
-                    .filter(|s| !s.is_empty()),
+                Some(tail.trim_end_matches(')').trim().to_string()).filter(|s| !s.is_empty()),
             ),
             None => (parsed.status.trim(), None),
         };

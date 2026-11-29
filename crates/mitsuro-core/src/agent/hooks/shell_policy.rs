@@ -680,13 +680,9 @@ fn classify_file_operation_segment(segment: &str) -> Option<BashFileOperation> {
         "grep" if !grep_has_file_operand(tokens) => return None,
         "grep" | "rg" => (BashFileOperationKind::Search, "grep"),
         "find" => (BashFileOperationKind::Search, "glob/list"),
-        "sed" if sed_in_place(tokens) || has_file_redirect => {
-            (BashFileOperationKind::Edit, "edit")
-        }
+        "sed" if sed_in_place(tokens) || has_file_redirect => (BashFileOperationKind::Edit, "edit"),
         "sed" if sed_has_file_operand(tokens) => (BashFileOperationKind::Read, "read"),
-        "awk" if awk_in_place(tokens) || has_file_redirect => {
-            (BashFileOperationKind::Edit, "edit")
-        }
+        "awk" if awk_in_place(tokens) || has_file_redirect => (BashFileOperationKind::Edit, "edit"),
         "awk" if awk_has_file_operand(tokens) => (BashFileOperationKind::Read, "read"),
         _ => return None,
     };
