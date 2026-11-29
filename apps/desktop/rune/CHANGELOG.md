@@ -1,5 +1,15 @@
 # mitsuro-desktop
 
+## 0.11.4 — 2026-11-29
+
+### Fixed
+
+- [df1b589c](https://github.com/honeycomb-Technologies/Mitsuro/commit/df1b589c573c7c5324beb363be12b6c618f9d3dc) Isolate delegated subagent child sessions from top-level sidebar lists and `/ws/sync` broadcasts (preserving `/pinch` continuations, cascade-deleting subagent children with their parent, and exposing parent-scoped `GET /api/sessions/:id/children`), suppress `[BACKGROUND AGENT COMPLETE]` wakes as user bubbles across Mobile and Desktop while settling `spawn_agent` state and retaining `child_session_id` in persisted history summaries, condense mobile tool streams and add a stacked clickable bottom `SessionAgentsDock` card with live spinners and counters, narrow `glob` directory walks to literal path prefixes, and resolve the `SafetyHook` `/tmp` scratch redirect catch-22. — Thanks @BurgessTG!
+
+### Patch changes
+
+- Updated dependencies: mitsuro-protocol@0.11.4, mitsuro-ui@0.11.4
+
 ## 0.11.3 — 2026-11-29
 
 ### Fixed
