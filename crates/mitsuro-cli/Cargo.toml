@@ -1,6 +1,6 @@
 [package]
 name = "mitsuro"
-version = "0.11.3"
+version = "0.11.4"
 publish = false
 edition = "2021"
 description = "Mitsuro AI coding runtime and compatibility CLI"
