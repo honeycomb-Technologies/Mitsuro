@@ -1,5 +1,12 @@
 # mitsuro-ui
 
+## 0.11.2 — 2026-11-29
+
+### Patch changes
+
+- Bumped due to fixed dependency group policy
+- Updated dependencies: mitsuro-protocol@0.11.2
+
 ## 0.11.1 — 2026-11-29
 
 ### Patch changes

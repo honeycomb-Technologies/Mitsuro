@@ -1,5 +1,15 @@
 # mitsuro-server
 
+## 0.11.2 — 2026-11-29
+
+### Added
+
+- [62d70fd0](https://github.com/honeycomb-Technologies/Mitsuro/commit/62d70fd006c1836e1ba383ca460b8041058248e8) Add confirmed QR code and short confirmation-code device pairing across Mitsuro Server, Rune Desktop (`Settings → Connection → Show QR Code`), Mitsuro TUI (`/pair`), `@mitsuro/api`, and Mitsuro Mobile: one-use 2-minute `mitsuro://pair#...` QR invitations, per-device revocable credentials (`mitsuro_device_...`) with 30-second one-use path-bound stream tickets across `/ws/sync`, `/ws/terminal`, and browser/terminal streams, live approval/denial in Desktop and TUI, and camera QR scanning in mobile onboarding and Connection settings. — Thanks @BurgessTG!
+
+### Patch changes
+
+- Updated dependencies: mitsuro-core@0.11.2, mitsuro-protocol@0.11.2
+
 ## 0.11.1 — 2026-11-29
 
 ### Fixed
