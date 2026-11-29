@@ -19,9 +19,14 @@ import {
 } from "lucide-react-native";
 
 import type { ChatMessage, SessionChildAgentResponse } from "@mitsuro/api";
+import { useConnection } from "../../hooks/useConnection";
 import * as Haptics from "../../platform/haptics";
 import { AdaptiveMaterial } from "../ui/AdaptiveMaterial";
 import { useThemeContext } from "../../hooks/useTheme";
+import {
+  prefetchChildSession,
+  rememberChildAgentMetadata,
+} from "./childSessionCache";
 import {
   buildSessionAgentsDockModel,
   formatCompactTokens,
@@ -42,6 +47,7 @@ export const SessionAgentsDock = memo(function SessionAgentsDock({
   onHeightChange,
 }: SessionAgentsDockProps) {
   const { theme } = useThemeContext();
+  const { client } = useConnection();
   const t = theme.colors;
   const router = useRouter();
   const [expanded, setExpanded] = useState(false);
@@ -52,6 +58,27 @@ export const SessionAgentsDock = memo(function SessionAgentsDock({
     () => buildSessionAgentsDockModel(childAgents, messages),
     [childAgents, messages],
   );
+
+  useEffect(() => {
+    if (childAgents.length > 0) {
+      rememberChildAgentMetadata(childAgents);
+    }
+  }, [childAgents]);
+
+  // Pre-warm the top child conversations the moment the user expands the dock
+  // (or while only 1-2 active children exist) so tapping opens instantaneously.
+  useEffect(() => {
+    if (!expanded || !client || !model) return;
+    for (const agent of model.agents.slice(0, 4)) {
+      if (agent.childSessionId) {
+        void prefetchChildSession(
+          client,
+          agent.childSessionId,
+          agent.status === "running",
+        );
+      }
+    }
+  }, [client, expanded, model]);
 
   useEffect(() => {
     if (lastSessionIdRef.current === sessionId) return;
@@ -229,6 +256,15 @@ export const SessionAgentsDock = memo(function SessionAgentsDock({
                     accessibilityRole={canOpen ? "button" : undefined}
                     accessibilityLabel={`Inspect agent ${agent.title}`}
                     disabled={!canOpen}
+                    onPressIn={() => {
+                      if (client && agent.childSessionId) {
+                        void prefetchChildSession(
+                          client,
+                          agent.childSessionId,
+                          agent.status === "running",
+                        );
+                      }
+                    }}
                     onPress={() => openAgent(agent)}
                     style={({ pressed }) => [
                       styles.agentRow,
@@ -276,6 +312,18 @@ export const SessionAgentsDock = memo(function SessionAgentsDock({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`${model.headline}. Tap to expand agents`}
+            onPressIn={() => {
+              if (!client) return;
+              for (const agent of model.agents.slice(0, 2)) {
+                if (agent.childSessionId) {
+                  void prefetchChildSession(
+                    client,
+                    agent.childSessionId,
+                    agent.status === "running",
+                  );
+                }
+              }
+            }}
             onPress={toggleExpanded}
             style={({ pressed }) => [
               styles.collapsedRow,

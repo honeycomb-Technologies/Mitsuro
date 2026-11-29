@@ -48,6 +48,7 @@ export interface SessionChildAgentResponse {
   finished_at_ms: number | null;
   stop_reason: string | null;
   summary: string | null;
+  recent_activity?: string[];
   updated_at: string;
 }
 

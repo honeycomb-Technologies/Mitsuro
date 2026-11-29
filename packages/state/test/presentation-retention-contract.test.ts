@@ -80,10 +80,18 @@ Deno.test("historical rendered thinking is compact while copy and canonical hist
   const before = JSON.stringify(source);
   const compact = compactHistoricalMessage(source);
   const segments = assistantVisualSegments(compact, false);
-  const renderedThinking = segments.filter((segment) => segment.type === "thinking");
+  const renderedThinking: Array<{ content: string }> = segments.flatMap((segment) =>
+    segment.type === "thinking"
+      ? [{ content: segment.content }]
+      : segment.type === "work_phase"
+        ? segment.steps
+            .filter((step) => step.kind === "thought")
+            .map((step) => ({ content: step.content }))
+        : [],
+  );
   assertEquals(renderedThinking.length, 1, "historical thinking remains expandable in its original slot");
-  assert(renderedThinking[0].content.endsWith("…[older thinking collapsed]"), "expansion must clearly identify the retained preview");
-  assert(renderedThinking[0].content.length < 1_000, "the actual rendered payload must be bounded");
+  assert(renderedThinking[0]!.content.endsWith("…[older thinking collapsed]"), "expansion must clearly identify the retained preview");
+  assert(renderedThinking[0]!.content.length < 1_000, "the actual rendered payload must be bounded");
   assertEquals(getMessageText(compact), finalAnswer, "copy must keep the complete answer in a historical turn");
   assertEquals(compact.renderParts?.[2], source.renderParts?.[2], "full answer parts retain stable identity");
   assertEquals(JSON.stringify(source), before, "historical projection must never mutate canonical history");

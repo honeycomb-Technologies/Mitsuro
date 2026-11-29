@@ -250,6 +250,8 @@ pub struct SessionChildAgentResponse {
     pub finished_at_ms: Option<u64>,
     pub stop_reason: Option<String>,
     pub summary: Option<String>,
+    #[serde(default)]
+    pub recent_activity: Vec<String>,
     pub updated_at: String,
 }
 

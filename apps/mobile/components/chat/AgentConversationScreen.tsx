@@ -25,12 +25,18 @@ import type {
   DelegationEventResponse,
   DelegationTaskState,
   DelegationTaskStateResponse,
+  PartialAssistantState,
   ToolCall,
 } from "@mitsuro/api";
 import { processStoredMessages } from "@mitsuro/state";
 import { useConnection } from "../../hooks/useConnection";
 import { useThemeContext } from "../../hooks/useTheme";
 import { ChatTranscript } from "./ChatTranscript";
+import {
+  getInitialChildSessionSnapshot,
+  mergeLivePartialIntoChildMessages,
+  updateChildSessionCache,
+} from "./childSessionCache";
 
 interface AgentConversationScreenProps {
   sessionId: string;
@@ -214,15 +220,32 @@ export function AgentConversationScreen({
   const { theme } = useThemeContext();
   const t = theme.colors;
   const isChildSession = groupId === "child-session";
+  const initialChildSnapshot = useMemo(
+    () => (isChildSession ? getInitialChildSessionSnapshot(taskId) : null),
+    [isChildSession, taskId],
+  );
   const [task, setTask] = useState<DelegationTaskStateResponse | null>(null);
   const [events, setEvents] = useState<DelegationEventResponse[]>([]);
-  const [childSessionTitle, setChildSessionTitle] = useState<string | null>(null);
-  const [childSessionMessages, setChildSessionMessages] = useState<ChatMessage[]>([]);
-  const [childSessionActive, setChildSessionActive] = useState(false);
+  const [childSessionTitle, setChildSessionTitle] = useState<string | null>(
+    () => initialChildSnapshot?.title ?? null,
+  );
+  const [childSessionMessages, setChildSessionMessages] = useState<ChatMessage[]>(
+    () => initialChildSnapshot?.messages ?? [],
+  );
+  const [childSessionActive, setChildSessionActive] = useState<boolean>(
+    () => initialChildSnapshot?.active ?? false,
+  );
   const [error, setError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState<boolean>(
+    () => !(initialChildSnapshot && initialChildSnapshot.messages.length > 0),
+  );
   const slideY = useSharedValue(-sheetHeight);
   const closingRef = useRef(false);
+  const latestBaseChildMessagesRef = useRef<ChatMessage[]>(
+    initialChildSnapshot && !initialChildSnapshot.isOptimisticSeed
+      ? initialChildSnapshot.messages
+      : [],
+  );
 
   const restoreParentSession = useCallback(async () => {
     let focus: "chat" | "code" | "hive" | undefined;
@@ -249,7 +272,7 @@ export function AgentConversationScreen({
   useEffect(() => {
     slideY.value = -sheetHeight;
     slideY.value = withTiming(0, {
-      duration: 240,
+      duration: 165,
       easing: Easing.out(Easing.cubic),
     });
   }, [sheetHeight, slideY]);
@@ -303,63 +326,168 @@ export function AgentConversationScreen({
       if (!success) slideY.value = withSpring(0, DISMISS_SPRING);
     });
 
+  // Load child sessions immediately on mount (not deferred behind modal focus
+  // transitions) with non-blocking concurrent transcript + live-state hydration.
+  useEffect(() => {
+    if (!isChildSession) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let latestLivePartial: PartialAssistantState | null = null;
+    let latestActive: boolean | null = null;
+    let latestTitle: string | null = null;
+
+    if (!client) {
+      setError("Unable to connect to this Agent conversation");
+      setIsLoading(false);
+      return () => controller.abort();
+    }
+
+    const seed = getInitialChildSessionSnapshot(taskId);
+    const seedPromptOnly = seed?.isOptimisticSeed
+      ? seed.messages.filter((m) => m.role === "user")
+      : [];
+    if (seed && seed.messages.length > 0) {
+      if (!seed.isOptimisticSeed) {
+        latestBaseChildMessagesRef.current = seed.messages;
+      }
+      latestTitle = seed.title;
+      latestActive = seed.active;
+      setChildSessionTitle(seed.title);
+      setChildSessionMessages(seed.messages);
+      setChildSessionActive(seed.active);
+      setIsLoading(false);
+    } else {
+      latestBaseChildMessagesRef.current = [];
+      setChildSessionTitle(null);
+      setChildSessionMessages([]);
+      setChildSessionActive(false);
+      setIsLoading(true);
+    }
+    setError(null);
+
+    const applyTranscript = (
+      base: ChatMessage[],
+      partial: PartialAssistantState | null,
+    ) => {
+      const effectiveBase = base.length > 0 ? base : seedPromptOnly;
+      const merged = mergeLivePartialIntoChildMessages(
+        effectiveBase,
+        partial,
+        taskId,
+      );
+      if (merged.length > 0) {
+        setChildSessionMessages(merged);
+        setIsLoading(false);
+      } else if (base.length > 0) {
+        setChildSessionMessages(base);
+        setIsLoading(false);
+      }
+    };
+
+    const loadChildSession = async () => {
+      const sessionPromise = client.getSession(taskId);
+      const statePromise = client
+        .getSessionState(taskId, { signal: controller.signal })
+        .catch(() => null);
+
+      const sessionTask = sessionPromise.then((sessionData) => {
+        if (cancelled) return;
+        const parsed = processStoredMessages(
+          sessionData.messages,
+          latestBaseChildMessagesRef.current,
+        );
+        const stateFromSession = sessionData.session.agent_state;
+        const inferredActive =
+          stateFromSession === "streaming" ||
+          stateFromSession === "thinking" ||
+          stateFromSession === "running" ||
+          stateFromSession === "tool_executing";
+        const resolvedTitle = sessionData.session.title || null;
+        latestTitle = resolvedTitle;
+        latestBaseChildMessagesRef.current = parsed;
+        const effectiveActive = latestActive ?? inferredActive;
+        updateChildSessionCache(taskId, resolvedTitle, parsed, effectiveActive);
+        setChildSessionTitle(resolvedTitle);
+        if (latestActive === null) {
+          setChildSessionActive(inferredActive);
+        }
+        applyTranscript(parsed, latestLivePartial);
+        setError(null);
+        setIsLoading(false);
+      });
+
+      const stateTask = statePromise.then((sessionState) => {
+        if (cancelled || !sessionState) return;
+        const activeState =
+          sessionState.agent_state === "streaming" ||
+          sessionState.agent_state === "thinking" ||
+          sessionState.agent_state === "running" ||
+          sessionState.agent_state === "tool_executing";
+        latestActive = activeState;
+        latestLivePartial = activeState
+          ? (sessionState.live_partial_assistant ?? null)
+          : null;
+        setChildSessionActive(activeState);
+        if (latestBaseChildMessagesRef.current.length > 0) {
+          updateChildSessionCache(
+            taskId,
+            latestTitle,
+            latestBaseChildMessagesRef.current,
+            activeState,
+          );
+        }
+        if (
+          latestBaseChildMessagesRef.current.length > 0 ||
+          latestLivePartial
+        ) {
+          applyTranscript(latestBaseChildMessagesRef.current, latestLivePartial);
+        }
+      });
+
+      const [sessionResult] = await Promise.allSettled([sessionTask, stateTask]);
+      if (cancelled || controller.signal.aborted) return;
+
+      if (
+        sessionResult.status === "rejected" &&
+        latestBaseChildMessagesRef.current.length === 0 &&
+        !latestLivePartial
+      ) {
+        const loadError = sessionResult.reason;
+        setError(
+          loadError instanceof Error
+            ? loadError.message
+            : "Unable to load Agent conversation",
+        );
+        setIsLoading(false);
+        return;
+      }
+
+      if (latestActive && !cancelled) {
+        pollTimer = setTimeout(() => {
+          void loadChildSession();
+        }, 1200);
+      }
+    };
+
+    void loadChildSession();
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (pollTimer) clearTimeout(pollTimer);
+    };
+  }, [client, isChildSession, taskId]);
+
   useFocusEffect(
     useCallback(() => {
+      if (isChildSession) return undefined;
       let cancelled = false;
       const controller = new AbortController();
-      let pollTimer: ReturnType<typeof setTimeout> | null = null;
 
       if (!client) {
         setError("Unable to connect to this Agent conversation");
         setIsLoading(false);
         return () => controller.abort();
-      }
-
-      if (isChildSession) {
-        const loadChildSession = async () => {
-          try {
-            const [sessionData, sessionState] = await Promise.all([
-              client.getSession(taskId),
-              client.getSessionState(taskId, { signal: controller.signal }).catch(() => null),
-            ]);
-            if (cancelled) return;
-            const parsed = processStoredMessages(sessionData.messages);
-            const activeState =
-              sessionState?.agent_state === "streaming" ||
-              sessionState?.agent_state === "thinking" ||
-              sessionState?.agent_state === "running" ||
-              sessionState?.agent_state === "tool_executing";
-            setChildSessionTitle(sessionData.session.title || null);
-            setChildSessionMessages((previous) =>
-              processStoredMessages(sessionData.messages, previous).length > 0
-                ? processStoredMessages(sessionData.messages, previous)
-                : parsed,
-            );
-            setChildSessionActive(activeState);
-            setError(null);
-            setIsLoading(false);
-            if (activeState && !cancelled) {
-              pollTimer = setTimeout(() => {
-                void loadChildSession();
-              }, 2000);
-            }
-          } catch (loadError) {
-            if (cancelled || controller.signal.aborted) return;
-            setError(
-              loadError instanceof Error
-                ? loadError.message
-                : "Unable to load Agent conversation",
-            );
-            setIsLoading(false);
-          }
-        };
-
-        void loadChildSession();
-        return () => {
-          cancelled = true;
-          controller.abort();
-          if (pollTimer) clearTimeout(pollTimer);
-        };
       }
 
       const acceptEvent = (event: DelegationEventResponse) => {
