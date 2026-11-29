@@ -16,6 +16,7 @@ pub mod credentials;
 mod database;
 #[cfg(test)]
 mod database_tests;
+pub mod device_access;
 mod drafts;
 mod episodes;
 pub mod expo_push_devices;

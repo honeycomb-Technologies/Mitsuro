@@ -77,6 +77,25 @@ export default function OnboardingScreen() {
         </View>
 
         <View style={styles.form}>
+          <Pressable
+            accessibilityLabel="Pair using a QR code"
+            accessibilityRole="button"
+            style={({ pressed }) => [
+              styles.button,
+              {
+                backgroundColor: pressed ? t.userMessage + 'cc' : t.userMessage,
+                marginTop: 0,
+              },
+            ]}
+            onPress={() => router.push('/pair')}
+          >
+            <Text style={styles.buttonText}>Pair using a QR code</Text>
+          </Pressable>
+
+          <Text style={[styles.dividerLabel, { color: t.mutedForeground }]}>
+            OR ENTER SERVER DETAILS MANUALLY
+          </Text>
+
           <View style={[styles.inputGroup, { backgroundColor: g.background, borderColor: g.border }]}>
             <Text style={[styles.label, { color: t.mutedForeground }]}>Server URL</Text>
             <TextInput
@@ -134,7 +153,7 @@ export default function OnboardingScreen() {
         </View>
 
         <Text style={[styles.hint, { color: t.mutedForeground }]}>
-          Start your Mitsuro server with `mitsuro serve` and find your Tailscale URL in Settings → Remote Access.
+          Open Settings → Connection in Mitsuro Desktop or run `/pair` in the Mitsuro TUI to show a QR code.
         </Text>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -197,5 +216,12 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     marginTop: 32,
     lineHeight: 18,
+  },
+  dividerLabel: {
+    fontSize: 11,
+    fontWeight: '600',
+    letterSpacing: 0.8,
+    textAlign: 'center',
+    marginVertical: 4,
   },
 });

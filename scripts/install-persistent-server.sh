@@ -130,7 +130,7 @@ atomic_symlink() {
   local tmp="${dest}.mitsuro-new.$$"
   rm -f "$tmp"
   ln -s "$target" "$tmp"
-  mv -f "$tmp" "$dest"
+  mv -Tf "$tmp" "$dest"
 }
 
 EXISTING_PID=""

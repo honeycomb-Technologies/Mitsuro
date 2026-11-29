@@ -10,12 +10,14 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import type {
-  BrowserAction,
-  BrowserControlLease,
-  BrowserSession,
-  PortEntry,
+import {
+  authorizeDeviceStream,
+  type BrowserAction,
+  type BrowserControlLease,
+  type BrowserSession,
+  type PortEntry,
 } from '@mitsuro/api';
+import { platformFetch } from '../../platform/fetch';
 import type { WebViewProps } from 'react-native-webview';
 import {
   ArrowLeft,
@@ -609,22 +611,39 @@ export function AtlasMobileSurface({ visible }: { visible: boolean }) {
     void runNavigationAction({ type: 'viewport', mode });
   }, [runNavigationAction, selected?.viewport_mode]);
 
-  const streamHtml = useMemo(() => {
-    if (!client || !selected?.stream_url) return null;
-    try {
-      const url = client.browserStreamUrl(
-        selected.stream_url,
-        hasSelectedControl ? 'controller' : 'viewer',
-        browserClientId,
-        hasSelectedControl ? selectedLease ?? undefined : undefined,
-      );
-      return streamDocument(
-        withBrowserStreamAuthQuery(url, serverToken),
-        hasSelectedControl,
-      );
-    } catch {
-      return null;
-    }
+  const [streamHtml, setStreamHtml] = useState<string | null>(null);
+  useEffect(() => {
+    setStreamHtml(null);
+    const selectedStreamUrl = selected?.stream_url;
+    if (!client || !selectedStreamUrl) return;
+    const abort = new AbortController();
+    const load = async () => {
+      try {
+        const url = client.browserStreamUrl(
+          selectedStreamUrl,
+          hasSelectedControl ? 'controller' : 'viewer',
+          browserClientId,
+          hasSelectedControl ? selectedLease ?? undefined : undefined,
+        );
+        const authorized = serverToken?.startsWith('mitsuro_device_')
+          ? await authorizeDeviceStream(
+              url,
+              serverToken,
+              abort.signal,
+              platformFetch as typeof fetch | undefined,
+            )
+          : withBrowserStreamAuthQuery(url, serverToken);
+        if (!abort.signal.aborted) {
+          setStreamHtml(streamDocument(authorized, hasSelectedControl));
+        }
+      } catch {
+        if (!abort.signal.aborted) {
+          setError('Stream authorization failed. Reopen the browser tab to retry.');
+        }
+      }
+    };
+    void load();
+    return () => abort.abort();
   }, [
     browserClientId,
     client,

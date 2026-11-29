@@ -14,6 +14,7 @@ pub enum ActionId {
     ToggleSidebar,
     OpenExtensions,
     OpenConnections,
+    OpenDevicePairing,
     OpenModelPicker,
     OpenThemeAppearance,
     OpenHelp,
@@ -337,6 +338,14 @@ pub const ACTIONS: &[ActionDefinition] = &[
         contexts: NON_TERMINAL,
         global: false,
         footer_priority: Some(4),
+    },
+    ActionDefinition {
+        id: ActionId::OpenDevicePairing,
+        label: "Pair mobile device (QR)",
+        bindings: NO_KEYS,
+        contexts: NON_TERMINAL,
+        global: false,
+        footer_priority: None,
     },
     ActionDefinition {
         id: ActionId::OpenModelPicker,

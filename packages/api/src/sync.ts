@@ -9,7 +9,7 @@ const RECONNECT_MIN_DELAY_MS = 500;
 const RECONNECT_MAX_DELAY_MS = 5_000;
 
 export interface MitsuroSyncClientOptions {
-	getUrl: () => string;
+	getUrl: (signal?: AbortSignal) => string | Promise<string>;
 	clientId: string;
 	surface: string;
 	workingDir?: string | null;
@@ -46,6 +46,8 @@ export class MitsuroSyncClient {
 	private ws: WebSocket | null = null;
 	private connected = false;
 	private closed = true;
+	private openGeneration = 0;
+	private openAbort: AbortController | null = null;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private reconnectDelayMs = RECONNECT_MIN_DELAY_MS;
 	private draftTimer: ReturnType<typeof setTimeout> | null = null;
@@ -60,7 +62,7 @@ export class MitsuroSyncClient {
 	}
 
 	connect(): void {
-		if (!this.closed && (this.ws || this.reconnectTimer)) {
+		if (!this.closed && (this.ws || this.openAbort || this.reconnectTimer)) {
 			return;
 		}
 		this.closed = false;
@@ -69,6 +71,11 @@ export class MitsuroSyncClient {
 
 	disconnect(): void {
 		this.closed = true;
+		this.openGeneration += 1;
+		if (this.openAbort) {
+			this.openAbort.abort();
+			this.openAbort = null;
+		}
 		this.clearReconnectTimer();
 		this.flushPendingDraftNow();
 		this.clearDraftTimer();
@@ -222,9 +229,45 @@ export class MitsuroSyncClient {
 			return;
 		}
 
+		const attempt = ++this.openGeneration;
+		const abort = new AbortController();
+		this.openAbort?.abort();
+		this.openAbort = abort;
+
+		let urlOrPromise: string | Promise<string>;
+		try {
+			urlOrPromise = this.options.getUrl(abort.signal);
+		} catch {
+			if (this.openAbort === abort) this.openAbort = null;
+			this.scheduleReconnect();
+			return;
+		}
+
+		if (typeof urlOrPromise === "string") {
+			if (this.openAbort === abort) this.openAbort = null;
+			this.attachSocket(WS, urlOrPromise);
+			return;
+		}
+
+		urlOrPromise.then(
+			(url) => {
+				if (this.openAbort === abort) this.openAbort = null;
+				if (this.closed || attempt !== this.openGeneration) return;
+				this.attachSocket(WS, url);
+			},
+			() => {
+				if (this.openAbort === abort) this.openAbort = null;
+				if (this.closed || attempt !== this.openGeneration) return;
+				this.scheduleReconnect();
+			},
+		);
+	}
+
+	private attachSocket(WS: typeof WebSocket, url: string): void {
+		if (this.closed) return;
 		let socket: WebSocket;
 		try {
-			socket = new WS(this.options.getUrl());
+			socket = new WS(url);
 		} catch {
 			this.scheduleReconnect();
 			return;

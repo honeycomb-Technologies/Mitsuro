@@ -317,6 +317,9 @@ impl PreviewApp {
         if let Some(handled) = self.handle_subagent_inspector_event(&event) {
             return if handled { Redraw::Full } else { Redraw::None };
         }
+        if let Some(handled) = self.handle_device_pairing_event(&event) {
+            return if handled { Redraw::Full } else { Redraw::None };
+        }
         if self.picker_overlay_active() {
             if let Some(handled) = self.handle_picker_event(&event) {
                 return if handled { Redraw::Full } else { Redraw::None };
@@ -764,6 +767,161 @@ impl PreviewApp {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    fn handle_device_pairing_event(&mut self, event: &Event) -> Option<bool> {
+        if !self
+            .state
+            .overlay
+            .as_ref()
+            .is_some_and(|o| matches!(o.kind, OverlayKind::DevicePairing))
+        {
+            return None;
+        }
+        let Event::Key(key) = event else {
+            return None;
+        };
+        if key.kind != KeyEventKind::Press {
+            return Some(false);
+        }
+        if key.code == KeyCode::Esc {
+            if let Some(bridge) = &self.server_bridge {
+                bridge.stop_device_pairing_poll();
+            }
+            return None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
+            if let Some(bridge) = &self.server_bridge {
+                bridge.stop_device_pairing_poll();
+            }
+            return None;
+        }
+        if !key.modifiers.is_empty() && !matches!(key.code, KeyCode::Char(_)) {
+            return Some(false);
+        }
+
+        match key.code {
+            KeyCode::Char('a' | 'A') | KeyCode::Enter => {
+                if let Some(pending_id) = self
+                    .state
+                    .device_pairing
+                    .pending
+                    .first()
+                    .map(|p| p.id.clone())
+                {
+                    if let Some(bridge) = &self.server_bridge {
+                        self.state.device_pairing.error = None;
+                        self.state.device_pairing.notice = Some("Approving pairing…".to_owned());
+                        if self.state.device_pairing.invitation_id.as_deref()
+                            == Some(pending_id.as_str())
+                        {
+                            self.state.device_pairing.invitation_id = None;
+                            self.state.device_pairing.pair_uri = None;
+                            self.state.device_pairing.qr_lines.clear();
+                            self.state.device_pairing.expires_at = None;
+                        }
+                        bridge.approve_device_pairing(pending_id);
+                    }
+                    return Some(true);
+                }
+                Some(false)
+            }
+            KeyCode::Char('d' | 'D') => {
+                let target_id = self
+                    .state
+                    .device_pairing
+                    .pending
+                    .first()
+                    .map(|p| p.id.clone())
+                    .or_else(|| self.state.device_pairing.invitation_id.clone());
+                if let Some(invitation_id) = target_id {
+                    if let Some(bridge) = &self.server_bridge {
+                        self.state.device_pairing.error = None;
+                        self.state.device_pairing.notice =
+                            Some("Pairing request canceled.".to_owned());
+                        self.state.device_pairing.invitation_id = None;
+                        self.state.device_pairing.pair_uri = None;
+                        self.state.device_pairing.qr_lines.clear();
+                        self.state.device_pairing.expires_at = None;
+                        bridge.cancel_device_pairing(invitation_id);
+                    }
+                    return Some(true);
+                }
+                Some(false)
+            }
+            KeyCode::Char('r' | 'R') => {
+                if let Some(bridge) = &self.server_bridge {
+                    self.state.device_pairing.loading = true;
+                    self.state.device_pairing.error = None;
+                    self.state.device_pairing.notice = None;
+                    bridge.refresh_device_pairing();
+                    bridge.create_device_pairing_invitation();
+                }
+                Some(true)
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                let active_len = self
+                    .state
+                    .device_pairing
+                    .devices
+                    .iter()
+                    .filter(|d| d.revoked_at.is_none())
+                    .count();
+                if active_len > 0 {
+                    let cur = self
+                        .state
+                        .device_pairing
+                        .selected_device
+                        .min(active_len - 1);
+                    self.state.device_pairing.selected_device = cur.saturating_sub(1);
+                }
+                Some(true)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let active_len = self
+                    .state
+                    .device_pairing
+                    .devices
+                    .iter()
+                    .filter(|d| d.revoked_at.is_none())
+                    .count();
+                if active_len > 0 {
+                    let cur = self
+                        .state
+                        .device_pairing
+                        .selected_device
+                        .min(active_len - 1);
+                    self.state.device_pairing.selected_device = (cur + 1).min(active_len - 1);
+                }
+                Some(true)
+            }
+            KeyCode::Char('x' | 'X') => {
+                let active_ids: Vec<String> = self
+                    .state
+                    .device_pairing
+                    .devices
+                    .iter()
+                    .filter(|d| d.revoked_at.is_none())
+                    .map(|d| d.id.clone())
+                    .collect();
+                if !active_ids.is_empty() {
+                    let idx = self
+                        .state
+                        .device_pairing
+                        .selected_device
+                        .min(active_ids.len() - 1);
+                    let device_id = active_ids[idx].clone();
+                    if let Some(bridge) = &self.server_bridge {
+                        self.state.device_pairing.error = None;
+                        self.state.device_pairing.notice = Some("Revoking device…".to_owned());
+                        bridge.revoke_paired_device(device_id);
+                    }
+                    return Some(true);
+                }
+                Some(false)
+            }
+            _ => Some(false),
         }
     }
 
@@ -3100,6 +3258,21 @@ impl PreviewApp {
                             self.skill_origins = runtime.skill_origins_snapshot();
                         }
                     }
+                    if matches!(kind, OverlayKind::DevicePairing) {
+                        self.state.device_pairing.error = None;
+                        self.state.device_pairing.notice = None;
+                        if let Some(bridge) = &self.server_bridge {
+                            self.state.device_pairing.loading = true;
+                            bridge.refresh_device_pairing();
+                            bridge.create_device_pairing_invitation();
+                        } else {
+                            self.state.device_pairing.loading = false;
+                            self.state.device_pairing.error = Some(
+                                "Connect to a running mitsuro serve instance (launch without --local) to pair a phone."
+                                    .to_owned(),
+                            );
+                        }
+                    }
                     let _ = reduce(
                         &mut self.state,
                         UiAction::OverlayPhaseChanged {
@@ -3226,6 +3399,7 @@ impl PreviewApp {
             }
             SlashCommand::PlanGoal => Some(ActionId::OpenPlanGoal),
             SlashCommand::Permissions => Some(ActionId::TogglePermissionMode),
+            SlashCommand::Pair => Some(ActionId::OpenDevicePairing),
             SlashCommand::NewConversation => {
                 // /home, /new, and /clear share this path.
                 self.begin_fresh_home_conversation();
@@ -5181,6 +5355,71 @@ impl PreviewApp {
                 Redraw::Full
             }
             TuiServerEvent::Sync(msg) => self.handle_sync_server_message(msg),
+            TuiServerEvent::DevicePairingInvitation { invitation } => {
+                self.state.device_pairing.loading = false;
+                self.state.device_pairing.error = None;
+                self.state.device_pairing.origin = Some(invitation.origin.clone());
+                self.state.device_pairing.invitation_id = Some(invitation.id.clone());
+                self.state.device_pairing.expires_at = Some(invitation.expires_at);
+                let uri =
+                    mitsuro_protocol::build_pairing_uri(&invitation.origin, &invitation.secret);
+                match mitsuro_protocol::QrMatrix::encode(&uri) {
+                    Ok(qr) => {
+                        self.state.device_pairing.qr_lines = qr.render_unicode_half_blocks();
+                        self.state.device_pairing.pair_uri = Some(uri);
+                    }
+                    Err(err) => {
+                        self.state.device_pairing.qr_lines.clear();
+                        self.state.device_pairing.pair_uri = None;
+                        self.state.device_pairing.error =
+                            Some(format!("Failed to encode pairing QR: {err}"));
+                    }
+                }
+                Redraw::Full
+            }
+            TuiServerEvent::DevicePairingOverview(overview) => {
+                self.state.device_pairing.pending = overview.pending;
+                self.state.device_pairing.devices = overview.devices;
+                let active_len = self
+                    .state
+                    .device_pairing
+                    .devices
+                    .iter()
+                    .filter(|d| d.revoked_at.is_none())
+                    .count();
+                if active_len == 0 {
+                    self.state.device_pairing.selected_device = 0;
+                } else {
+                    self.state.device_pairing.selected_device = self
+                        .state
+                        .device_pairing
+                        .selected_device
+                        .min(active_len - 1);
+                }
+                if let Some(expires_at) = self.state.device_pairing.expires_at {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    if now >= expires_at {
+                        self.state.device_pairing.invitation_id = None;
+                        self.state.device_pairing.pair_uri = None;
+                        self.state.device_pairing.qr_lines.clear();
+                        self.state.device_pairing.expires_at = None;
+                    }
+                }
+                Redraw::Full
+            }
+            TuiServerEvent::DevicePairingNotice(msg) => {
+                self.state.device_pairing.loading = false;
+                self.state.device_pairing.error = None;
+                self.state.device_pairing.notice = Some(msg);
+                Redraw::Full
+            }
+            TuiServerEvent::DevicePairingError(msg) => {
+                self.state.device_pairing.loading = false;
+                self.state.device_pairing.error = Some(msg);
+                Redraw::Full
+            }
         }
     }
 

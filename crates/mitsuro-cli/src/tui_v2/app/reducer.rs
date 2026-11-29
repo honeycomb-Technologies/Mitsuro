@@ -265,6 +265,7 @@ fn invoke(state: &mut UiState, action: ActionId) -> Vec<UiEffect> {
         }
         ActionId::OpenExtensions => open_overlay(state, OverlayKind::ExtensionsCenter),
         ActionId::OpenConnections => open_overlay(state, OverlayKind::Connections),
+        ActionId::OpenDevicePairing => open_overlay(state, OverlayKind::DevicePairing),
         ActionId::OpenModelPicker => open_overlay(state, OverlayKind::ModelPicker),
         ActionId::OpenThemeAppearance => open_overlay(state, OverlayKind::ThemeAppearance),
         ActionId::OpenHelp => open_overlay(state, OverlayKind::Help),

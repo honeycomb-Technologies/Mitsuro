@@ -15,7 +15,7 @@ use crate::state::{
     ActiveSurface, ConnectionStatus, FollowUpMode, MitsuroUiState, PermissionModeUi,
     SettingsSection, ToolVisibilityMode, UiCommand, WorkModeUi,
 };
-use crate::tokens::{MitsuroTokens, UiScale};
+use crate::tokens::{rgb_hex, MitsuroTokens, UiScale};
 
 pub(super) fn build_settings_surface(
     s: &MitsuroUiState,
@@ -747,6 +747,350 @@ fn build_chat_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
         )
 }
 
+fn render_qr_card(qr: &mitsuro_protocol::QrMatrix, m: MitsuroTokens) -> El {
+    let cell = 4.0_f32;
+    let dark = rgb_hex(0x0B0B0D);
+    let white = rgb_hex(0xFFFFFF);
+    let mut grid = col().gap(0.0);
+
+    for y in 0..qr.size {
+        let mut line = row().h(cell).gap(0.0);
+        let mut x = 0;
+        while x < qr.size {
+            let is_dark = qr.modules[y * qr.size + x];
+            let start = x;
+            while x < qr.size && qr.modules[y * qr.size + x] == is_dark {
+                x += 1;
+            }
+            let span_w = (x - start) as f32 * cell;
+            let mut seg = el().size(span_w, cell);
+            if is_dark {
+                seg = seg.fill(dark);
+            }
+            line = line.child(seg);
+        }
+        grid = grid.child(line);
+    }
+
+    el().key("settings-qr-card")
+        .px(14.0)
+        .py(14.0)
+        .radius(12.0)
+        .fill(white)
+        .border(1.0, m.border)
+        .child(grid)
+}
+
+fn build_device_pairing_group(
+    s: &MitsuroUiState,
+    remote_enabled: bool,
+    k: &Kit,
+    m: MitsuroTokens,
+) -> El {
+    let mut rows = Vec::new();
+
+    let mut qr_header = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text("Pair with QR code")
+                        .font(k.ty.ui_medium)
+                        .color(m.foreground),
+                )
+                .child(
+                    text("Scan a 2-minute QR code from Mitsuro Mobile and confirm the matching code here. Each phone gets its own revocable credential.")
+                        .font(k.ty.text_small)
+                        .color(m.muted_foreground)
+                        .wrap(),
+                ),
+        )
+        .child(
+            Button::new(if s.device_pairing.loading {
+                "Creating QR…"
+            } else if s.device_pairing.active_qr.is_some() {
+                "New QR Code"
+            } else {
+                "Show QR Code"
+            })
+            .icon(&ICON_SMARTPHONE)
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .on_press(|s: &mut MitsuroUiState| {
+                if !s.device_pairing.loading {
+                    s.device_pairing.loading = true;
+                    s.device_pairing.error = None;
+                    s.emit(UiCommand::CreateDevicePairingQr);
+                }
+            })
+            .build(k)
+            .key("settings-create-pairing-qr"),
+        );
+
+    if !remote_enabled {
+        qr_header = qr_header.child(
+            Badge::new("Enables remote access")
+                .variant(BadgeVariant::Neutral)
+                .build(k),
+        );
+    }
+
+    let mut qr_section = col()
+        .key("settings-qr-pairing-row")
+        .w_full()
+        .px(18.0)
+        .py(15.0)
+        .gap(14.0)
+        .child(qr_header);
+
+    if let Some(ref err) = s.device_pairing.error {
+        qr_section = qr_section.child(
+            text(err.clone())
+                .font(k.ty.text_small)
+                .color(m.error)
+                .wrap(),
+        );
+    }
+
+    if let Some(ref qr) = s.device_pairing.active_qr {
+        let mut qr_details = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(6.0)
+            .child(
+                text("Scan with Mitsuro Mobile")
+                    .font(k.ty.ui_medium)
+                    .color(m.foreground),
+            )
+            .child(
+                text("1. Open Mitsuro on your phone and tap Pair using a QR code.")
+                    .font(k.ty.text_small)
+                    .color(m.muted_foreground)
+                    .wrap(),
+            )
+            .child(
+                text("2. Scan this code and tap Request pairing.")
+                    .font(k.ty.text_small)
+                    .color(m.muted_foreground)
+                    .wrap(),
+            )
+            .child(
+                text("3. Confirm the matching code appears below, then click Approve.")
+                    .font(k.ty.text_small)
+                    .color(m.muted_foreground)
+                    .wrap(),
+            )
+            .child(
+                text("Valid for 2 minutes · one-use invitation · waiting for scan…")
+                    .font(k.ty.small)
+                    .color(m.brass)
+                    .wrap(),
+            );
+
+        let mut qr_actions = row().gap(8.0).flex_wrap().center_y();
+        if let Some(ref uri) = s.device_pairing.active_pair_uri {
+            qr_actions = qr_actions.child(compact_copy_pill(
+                "settings-copy-qr-pair-uri",
+                "Copy Pair Link",
+                uri.clone(),
+                "Copied one-use pairing link to clipboard.",
+                k,
+                m,
+            ));
+        }
+        if let Some(ref inv) = s.device_pairing.active_invitation {
+            let cancel_id = inv.id.clone();
+            qr_actions = qr_actions.child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |s: &mut MitsuroUiState| {
+                        s.emit(UiCommand::CancelDevicePairing {
+                            invitation_id: cancel_id.clone(),
+                        });
+                    })
+                    .build(k)
+                    .key("settings-cancel-pairing-qr"),
+            );
+        }
+        qr_details = qr_details.child(qr_actions);
+
+        qr_section = qr_section.child(
+            row()
+                .w_full()
+                .gap(18.0)
+                .center_y()
+                .child(render_qr_card(qr, m))
+                .child(qr_details),
+        );
+    }
+
+    rows.push(qr_section);
+
+    // Pending approval claims (confirmation code check)
+    for pending in &s.device_pairing.pending {
+        let approve_id = pending.id.clone();
+        let deny_id = pending.id.clone();
+        rows.push(
+            row()
+                .key(format!("settings-pending-device-{}", pending.id))
+                .w_full()
+                .px(18.0)
+                .py(15.0)
+                .gap(14.0)
+                .center_y()
+                .fill(m.accent_surface)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text(format!("Pairing request: {}", pending.name))
+                                .font(k.ty.ui_medium)
+                                .color(m.foreground),
+                        )
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    text("Match code on phone:")
+                                        .font(k.ty.text_small)
+                                        .color(m.muted_foreground),
+                                )
+                                .child(
+                                    row()
+                                        .px(10.0)
+                                        .py(4.0)
+                                        .radius(8.0)
+                                        .fill(m.background)
+                                        .border(1.0, m.pulse.alpha(0.45))
+                                        .child(
+                                            text(pending.comparison_code.clone())
+                                                .font(TextStyle::new(16.0, 700.0))
+                                                .color(m.foreground),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            Button::new("Approve")
+                                .variant(ButtonVariant::Submit)
+                                .control_size(ControlSize::Regular)
+                                .on_press(move |s: &mut MitsuroUiState| {
+                                    s.emit(UiCommand::ApproveDevicePairing {
+                                        invitation_id: approve_id.clone(),
+                                    });
+                                })
+                                .build(k)
+                                .key(format!("settings-approve-pairing-{}", pending.id)),
+                        )
+                        .child(
+                            Button::new("Deny")
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Regular)
+                                .on_press(move |s: &mut MitsuroUiState| {
+                                    s.emit(UiCommand::CancelDevicePairing {
+                                        invitation_id: deny_id.clone(),
+                                    });
+                                })
+                                .build(k)
+                                .key(format!("settings-deny-pairing-{}", pending.id)),
+                        ),
+                ),
+        );
+    }
+
+    // Active paired devices list
+    let active_devices: Vec<_> = s
+        .device_pairing
+        .devices
+        .iter()
+        .filter(|d| d.revoked_at.is_none())
+        .collect();
+    if active_devices.is_empty() {
+        rows.push(
+            row()
+                .w_full()
+                .px(18.0)
+                .py(12.0)
+                .center_y()
+                .child(
+                    text("No paired devices yet.")
+                        .font(k.ty.text_small)
+                        .color(m.muted_foreground)
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Check Requests")
+                        .icon(&ICON_REFRESH)
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut MitsuroUiState| {
+                            s.emit(UiCommand::RefreshDevicePairing);
+                        })
+                        .build(k)
+                        .key("settings-refresh-pairing-btn"),
+                ),
+        );
+    } else {
+        for device in active_devices {
+            let revoke_id = device.id.clone();
+            rows.push(
+                row()
+                    .key(format!("settings-paired-device-{}", device.id))
+                    .w_full()
+                    .px(18.0)
+                    .py(13.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(icon(&ICON_SMARTPHONE, 15.0).color(m.success))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(device.name.clone())
+                                    .font(k.ty.ui_medium)
+                                    .color(m.foreground),
+                            )
+                            .child(
+                                text(format!("ID {}", &device.id[..device.id.len().min(12)]))
+                                    .font(k.ty.small)
+                                    .color(m.muted_foreground),
+                            ),
+                    )
+                    .child(Badge::new("Paired").variant(BadgeVariant::Accent).build(k))
+                    .child(
+                        Button::new("Revoke")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .on_press(move |s: &mut MitsuroUiState| {
+                                s.emit(UiCommand::RevokePairedDevice {
+                                    device_id: revoke_id.clone(),
+                                });
+                            })
+                            .build(k)
+                            .key(format!("settings-revoke-device-{}", device.id)),
+                    ),
+            );
+        }
+    }
+
+    setting_group(rows, m)
+}
+
 fn is_loopback_server_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
     lower.starts_with("http://127.0.0.1")
@@ -1184,12 +1528,12 @@ fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                         .w_full()
                         .gap(3.0)
                         .child(
-                            text("Mobile pairing & access token")
+                            text("Owner access token (advanced)")
                                 .font(k.ty.ui_medium)
                                 .color(m.foreground),
                         )
                         .child(
-                            text("Open the pairing link on your phone to connect with the current Tailscale URL and token.")
+                            text("Fallback shared owner token for manual setup or automation. Prefer QR pairing above for phones.")
                                 .font(k.ty.text_small)
                                 .color(m.muted_foreground)
                                 .wrap(),
@@ -1212,10 +1556,18 @@ fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                 )
                 .child(pairing_actions);
 
-            page = page.child(setting_group(
-                vec![remote_toggle_row, tailscale_row, pairing_row],
-                m,
-            ));
+            page = page
+                .child(build_device_pairing_group(
+                    s,
+                    access.remote_access_enabled,
+                    k,
+                    m,
+                ))
+                .child(group_label("Remote access & Tailscale", m))
+                .child(setting_group(
+                    vec![remote_toggle_row, tailscale_row, pairing_row],
+                    m,
+                ));
         } else {
             page = page.child(setting_group(
                 vec![row().w_full().px(18.0).py(15.0).child(

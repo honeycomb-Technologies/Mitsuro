@@ -57,6 +57,7 @@ type SessionInputMap =
     HashMap<String, tokio::sync::mpsc::UnboundedSender<mitsuro_core::agent::LoopInput>>;
 type SessionPresenceMap = presence::SessionPresenceMap;
 pub mod auth;
+pub(crate) mod device_access;
 pub mod error;
 pub mod notifications;
 pub(crate) mod oauth_flow;
@@ -166,6 +167,7 @@ pub struct AppState {
     pub(crate) sync_hub: Arc<sync_hub::SyncHub>,
     /// Cached remote-access authority configuration.
     pub remote_access: Arc<RwLock<remote_access::RemoteAccessConfig>>,
+    pub(crate) device_access: Arc<device_access::DeviceAccessRuntime>,
     /// Count of currently active agent SSE streams.
     pub active_agent_streams: Arc<AtomicUsize>,
     /// Peak observed RSS bytes for this server process.
@@ -435,6 +437,7 @@ pub(crate) async fn build_app_state(
         agent_streams: Arc::new(RwLock::new(agent_streams::AgentStreamHub::default())),
         sync_hub: Arc::new(sync_hub::SyncHub::default()),
         remote_access,
+        device_access: Default::default(),
         active_agent_streams: Arc::new(AtomicUsize::new(0)),
         peak_rss_bytes: Arc::new(AtomicU64::new(0)),
         peak_virtual_bytes: Arc::new(AtomicU64::new(0)),
@@ -503,7 +506,9 @@ async fn build_router_with_runtime_mode(
     let public_routes = if restricted {
         public_routes
     } else {
-        public_routes.merge(routes::oauth::callback_router())
+        public_routes
+            .merge(routes::oauth::callback_router())
+            .merge(routes::device_pairing::public_router())
     };
 
     let app = public_routes

@@ -363,6 +363,13 @@ pub fn overlay_hints(kind: &OverlayKind, capability: CapabilityProfile) -> &'sta
             }
         }
         OverlayKind::AttachmentPreview => "Esc close",
+        OverlayKind::DevicePairing => {
+            if ascii {
+                "a approve | d deny | r new QR | x revoke | Up/Down device | Esc close"
+            } else {
+                "a approve  ·  d deny  ·  r new QR  ·  x revoke  ·  ↑/↓ device  ·  Esc close"
+            }
+        }
     }
 }
 
@@ -495,6 +502,7 @@ mod tests {
                 part_id: crate::tui_v2::model::artifact::PartId::from_semantic("p"),
             },
             OverlayKind::AttachmentPreview,
+            OverlayKind::DevicePairing,
         ] {
             assert!(!overlay_hints(&kind, capability).is_empty());
             assert_eq!(

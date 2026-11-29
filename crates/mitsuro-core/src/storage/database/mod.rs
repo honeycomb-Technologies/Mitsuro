@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 pub use pool::{DatabasePool, PooledDatabase};
 
 /// Current schema version
-pub(crate) const SCHEMA_VERSION: i32 = 93;
+pub(crate) const SCHEMA_VERSION: i32 = 94;
 
 /// Shared database handle for connection reuse
 ///
@@ -77,6 +77,10 @@ impl Database {
     /// Get the underlying connection
     pub fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 
     /// Create a shared database handle for connection reuse

@@ -656,10 +656,27 @@ pub struct UiState {
     pub title_edit: TitleEditState,
     /// Workspace chrome for the context bar (git diff + agent context fill).
     pub workspace: WorkspaceChromeState,
+    /// Confirmed QR mobile device pairing state (`/pair` overlay).
+    pub device_pairing: DevicePairingTuiState,
     /// Label of another connected surface currently typing live into the active composer.
     pub remote_typist: Option<String>,
     pub viewport: (u16, u16),
     next_overlay_sequence: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DevicePairingTuiState {
+    pub loading: bool,
+    pub origin: Option<String>,
+    pub invitation_id: Option<String>,
+    pub pair_uri: Option<String>,
+    pub qr_lines: Vec<String>,
+    pub expires_at: Option<i64>,
+    pub pending: Vec<mitsuro_protocol::PendingDeviceDto>,
+    pub devices: Vec<mitsuro_protocol::PairedDeviceDto>,
+    pub selected_device: usize,
+    pub notice: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Live git + model-context summary painted beside the session title.
@@ -790,6 +807,7 @@ impl UiState {
             attachment_preview: None,
             title_edit: TitleEditState::default(),
             workspace: WorkspaceChromeState::default(),
+            device_pairing: DevicePairingTuiState::default(),
             remote_typist: None,
             viewport: (0, 0),
             next_overlay_sequence: 1,

@@ -17,13 +17,14 @@ pub use liquid_glass::{mitsuro_lens_params, LiquidGlassKind, MitsuroCompositor};
 pub use state::{
     draft_key_for_context, friendly_surface_label, ActiveSurface, ArtifactDetailView,
     ArtifactSummaryView, BrowseDirEntry, BrowserTabView, ChatTurn, CitationView, CommandSink,
-    ConnectionStatus, FolderGroup, FollowUpMode, GitChangedFileView, GitFileDiffView,
-    GitStatusView, InspectorTab, McpServerView, MemorySummaryView, MitsuroUiState, ModelOption,
-    NoticeTone, PendingApprovalView, PendingInteractionUi, PermissionModeUi, PlanTaskPreviewUi,
-    PreviewPortView, ProcessSummaryView, ProviderStatusView, QuestionItemUi, QuestionOptionUi,
-    RecoveryNoticeView, ScheduleSummary, ServerAccessView, ServerRuntimeView, SettingsSection,
-    SkillSummaryView, TerminalEntryView, TerminalTabView, ThinkingLevelUi, ThreadSummary,
-    ToolCallStatus, ToolCallView, ToolFamily, ToolVisibilityMode, TurnRole, UiCommand, WorkModeUi,
+    ConnectionStatus, DevicePairingView, FolderGroup, FollowUpMode, GitChangedFileView,
+    GitFileDiffView, GitStatusView, InspectorTab, McpServerView, MemorySummaryView, MitsuroUiState,
+    ModelOption, NoticeTone, PendingApprovalView, PendingInteractionUi, PermissionModeUi,
+    PlanTaskPreviewUi, PreviewPortView, ProcessSummaryView, ProviderStatusView, QuestionItemUi,
+    QuestionOptionUi, RecoveryNoticeView, ScheduleSummary, ServerAccessView, ServerRuntimeView,
+    SettingsSection, SkillSummaryView, TerminalEntryView, TerminalTabView, ThinkingLevelUi,
+    ThreadSummary, ToolCallStatus, ToolCallView, ToolFamily, ToolVisibilityMode, TurnRole,
+    UiCommand, WorkModeUi,
 };
 pub use terminal::{
     ghostty_palette_rgb, key_event_to_pty_bytes, paste_to_pty_bytes, render_ghostty_row_spans,

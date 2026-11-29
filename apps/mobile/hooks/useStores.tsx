@@ -3,6 +3,7 @@ import {
   type ReactNode,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from "react";
 import { AppState } from "react-native";
@@ -60,6 +61,7 @@ interface StoresProviderProps {
   client: MitsuroClient | null;
   recoveryConnectionScope: string | null;
   children: ReactNode;
+  onHandoffComplete?: () => void;
 }
 
 interface ScopedStoreGraph {
@@ -145,7 +147,10 @@ export function StoresProvider({
   client,
   recoveryConnectionScope,
   children,
+  onHandoffComplete,
 }: StoresProviderProps) {
+  const handoffCompleteRef = useRef(onHandoffComplete);
+  handoffCompleteRef.current = onHandoffComplete;
   const [scopedStoreGraph, setScopedStoreGraph] = useState<
     ScopedStoreGraph | null
   >(null);
@@ -159,6 +164,10 @@ export function StoresProvider({
   const isConnectionHandoff = Boolean(
     client && recoveryConnectionScope && !stores,
   );
+
+  useEffect(() => {
+    if (stores) handoffCompleteRef.current?.();
+  }, [stores]);
 
   useEffect(() => {
     let cancelled = false;

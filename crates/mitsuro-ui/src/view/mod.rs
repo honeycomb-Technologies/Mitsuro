@@ -2275,7 +2275,7 @@ mod tests {
             tailscale_detail: None,
         });
 
-        let mut rt = Runtime::new(state, view, (1360.0, 1020.0), Env::new(true, 2.0));
+        let mut rt = Runtime::new(state, view, (1360.0, 1360.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
         assert!(rt.find("settings-remote-access-row").is_some());
@@ -2318,5 +2318,81 @@ mod tests {
             .pending_commands
             .contains(&UiCommand::RestartLocalServer));
         assert!(rt.state.server_runtime.restarting);
+    }
+
+    #[test]
+    fn connection_settings_renders_qr_code_and_approves_pending_device() {
+        let mut state = MitsuroUiState::demo(false);
+        state.active_surface = ActiveSurface::Settings;
+        state.settings_section = SettingsSection::Connection;
+        state.server_access = Some(crate::state::ServerAccessView {
+            local_url: "http://localhost:3000".to_string(),
+            remote_access_enabled: true,
+            remote_access_token_available: true,
+            revealed_token: None,
+            remote_launch_url: Some("https://honey-1.example.ts.net:8443".to_string()),
+            tailscale_status: "available".to_string(),
+            tailscale_url: Some("https://honey-1.example.ts.net:8443".to_string()),
+            tailscale_detail: None,
+        });
+        let uri = mitsuro_protocol::build_pairing_uri(
+            "https://honey-1.example.ts.net:8443",
+            &format!("mitsuro_pair_{}", "a".repeat(64)),
+        );
+        state.device_pairing = crate::state::DevicePairingView {
+            active_invitation: Some(mitsuro_protocol::PairingInvitationDto {
+                id: "inv-1".to_string(),
+                secret: format!("mitsuro_pair_{}", "a".repeat(64)),
+                origin: "https://honey-1.example.ts.net:8443".to_string(),
+                expires_at: 9_999_999_999,
+            }),
+            active_qr: Some(mitsuro_protocol::QrMatrix::encode(&uri).expect("qr")),
+            active_pair_uri: Some(uri),
+            pending: vec![mitsuro_protocol::PendingDeviceDto {
+                id: "inv-1".to_string(),
+                name: "Galaxy Z Fold".to_string(),
+                comparison_code: "482-917".to_string(),
+                expires_at: 9_999_999_999,
+            }],
+            devices: vec![mitsuro_protocol::PairedDeviceDto {
+                id: "dev-1".to_string(),
+                name: "Jacob's Phone".to_string(),
+                created_at: 1_700_000_000,
+                expires_at: 1_800_000_000,
+                revoked_at: None,
+            }],
+            loading: false,
+            error: None,
+        };
+
+        let mut rt = Runtime::new(state, view, (1360.0, 1280.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("settings-qr-card").is_some());
+        let (ax, ay) = rt
+            .find("settings-approve-pairing-inv-1")
+            .expect("approve pending device button");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(0.016);
+        assert!(rt
+            .state
+            .pending_commands
+            .contains(&UiCommand::ApproveDevicePairing {
+                invitation_id: "inv-1".to_string(),
+            }));
+
+        let (vx, vy) = rt
+            .find("settings-revoke-device-dev-1")
+            .expect("revoke paired device button");
+        rt.pointer_down(vx, vy);
+        rt.pointer_up(vx, vy);
+        rt.frame(0.032);
+        assert!(rt
+            .state
+            .pending_commands
+            .contains(&UiCommand::RevokePairedDevice {
+                device_id: "dev-1".to_string(),
+            }));
     }
 }

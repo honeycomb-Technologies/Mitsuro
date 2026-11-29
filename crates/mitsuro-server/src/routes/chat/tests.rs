@@ -73,6 +73,7 @@ fn create_test_state() -> (AppState, PathBuf) {
                 enabled: true,
                 token: String::new(),
             })),
+            device_access: Default::default(),
             active_agent_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             peak_rss_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             peak_virtual_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),

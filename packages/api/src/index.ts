@@ -9,3 +9,4 @@ export {
 } from './client';
 export * from './thinking';
 export * from './sync';
+export * from './pairing';

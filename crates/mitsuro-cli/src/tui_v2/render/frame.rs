@@ -629,6 +629,15 @@ fn render_overlay(
             }
             return;
         }
+        crate::tui_v2::model::overlay::OverlayKind::DevicePairing => {
+            crate::tui_v2::components::device_pairing::render_device_pairing(
+                frame,
+                chrome.body,
+                &state.device_pairing,
+                theme,
+            );
+            return;
+        }
         _ => {}
     }
     debug_assert!(false, "unhandled TUI v2 overlay: {:?}", overlay.kind);

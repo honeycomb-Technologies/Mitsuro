@@ -8,6 +8,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod qr;
+pub use qr::{
+    build_pairing_uri, PairedDeviceDto, PairingInvitationDto, PairingOverviewDto, PendingDeviceDto,
+    QrMatrix,
+};
+
 /// Wire protocol version shared across HTTP/SSE/WebSocket surfaces.
 pub const PROTOCOL_VERSION: u16 = 1;
 
