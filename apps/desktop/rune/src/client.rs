@@ -16,8 +16,8 @@ use mitsuro_ui::{
     McpServerView, MemorySummaryView, MitsuroUiState, ModelOption, NoticeTone, PendingApprovalView,
     PendingInteractionUi, PermissionModeUi, PlanTaskPreviewUi, PreviewPortView, ProcessSummaryView,
     ProviderStatusView, QuestionItemUi, QuestionOptionUi, RecoveryNoticeView, ScheduleSummary,
-    SkillSummaryView, ThinkingLevelUi, ThreadSummary, ToolCallStatus, ToolCallView, ToolFamily,
-    UiCommand, WorkModeUi,
+    ServerAccessView, SkillSummaryView, ThinkingLevelUi, ThreadSummary, ToolCallStatus,
+    ToolCallView, ToolFamily, UiCommand, WorkModeUi,
 };
 use rune::{AppHandle, TextEdit};
 use serde::Deserialize;
@@ -31,7 +31,9 @@ use crate::projection::{
     messages_to_turns, parse_tool_arguments, sanitize_terminal_text, unwrap_tool_result,
     WireMessage, MAX_TOOL_OUTPUT_BYTES,
 };
-use crate::server::resolve_or_autostart_server;
+use crate::server::{
+    is_local_url, is_server_version_older, resolve_or_autostart_server, restart_local_server,
+};
 use crate::sync_client::{spawn_sync_client, SyncCommand};
 use crate::terminal_host::{open_external_ghostty, TerminalHostManager};
 use crate::webview_host::{NativeWebViewController, WebViewIpcCommand};
@@ -550,6 +552,75 @@ struct WirePortEntry {
 struct WirePortList {
     #[serde(default)]
     ports: Vec<WirePortEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireHealth {
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireTailscaleAccess {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireServerAccess {
+    #[serde(default)]
+    local_url: String,
+    #[serde(default)]
+    remote_access_enabled: bool,
+    #[serde(default)]
+    remote_access_token_available: bool,
+    #[serde(default)]
+    revealed_remote_access_token: Option<String>,
+    #[serde(default)]
+    remote_launch_url: Option<String>,
+    tailscale: WireTailscaleAccess,
+}
+
+impl WireServerAccess {
+    fn into_view(self, preserve_revealed: Option<String>) -> ServerAccessView {
+        let revealed_token =
+            self.revealed_remote_access_token
+                .or(if self.remote_access_token_available {
+                    preserve_revealed
+                } else {
+                    None
+                });
+        ServerAccessView {
+            local_url: self.local_url,
+            remote_access_enabled: self.remote_access_enabled,
+            remote_access_token_available: self.remote_access_token_available,
+            revealed_token,
+            remote_launch_url: self.remote_launch_url,
+            tailscale_status: self.tailscale.status,
+            tailscale_url: self.tailscale.url,
+            tailscale_detail: self.tailscale.detail,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WireServerStatus {
+    #[serde(default)]
+    active_agent_streams: usize,
+}
+
+fn build_mobile_pairing_link(server_url: &str, token: &str) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("url", server_url.trim())
+        .append_pair("token", token.trim())
+        .finish();
+    format!("mitsuro://connect?{query}")
 }
 
 struct ChatTurnParams {
@@ -1233,6 +1304,56 @@ pub fn spawn_worker(
                         continue;
                     }
 
+                    if matches!(cmd, UiCommand::RestartLocalServer) {
+                        let target = base_url
+                            .clone()
+                            .unwrap_or_else(|| "http://127.0.0.1:3000".to_string());
+                        handle.update(|s, _| {
+                            s.server_runtime.restarting = true;
+                            s.settings_notice = Some("Restarting local Mitsuro server…".to_string());
+                        });
+                        match restart_local_server(&client, &target).await {
+                            Ok(new_url) => {
+                                base_url = Some(new_url.clone());
+                                let _ = sync_tx.send(SyncCommand::SetServerUrl(new_url.clone()));
+                                let connected_url = new_url.clone();
+                                handle.update(move |s, _| {
+                                    s.server_runtime.restarting = false;
+                                    s.connection = ConnectionStatus::Connected {
+                                        server_url: connected_url.clone(),
+                                    };
+                                    s.server_url_input = TextEdit::new(&connected_url);
+                                    s.settings_notice = Some(format!(
+                                        "Local Mitsuro server restarted ({connected_url})."
+                                    ));
+                                    s.status_banner = None;
+                                });
+                                let (catalog, default_dir, _) = tokio::join!(
+                                    refresh_models(&client, &new_url, &handle, false),
+                                    refresh_workspace(&client, &new_url, &handle),
+                                    refresh_settings_data(&client, &new_url, &handle),
+                                );
+                                sync_worker_model(
+                                    &catalog,
+                                    &mut current_model,
+                                    &mut current_model_key,
+                                    &mut current_thinking,
+                                );
+                                if current_working_dir.is_none() {
+                                    current_working_dir = default_dir;
+                                }
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                handle.update(move |s, _| {
+                                    s.server_runtime.restarting = false;
+                                    s.settings_notice = Some(msg);
+                                });
+                            }
+                        }
+                        continue;
+                    }
+
                     if base_url.is_none() {
                         match resolve_or_autostart_server(&client).await {
                             Ok(url) => {
@@ -1265,7 +1386,195 @@ pub fn spawn_worker(
                     };
 
                     match cmd {
-                        UiCommand::ConnectServer { .. } => {}
+                        UiCommand::ConnectServer { .. } | UiCommand::RestartLocalServer => {}
+                        UiCommand::SetRemoteAccess { enabled } => {
+                            match client
+                                .patch(format!("{url}/api/server/access"))
+                                .json(&json!({ "enabled": enabled }))
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    if let Ok(wire) = resp.json::<WireServerAccess>().await {
+                                        let notice = if wire.remote_access_enabled {
+                                            if wire.tailscale.status == "available" {
+                                                "Remote access enabled over Tailscale HTTPS."
+                                                    .to_string()
+                                            } else if let Some(ref detail) = wire.tailscale.detail {
+                                                format!("Remote access enabled. {detail}")
+                                            } else {
+                                                "Remote access enabled.".to_string()
+                                            }
+                                        } else {
+                                            "Remote access disabled.".to_string()
+                                        };
+                                        handle.update(move |s, _| {
+                                            let prev = s
+                                                .server_access
+                                                .as_ref()
+                                                .and_then(|a| a.revealed_token.clone());
+                                            s.server_access = Some(wire.into_view(prev));
+                                            s.settings_notice = Some(notice);
+                                        });
+                                    }
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Failed to update remote access ({status}): {err}"
+                                        ));
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Failed to update remote access: {msg}"
+                                        ));
+                                    });
+                                }
+                            }
+                        }
+                        UiCommand::RevealRemoteToken => {
+                            match client
+                                .patch(format!("{url}/api/server/access"))
+                                .json(&json!({ "reveal_token": true }))
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    if let Ok(wire) = resp.json::<WireServerAccess>().await {
+                                        handle.update(move |s, _| {
+                                            s.server_access = Some(wire.into_view(None));
+                                        });
+                                    }
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Failed to reveal remote access token ({status}): {err}"
+                                        ));
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Failed to reveal remote access token: {msg}"
+                                        ));
+                                    });
+                                }
+                            }
+                        }
+                        UiCommand::RotateRemoteToken => {
+                            match client
+                                .patch(format!("{url}/api/server/access"))
+                                .json(&json!({ "rotate_token": true }))
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    if let Ok(wire) = resp.json::<WireServerAccess>().await {
+                                        handle.update(move |s, _| {
+                                            s.server_access = Some(wire.into_view(None));
+                                            s.settings_notice = Some(
+                                                "Rotated remote access token. Re-pair mobile devices with the new pairing link.".to_string(),
+                                            );
+                                        });
+                                    }
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Failed to rotate remote access token ({status}): {err}"
+                                        ));
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Failed to rotate remote access token: {msg}"
+                                        ));
+                                    });
+                                }
+                            }
+                        }
+                        UiCommand::CopyRemotePairingLink => {
+                            match client
+                                .patch(format!("{url}/api/server/access"))
+                                .json(&json!({ "reveal_token": true }))
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    if let Ok(wire) = resp.json::<WireServerAccess>().await {
+                                        let target_url = wire
+                                            .remote_launch_url
+                                            .clone()
+                                            .or_else(|| wire.tailscale.url.clone());
+                                        let token = wire
+                                            .revealed_remote_access_token
+                                            .clone()
+                                            .filter(|t| !t.trim().is_empty());
+                                        let enabled = wire.remote_access_enabled;
+                                        handle.update(move |s, tx| {
+                                            s.server_access = Some(wire.into_view(None));
+                                            match (enabled, target_url, token) {
+                                                (true, Some(ts_url), Some(tok)) => {
+                                                    let link =
+                                                        build_mobile_pairing_link(&ts_url, &tok);
+                                                    tx.copy(link);
+                                                    s.settings_notice = Some(
+                                                        "Copied mobile pairing link to clipboard."
+                                                            .to_string(),
+                                                    );
+                                                }
+                                                (false, _, _) => {
+                                                    s.settings_notice = Some(
+                                                        "Enable remote access before copying a mobile pairing link.".to_string(),
+                                                    );
+                                                }
+                                                (_, None, _) => {
+                                                    s.settings_notice = Some(
+                                                        "Tailscale HTTPS URL is not available on this host yet.".to_string(),
+                                                    );
+                                                }
+                                                (_, _, None) => {
+                                                    s.settings_notice = Some(
+                                                        "No remote access token is available yet."
+                                                            .to_string(),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let err = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Failed to fetch pairing credentials ({status}): {err}"
+                                        ));
+                                    });
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Failed to fetch pairing credentials: {msg}"
+                                        ));
+                                    });
+                                }
+                            }
+                        }
                         UiCommand::RefreshWorkspace => {
                             let (catalog, default_dir, _) = tokio::join!(
                                 refresh_models(&client, url, &handle, false),
@@ -2672,7 +2981,7 @@ async fn refresh_settings_data(
     base_url: &str,
     handle: &AppHandle<MitsuroUiState>,
 ) {
-    let (creds_res, skills_res, mem_res, mcp_res) = tokio::join!(
+    let (creds_res, skills_res, mem_res, mcp_res, health_res, access_res, status_res) = tokio::join!(
         client.get(format!("{base_url}/api/credentials")).send(),
         client.get(format!("{base_url}/api/skills")).send(),
         client
@@ -2680,7 +2989,54 @@ async fn refresh_settings_data(
             .query(&[("include_content", "true")])
             .send(),
         client.get(format!("{base_url}/api/mcp")).send(),
+        client.get(format!("{base_url}/health")).send(),
+        client.get(format!("{base_url}/api/server/access")).send(),
+        client.get(format!("{base_url}/api/server/status")).send(),
     );
+
+    let local_endpoint = is_local_url(base_url);
+
+    if let Ok(resp) = health_res {
+        if resp.status().is_success() {
+            if let Ok(health) = resp.json::<WireHealth>().await {
+                let update_available = local_endpoint
+                    && health
+                        .version
+                        .as_deref()
+                        .is_some_and(|v| is_server_version_older(v, env!("CARGO_PKG_VERSION")));
+                handle.update(move |s, _| {
+                    s.server_runtime.version = health.version;
+                    s.server_runtime.pid = health.pid;
+                    s.server_runtime.update_available_local = update_available;
+                    s.server_runtime.desktop_version = env!("CARGO_PKG_VERSION").to_string();
+                });
+            }
+        }
+    }
+
+    if let Ok(resp) = access_res {
+        if resp.status().is_success() {
+            if let Ok(wire) = resp.json::<WireServerAccess>().await {
+                handle.update(move |s, _| {
+                    let prev = s
+                        .server_access
+                        .as_ref()
+                        .and_then(|a| a.revealed_token.clone());
+                    s.server_access = Some(wire.into_view(prev));
+                });
+            }
+        }
+    }
+
+    if let Ok(resp) = status_res {
+        if resp.status().is_success() {
+            if let Ok(status) = resp.json::<WireServerStatus>().await {
+                handle.update(move |s, _| {
+                    s.server_runtime.active_agent_streams = status.active_agent_streams;
+                });
+            }
+        }
+    }
 
     if let Ok(resp) = creds_res {
         if resp.status().is_success() {
@@ -5466,5 +5822,17 @@ mod tests {
         // Invalidation removes target cleanly.
         cache.remove("s1");
         assert!(cache.get("s1").is_none());
+    }
+
+    #[test]
+    fn formats_canonical_mobile_pairing_deep_link() {
+        let link = build_mobile_pairing_link(
+            "https://honey-1.tail123.ts.net:8443",
+            "mitsuro_remote_abc+123/xyz=",
+        );
+        assert_eq!(
+            link,
+            "mitsuro://connect?url=https%3A%2F%2Fhoney-1.tail123.ts.net%3A8443&token=mitsuro_remote_abc%2B123%2Fxyz%3D"
+        );
     }
 }

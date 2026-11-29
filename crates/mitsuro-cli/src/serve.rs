@@ -69,18 +69,35 @@ pub async fn run(port: u16, desktop_managed: bool) -> Result<()> {
     let shutdown_signal = shutdown_signal()?;
 
     print_banner(port, true);
+    init_server_tracing();
 
     // Setup Tailscale serve (best-effort; non-blocking when auto-started by TUI/Desktop
     // so interface startup never stalls on Tailscale CLI checks).
     if !desktop_managed {
         print_tailscale_status(tailscale::setup_tailscale_serve(port));
     } else if remote_access_enabled {
-        tokio::task::spawn_blocking(move || {
-            let _ = tailscale::setup_tailscale_serve(port);
+        tokio::task::spawn_blocking(move || match tailscale::setup_tailscale_serve(port) {
+            TailscaleServeSetup::Configured { url } => {
+                tracing::info!(%url, port, "Configured Tailscale Serve for desktop-managed daemon");
+            }
+            TailscaleServeSetup::PermissionDenied { url, detail } => {
+                tracing::warn!(
+                    %url,
+                    %detail,
+                    "Tailscale Serve skipped (permission denied; fix once with `sudo tailscale set --operator=$USER`)"
+                );
+            }
+            TailscaleServeSetup::Failed { detail } => {
+                tracing::warn!(%detail, port, "Tailscale Serve setup failed");
+            }
+            TailscaleServeSetup::Offline => {
+                tracing::info!(
+                    "Tailscale is installed but offline; skipping Tailscale Serve setup"
+                );
+            }
+            TailscaleServeSetup::NotInstalled => {}
         });
     }
-
-    init_server_tracing();
 
     let config = mitsuro_server::ServerConfig {
         port,

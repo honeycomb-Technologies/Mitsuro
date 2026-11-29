@@ -3,12 +3,13 @@
 //! - Airy centered content column (`max_w(720.0)`) with grouped key-value setting containers
 //!   separated by hairline `1px` dividers and right-aligned segmented controls.
 
-use rune::{col, el, icon, row, spacer, text, Color, El, ScrollSpec, TextEdit, TextStyle};
+use rune::{col, el, icon, row, spacer, text, Color, El, ScrollSpec, TextEdit, TextStyle, Tx};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, TextInput};
 
 use crate::brand::{
-    provider_icon, ICON_BACK, ICON_CHAT, ICON_MEMORY, ICON_MODEL, ICON_PLUG, ICON_REFRESH,
-    ICON_SETTINGS, ICON_SHIELD, ICON_SKILLS, ICON_THEME, MITSURO_HEX_MARK,
+    provider_icon, ICON_BACK, ICON_CHAT, ICON_COPY, ICON_EYE, ICON_MEMORY, ICON_MODEL, ICON_PLUG,
+    ICON_REFRESH, ICON_SETTINGS, ICON_SHIELD, ICON_SKILLS, ICON_SMARTPHONE, ICON_THEME,
+    MITSURO_HEX_MARK,
 };
 use crate::state::{
     ActiveSurface, ConnectionStatus, FollowUpMode, MitsuroUiState, PermissionModeUi,
@@ -746,16 +747,153 @@ fn build_chat_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
         )
 }
 
+fn is_loopback_server_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("https://[::1]")
+}
+
+fn compact_copy_pill(
+    key: &'static str,
+    label: &'static str,
+    value: String,
+    notice: &'static str,
+    k: &Kit,
+    m: MitsuroTokens,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(30.0)
+        .px(10.0)
+        .radius(8.0)
+        .gap(6.0)
+        .center_y()
+        .fill(m.surface_elevated)
+        .border(1.0, m.border)
+        .hover(k.c.hover)
+        .hit()
+        .on_press_tx(move |s: &mut MitsuroUiState, tx: &mut Tx| {
+            tx.copy(value.clone());
+            s.settings_notice = Some(notice.to_string());
+        })
+        .child(icon(&ICON_COPY, 13.0).color(m.muted_foreground))
+        .child(text(label).font(k.ty.small_medium).color(m.foreground))
+}
+
 fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
-    let (status_color, status_badge, status_detail) = match &s.connection {
-        ConnectionStatus::Connected { server_url } => (m.success, "Connected", server_url.clone()),
+    let (status_color, status_badge, status_detail, is_local) = match &s.connection {
+        ConnectionStatus::Connected { server_url } => (
+            m.success,
+            "Connected",
+            server_url.clone(),
+            is_loopback_server_url(server_url),
+        ),
         ConnectionStatus::Connecting => (
             m.brass,
             "Connecting",
             "Probing local mitsuro serve…".to_string(),
+            true,
         ),
-        ConnectionStatus::Disconnected { reason } => (m.error, "Disconnected", reason.clone()),
+        ConnectionStatus::Disconnected { reason } => {
+            (m.error, "Disconnected", reason.clone(), true)
+        }
     };
+
+    let mut status_meta = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text("Active authority")
+                .font(k.ty.ui_medium)
+                .color(m.foreground),
+        )
+        .child(
+            text(status_detail)
+                .font(k.ty.mono)
+                .color(m.muted_foreground)
+                .truncate(),
+        );
+
+    let mut runtime_parts = Vec::new();
+    if let Some(ref version) = s.server_runtime.version {
+        runtime_parts.push(format!("v{version}"));
+    }
+    if let Some(pid) = s.server_runtime.pid {
+        runtime_parts.push(format!("PID {pid}"));
+    }
+    if matches!(s.connection, ConnectionStatus::Connected { .. }) {
+        let count = s.server_runtime.active_agent_streams;
+        runtime_parts.push(if count == 1 {
+            "1 active run".to_string()
+        } else {
+            format!("{count} active runs")
+        });
+    }
+    if !runtime_parts.is_empty() {
+        status_meta = status_meta.child(
+            text(runtime_parts.join(" · "))
+                .font(k.ty.text_small)
+                .color(m.muted_foreground),
+        );
+    }
+    if s.server_runtime.update_available_local {
+        status_meta = status_meta.child(
+            text(format!(
+                "Update available — Desktop is v{}; restart server when idle to upgrade.",
+                s.server_runtime.desktop_version
+            ))
+            .font(k.ty.text_small)
+            .color(m.brass)
+            .wrap(),
+        );
+    }
+
+    let mut status_actions = row().gap(8.0).center_y().child(
+        Badge::new(status_badge)
+            .variant(
+                if matches!(s.connection, ConnectionStatus::Connected { .. }) {
+                    BadgeVariant::Accent
+                } else {
+                    BadgeVariant::Neutral
+                },
+            )
+            .build(k),
+    );
+    if is_local {
+        let restart_label = if s.server_runtime.restarting {
+            "Restarting…"
+        } else if s.server_runtime.update_available_local {
+            "Update & Restart"
+        } else {
+            "Restart Server"
+        };
+        let restart_variant = if s.server_runtime.update_available_local {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Ghost
+        };
+        status_actions = status_actions.child(
+            Button::new(restart_label)
+                .icon(&ICON_REFRESH)
+                .variant(restart_variant)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut MitsuroUiState| {
+                    if !s.server_runtime.restarting {
+                        s.server_runtime.restarting = true;
+                        s.emit(UiCommand::RestartLocalServer);
+                    }
+                })
+                .build(k)
+                .key("settings-restart-server-btn"),
+        );
+    }
 
     let status_row = row()
         .w_full()
@@ -764,34 +902,8 @@ fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
         .gap(14.0)
         .center_y()
         .child(el().size(8.0, 8.0).radius(4.0).fill(status_color))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text("Active authority")
-                        .font(k.ty.ui_medium)
-                        .color(m.foreground),
-                )
-                .child(
-                    text(status_detail)
-                        .font(k.ty.mono)
-                        .color(m.muted_foreground)
-                        .truncate(),
-                ),
-        )
-        .child(
-            Badge::new(status_badge)
-                .variant(
-                    if matches!(s.connection, ConnectionStatus::Connected { .. }) {
-                        BadgeVariant::Accent
-                    } else {
-                        BadgeVariant::Neutral
-                    },
-                )
-                .build(k),
-        );
+        .child(status_meta)
+        .child(status_actions);
 
     let endpoint_row = col()
         .w_full()
@@ -817,7 +929,7 @@ fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                 .child(
                     el().grow(1.0).min_w(0.0).child(
                         TextInput::new(&s.server_url_input)
-                            .placeholder("http://127.0.0.1:4193")
+                            .placeholder("http://127.0.0.1:3000")
                             .width(None)
                             .large()
                             .on_edit(|s: &mut MitsuroUiState| &mut s.server_url_input)
@@ -839,7 +951,7 @@ fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                 ),
         );
 
-    col()
+    let mut page = col()
         .w_full()
         .gap(18.0)
         .child(section_header(
@@ -856,7 +968,267 @@ fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
             k,
             m,
         ))
-        .child(setting_group(vec![status_row, endpoint_row], m))
+        .child(setting_group(vec![status_row, endpoint_row], m));
+
+    if matches!(s.connection, ConnectionStatus::Connected { .. }) {
+        page = page.child(group_label("Remote access & mobile pairing", m));
+        if let Some(ref access) = s.server_access {
+            let next_enabled = !access.remote_access_enabled;
+            let remote_toggle_row = row()
+                .key("settings-remote-access-row")
+                .w_full()
+                .px(18.0)
+                .py(15.0)
+                .gap(16.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            text("Allow remote connections")
+                                .font(k.ty.ui_medium)
+                                .color(m.foreground),
+                        )
+                        .child(
+                            text("Accept authenticated Mitsuro Mobile and Web connections over Tailscale HTTPS.")
+                                .font(k.ty.text_small)
+                                .color(m.muted_foreground)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            Badge::new(if access.remote_access_enabled {
+                                "Enabled"
+                            } else {
+                                "Disabled"
+                            })
+                            .variant(if access.remote_access_enabled {
+                                BadgeVariant::Accent
+                            } else {
+                                BadgeVariant::Neutral
+                            })
+                            .build(k),
+                        )
+                        .child(
+                            Button::new(if access.remote_access_enabled {
+                                "Disable"
+                            } else {
+                                "Enable"
+                            })
+                            .variant(if access.remote_access_enabled {
+                                ButtonVariant::Ghost
+                            } else {
+                                ButtonVariant::Submit
+                            })
+                            .control_size(ControlSize::Regular)
+                            .on_press(move |s: &mut MitsuroUiState| {
+                                s.emit(UiCommand::SetRemoteAccess {
+                                    enabled: next_enabled,
+                                });
+                            })
+                            .build(k)
+                            .key("settings-remote-access-toggle"),
+                        ),
+                );
+
+            let (ts_color, ts_label, ts_variant) = match access.tailscale_status.as_str() {
+                "available" => (m.success, "Ready", BadgeVariant::Accent),
+                "port_mismatch" => (m.brass, "Port mismatch", BadgeVariant::Neutral),
+                "not_configured" => (m.brass, "Needs setup", BadgeVariant::Neutral),
+                "offline" => (m.error, "Offline", BadgeVariant::Neutral),
+                "not_installed" => (m.muted_foreground, "Not installed", BadgeVariant::Neutral),
+                _ => (m.error, "Error", BadgeVariant::Neutral),
+            };
+
+            let mut ts_body = col().grow(1.0).min_w(0.0).gap(4.0).child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(ts_color))
+                    .child(
+                        text("Tailscale HTTPS")
+                            .font(k.ty.ui_medium)
+                            .color(m.foreground),
+                    )
+                    .child(spacer())
+                    .child(Badge::new(ts_label).variant(ts_variant).build(k)),
+            );
+
+            if let Some(ref ts_url) = access.tailscale_url {
+                ts_body = ts_body.child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            text(ts_url.clone())
+                                .font(k.ty.mono)
+                                .color(m.foreground)
+                                .grow(1.0)
+                                .truncate(),
+                        )
+                        .child(compact_copy_pill(
+                            "settings-copy-tailscale-url",
+                            "Copy URL",
+                            ts_url.clone(),
+                            "Copied Tailscale URL to clipboard.",
+                            k,
+                            m,
+                        )),
+                );
+            }
+            if let Some(ref detail) = access.tailscale_detail {
+                let detail_color = if access.tailscale_status == "available" {
+                    m.muted_foreground
+                } else {
+                    m.brass
+                };
+                ts_body = ts_body.child(
+                    text(detail.clone())
+                        .font(k.ty.text_small)
+                        .color(detail_color)
+                        .wrap(),
+                );
+            }
+
+            let tailscale_row = row()
+                .key("settings-tailscale-row")
+                .w_full()
+                .px(18.0)
+                .py(15.0)
+                .child(ts_body);
+
+            let token_display = if let Some(ref revealed) = access.revealed_token {
+                revealed.clone()
+            } else if access.remote_access_token_available {
+                "mitsuro_remote_••••••••••••••••".to_string()
+            } else {
+                "Enable remote access to generate a token.".to_string()
+            };
+
+            let mut pairing_actions = row().w_full().gap(8.0).flex_wrap().center_y();
+            if access.remote_access_enabled && access.tailscale_url.is_some() {
+                pairing_actions = pairing_actions.child(
+                    Button::new("Copy Mobile Pair Link")
+                        .icon(&ICON_SMARTPHONE)
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut MitsuroUiState| {
+                            s.emit(UiCommand::CopyRemotePairingLink);
+                        })
+                        .build(k)
+                        .key("settings-copy-pairing-link"),
+                );
+            }
+            if access.remote_access_token_available {
+                let is_revealed = access.revealed_token.is_some();
+                pairing_actions = pairing_actions.child(
+                    Button::new(if is_revealed {
+                        "Hide Token"
+                    } else {
+                        "Reveal Token"
+                    })
+                    .icon(&ICON_EYE)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |s: &mut MitsuroUiState| {
+                        if is_revealed {
+                            if let Some(ref mut a) = s.server_access {
+                                a.revealed_token = None;
+                            }
+                        } else {
+                            s.emit(UiCommand::RevealRemoteToken);
+                        }
+                    })
+                    .build(k)
+                    .key("settings-reveal-token"),
+                );
+                if let Some(ref tok) = access.revealed_token {
+                    pairing_actions = pairing_actions.child(compact_copy_pill(
+                        "settings-copy-token",
+                        "Copy Token",
+                        tok.clone(),
+                        "Copied remote access token to clipboard.",
+                        k,
+                        m,
+                    ));
+                }
+                pairing_actions = pairing_actions.child(
+                    Button::new("Rotate Token")
+                        .icon(&ICON_REFRESH)
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut MitsuroUiState| {
+                            s.emit(UiCommand::RotateRemoteToken);
+                        })
+                        .build(k)
+                        .key("settings-rotate-token"),
+                );
+            }
+
+            let pairing_row = col()
+                .key("settings-pairing-row")
+                .w_full()
+                .px(18.0)
+                .py(15.0)
+                .gap(10.0)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(3.0)
+                        .child(
+                            text("Mobile pairing & access token")
+                                .font(k.ty.ui_medium)
+                                .color(m.foreground),
+                        )
+                        .child(
+                            text("Open the pairing link on your phone to connect with the current Tailscale URL and token.")
+                                .font(k.ty.text_small)
+                                .color(m.muted_foreground)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .px(12.0)
+                        .py(9.0)
+                        .radius(9.0)
+                        .fill(m.background)
+                        .border(1.0, m.border)
+                        .child(
+                            text(token_display)
+                                .font(k.ty.mono)
+                                .color(m.foreground)
+                                .truncate(),
+                        ),
+                )
+                .child(pairing_actions);
+
+            page = page.child(setting_group(
+                vec![remote_toggle_row, tailscale_row, pairing_row],
+                m,
+            ));
+        } else {
+            page = page.child(setting_group(
+                vec![row().w_full().px(18.0).py(15.0).child(
+                    text("Loading remote access configuration…")
+                        .font(k.ty.text_small)
+                        .color(m.muted_foreground),
+                )],
+                m,
+            ));
+        }
+    }
+
+    page
 }
 
 fn build_provider_row(

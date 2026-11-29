@@ -249,6 +249,13 @@ pub enum UiCommand {
         html: Option<String>,
         dark: bool,
     },
+    SetRemoteAccess {
+        enabled: bool,
+    },
+    RevealRemoteToken,
+    RotateRemoteToken,
+    CopyRemotePairingLink,
+    RestartLocalServer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -932,6 +939,28 @@ pub struct BrowseDirEntry {
     pub path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerAccessView {
+    pub local_url: String,
+    pub remote_access_enabled: bool,
+    pub remote_access_token_available: bool,
+    pub revealed_token: Option<String>,
+    pub remote_launch_url: Option<String>,
+    pub tailscale_status: String,
+    pub tailscale_url: Option<String>,
+    pub tailscale_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerRuntimeView {
+    pub version: Option<String>,
+    pub pid: Option<u32>,
+    pub active_agent_streams: usize,
+    pub update_available_local: bool,
+    pub desktop_version: String,
+    pub restarting: bool,
+}
+
 /// Unified Folder/Project group rendered in the collapsible sidebar tree.
 #[derive(Debug, Clone)]
 pub struct FolderGroup<'a> {
@@ -1038,6 +1067,8 @@ pub struct MitsuroUiState {
     pub memories: Vec<MemorySummaryView>,
     pub mcp_servers: Vec<McpServerView>,
     pub server_url_input: TextEdit,
+    pub server_access: Option<ServerAccessView>,
+    pub server_runtime: ServerRuntimeView,
     pub settings_notice: Option<String>,
 
     // Sidebar inline project add form
@@ -1178,6 +1209,11 @@ impl MitsuroUiState {
             memories: Vec::new(),
             mcp_servers: Vec::new(),
             server_url_input: TextEdit::new(""),
+            server_access: None,
+            server_runtime: ServerRuntimeView {
+                desktop_version: env!("CARGO_PKG_VERSION").to_string(),
+                ..ServerRuntimeView::default()
+            },
             settings_notice: None,
             adding_project: false,
             new_project_name: TextEdit::new(""),

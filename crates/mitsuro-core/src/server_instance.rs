@@ -380,11 +380,14 @@ pub async fn detect_running_server() -> Option<ServerInstance> {
 /// authority. Other platforms still require the exact PID and canonical
 /// identity from `/health`, but cannot prove the executable through `std`.
 #[cfg(target_os = "linux")]
-pub fn process_can_host_canonical_server(pid: u32) -> bool {
+pub fn process_exe_path(pid: u32) -> Option<PathBuf> {
     let path = PathBuf::from(format!("/proc/{pid}/exe"));
-    std::fs::read_link(path)
-        .map(strip_deleted_suffix)
-        .is_ok_and(|path| is_canonical_server_host_executable(&path))
+    std::fs::read_link(path).ok().map(strip_deleted_suffix)
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_can_host_canonical_server(pid: u32) -> bool {
+    process_exe_path(pid).is_some_and(|path| is_canonical_server_host_executable(&path))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -424,8 +427,135 @@ fn is_canonical_server_host_executable(path: &std::path::Path) -> bool {
     )
 }
 
+/// Parse a `MAJOR.MINOR.PATCH` semver string (ignoring optional leading `v` or prerelease/build tags).
+pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+    let cleaned = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    let core = cleaned.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Returns `true` when `running` is strictly older than `expected`.
+pub fn is_server_version_older(running: &str, expected: &str) -> bool {
+    match (parse_semver(running), parse_semver(expected)) {
+        (Some(run), Some(exp)) => run < exp,
+        _ => false,
+    }
+}
+
+/// Extract a semver token from `mitsuro --version` output (e.g. `"mitsuro 0.11.0\n"`).
+pub fn parse_cli_version_output(output: &str) -> Option<String> {
+    output
+        .split_whitespace()
+        .find(|token| parse_semver(token).is_some())
+        .map(|token| token.trim_start_matches('v').to_string())
+}
+
+/// Open `~/.mitsuro/logs/mitsuro-serve-autostart.log` in append mode so detached
+/// auto-start failures are captured instead of silently discarded.
+pub fn open_autostart_stderr() -> std::process::Stdio {
+    let log_dir = paths::logs_dir();
+    if std::fs::create_dir_all(&log_dir).is_err() {
+        return std::process::Stdio::null();
+    }
+    let path = log_dir.join("mitsuro-serve-autostart.log");
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null())
+}
+
+/// Detach a child `mitsuro serve` command into its own session / process group so
+/// closing the spawning terminal or GUI cannot tear down the shared server via SIGHUP.
 #[cfg(unix)]
-fn is_process_alive(pid: u32) -> bool {
+pub fn detach_daemon_command(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `setsid()` is async-signal-safe and detaches the spawned daemon
+    // into its own session/process group so terminal hangup cannot terminate it.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(windows)]
+pub fn detach_daemon_command(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn detach_daemon_command(_cmd: &mut std::process::Command) {}
+
+/// Send `SIGTERM` to `pid` and poll synchronously until it exits or `timeout` elapses.
+#[cfg(unix)]
+pub fn stop_pid_gracefully_blocking(pid: u32, timeout: std::time::Duration) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 || pid == std::process::id() {
+        return false;
+    }
+    // SAFETY: `pid` is bounded to valid positive i32 and is not our own PID.
+    let rc = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return err.raw_os_error() == Some(libc::ESRCH);
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if !is_process_alive(pid) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+#[cfg(not(unix))]
+pub fn stop_pid_gracefully_blocking(_pid: u32, _timeout: std::time::Duration) -> bool {
+    false
+}
+
+/// Async variant of [`stop_pid_gracefully_blocking`] using `tokio::time::sleep`.
+#[cfg(unix)]
+pub async fn stop_pid_gracefully(pid: u32, timeout: std::time::Duration) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 || pid == std::process::id() {
+        return false;
+    }
+    // SAFETY: `pid` is bounded to valid positive i32 and is not our own PID.
+    let rc = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return err.raw_os_error() == Some(libc::ESRCH);
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if !is_process_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[cfg(not(unix))]
+pub async fn stop_pid_gracefully(_pid: u32, _timeout: std::time::Duration) -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub fn is_process_alive(pid: u32) -> bool {
     if pid > i32::MAX as u32 {
         return false;
     }
@@ -435,7 +565,7 @@ fn is_process_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_process_alive(_pid: u32) -> bool {
+pub fn is_process_alive(_pid: u32) -> bool {
     // On non-Unix, assume alive and let health check determine
     true
 }
@@ -443,6 +573,18 @@ fn is_process_alive(_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compares_server_semver_versions_accurately() {
+        assert!(is_server_version_older("0.10.1", "0.11.0"));
+        assert!(is_server_version_older("v0.9.23", "0.10.1"));
+        assert!(!is_server_version_older("0.11.0", "0.11.0"));
+        assert!(!is_server_version_older("0.11.1", "0.11.0"));
+        assert_eq!(
+            parse_cli_version_output("mitsuro 0.11.0\n"),
+            Some("0.11.0".to_string())
+        );
+    }
 
     #[test]
     fn pid_file_parser_requires_exact_pid_and_port_shape() {
