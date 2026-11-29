@@ -7,7 +7,7 @@ use super::project::build_subagent_project_instructions;
 
 /// Build combined workspace + project context for a subagent system prompt.
 pub fn build_subagent_project_context(working_dir: &Path, project_dir: Option<&Path>) -> String {
-    let workspace = build_workspace_context(working_dir, project_dir);
+    let workspace = build_workspace_context_with_pivot(working_dir, project_dir, false);
     let project = build_subagent_project_instructions(working_dir, project_dir);
     [workspace, project]
         .into_iter()
@@ -17,6 +17,14 @@ pub fn build_subagent_project_context(working_dir: &Path, project_dir: Option<&P
 }
 
 pub(super) fn build_workspace_context(working_dir: &Path, project_dir: Option<&Path>) -> String {
+    build_workspace_context_with_pivot(working_dir, project_dir, true)
+}
+
+fn build_workspace_context_with_pivot(
+    working_dir: &Path,
+    project_dir: Option<&Path>,
+    allow_workspace_pivot: bool,
+) -> String {
     let execution_dir = working_dir.display();
 
     if let Some(project_dir) = project_dir {
@@ -43,6 +51,12 @@ pub(super) fn build_workspace_context(working_dir: &Path, project_dir: Option<&P
         );
     }
 
+    let pivot_guidance = if allow_workspace_pivot {
+        "\n     - If the user chooses or creates a project directory, call `set_workspace_context` so future turns pivot into project-aware behavior"
+    } else {
+        ""
+    };
+
     format!(
         "[WORKSPACE MODE: NEUTRAL]\n\n\
      Execution directory: {}\n\
@@ -52,9 +66,8 @@ pub(super) fn build_workspace_context(working_dir: &Path, project_dir: Option<&P
      - Do not describe yourself as working on a named project unless the user explicitly selects or creates one\n\
      - Use the execution directory above when running tools, and treat paths returned by tools as canonical\n\
      - Do not invent alternate workspace roots, mount points, or mirrored directories when tools already returned absolute paths\n\
-     - Read-only system inspection, brainstorming, and machine-level tasks are valid in this mode\n\
-     - If the user chooses or creates a project directory, call `set_workspace_context` so future turns pivot into project-aware behavior",
-        execution_dir
+     - Read-only system inspection, brainstorming, and machine-level tasks are valid in this mode{}",
+        execution_dir, pivot_guidance
     )
 }
 
@@ -195,5 +208,15 @@ mod workspace_context_tests {
 
         assert_eq!(before, after);
         assert!(!after.contains("Git status:"));
+    }
+
+    #[test]
+    fn subagent_neutral_context_omits_set_workspace_context_guidance() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let parent = build_workspace_context(temp.path(), None);
+        let child = super::build_subagent_project_context(temp.path(), None);
+
+        assert!(parent.contains("set_workspace_context"));
+        assert!(!child.contains("set_workspace_context"));
     }
 }

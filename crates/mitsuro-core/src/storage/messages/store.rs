@@ -695,8 +695,11 @@ impl<'a> MessageStore<'a> {
             let launch_workspace = launch_workspace
                 .canonicalize()
                 .context("canonicalizing child completion launch workspace")?;
+            let workspace_authorized = current_workspace == launch_workspace
+                || (launch_workspace.parent().is_some()
+                    && current_workspace.starts_with(&launch_workspace));
             ensure!(
-                current_workspace == launch_workspace,
+                workspace_authorized,
                 "child completion parent session project no longer matches its durable launch workspace"
             );
         }
