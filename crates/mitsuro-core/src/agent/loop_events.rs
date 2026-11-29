@@ -434,6 +434,14 @@ pub(crate) struct PendingSteering {
     pub(crate) already_persisted: bool,
 }
 
+impl PendingSteering {
+    /// Returns true for direct user steering (`Steer` / `PersistedUserMessage`),
+    /// and false for asynchronous background child completion wakes (`ChildWake`).
+    pub(crate) fn is_user_steering(&self) -> bool {
+        self.launch_workspace.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolApprovalInput {
     Decision(bool),
@@ -684,9 +692,9 @@ impl LoopInputInbox {
         true
     }
 
-    pub(crate) fn has_pending_steering(&mut self) -> bool {
+    pub(crate) fn has_pending_user_steering(&mut self) -> bool {
         self.collect_ready();
-        !self.steering.is_empty()
+        self.steering.iter().any(PendingSteering::is_user_steering)
     }
 
     pub(crate) fn take_steering(&mut self) -> Vec<PendingSteering> {

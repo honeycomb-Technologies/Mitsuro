@@ -93,8 +93,10 @@ pub(crate) async fn execute_tools(
         // Mid-batch steering preemption (Pi pattern): once at least one tool call
         // in this batch has completed, skip remaining queued calls if the user
         // sent a steering directive so the orchestrator can redirect immediately
-        // while keeping every ToolUse paired with a ToolResult.
-        if !results.is_empty() && input_inbox.has_pending_steering() {
+        // while keeping every ToolUse paired with a ToolResult. Background child
+        // completion wakes (`LoopInput::ChildWake`) do NOT preempt an active tool
+        // batch; they remain queued until the batch finishes cleanly.
+        if !results.is_empty() && input_inbox.has_pending_user_steering() {
             for remaining in &tool_calls[call_index..] {
                 let skipped = ToolResult::error_with_code(
                     "skipped_due_to_steering",
@@ -1651,6 +1653,136 @@ mod tests {
             other => panic!("unexpected second result: {other:?}"),
         }
         // Steering message remains intact in the inbox for the orchestrator to inject.
+        assert_eq!(input_inbox.take_steering().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn child_wake_does_not_preempt_remaining_tool_calls_in_batch() {
+        struct ChildWakeProbeTool {
+            name: &'static str,
+            hits: Arc<AtomicUsize>,
+            wake_tx: Option<(mpsc::UnboundedSender<LoopInput>, std::path::PathBuf)>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::tools::registry::Tool for ChildWakeProbeTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+
+            fn description(&self) -> &str {
+                "probe sequential tool execution with background child wake"
+            }
+
+            fn parameters_schema(&self) -> serde_json::Value {
+                json!({"type": "object"})
+            }
+
+            async fn execute(
+                &self,
+                _params: serde_json::Value,
+                _ctx: &crate::tools::registry::ToolContext,
+            ) -> ToolResult {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                if let Some((tx, ws)) = &self.wake_tx {
+                    let _ = tx.send(LoopInput::ChildWake {
+                        pending_id: "child-wake-art".into(),
+                        launch_workspace: ws.clone(),
+                        content: vec![Content::text("[BACKGROUND AGENT COMPLETE]".into())],
+                    });
+                }
+                ToolResult::success_data(json!({"ran": self.name}))
+            }
+        }
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let registry = Arc::new(ToolRegistry::new());
+        let first_hits = Arc::new(AtomicUsize::new(0));
+        let second_hits = Arc::new(AtomicUsize::new(0));
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+
+        registry
+            .register(Arc::new(ChildWakeProbeTool {
+                name: "probe_first_write",
+                hits: Arc::clone(&first_hits),
+                wake_tx: Some((input_tx, temp_dir.path().to_path_buf())),
+            }))
+            .await;
+        registry
+            .register(Arc::new(ChildWakeProbeTool {
+                name: "probe_second_write",
+                hits: Arc::clone(&second_hits),
+                wake_tx: None,
+            }))
+            .await;
+
+        let ai_client = Arc::new(AiClient::new(Default::default(), String::new()));
+        let process_registry = Arc::new(ProcessRegistry::new());
+        let skills_manager = Arc::new(tokio::sync::RwLock::new(SkillsManager::new(
+            temp_dir.path().join("skills"),
+            None,
+        )));
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut input_inbox = LoopInputInbox::new(input_rx);
+        let advertised = HashSet::from([
+            "probe_first_write".to_string(),
+            "probe_second_write".to_string(),
+        ]);
+        let calls = vec![
+            AiToolCall {
+                id: "call-1".into(),
+                name: "probe_first_write".into(),
+                arguments: json!({}),
+            },
+            AiToolCall {
+                id: "call-2".into(),
+                name: "probe_second_write".into(),
+                arguments: json!({}),
+            },
+        ];
+
+        let batch = execute_tools(
+            &calls,
+            &registry,
+            &ai_client,
+            temp_dir.path(),
+            Some(temp_dir.path()),
+            &process_registry,
+            &skills_manager,
+            "wake-session",
+            &temp_dir.path().join("wake.db"),
+            None,
+            PermissionMode::Autonomous,
+            WorkMode::Build,
+            None,
+            &event_tx,
+            None,
+            &mut input_inbox,
+            None,
+            None,
+            &advertised,
+            None,
+            None,
+            Arc::new(FileObservationTracker::new()),
+        )
+        .await;
+
+        assert!(!batch.cancelled);
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(batch.results.len(), 2);
+        match &batch.results[1] {
+            Content::ToolResult {
+                tool_use_id,
+                is_error,
+                ..
+            } => {
+                assert_eq!(tool_use_id, "call-2");
+                assert_ne!(*is_error, Some(true));
+            }
+            other => panic!("unexpected second result: {other:?}"),
+        }
+        // ChildWake remains queued in the inbox for the orchestrator to inject on the next turn.
         assert_eq!(input_inbox.take_steering().len(), 1);
     }
 }

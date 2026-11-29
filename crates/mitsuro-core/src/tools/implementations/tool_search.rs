@@ -101,6 +101,7 @@ impl Tool for ToolSearchTool {
                     .into_iter()
                     .filter(|tool| is_searchable_deferred_tool(&tool.name, ctx))
                     .filter(|tool| !disabled.iter().any(|name| name == &tool.name))
+                    .filter(|tool| execution_allowlist_permits(ctx, &tool.name))
                     .filter(|tool| delegated_tool_allowed(ctx, &tool.name, &Value::Null))
                     .filter_map(|tool| {
                         relevance_score(query, &tool.name, &tool.description)
@@ -146,6 +147,14 @@ impl Tool for ToolSearchTool {
                         format!("Deferred tool '{target}' is not registered"),
                     );
                 };
+                if !execution_allowlist_permits(ctx, &target) {
+                    return ToolResult::error_with_code(
+                        "tool_not_advertised",
+                        format!(
+                            "Tool '{target}' was not included in this turn's explicit tool capability"
+                        ),
+                    );
+                }
                 if let Err(error) = enforce_delegated_policy(ctx, &target, &Value::Null) {
                     return error;
                 }
@@ -178,6 +187,14 @@ impl Tool for ToolSearchTool {
                     Err(error) => return error,
                 };
                 let arguments = params.arguments.unwrap_or_else(|| json!({}));
+                if !execution_allowlist_permits(ctx, &target) {
+                    return ToolResult::error_with_code(
+                        "tool_not_advertised",
+                        format!(
+                            "Tool '{target}' was not included in this turn's explicit tool capability"
+                        ),
+                    );
+                }
                 if let Err(error) = enforce_delegated_policy(ctx, &target, &arguments) {
                     return error;
                 }
@@ -243,6 +260,12 @@ fn project_disabled_tools(ctx: &ToolContext) -> Vec<String> {
     ProjectSettings::load(project_dir)
         .disabled_tools
         .unwrap_or_default()
+}
+
+fn execution_allowlist_permits(ctx: &ToolContext, name: &str) -> bool {
+    ctx.execution_tool_allowlist
+        .as_ref()
+        .is_none_or(|allowlist| allowlist.contains(name))
 }
 
 fn delegated_tool_allowed(ctx: &ToolContext, name: &str, arguments: &Value) -> bool {
@@ -712,5 +735,44 @@ mod tests {
         assert!(!names.contains(&"write"));
         assert!(!names.contains(&"bash"));
         assert!(names.contains(&"workflow_read"));
+    }
+
+    #[tokio::test]
+    async fn search_and_describe_respect_explicit_execution_tool_allowlist() {
+        let registry = Arc::new(ToolRegistry::new());
+        crate::tools::implementations::register_all_tools(&registry).await;
+        let allowlist = std::collections::HashSet::from([
+            "read".to_string(),
+            "write".to_string(),
+            "tool_search".to_string(),
+        ]);
+        let context = ToolContext {
+            working_dir: PathBuf::from("/tmp"),
+            execution_tool_allowlist: Some(allowlist),
+            ..Default::default()
+        }
+        .with_tool_registry(Arc::clone(&registry));
+
+        let search = registry
+            .execute(
+                "tool_search",
+                json!({"action": "search", "query": "set_workspace_context"}),
+                &context,
+            )
+            .await
+            .unwrap();
+        let envelope: Value = serde_json::from_str(&search.output).unwrap();
+        assert_eq!(envelope["data"]["count"], 0);
+
+        let describe = registry
+            .execute(
+                "tool_search",
+                json!({"action": "describe", "tool": "set_workspace_context"}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(describe.is_error);
+        assert!(describe.output.contains("tool_not_advertised"));
     }
 }

@@ -176,7 +176,25 @@ type RegisteredNotificationTokens = {
   displayToken: string | null;
   nativeDeviceToken: string | null;
   deviceTokenIdentity: string | null;
+  permissionDenied: boolean;
+  tokenError: string | null;
 };
+
+function formatPushTokenError(error: unknown, platform: string): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  if (
+    platform === "android" &&
+    (!raw || /firebase|fcm|google[- ]?services/i.test(raw))
+  ) {
+    return "Android background push requires Firebase (google-services.json + FCM credentials in EAS). In-app and connected completion alerts remain active.";
+  }
+  return raw || "Push token unavailable on this build.";
+}
 
 type DevicePushTokenLike = {
   data?: unknown;
@@ -219,6 +237,8 @@ async function registerForPushNotifications(
       displayToken: null,
       nativeDeviceToken: null,
       deviceTokenIdentity: null,
+      permissionDenied: false,
+      tokenError: "Push notifications require a physical device.",
     };
   }
 
@@ -233,25 +253,45 @@ async function registerForPushNotifications(
       displayToken: null,
       nativeDeviceToken: null,
       deviceTokenIdentity: null,
+      permissionDenied: true,
+      tokenError: null,
     };
   }
 
+  let deviceTokenError: unknown = null;
   const nativeTokenData =
     devicePushToken ??
-    (await Notifications.getDevicePushTokenAsync().catch(() => null));
+    (await Notifications.getDevicePushTokenAsync().catch((error: unknown) => {
+      deviceTokenError = error;
+      return null;
+    }));
+
+  let expoTokenError: unknown = null;
   const tokenData = await Notifications.getExpoPushTokenAsync({
     projectId: EXPO_PROJECT_ID,
     ...(nativeTokenData ? { devicePushToken: nativeTokenData } : {}),
-  }).catch(() => null);
+  }).catch((error: unknown) => {
+    expoTokenError = error;
+    return null;
+  });
+
+  const displayToken =
+    typeof tokenData?.data === "string" ? tokenData.data : null;
+  const nativeDeviceToken =
+    Platform.OS === "ios" && typeof nativeTokenData?.data === "string"
+      ? nativeTokenData.data
+      : null;
+  const tokenError =
+    !displayToken && !nativeDeviceToken
+      ? formatPushTokenError(expoTokenError ?? deviceTokenError, Platform.OS)
+      : null;
 
   return {
-    displayToken:
-      typeof tokenData?.data === "string" ? tokenData.data : null,
-    nativeDeviceToken:
-      Platform.OS === "ios" && typeof nativeTokenData?.data === "string"
-        ? nativeTokenData.data
-        : null,
+    displayToken,
+    nativeDeviceToken,
     deviceTokenIdentity: devicePushTokenIdentity(nativeTokenData),
+    permissionDenied: false,
+    tokenError,
   };
 }
 
@@ -573,12 +613,25 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
         );
         if (cancelled) return;
         deviceTokenIdentityRef.current = tokens.deviceTokenIdentity;
-        if (!tokens.displayToken && !tokens.nativeDeviceToken) {
+        if (tokens.permissionDenied) {
+          setPushToken(null);
+          setNativeDeviceToken(null);
           setRegistrationState("permission_required");
+          setLastRegistrationError(null);
+          return;
+        }
+        if (!tokens.displayToken && !tokens.nativeDeviceToken) {
+          setPushToken(null);
+          setNativeDeviceToken(null);
+          setRegistrationState("error");
+          setLastRegistrationError(
+            tokens.tokenError ?? "Push token unavailable on this build.",
+          );
           return;
         }
         setPushToken(tokens.displayToken);
         setNativeDeviceToken(tokens.nativeDeviceToken);
+        setLastRegistrationError(null);
         setRegistrationState("token_ready");
         if (tokens.displayToken) {
           await writeCanonicalAsyncValue(
@@ -666,6 +719,10 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
     if (!client) {
       nativeDeliveryRegisteredRef.current = false;
       if (pushToken || nativeDeviceToken) setRegistrationState("token_ready");
+      return;
+    }
+    if (!pushToken && !nativeDeviceToken) {
+      nativeDeliveryRegisteredRef.current = false;
       return;
     }
     const register = async () => {
@@ -790,7 +847,7 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
           body: `Response finished in ${timeStr} (${tokenCount.toLocaleString()} tokens)`,
           categoryIdentifier: CHAT_SESSION_CATEGORY,
           data: { sessionId, type: "chat_update", kind: "completion", focus: "chat" },
-          sound: false,
+          sound: notificationLevel === "all" ? "default" : false,
         },
         trigger: null,
       });

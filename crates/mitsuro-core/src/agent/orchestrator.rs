@@ -3577,6 +3577,87 @@ mod tests {
     }
 
     #[test]
+    fn child_wake_promotes_after_parent_pivots_into_created_subdirectory_but_rejects_sibling(
+    ) -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let launch_root = temp.path().join("work");
+        let created_project = launch_root.join("lantern-leap");
+        let sibling_prefix = temp.path().join("work-other");
+        std::fs::create_dir_all(&created_project)?;
+        std::fs::create_dir_all(&sibling_prefix)?;
+
+        let db_path = temp.path().join("krusty.db");
+        let manager = SessionManager::new(Database::new(&db_path)?);
+        let session_id = manager.create_session(
+            "lantern leap",
+            Some("test-model"),
+            Some(&launch_root.to_string_lossy()),
+        )?;
+        let initial_user = ModelMessage {
+            role: Role::User,
+            content: vec![Content::text("make a game".into())],
+        };
+        let wake_content = vec![Content::text("[BACKGROUND AGENT COMPLETE]".into())];
+        let wake_json = serde_json::to_string(&wake_content)?;
+        manager.save_message(
+            &session_id,
+            "user",
+            &serde_json::to_string(&initial_user.content)?,
+        )?;
+        manager.queue_pending_steering(&session_id, "child-wake-art", &wake_json)?;
+
+        // Simulate `set_workspace_context(mode="created", project_dir=".../work/lantern-leap")`
+        // after spawning the background child from `.../work`.
+        manager.update_session_workspace(
+            &session_id,
+            Some(&created_project.to_string_lossy()),
+            crate::storage::WorkspaceMode::Created,
+        )?;
+
+        // 1. Sibling directory with shared string prefix must still be rejected.
+        let (tx_sib, rx_sib) = mpsc::unbounded_channel();
+        tx_sib.send(LoopInput::ChildWake {
+            pending_id: "child-wake-art".into(),
+            launch_workspace: sibling_prefix,
+            content: wake_content.clone(),
+        })?;
+        let mut inbox_sib = LoopInputInbox::new(rx_sib);
+        inbox_sib.collect_ready();
+        let mut conversation = vec![initial_user];
+        let mut ledger = ContextLedger::from_conversation(&conversation);
+        let rejected = inject_pending_steering(
+            &mut inbox_sib,
+            &mut conversation,
+            &mut ledger,
+            &db_path,
+            &session_id,
+        );
+        assert!(rejected.is_empty());
+        assert!(manager.has_pending_steering(&session_id, "child-wake-art")?);
+
+        // 2. Child launched from ancestor `launch_root` promotes cleanly into its created child project.
+        let (tx_ok, rx_ok) = mpsc::unbounded_channel();
+        tx_ok.send(LoopInput::ChildWake {
+            pending_id: "child-wake-art".into(),
+            launch_workspace: launch_root,
+            content: wake_content,
+        })?;
+        let mut inbox_ok = LoopInputInbox::new(rx_ok);
+        inbox_ok.collect_ready();
+        let promoted = inject_pending_steering(
+            &mut inbox_ok,
+            &mut conversation,
+            &mut ledger,
+            &db_path,
+            &session_id,
+        );
+        assert_eq!(promoted.len(), 1);
+        assert!(!manager.has_pending_steering(&session_id, "child-wake-art")?);
+        assert_eq!(conversation.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn externally_persisted_user_message_is_injected_without_duplicate_history(
     ) -> anyhow::Result<()> {
         let temp = TempDir::new()?;
