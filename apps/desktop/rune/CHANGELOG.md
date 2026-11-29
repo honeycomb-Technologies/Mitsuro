@@ -1,5 +1,15 @@
 # mitsuro-desktop
 
+## 0.11.3 — 2026-11-29
+
+### Fixed
+
+- [ae0ee1eb](https://github.com/honeycomb-Technologies/Mitsuro/commit/ae0ee1eb620397e97d5b1d7bc71b8929d0a3b68e) Allow background child-agent completion wakes (`promote_pending_child_wake`) to promote when the parent session creates or selects a subdirectory beneath its launch workspace (while still rejecting sibling or unrelated directories), prevent background `ChildWake` deliveries from mid-batch preempting active tool calls with `skipped_due_to_steering`, filter `tool_search` discovery/describe/execute by `execution_tool_allowlist` and omit `set_workspace_context` prompt guidance in delegated child runs, and surface Android push token acquisition errors honestly in Mobile Notifications settings. — Thanks @BurgessTG!
+
+### Patch changes
+
+- Updated dependencies: mitsuro-protocol@0.11.3, mitsuro-ui@0.11.3
+
 ## 0.11.2 — 2026-11-29
 
 ### Added
