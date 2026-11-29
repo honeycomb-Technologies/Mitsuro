@@ -4,6 +4,7 @@ import type {
   MitsuroClient,
   ModelInfo,
   ModelKey,
+  SessionChildAgentResponse,
   SessionStateResponse as ApiSessionStateResponse,
   SessionType,
   StreamCallbacks,
@@ -43,7 +44,11 @@ import {
   persistSessionPermissionMode,
   syncSessionPresence,
 } from "./persistence";
-import { applyDelegatedSessionState } from "./delegated";
+import {
+  applyDelegatedSessionState,
+  parseChildCompletionText,
+  settleBackgroundAgentInMessages,
+} from "./delegated";
 import {
   applySessionSnapshot,
   hasActiveDelegationGroups,
@@ -629,6 +634,7 @@ export function createSessionStore(
     | "startStatePolling"
     | "stopStatePolling"
     | "refreshDelegationState"
+    | "refreshChildAgents"
     | "startPresenceHeartbeat"
     | "stopPresenceHeartbeat"
     | "applyRemoteSessionSynced"
@@ -657,6 +663,7 @@ export function createSessionStore(
     tokenUsage: null,
     lastEventSequence: null,
     delegationEventCursor: null,
+    childAgents: [],
     error: null,
     model: null,
     modelKey: null,
@@ -2290,6 +2297,12 @@ export function createSessionStore(
                     get().refreshDelegationState(targetSessionId);
                   }
                 },
+                onChildAgentsChanged: () => {
+                  const targetSessionId = streamOwnedSessionId ?? pollingSessionId;
+                  if (targetSessionId) {
+                    void get().refreshChildAgents(targetSessionId);
+                  }
+                },
                 onWorkerResponseBoundaryChange: (boundary) => {
                   activeWorkerResponseBoundary = boundary;
                   if (boundary) {
@@ -3208,6 +3221,7 @@ export function createSessionStore(
               lastEventSequence: cachedServerState?.last_event_sequence ?? null,
               delegationEventCursor:
                 cachedServerState?.delegation_event_cursor ?? null,
+              childAgents: [],
               error: optimisticQueuedRecovery.blocked
                 ? QUEUED_RECOVERY_UNCERTAIN_MESSAGE
                 : null,
@@ -3601,6 +3615,9 @@ export function createSessionStore(
               get().sessionId === sessionId
             ) {
               get().startStatePolling(sessionId);
+            }
+            if (get().sessionId === sessionId) {
+              void get().refreshChildAgents(sessionId);
             }
             startPresenceTransport(sessionId);
             if (
@@ -4024,6 +4041,11 @@ export function createSessionStore(
                     get().refreshDelegationState(state.sessionId);
                   }
                 },
+                onChildAgentsChanged: () => {
+                  if (state.sessionId) {
+                    void get().refreshChildAgents(state.sessionId);
+                  }
+                },
                 onWorkerResponseBoundaryChange: (boundary) => {
                   activeWorkerResponseBoundary = boundary;
                 },
@@ -4402,10 +4424,19 @@ export function createSessionStore(
             }
 
             if (
+              isActiveSessionAgentState(serverState.agent_state) ||
+              get().childAgents.some((child) => child.status === "running")
+            ) {
+              void get().refreshChildAgents(sessionId);
+            }
+
+            if (
               shouldStopSessionStatePolling(
                 serverState.agent_state,
                 serverState.delegation_groups,
-              ) && !pendingSessionStop(sessionId)
+              ) &&
+              !get().childAgents.some((child) => child.status === "running") &&
+              !pendingSessionStop(sessionId)
             ) {
               const terminalError = sessionAgentErrorMessage(serverState);
               const terminalSelectionGeneration = sessionSelectionGeneration;
@@ -4514,6 +4545,48 @@ export function createSessionStore(
         }, 50);
       },
 
+      async refreshChildAgents(targetSessionId?: string | null) {
+        const sid = targetSessionId ?? get().sessionId;
+        if (!sid || disposed || get().sessionId !== sid) return;
+        const selectionGeneration = sessionSelectionGeneration;
+        try {
+          const next = await client.getSessionChildren(sid);
+          if (
+            disposed ||
+            selectionGeneration !== sessionSelectionGeneration ||
+            get().sessionId !== sid
+          ) {
+            return;
+          }
+          const signature = (items: SessionChildAgentResponse[]) =>
+            items
+              .map((item) =>
+                [
+                  item.child_session_id,
+                  item.status,
+                  item.current_tool ?? "",
+                  item.tool_calls,
+                  item.tokens_used,
+                  item.updated_at,
+                  item.summary ?? "",
+                ].join("\u001f"),
+              )
+              .join("\u001e");
+          const current = get().childAgents;
+          if (signature(current) !== signature(next)) {
+            set({ childAgents: next });
+          }
+          if (
+            next.some((child) => child.status === "running") &&
+            !statePollingTimer
+          ) {
+            get().startStatePolling(sid);
+          }
+        } catch {
+          // Non-fatal: child dock keeps its last known live state.
+        }
+      },
+
       // -- presence heartbeat -------------------------------------------------
 
       startPresenceHeartbeat(sessionId: string) {
@@ -4589,6 +4662,23 @@ export function createSessionStore(
         }
         if (!text) return;
 
+        // Suppress internal `[BACKGROUND AGENT COMPLETE]` wakes over `/ws/sync`
+        // so they never appear as user chat bubbles.
+        const childCompletion = parseChildCompletionText(text);
+        if (childCompletion) {
+          set((state) => {
+            const settledMessages = settleBackgroundAgentInMessages(
+              state.messages,
+              childCompletion,
+            );
+            return settledMessages !== state.messages
+              ? { messages: settledMessages }
+              : {};
+          });
+          void get().refreshChildAgents(sessionId);
+          return;
+        }
+
         remoteSyncStream = null;
         set((state) => {
           const recent = state.messages.slice(-2);
@@ -4641,6 +4731,9 @@ export function createSessionStore(
               !isLocalStreamAttached(),
             isSessionCurrent: (sid) => !disposed && get().sessionId === sid,
             expectedSessionId: sessionId,
+            onChildAgentsChanged: () => {
+              void get().refreshChildAgents(sessionId);
+            },
           });
           remoteSyncStream = { sessionId, ref, callbacks };
           if (!get().isStreaming) {

@@ -231,3 +231,25 @@ Deno.test("a pinned conversation promotes its project folder", () => {
   const groups = codeProjectThreadGroups([recent, pinned]);
   assertEquals(groups[0]?.directory, "/work/pinned", "pinned project sorts first");
 });
+
+Deno.test("delegated child agent sessions are excluded from sidebar sections while pinch continuations remain visible", () => {
+  const parent = session("parent-1", "2026-11-29T08:07:00Z", {
+    title: "Build Lantern Leap",
+  });
+  const child = session("child-1", "2026-11-29T08:07:25Z", {
+    title: "Agent: Create art.js",
+    parent_session_id: "parent-1",
+  });
+  const pinched = session("pinch-1", "2026-11-29T08:06:00Z", {
+    title: "Continued: Build Lantern Leap",
+    parent_session_id: "parent-1",
+  });
+
+  const ids = chronologicalSessions([parent, child, pinched], "code").map((s) => s.id);
+  assertEquals(ids.join(","), "parent-1,pinch-1", "child agent thread must not appear in sidebar");
+
+  const projectIds = codeProjectThreadGroups([parent, child, pinched]).flatMap((g) =>
+    g.sessions.map((s) => s.id),
+  );
+  assertEquals(projectIds.join(","), "parent-1,pinch-1", "child agent thread must not appear in project groups");
+});

@@ -226,16 +226,18 @@ async fn launch_chat_run_bridge(
         if let Ok(db) = db_pool.get() {
             let mgr = SessionManager::new(db.into_inner());
             if let Ok(Some(session)) = mgr.get_session(&session_id) {
-                let has_draft = sync_hub
-                    .has_non_empty_draft(&db_pool, &session_id, user_id.as_deref())
-                    .await;
                 sync_hub
                     .emit_session_state_changed(&session_id, user_id.clone(), &session.agent_state)
                     .await;
-                sync_hub.emit_session_updated(
-                    user_id,
-                    crate::sync_hub::session_info_to_sync_summary(&session, has_draft),
-                );
+                if !mgr.is_delegated_child_session(&session_id).unwrap_or(false) {
+                    let has_draft = sync_hub
+                        .has_non_empty_draft(&db_pool, &session_id, user_id.as_deref())
+                        .await;
+                    sync_hub.emit_session_updated(
+                        user_id,
+                        crate::sync_hub::session_info_to_sync_summary(&session, has_draft),
+                    );
+                }
             }
         }
         active_agent_streams.fetch_sub(1, Ordering::Relaxed);
@@ -307,14 +309,18 @@ pub(super) async fn run_orchestrator_event_bridge(
                 } else if is_title_generated {
                     if let Ok(db) = db_pool.get() {
                         let mgr = SessionManager::new(db.into_inner());
-                        if let Ok(Some(session)) = mgr.get_session(&session_id) {
-                            let has_draft = hub
-                                .has_non_empty_draft(db_pool, &session_id, user_id.as_deref())
-                                .await;
-                            hub.emit_session_updated(
-                                user_id.clone(),
-                                crate::sync_hub::session_info_to_sync_summary(&session, has_draft),
-                            );
+                        if !mgr.is_delegated_child_session(&session_id).unwrap_or(false) {
+                            if let Ok(Some(session)) = mgr.get_session(&session_id) {
+                                let has_draft = hub
+                                    .has_non_empty_draft(db_pool, &session_id, user_id.as_deref())
+                                    .await;
+                                hub.emit_session_updated(
+                                    user_id.clone(),
+                                    crate::sync_hub::session_info_to_sync_summary(
+                                        &session, has_draft,
+                                    ),
+                                );
+                            }
                         }
                     }
                 }

@@ -6,6 +6,7 @@ import type {
   DelegationTaskState,
   ModelInfo,
   ModelKey,
+  SessionChildAgentResponse,
   SessionType,
   ThinkingLevel as ApiThinkingLevel,
   UsageMetrics,
@@ -249,6 +250,8 @@ export interface SessionStoreState {
   lastEventSequence: number | null;
   /** Cursor for the canonical append-only delegation event stream. */
   delegationEventCursor: number | null;
+  /** Contained delegated child agent sessions owned by the active parent session. */
+  childAgents: SessionChildAgentResponse[];
   error: string | null;
   model: string | null;
   modelKey: ModelKey | null;
@@ -315,6 +318,7 @@ export interface SessionStoreState {
   startStatePolling: (sessionId: string) => void;
   stopStatePolling: () => void;
   refreshDelegationState: (sessionId: string) => void;
+  refreshChildAgents: (sessionId?: string | null) => Promise<void>;
   startPresenceHeartbeat: (sessionId: string) => void;
   stopPresenceHeartbeat: (sessionId?: string | null) => void;
   /** Real-time `/ws/sync` ingestion hooks (no-ops when sessionId does not match). */

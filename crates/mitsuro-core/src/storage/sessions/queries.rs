@@ -13,63 +13,76 @@ const LIST_SESSIONS_SQL_ALL: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
              WHERE archived_at IS NULL
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
              ORDER BY updated_at DESC";
 const LIST_SESSIONS_SQL_BY_DIR: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
              WHERE working_dir = ?1 AND archived_at IS NULL
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
              ORDER BY updated_at DESC";
 const LIST_SESSIONS_SQL_BY_USER: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
              WHERE user_id = ?1 AND archived_at IS NULL
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
              ORDER BY updated_at DESC";
 const LIST_SESSIONS_SQL_BY_DIR_AND_USER: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
              WHERE working_dir = ?1 AND user_id = ?2 AND archived_at IS NULL
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
              ORDER BY updated_at DESC";
 const LIST_SESSIONS_INCLUDING_ARCHIVED_SQL_ALL: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
+             WHERE (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
              ORDER BY updated_at DESC";
 const LIST_SESSIONS_INCLUDING_ARCHIVED_SQL_BY_DIR: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
              WHERE working_dir = ?1
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
              ORDER BY updated_at DESC";
 const LIST_SESSIONS_INCLUDING_ARCHIVED_SQL_BY_USER: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
              WHERE user_id = ?1
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
              ORDER BY updated_at DESC";
 const LIST_SESSIONS_INCLUDING_ARCHIVED_SQL_BY_DIR_AND_USER: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
              WHERE working_dir = ?1 AND user_id = ?2
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
              ORDER BY updated_at DESC";
 const LIST_SESSIONS_SQL_BY_TYPE: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
              WHERE session_type = ?1 AND archived_at IS NULL
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
              ORDER BY updated_at DESC";
 const LIST_SESSIONS_SQL_BY_DIR_AND_TYPE: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
              WHERE working_dir = ?1 AND session_type = ?2 AND archived_at IS NULL
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
              ORDER BY updated_at DESC";
 const LIST_SESSIONS_SQL_BY_USER_AND_TYPE: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
              WHERE user_id = ?1 AND session_type = ?2 AND archived_at IS NULL
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
              ORDER BY updated_at DESC";
 const LIST_SESSIONS_SQL_BY_DIR_USER_AND_TYPE: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
              WHERE working_dir = ?1 AND user_id = ?2 AND session_type = ?3 AND archived_at IS NULL
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
              ORDER BY updated_at DESC";
 const LIST_SESSION_DIRS_SQL_ALL: &str = "SELECT DISTINCT working_dir FROM sessions
                  WHERE working_dir IS NOT NULL AND archived_at IS NULL
+                   AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
                    AND NOT EXISTS (
                        SELECT 1 FROM hive_group_worker_lanes lane
                        WHERE lane.session_id = sessions.id
@@ -77,6 +90,7 @@ const LIST_SESSION_DIRS_SQL_ALL: &str = "SELECT DISTINCT working_dir FROM sessio
                  ORDER BY working_dir";
 const LIST_SESSION_DIRS_SQL_BY_USER: &str = "SELECT DISTINCT working_dir FROM sessions
                  WHERE working_dir IS NOT NULL AND user_id = ?1 AND archived_at IS NULL
+                   AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
                    AND NOT EXISTS (
                        SELECT 1 FROM hive_group_worker_lanes lane
                        WHERE lane.session_id = sessions.id
@@ -86,7 +100,14 @@ const LIST_SESSIONS_BY_DIRECTORY_SQL: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
              WHERE working_dir IS NOT NULL AND archived_at IS NULL
+               AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id))
              ORDER BY working_dir, updated_at DESC";
+const LIST_CHILD_SESSIONS_SQL: &str =
+    "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
+             FROM sessions
+             WHERE parent_session_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM pinch_metadata pm WHERE pm.target_session_id = sessions.id)
+             ORDER BY updated_at DESC";
 const GET_SESSION_SQL: &str =
     "SELECT id, title, updated_at, token_count, parent_session_id, working_dir, user_id, work_mode, model, target_branch, project_dir, workspace_mode, session_type, permission_mode, model_key_json, model_catalog_revision, agent_state, pinned_at, archived_at
              FROM sessions
@@ -352,6 +373,30 @@ impl SessionManager {
         }
 
         Ok(result)
+    }
+
+    /// Whether a session is a contained delegated subagent child (not a standalone
+    /// `/pinch` continuation session).
+    pub fn is_delegated_child_session(&self, session_id: &str) -> Result<bool> {
+        let is_child: bool = self.db.conn().query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sessions
+                 WHERE id = ?1
+                   AND parent_session_id IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pinch_metadata pm
+                       WHERE pm.target_session_id = sessions.id
+                   )
+             )",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        Ok(is_child)
+    }
+
+    /// List contained delegated child sessions spawned by `parent_session_id`.
+    pub fn list_child_sessions(&self, parent_session_id: &str) -> Result<Vec<SessionInfo>> {
+        self.collect_sessions(LIST_CHILD_SESSIONS_SQL, [parent_session_id])
     }
 
     /// Get a specific session

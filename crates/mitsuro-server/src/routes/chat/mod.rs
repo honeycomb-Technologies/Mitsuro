@@ -217,16 +217,22 @@ async fn chat(
     }
 
     if let Ok(Some(session_info)) = ctx.session_manager.get_session(&session_id) {
-        let mut summary = crate::sync_hub::session_info_to_sync_summary(&session_info, false);
-        summary.agent_state = "streaming".to_string();
-        if is_first_message {
-            state
-                .sync_hub
-                .emit_session_created(user_id.clone(), summary);
-        } else {
-            state
-                .sync_hub
-                .emit_session_updated(user_id.clone(), summary);
+        if !ctx
+            .session_manager
+            .is_delegated_child_session(&session_id)
+            .unwrap_or(false)
+        {
+            let mut summary = crate::sync_hub::session_info_to_sync_summary(&session_info, false);
+            summary.agent_state = "streaming".to_string();
+            if is_first_message {
+                state
+                    .sync_hub
+                    .emit_session_created(user_id.clone(), summary);
+            } else {
+                state
+                    .sync_hub
+                    .emit_session_updated(user_id.clone(), summary);
+            }
         }
     }
     state.sync_hub.emit_active_context_changed(

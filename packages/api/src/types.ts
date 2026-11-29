@@ -31,6 +31,26 @@ export interface SessionWithMessagesResponse {
   messages: MessageResponse[];
 }
 
+export interface SessionChildAgentResponse {
+  child_session_id: string;
+  parent_session_id: string;
+  title: string;
+  task: string;
+  mode: string;
+  model: string;
+  background: boolean;
+  worktree: boolean;
+  status: "running" | "completed" | "failed" | "cancelled";
+  current_tool: string | null;
+  tool_calls: number;
+  tokens_used: number;
+  started_at_ms: number | null;
+  finished_at_ms: number | null;
+  stop_reason: string | null;
+  summary: string | null;
+  updated_at: string;
+}
+
 export interface RecoveryToolArguments {
   value: unknown;
   redacted_paths?: string[];

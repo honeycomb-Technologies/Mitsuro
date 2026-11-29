@@ -1,11 +1,12 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { Image, View, Text, Pressable, StyleSheet } from "react-native";
+import { ActivityIndicator, Image, View, Text, Pressable, StyleSheet } from "react-native";
 import {
   Brain,
   ChevronDown,
   ChevronRight,
   Clock,
   Search,
+  Wrench,
 } from "lucide-react-native";
 import { useThemeContext } from "../../hooks/useTheme";
 import { AssistantSegmentedContent } from "./AssistantSegmentedContent";
@@ -176,6 +177,7 @@ export const MessageBubble = memo(function MessageBubble({
           <ToolClusterCard
             key={segment.id}
             tools={segment.tools}
+            sessionId={sessionId}
             isStreaming={isLast && isStreaming}
           />
         );
@@ -309,29 +311,45 @@ export const MessageBubble = memo(function MessageBubble({
 
 function ToolClusterCard({
   tools,
+  sessionId,
   isStreaming,
 }: {
   tools: ToolCall[];
+  sessionId?: string | null;
   isStreaming: boolean;
 }) {
   const { theme } = useThemeContext();
   const t = theme.colors;
   const [expanded, setExpanded] = useState(false);
+  const presentations = useMemo(
+    () => tools.map((tool) => presentTool(tool, { isStreaming })),
+    [isStreaming, tools],
+  );
   const runningTools = tools.filter((tool) => tool.status === "running");
   const runningCount = runningTools.length;
   const errorCount = tools.filter((tool) => tool.status === "error").length;
-  const uniqueLabels = [...new Set(tools.map((tool) => presentTool(tool).label))];
-  const previewLabels = uniqueLabels.slice(0, 3).join(", ");
-  const extraKinds = uniqueLabels.length > 3 ? `, +${uniqueLabels.length - 3}` : "";
+  const isPureExploration = presentations.every(
+    (p) => p.family === "read" || p.family === "search" || p.family === "explore",
+  );
+  const labelCounts = new Map<string, number>();
+  for (const p of presentations) {
+    labelCounts.set(p.label, (labelCounts.get(p.label) ?? 0) + 1);
+  }
+  const summaryParts = [...labelCounts.entries()]
+    .slice(0, 3)
+    .map(([name, count]) => (count > 1 ? `${count} ${name}` : name));
+  const extraKinds = labelCounts.size > 3 ? `, +${labelCounts.size - 3}` : "";
+  const verb = isPureExploration ? "Explored" : "Ran";
   const label =
     runningCount > 0 && isStreaming
       ? runningCount === 1
         ? `Running ${presentTool(runningTools[0]!).label}…`
         : `Running ${presentTool(runningTools[0]!).label} (+${runningCount - 1} more)…`
       : tools.length === 1
-        ? presentTool(tools[0]!).label
-        : `Explored ${tools.length} steps (${previewLabels}${extraKinds})`;
+        ? presentations[0]!.label
+        : `${verb} ${tools.length} steps (${summaryParts.join(", ")}${extraKinds})`;
   const detail = [
+    runningCount > 0 && !isStreaming ? `${runningCount} active` : null,
     errorCount > 0 ? `${errorCount} failed` : null,
   ]
     .filter(Boolean)
@@ -345,27 +363,37 @@ function ToolClusterCard({
           styles.toolClusterHeader,
           {
             backgroundColor: t.surface,
-            borderColor: runningCount > 0 && isStreaming ? `${t.pulse}48` : t.border,
+            borderColor:
+              runningCount > 0
+                ? `${t.pulse}48`
+                : errorCount > 0
+                  ? `${t.error}40`
+                  : t.border,
           },
         ]}
       >
-        {runningCount > 0 && isStreaming ? (
-          <DotEchoIndicator color={t.pulse} />
-        ) : (
+        {runningCount > 0 ? (
+          <ActivityIndicator size="small" color={t.pulse} />
+        ) : isPureExploration ? (
           <Search size={14} color={t.thinking} strokeWidth={1.8} />
+        ) : (
+          <Wrench size={14} color={t.mutedForeground} strokeWidth={1.8} />
         )}
         <Text
           numberOfLines={1}
           style={[
             styles.toolClusterTitle,
-            { color: runningCount > 0 && isStreaming ? t.foreground : t.mutedForeground },
+            { color: runningCount > 0 ? t.foreground : t.mutedForeground },
           ]}
         >
           {label}
         </Text>
         {detail ? (
           <Text
-            style={[styles.toolClusterDetail, { color: t.error }]}
+            style={[
+              styles.toolClusterDetail,
+              { color: errorCount > 0 ? t.error : t.pulse },
+            ]}
           >
             {detail}
           </Text>
@@ -389,6 +417,7 @@ function ToolClusterCard({
               <ToolCallCard
                 key={toolCall.id}
                 toolCall={toolCall}
+                sessionId={sessionId}
                 isStreaming={toolStreaming}
                 defaultExpanded={shouldExpandToolByPolicy(
                   toolCall,

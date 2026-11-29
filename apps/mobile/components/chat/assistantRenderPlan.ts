@@ -1,5 +1,5 @@
 import type { ChatMessage, ChatRenderPart, ToolCall } from "@mitsuro/api";
-import { isExplorationToolName, isHiddenToolName } from "./toolPresentation";
+import { isHiddenToolCall } from "./toolPresentation";
 import {
   smoothInterruptedText,
   type AssistantVisualSegment,
@@ -38,7 +38,7 @@ export function isPlanConfirmTool(toolCall: ToolCall): boolean {
 }
 
 function isInternalTool(toolCall: ToolCall): boolean {
-  return INTERNAL_TOOL_NAMES.has(toolCall.name) || isHiddenToolName(toolCall.name);
+  return INTERNAL_TOOL_NAMES.has(toolCall.name) || isHiddenToolCall(toolCall);
 }
 
 function legacyRenderParts(
@@ -79,15 +79,27 @@ function legacyRenderParts(
   return parts;
 }
 
-function isClusterableExplorationTool(toolCall: ToolCall): boolean {
-  return (
-    isExplorationToolName(toolCall.name) &&
-    toolCall.status !== "awaiting_approval" &&
-    toolCall.status !== "error"
-  );
+function isInteractiveOrStandaloneTool(toolCall: ToolCall): boolean {
+  const lower = toolCall.name.toLowerCase();
+  if (
+    toolCall.status === "awaiting_approval" ||
+    isQuestionTool(toolCall) ||
+    isPlanConfirmTool(toolCall) ||
+    lower === "report"
+  ) {
+    return true;
+  }
+  // Legacy multi-agent team tools render their own structured team card;
+  // `spawn_agent` children live in the stacked bottom SessionAgentsDock and
+  // fold cleanly into condensed activity clusters inline.
+  return ["agent", "explore", "plan", "verify", "build"].includes(lower);
 }
 
-function clusterConsecutiveExploration(
+function isClusterableActivityTool(toolCall: ToolCall): boolean {
+  return !isInteractiveOrStandaloneTool(toolCall);
+}
+
+function clusterConsecutiveTools(
   segments: AssistantVisualSegment[],
 ): AssistantVisualSegment[] {
   const result: AssistantVisualSegment[] = [];
@@ -114,7 +126,7 @@ function clusterConsecutiveExploration(
   };
 
   for (const segment of segments) {
-    if (segment.type === "tool" && isClusterableExplorationTool(segment.toolCall)) {
+    if (segment.type === "tool" && isClusterableActivityTool(segment.toolCall)) {
       if (pending.length === 0) pendingFirstId = segment.id;
       pending.push(segment.toolCall);
       continue;
@@ -197,6 +209,6 @@ export function assistantVisualSegments(
 
   // Rejoin "we only" + tool + "skimmed." into one prose block, keeping the tool
   // after the completed sentence instead of splitting words across it, then
-  // fold consecutive quiet exploration steps into a compact expandable cluster.
-  return clusterConsecutiveExploration(smoothInterruptedText(segments));
+  // fold consecutive tool steps into a compact expandable activity cluster.
+  return clusterConsecutiveTools(smoothInterruptedText(segments));
 }

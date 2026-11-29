@@ -31,6 +31,7 @@ pub(crate) struct BashFileOperation {
     pub(crate) command: String,
     pub(crate) segment: String,
     pub(crate) recommended_tool: &'static str,
+    pub(crate) redirect_targets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -669,22 +670,19 @@ fn classify_file_operation_segment(segment: &str) -> Option<BashFileOperation> {
     let tokens = strip_invocation_wrappers(&tokens);
     let command = command_basename(tokens.first()?);
 
+    let redirect_targets = extract_unquoted_file_output_redirects(segment);
+    let has_file_redirect = !redirect_targets.is_empty();
+
     let (kind, recommended_tool) = match command.as_str() {
         "head" | "tail" if !head_or_tail_has_file_operand(tokens) => return None,
-        "cat" if has_unquoted_file_output_redirect(segment) => {
-            (BashFileOperationKind::Edit, "write")
-        }
+        "cat" if has_file_redirect => (BashFileOperationKind::Edit, "write"),
         "cat" | "head" | "tail" | "less" | "more" => (BashFileOperationKind::Read, "read"),
         "grep" if !grep_has_file_operand(tokens) => return None,
         "grep" | "rg" => (BashFileOperationKind::Search, "grep"),
         "find" => (BashFileOperationKind::Search, "glob/list"),
-        "sed" if sed_in_place(tokens) || has_unquoted_file_output_redirect(segment) => {
-            (BashFileOperationKind::Edit, "edit")
-        }
+        "sed" if sed_in_place(tokens) || has_file_redirect => (BashFileOperationKind::Edit, "edit"),
         "sed" if sed_has_file_operand(tokens) => (BashFileOperationKind::Read, "read"),
-        "awk" if awk_in_place(tokens) || has_unquoted_file_output_redirect(segment) => {
-            (BashFileOperationKind::Edit, "edit")
-        }
+        "awk" if awk_in_place(tokens) || has_file_redirect => (BashFileOperationKind::Edit, "edit"),
         "awk" if awk_has_file_operand(tokens) => (BashFileOperationKind::Read, "read"),
         _ => return None,
     };
@@ -694,6 +692,7 @@ fn classify_file_operation_segment(segment: &str) -> Option<BashFileOperation> {
         command,
         segment: segment.to_string(),
         recommended_tool,
+        redirect_targets,
     })
 }
 
@@ -795,11 +794,16 @@ fn strip_env_prefix(tokens: &[String]) -> &[String] {
 }
 
 fn has_unquoted_file_output_redirect(segment: &str) -> bool {
+    !extract_unquoted_file_output_redirects(segment).is_empty()
+}
+
+fn extract_unquoted_file_output_redirects(segment: &str) -> Vec<String> {
     let chars = segment.chars().collect::<Vec<_>>();
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
     let mut index = 0usize;
+    let mut targets = Vec::new();
 
     while index < chars.len() {
         let ch = chars[index];
@@ -864,7 +868,7 @@ fn has_unquoted_file_output_redirect(segment: &str) -> bool {
                 let harmless_sink =
                     matches!(target.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr");
                 if target.is_empty() || (!descriptor_only && !harmless_sink) {
-                    return true;
+                    targets.push(target);
                 }
                 index = cursor;
                 continue;
@@ -874,7 +878,7 @@ fn has_unquoted_file_output_redirect(segment: &str) -> bool {
         index += 1;
     }
 
-    false
+    targets
 }
 
 fn contains_shell_glob(suffix: &str) -> bool {

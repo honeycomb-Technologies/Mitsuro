@@ -754,4 +754,40 @@ mod tests {
             Some(1)
         );
     }
+
+    #[test]
+    fn spawn_agent_history_contract_preserves_child_session_metadata() {
+        let output = json!({
+            "ok": true,
+            "data": {
+                "child_session_id": "3655483a-5067-4de3-a753-40590278ea1b",
+                "status": "running",
+                "background": true,
+                "mode": "write",
+                "model": "inherit",
+                "message": "Child agent launched in background."
+            }
+        })
+        .to_string();
+
+        let history = build_history_tool_result("spawn_agent", &output, false);
+        let result = history.get("result").expect("result object");
+        assert_eq!(
+            result.get("child_session_id").and_then(Value::as_str),
+            Some("3655483a-5067-4de3-a753-40590278ea1b")
+        );
+        assert_eq!(
+            result.get("delegated_run_id").and_then(Value::as_str),
+            Some("3655483a-5067-4de3-a753-40590278ea1b")
+        );
+        assert_eq!(
+            result.get("background").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(result.get("mode").and_then(Value::as_str), Some("write"));
+        assert_eq!(
+            result.get("status").and_then(Value::as_str),
+            Some("running")
+        );
+    }
 }

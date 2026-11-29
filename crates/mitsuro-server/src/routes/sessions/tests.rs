@@ -2484,3 +2484,114 @@ async fn continuity_and_draft_routes_prioritize_directory_live_and_draft_then_gl
     assert!(cleared.text.is_empty());
     assert_eq!(cleared.revision, 2);
 }
+
+#[tokio::test]
+async fn list_sessions_hides_children_and_children_endpoint_merges_live_and_persisted() {
+    let (state, _temp_dir) = create_test_state();
+    create_test_user(&state, "alice");
+
+    let session_manager =
+        SessionManager::new(Database::new(&state.db_path).expect("database should open"));
+    let parent_id = session_manager
+        .create_session_for_user("Main Game Thread", None, None, Some("alice"))
+        .expect("parent session");
+    let live_child_id = session_manager
+        .create_child_session(
+            Some(&parent_id),
+            "Agent: Build art.js",
+            Some("gpt-6.2-astra"),
+            None,
+            None,
+            WorkspaceMode::Neutral,
+            Some("alice"),
+            mitsuro_core::tools::registry::PermissionMode::Autonomous,
+        )
+        .expect("live child");
+    let done_child_id = session_manager
+        .create_child_session(
+            Some(&parent_id),
+            "Agent: Build index.html",
+            Some("gpt-6.2-astra"),
+            None,
+            None,
+            WorkspaceMode::Neutral,
+            Some("alice"),
+            mitsuro_core::tools::registry::PermissionMode::Autonomous,
+        )
+        .expect("done child");
+
+    // Persist a [BACKGROUND AGENT COMPLETE] wake on the parent for `done_child_id`.
+    let wake = format!(
+        "[BACKGROUND AGENT COMPLETE]\nchild_session_id: {done_child_id}\nmode: write\nmodel: inherit\nstatus: completed (completed)\ntool_calls: 9\ntokens_used: 21188\n\nResult:\nUpdated index.html."
+    );
+    session_manager
+        .save_message(
+            &parent_id,
+            "user",
+            &serde_json::json!([{ "type": "text", "text": wake }]).to_string(),
+        )
+        .expect("save completion wake");
+
+    // Register live telemetry for `live_child_id`.
+    let cancel = AgentCancellation::new().child_token();
+    state
+        .tool_registry
+        .child_agent_registry()
+        .register_with_meta(
+            live_child_id.clone(),
+            Some(parent_id.clone()),
+            "Build art.js".to_string(),
+            mitsuro_core::agent::SpawnAgentMode::Write,
+            mitsuro_core::agent::SpawnAgentModel::Inherit,
+            true,
+            false,
+            cancel,
+        );
+    state.tool_registry.child_agent_registry().record_activity(
+        &live_child_id,
+        Some(Some("write".to_string())),
+        Some(3),
+        Some(4200),
+        None,
+    );
+
+    // Top-level GET /api/sessions must NOT return child sessions.
+    let Json(top_level) = super::crud::list_sessions(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        axum::extract::Query(super::crud::ListSessionsQuery {
+            working_dir: None,
+            include_archived: true,
+        }),
+    )
+    .await
+    .expect("list_sessions");
+    let top_ids: Vec<&str> = top_level.iter().map(|s| s.id.as_str()).collect();
+    assert!(top_ids.contains(&parent_id.as_str()));
+    assert!(!top_ids.contains(&live_child_id.as_str()));
+    assert!(!top_ids.contains(&done_child_id.as_str()));
+
+    // Parent-scoped GET /api/sessions/:id/children returns both, running first.
+    let Json(children) = super::children::list_session_children(
+        State(state.clone()),
+        Some(current_user("alice", state.working_dir.as_ref())),
+        Path(parent_id.clone()),
+    )
+    .await
+    .expect("list_session_children");
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].child_session_id, live_child_id);
+    assert_eq!(children[0].status, "running");
+    assert_eq!(children[0].current_tool.as_deref(), Some("write"));
+    assert_eq!(children[0].tool_calls, 3);
+    assert_eq!(children[0].tokens_used, 4200);
+
+    assert_eq!(children[1].child_session_id, done_child_id);
+    assert_eq!(children[1].status, "completed");
+    assert_eq!(children[1].tool_calls, 9);
+    assert_eq!(children[1].tokens_used, 21188);
+    assert!(children[1]
+        .summary
+        .as_deref()
+        .is_some_and(|s| s.contains("Updated index.html.")));
+}

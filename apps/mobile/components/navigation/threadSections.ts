@@ -152,10 +152,17 @@ export function formatThreadMetric(value: number): string {
   return `${compact.replace(/\.0$/, "")}k`;
 }
 
+function isDelegatedChildSession(session: SessionResponse): boolean {
+  return Boolean(session.parent_session_id) && /^Agent:\s/i.test(session.title ?? "");
+}
+
 function matchesSessionMode(
   session: SessionResponse,
   type: SessionType,
 ): boolean {
+  if (isDelegatedChildSession(session)) {
+    return false;
+  }
   if (type === "code") {
     return session.session_type !== "hive";
   }

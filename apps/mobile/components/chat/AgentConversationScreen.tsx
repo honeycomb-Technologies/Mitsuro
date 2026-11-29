@@ -326,6 +326,7 @@ export function AgentConversationScreen({
             const parsed = processStoredMessages(sessionData.messages);
             const activeState =
               sessionState?.agent_state === "streaming" ||
+              sessionState?.agent_state === "thinking" ||
               sessionState?.agent_state === "running" ||
               sessionState?.agent_state === "tool_executing";
             setChildSessionTitle(sessionData.session.title || null);

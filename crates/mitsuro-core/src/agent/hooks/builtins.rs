@@ -32,25 +32,90 @@ impl SafetyHook {
         Self
     }
 
+    fn is_safe_temp_scratch_path(target: &str) -> bool {
+        if target.is_empty()
+            || target.contains('$')
+            || target.contains('`')
+            || target.contains('\n')
+            || target.contains('\r')
+        {
+            return false;
+        }
+        let path = std::path::Path::new(target);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        let temp_dir = std::env::temp_dir();
+        let in_temp_dir = path.starts_with(&temp_dir) && path != temp_dir;
+        let in_slash_tmp =
+            path.starts_with(std::path::Path::new("/tmp")) && path != std::path::Path::new("/tmp");
+        in_temp_dir || in_slash_tmp
+    }
+
     fn bash_file_operation_policy_from_classification(
         &self,
         command: &str,
         classification: BashCommandClassification,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> HookResult {
         let Some(operation) = classification.file_operation else {
             return HookResult::Continue;
         };
 
-        let reason = format!(
-            "Bash {} via '{}' is not allowed here; use the dedicated {} tool instead. Segment: {}",
-            operation.kind.as_str(),
-            operation.command,
-            operation.recommended_tool,
-            operation.segment
-        );
-
         if operation.kind == BashFileOperationKind::Edit {
+            let outside_targets: Vec<&str> = operation
+                .redirect_targets
+                .iter()
+                .filter(|target| {
+                    !target.is_empty() && ctx.sandboxed_resolve_new_path(target).is_err()
+                })
+                .map(String::as_str)
+                .collect();
+
+            // Allow ephemeral `cat > /tmp/...` scratch files when the dedicated
+            // `write` tool is sandboxed to the workspace root and cannot reach
+            // the system temp directory.
+            if operation.command == "cat"
+                && !operation.redirect_targets.is_empty()
+                && !outside_targets.is_empty()
+                && outside_targets.len() == operation.redirect_targets.len()
+                && outside_targets
+                    .iter()
+                    .all(|target| Self::is_safe_temp_scratch_path(target))
+            {
+                tracing::debug!(
+                    command = command,
+                    targets = ?outside_targets,
+                    "Allowing bash cat redirect to temp scratch path outside workspace root"
+                );
+                return HookResult::Continue;
+            }
+
+            let reason = if !outside_targets.is_empty() {
+                format!(
+                    "Bash {} via '{}' targeting '{}' is outside the workspace access root, so neither shell redirection nor the {} tool may write there. Use the dedicated {} tool on a path inside '{}' instead. Segment: {}",
+                    operation.kind.as_str(),
+                    operation.command,
+                    outside_targets.join(", "),
+                    operation.recommended_tool,
+                    operation.recommended_tool,
+                    ctx.working_dir.display(),
+                    operation.segment
+                )
+            } else {
+                format!(
+                    "Bash {} via '{}' is not allowed here; use the dedicated {} tool instead. Segment: {}",
+                    operation.kind.as_str(),
+                    operation.command,
+                    operation.recommended_tool,
+                    operation.segment
+                )
+            };
+
             tracing::warn!(
                 command = command,
                 file_operation = operation.kind.as_str(),
@@ -469,5 +534,61 @@ mod tests {
             .await;
 
         assert!(matches!(result, HookResult::Block { .. }));
+    }
+
+    #[tokio::test]
+    async fn safety_hook_allows_cat_redirect_to_tmp_when_workspace_root_excludes_tmp() {
+        let workspace =
+            std::env::temp_dir().join(format!("mitsuro-safety-ws-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let hook = SafetyHook::new();
+        let ctx = ToolContext {
+            working_dir: workspace.clone(),
+            ..Default::default()
+        }
+        .with_sandbox(workspace.clone());
+
+        let tmp_result = hook
+            .before_execute(
+                "bash",
+                &json!({ "command": "cat > /tmp/ll-browser-test.py <<'PY'\nprint('ok')\nPY" }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            matches!(tmp_result, HookResult::Continue),
+            "expected /tmp scratch redirect to be allowed when workspace root excludes /tmp"
+        );
+
+        let workspace_result = hook
+            .before_execute(
+                "bash",
+                &json!({ "command": "cat > local.py <<'PY'\nprint('ok')\nPY" }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            matches!(workspace_result, HookResult::Block { .. }),
+            "in-workspace cat redirect must still be blocked"
+        );
+
+        let outside_non_tmp = hook
+            .before_execute(
+                "bash",
+                &json!({ "command": "cat > /etc/mitsuro-test.conf <<'EOF'\nfoo=1\nEOF" }),
+                &ctx,
+            )
+            .await;
+        match outside_non_tmp {
+            HookResult::Block { reason } => {
+                assert!(
+                    reason.contains("outside the workspace access root"),
+                    "outside non-tmp block should avoid misleading write-to-same-path advice: {reason}"
+                );
+            }
+            other => panic!("expected block for /etc redirect, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 }

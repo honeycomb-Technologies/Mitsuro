@@ -1,6 +1,6 @@
 import { memo, useMemo } from "react";
 import { useRouter } from "expo-router";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import { Check, ChevronRight, Circle, Users, X } from "lucide-react-native";
 
 import type { ToolCall } from "@mitsuro/api";
@@ -68,7 +68,14 @@ export const AgentTeamCard = memo(function AgentTeamCard({
     };
   }, [toolCall.arguments, toolCall.delegated, toolCall.name]);
   const groupId = delegated?.delegatedRunId || toolCall.delegatedRunId;
-  const projectedGroupState = delegated?.groupState || delegated?.stage;
+  const projectedGroupState =
+    delegated?.groupState ||
+    delegated?.stage ||
+    (toolCall.status === "running"
+      ? "running"
+      : toolCall.status === "success"
+        ? "complete"
+        : undefined);
   const groupState =
     toolCall.status === "error" &&
     (!projectedGroupState || ACTIVE_GROUP_STATES.has(projectedGroupState))
@@ -246,6 +253,9 @@ export const AgentTeamCard = memo(function AgentTeamCard({
 });
 
 function StatusIcon({ state, color }: { state: string; color: string }) {
+  if (state === "running") {
+    return <ActivityIndicator size="small" color={color} />;
+  }
   if (state === "complete")
     return <Check size={13} color={color} strokeWidth={2.2} />;
   if (["failed", "cancelled"].includes(state))
@@ -254,7 +264,7 @@ function StatusIcon({ state, color }: { state: string; color: string }) {
     <Circle
       size={9}
       color={color}
-      strokeWidth={state === "running" ? 3.4 : 1.8}
+      strokeWidth={1.8}
     />
   );
 }

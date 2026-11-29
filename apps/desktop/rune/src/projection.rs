@@ -39,6 +39,156 @@ pub struct UnwrappedToolResult {
     pub deletions: Option<usize>,
 }
 
+const BACKGROUND_AGENT_COMPLETE_PREFIX: &str = "[BACKGROUND AGENT COMPLETE]";
+
+/// Structured metadata parsed from an internal `[BACKGROUND AGENT COMPLETE]`
+/// wake message persisted with `role = "user"` for the LLM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedChildCompletion {
+    pub child_session_id: String,
+    pub mode: String,
+    pub model: String,
+    pub status: String,
+    pub stop_reason: String,
+    pub success: bool,
+    pub tool_calls: usize,
+    pub tokens_used: usize,
+    pub result: String,
+}
+
+/// Parse an internal `[BACKGROUND AGENT COMPLETE]` wake payload so UI surfaces
+/// never render it as a human user bubble and can settle the corresponding
+/// `spawn_agent` entry.
+pub fn parse_child_completion_text(text: &str) -> Option<ParsedChildCompletion> {
+    let trimmed = text.trim_start();
+    let rest = trimmed.strip_prefix(BACKGROUND_AGENT_COMPLETE_PREFIX)?;
+    let mut child_session_id = String::new();
+    let mut mode = String::new();
+    let mut model = String::new();
+    let mut status = String::new();
+    let mut stop_reason = String::new();
+    let mut tool_calls = 0usize;
+    let mut tokens_used = 0usize;
+
+    let (header_block, body_block) = match rest.split_once("\n\n") {
+        Some((h, b)) => (h, b),
+        None => (rest, ""),
+    };
+
+    for line in header_block.lines() {
+        let line = line.trim();
+        if let Some(val) = line.strip_prefix("child_session_id:") {
+            child_session_id = val.trim().to_string();
+        } else if let Some(val) = line.strip_prefix("mode:") {
+            mode = val.trim().to_string();
+        } else if let Some(val) = line.strip_prefix("model:") {
+            model = val.trim().to_string();
+        } else if let Some(val) = line.strip_prefix("status:") {
+            let raw = val.trim();
+            if let Some((st, reason)) = raw.split_once('(') {
+                status = st.trim().to_string();
+                stop_reason = reason.trim_end_matches(')').trim().to_string();
+            } else {
+                status = raw.to_string();
+            }
+        } else if let Some(val) = line.strip_prefix("tool_calls:") {
+            tool_calls = val.trim().parse().unwrap_or(0);
+        } else if let Some(val) = line.strip_prefix("tokens_used:") {
+            tokens_used = val.trim().parse().unwrap_or(0);
+        }
+    }
+
+    if child_session_id.is_empty() {
+        return None;
+    }
+
+    let body = body_block.trim();
+    let body = body
+        .strip_prefix("Result:")
+        .or_else(|| body.strip_prefix("Error:"))
+        .map(str::trim)
+        .unwrap_or(body);
+    let result = body
+        .split("\n\nSynthesize these findings")
+        .next()
+        .unwrap_or(body)
+        .trim()
+        .to_string();
+    let success =
+        status.eq_ignore_ascii_case("completed") || status.eq_ignore_ascii_case("success");
+
+    Some(ParsedChildCompletion {
+        child_session_id,
+        mode,
+        model,
+        status,
+        stop_reason,
+        success,
+        tool_calls,
+        tokens_used,
+        result,
+    })
+}
+
+fn settle_background_agent_turn(turns: &mut [ChatTurn], completion: &ParsedChildCompletion) {
+    let meta = {
+        let mut parts = Vec::new();
+        parts.push(if completion.success {
+            "completed".to_string()
+        } else if completion.status.is_empty() {
+            "failed".to_string()
+        } else {
+            completion.status.clone()
+        });
+        if completion.tool_calls > 0 {
+            parts.push(format!("{} tools", completion.tool_calls));
+        }
+        parts.join(" · ")
+    };
+
+    for turn in turns.iter_mut().rev() {
+        if let Some(tool) = turn.tools.iter_mut().find(|t| {
+            t.id == completion.child_session_id
+                || (t.name == "spawn_agent"
+                    && t.output
+                        .as_deref()
+                        .is_some_and(|o| o.contains(&completion.child_session_id)))
+        }) {
+            tool.status = if completion.success {
+                ToolCallStatus::Completed
+            } else {
+                ToolCallStatus::Failed
+            };
+            tool.meta = Some(meta);
+            if !completion.result.is_empty() {
+                tool.output = Some(completion.result.clone());
+            }
+            return;
+        }
+    }
+
+    // Fallback for pre-v0.11.4 persisted runs where `child_session_id` was
+    // omitted from the summarized `spawn_agent` tool_result.
+    for turn in turns.iter_mut() {
+        if let Some(tool) = turn
+            .tools
+            .iter_mut()
+            .find(|t| t.name == "spawn_agent" && t.meta.as_deref() != Some("settled"))
+        {
+            tool.status = if completion.success {
+                ToolCallStatus::Completed
+            } else {
+                ToolCallStatus::Failed
+            };
+            tool.meta = Some(meta);
+            if !completion.result.is_empty() {
+                tool.output = Some(completion.result.clone());
+            }
+            return;
+        }
+    }
+}
+
 /// Reconstruct rich `ChatTurn` entries from persisted `GET /api/sessions/:id` messages.
 ///
 /// Preserves:
@@ -60,6 +210,10 @@ pub fn messages_to_turns(messages: &[WireMessage]) -> Vec<ChatTurn> {
                 apply_persisted_tool_results(&mut turns, &msg.content);
                 let user_text = extract_message_markdown(&msg.content);
                 if user_text.trim().is_empty() {
+                    continue;
+                }
+                if let Some(completion) = parse_child_completion_text(&user_text) {
+                    settle_background_agent_turn(&mut turns, &completion);
                     continue;
                 }
                 turns.push(ChatTurn::user(format!("hist-user-{idx}"), user_text));
@@ -1117,5 +1271,83 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("sk-secret-123"));
+    }
+
+    #[test]
+    fn background_agent_completion_never_renders_as_user_bubble() {
+        let messages = vec![
+            WireMessage {
+                role: "user".into(),
+                content: json!([{"type": "text", "text": "Build a platformer"}]),
+            },
+            WireMessage {
+                role: "assistant".into(),
+                content: json!([
+                    {
+                        "type": "tool_use",
+                        "id": "call-spawn-1",
+                        "name": "spawn_agent",
+                        "input": {"task": "Create art.js", "mode": "write", "background": true}
+                    }
+                ]),
+            },
+            WireMessage {
+                role: "user".into(),
+                content: json!([
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call-spawn-1",
+                        "is_error": false,
+                        "output": {
+                            "tool": "spawn_agent",
+                            "is_error": false,
+                            "result": {
+                                "child_session_id": "child-art-1",
+                                "status": "running",
+                                "background": true
+                            }
+                        }
+                    }
+                ]),
+            },
+            WireMessage {
+                role: "user".into(),
+                content: json!([
+                    {
+                        "type": "text",
+                        "text": "[BACKGROUND AGENT COMPLETE]\nchild_session_id: child-art-1\nmode: write\nmodel: inherit\nstatus: completed (completed)\ntool_calls: 5\ntokens_used: 15595\n\nResult:\nImplemented draw(c, s) in art.js.\n\nSynthesize these findings into your ongoing work without repeating."
+                    }
+                ]),
+            },
+            WireMessage {
+                role: "assistant".into(),
+                content: json!([{"type": "text", "text": "Lantern Leap is ready."}]),
+            },
+        ];
+
+        let turns = messages_to_turns(&messages);
+        let user_turns: Vec<&ChatTurn> =
+            turns.iter().filter(|t| t.role == TurnRole::User).collect();
+        assert_eq!(
+            user_turns.len(),
+            1,
+            "background agent completion wake must never create a user bubble"
+        );
+        assert_eq!(user_turns[0].markdown, "Build a platformer");
+        let asst = turns
+            .iter()
+            .find(|t| t.role == TurnRole::Assistant)
+            .expect("assistant turn");
+        let spawn = asst
+            .tools
+            .iter()
+            .find(|t| t.id == "call-spawn-1")
+            .expect("spawn_agent tool");
+        assert_eq!(spawn.status, ToolCallStatus::Completed);
+        assert_eq!(spawn.meta.as_deref(), Some("completed · 5 tools"));
+        assert_eq!(
+            spawn.output.as_deref(),
+            Some("Implemented draw(c, s) in art.js.")
+        );
     }
 }
