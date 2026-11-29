@@ -346,6 +346,27 @@ pub(crate) fn is_trusted_local_origin(origin: &str) -> bool {
     is_local_host(&host) || host.ends_with(".localhost")
 }
 
+/// Origins permitted to receive CORS headers from `mitsuro-server`.
+///
+/// Allows trusted loopback origins plus Tailscale MagicDNS HTTPS origins
+/// (`https://*.ts.net[:port]`) so mobile/web clients on the tailnet can make
+/// bearer-authenticated requests without failing browser preflight checks.
+pub(crate) fn is_trusted_cors_origin(origin: &str) -> bool {
+    if is_trusted_local_origin(origin) {
+        return true;
+    }
+    let origin = origin.trim().trim_end_matches('/');
+    let Some((scheme, remainder)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = remainder.split('/').next().unwrap_or_default();
+    let host = extract_host_authority(authority).to_ascii_lowercase();
+    host.ends_with(".ts.net") && host.len() > ".ts.net".len()
+}
+
 fn extract_host_authority(host: &str) -> &str {
     if let Some(stripped) = host.strip_prefix('[') {
         return stripped
@@ -667,6 +688,22 @@ mod tests {
         let uri = Uri::from_static("/api/sessions");
         let result = authorize_request_surface(&state, addr, &headers, &uri).await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn trusted_cors_origin_allows_loopback_and_tailscale_https_only() {
+        assert!(super::is_trusted_cors_origin("http://localhost:5173"));
+        assert!(super::is_trusted_cors_origin("http://127.0.0.1:3000"));
+        assert!(super::is_trusted_cors_origin(
+            "https://honey-1.taila8563f.ts.net:8443"
+        ));
+        assert!(super::is_trusted_cors_origin("https://device.ts.net"));
+        assert!(!super::is_trusted_cors_origin(
+            "http://honey-1.taila8563f.ts.net:8443"
+        ));
+        assert!(!super::is_trusted_cors_origin("https://ts.net"));
+        assert!(!super::is_trusted_cors_origin("https://evil.example.com"));
+        assert!(!super::is_trusted_cors_origin("null"));
     }
 
     #[tokio::test]

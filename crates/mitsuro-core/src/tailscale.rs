@@ -32,6 +32,17 @@ pub enum TailscaleServeSetup {
     Failed { detail: String },
 }
 
+/// Verified state of the local `tailscale serve` HTTPS:8443 mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TailscaleServeState {
+    /// HTTPS:8443 is actively proxying `/` to `target_port`.
+    Active { target_port: u16 },
+    /// Tailscale is installed, but HTTPS:8443 is not configured to proxy `/`.
+    NotConfigured,
+    /// `tailscale serve status --json` could not be queried or parsed.
+    Unavailable(String),
+}
+
 #[derive(Deserialize)]
 struct TailscaleStatus {
     #[serde(rename = "Self")]
@@ -147,6 +158,76 @@ pub fn serve_stop(_port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Query `tailscale serve status --json` to verify whether HTTPS:8443 is
+/// actively proxying `/` and which local port it targets.
+pub fn active_serve_state() -> TailscaleServeState {
+    let output = match Command::new("tailscale")
+        .args(["serve", "status", "--json"])
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => return TailscaleServeState::Unavailable(err.to_string()),
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return TailscaleServeState::Unavailable(if stderr.is_empty() {
+            format!("tailscale serve status exited with {}", output.status)
+        } else {
+            stderr
+        });
+    }
+
+    parse_serve_status_json(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Parse `tailscale serve status --json` output for our HTTPS:8443 proxy mapping.
+pub fn parse_serve_status_json(raw: &str) -> TailscaleServeState {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return TailscaleServeState::NotConfigured;
+    }
+    let parsed: serde_json::Value = match serde_json::from_str(trimmed) {
+        Ok(value) => value,
+        Err(err) => return TailscaleServeState::Unavailable(err.to_string()),
+    };
+    let Some(web) = parsed.get("Web").and_then(|v| v.as_object()) else {
+        return TailscaleServeState::NotConfigured;
+    };
+    let suffix = format!(":{TAILSCALE_HTTPS_PORT}");
+    for (host_port, config) in web {
+        if !host_port.ends_with(&suffix) {
+            continue;
+        }
+        let Some(proxy) = config
+            .get("Handlers")
+            .and_then(|h| h.get("/"))
+            .and_then(|root| root.get("Proxy"))
+            .and_then(|p| p.as_str())
+        else {
+            continue;
+        };
+        if let Some(port) = extract_proxy_port(proxy) {
+            return TailscaleServeState::Active { target_port: port };
+        }
+    }
+    TailscaleServeState::NotConfigured
+}
+
+fn extract_proxy_port(proxy: &str) -> Option<u16> {
+    let trimmed = proxy.trim().trim_end_matches('/');
+    if let Ok(port) = trimmed.parse::<u16>() {
+        return Some(port);
+    }
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    let (_, port_str) = authority.rsplit_once(':')?;
+    port_str.parse::<u16>().ok()
+}
+
 /// Full Tailscale setup: detect, expose on port 8443, return URL.
 pub fn setup_tailscale_serve(port: u16) -> TailscaleServeSetup {
     if !is_installed() {
@@ -201,7 +282,55 @@ pub(crate) fn command_contains_serve(command: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_contains_serve, is_permission_denied};
+    use super::{
+        command_contains_serve, is_permission_denied, parse_serve_status_json, TailscaleServeState,
+    };
+
+    #[test]
+    fn parses_tailscale_serve_status_json_for_port_8443() {
+        let configured = r#"{
+            "Web": {
+                "honey-1.taila8563f.ts.net:5173": {
+                    "Handlers": { "/": { "Proxy": "http://127.0.0.1:5173" } }
+                },
+                "honey-1.taila8563f.ts.net:8443": {
+                    "Handlers": { "/": { "Proxy": "http://127.0.0.1:3000" } }
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_serve_status_json(configured),
+            TailscaleServeState::Active { target_port: 3000 }
+        );
+
+        let wrong_port = r#"{
+            "Web": {
+                "honey-1.taila8563f.ts.net:8443": {
+                    "Handlers": { "/": { "Proxy": "http://localhost:3001" } }
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_serve_status_json(wrong_port),
+            TailscaleServeState::Active { target_port: 3001 }
+        );
+
+        let missing = r#"{
+            "Web": {
+                "honey-1.taila8563f.ts.net:5173": {
+                    "Handlers": { "/": { "Proxy": "http://127.0.0.1:3000" } }
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_serve_status_json(missing),
+            TailscaleServeState::NotConfigured
+        );
+        assert_eq!(
+            parse_serve_status_json("{}"),
+            TailscaleServeState::NotConfigured
+        );
+    }
 
     #[test]
     fn detects_tailscale_permission_denied_messages() {

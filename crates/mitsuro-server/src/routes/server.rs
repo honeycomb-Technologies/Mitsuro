@@ -55,20 +55,57 @@ async fn update_server_access(
         remote_access.persist(&state.db_path)?;
     }
 
+    let remote_access_snapshot = remote_access.clone();
+    drop(remote_access);
+
+    let mut tailscale_setup_detail: Option<String> = None;
     if req.enabled == Some(true) {
         let port = state.server_port;
-        tokio::task::spawn_blocking(move || {
-            let _ = mitsuro_core::tailscale::setup_tailscale_serve(port);
-        });
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || {
+                mitsuro_core::tailscale::setup_tailscale_serve(port)
+            }),
+        )
+        .await
+        {
+            Ok(Ok(mitsuro_core::tailscale::TailscaleServeSetup::Configured { url })) => {
+                tracing::info!(%url, port, "Configured Tailscale Serve after enabling remote access");
+            }
+            Ok(Ok(mitsuro_core::tailscale::TailscaleServeSetup::PermissionDenied {
+                detail,
+                ..
+            })) => {
+                tracing::warn!(%detail, "Tailscale Serve permission denied");
+                tailscale_setup_detail = Some(
+                    "Tailscale Serve needs operator permission. Run once: sudo tailscale set --operator=$USER".to_string(),
+                );
+            }
+            Ok(Ok(mitsuro_core::tailscale::TailscaleServeSetup::Failed { detail })) => {
+                tracing::warn!(%detail, "Tailscale Serve configuration failed");
+                tailscale_setup_detail = Some(detail);
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(join_err)) => {
+                tracing::warn!(%join_err, "Tailscale Serve setup task panicked");
+            }
+            Err(_) => {
+                tracing::warn!(port, "Timed out waiting for Tailscale Serve setup");
+            }
+        }
     }
 
     let reveal_token = rotate_token || req.reveal_token.unwrap_or(false);
+    let mut response =
+        server_access_response(&remote_access_snapshot, state.server_port, reveal_token);
+    if let Some(detail) = tailscale_setup_detail {
+        response.tailscale.detail = Some(detail);
+        if response.tailscale.status == "available" {
+            response.tailscale.status = "not_configured".to_string();
+        }
+    }
 
-    Ok(Json(server_access_response(
-        &remote_access,
-        state.server_port,
-        reveal_token,
-    )))
+    Ok(Json(response))
 }
 
 async fn get_server_status(
@@ -163,13 +200,47 @@ fn tailscale_status(port: u16) -> TailscaleAccessResponse {
         Ok(info) if !info.online => TailscaleAccessResponse {
             status: "offline".to_string(),
             url: None,
-            detail: None,
+            detail: Some("Tailscale is installed on this host, but currently offline.".to_string()),
         },
-        Ok(_) => TailscaleAccessResponse {
-            status: "available".to_string(),
-            url: mitsuro_core::tailscale::device_url(port).ok(),
-            detail: None,
-        },
+        Ok(_) => {
+            let url = mitsuro_core::tailscale::device_url(port).ok();
+            match mitsuro_core::tailscale::active_serve_state() {
+                mitsuro_core::tailscale::TailscaleServeState::Active { target_port }
+                    if target_port == port =>
+                {
+                    TailscaleAccessResponse {
+                        status: "available".to_string(),
+                        url,
+                        detail: None,
+                    }
+                }
+                mitsuro_core::tailscale::TailscaleServeState::Active { target_port } => {
+                    TailscaleAccessResponse {
+                        status: "port_mismatch".to_string(),
+                        url,
+                        detail: Some(format!(
+                            "Tailscale Serve (:8443) points to localhost:{target_port}, but this server is on port {port}."
+                        )),
+                    }
+                }
+                mitsuro_core::tailscale::TailscaleServeState::NotConfigured => {
+                    TailscaleAccessResponse {
+                        status: "not_configured".to_string(),
+                        url,
+                        detail: Some(format!(
+                            "Tailscale is online, but HTTPS :8443 is not proxying to port {port}. Enable Remote Access or run `sudo tailscale set --operator=$USER`."
+                        )),
+                    }
+                }
+                mitsuro_core::tailscale::TailscaleServeState::Unavailable(err) => {
+                    TailscaleAccessResponse {
+                        status: "available".to_string(),
+                        url,
+                        detail: Some(format!("Could not verify Tailscale Serve status: {err}")),
+                    }
+                }
+            }
+        }
         Err(error) => TailscaleAccessResponse {
             status: "failed".to_string(),
             url: None,
@@ -325,6 +396,35 @@ mod tests {
             response.revealed_remote_access_token.as_deref(),
             Some("test-token")
         );
+    }
+
+    #[tokio::test]
+    async fn update_server_access_generates_token_when_enabling_from_empty_ephemeral_state() {
+        let (state, _temp_dir) = create_test_state();
+        {
+            let mut guard = state.remote_access.write().await;
+            guard.enabled = false;
+            guard.token.clear();
+        }
+
+        let Json(response) = update_server_access(
+            State(state.clone()),
+            Json(UpdateServerAccessRequest {
+                enabled: Some(true),
+                rotate_token: Some(false),
+                reveal_token: Some(true),
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("enabling remote access should succeed"));
+
+        assert!(response.remote_access_enabled);
+        assert!(response.remote_access_token_available);
+        let revealed = response
+            .revealed_remote_access_token
+            .as_deref()
+            .expect("enabling with reveal_token should return generated token");
+        assert!(revealed.starts_with("mitsuro_remote_"));
     }
 
     #[tokio::test]

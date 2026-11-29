@@ -479,3 +479,53 @@ describe("MitsuroClient schedules", () => {
 		]);
 	});
 });
+
+describe("MitsuroClient bootstrapAuth token verification", () => {
+	it("verifies bearer token against /api/server/access and rejects 401/403", async () => {
+		const validClient = new MitsuroClient({
+			baseUrl: "https://honey.ts.net:8443",
+			token: "mitsuro_remote_valid",
+			fetchImpl: async (input, init) => {
+				const url = new URL(String(input));
+				const auth = new Headers(init?.headers).get("Authorization");
+				if (url.pathname === "/api/server/access" && auth === "Bearer mitsuro_remote_valid") {
+					return Response.json({ remote_access_enabled: true });
+				}
+				return new Response("Unauthorized", { status: 401 });
+			},
+		});
+		expect(await validClient.bootstrapAuth()).toBe(true);
+
+		const badClient = new MitsuroClient({
+			baseUrl: "https://honey.ts.net:8443",
+			token: "stale_paired_device_token",
+			fetchImpl: async () => new Response("Unauthorized", { status: 401 }),
+		});
+		expect(await badClient.bootstrapAuth()).toBe(false);
+
+		const disabledClient = new MitsuroClient({
+			baseUrl: "https://honey.ts.net:8443",
+			token: "mitsuro_remote_valid",
+			fetchImpl: async () => new Response("Forbidden", { status: 403 }),
+		});
+		expect(await disabledClient.bootstrapAuth()).toBe(false);
+	});
+
+	it("falls back to /api/sessions?limit=1 when /api/server/access returns 404", async () => {
+		const paths: string[] = [];
+		const client = new MitsuroClient({
+			baseUrl: "https://honey.ts.net:8443",
+			token: "mitsuro_remote_valid",
+			fetchImpl: async (input) => {
+				const url = new URL(String(input));
+				paths.push(`${url.pathname}${url.search}`);
+				if (url.pathname === "/api/server/access") {
+					return new Response("Not Found", { status: 404 });
+				}
+				return Response.json([]);
+			},
+		});
+		expect(await client.bootstrapAuth()).toBe(true);
+		expect(paths).toEqual(["/api/server/access", "/api/sessions?limit=1"]);
+	});
+});

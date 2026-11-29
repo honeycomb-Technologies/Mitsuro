@@ -76,6 +76,25 @@ pub async fn run(opts: OneShotOptions) -> Result<()> {
     run_local_fallback(&opts).await
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct LocalHealthProbe {
+    status: String,
+    #[serde(default)]
+    identity: Option<String>,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LocalStatusProbe {
+    #[serde(default)]
+    active_agent_streams: usize,
+}
+
+const DEFAULT_LOCAL_SERVER_PORT: u16 = 3000;
+
 pub(crate) async fn resolve_or_autostart_server(explicit_url: Option<&str>) -> Result<String> {
     if let Some(url) = explicit_url.map(str::trim).filter(|u| !u.is_empty()) {
         return Ok(url.trim_end_matches('/').to_string());
@@ -86,10 +105,30 @@ pub(crate) async fn resolve_or_autostart_server(explicit_url: Option<&str>) -> R
             return Ok(trimmed.trim_end_matches('/').to_string());
         }
     }
-    if let Some(instance) = server_instance::detect_running_server().await {
-        return Ok(format!("http://127.0.0.1:{}", instance.port));
+
+    let probe_client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(900))
+        .build()
+        .context("building local server probe client")?;
+
+    if let Some((url, health)) = probe_local_server(&probe_client).await {
+        if let Some(ref running_ver) = health.version {
+            if server_instance::is_server_version_older(running_ver, env!("CARGO_PKG_VERSION")) {
+                if let Some(upgraded) =
+                    try_upgrade_idle_local_server(&probe_client, &url, &health, running_ver).await
+                {
+                    return Ok(upgraded);
+                }
+            }
+        }
+        return Ok(url);
     }
 
+    spawn_detached_local_server()?;
+    wait_for_local_server(&probe_client, Duration::from_secs(6)).await
+}
+
+fn spawn_detached_local_server() -> Result<()> {
     // Auto-start a fully detached `mitsuro serve --desktop-managed` daemon so
     // closing the terminal window (SIGHUP) or exiting TUI never kills the server.
     let exe = std::env::current_exe().context("resolving current mitsuro executable")?;
@@ -97,15 +136,18 @@ pub(crate) async fn resolve_or_autostart_server(explicit_url: Option<&str>) -> R
     cmd.args(["serve", "--desktop-managed"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    detach_daemon_command(&mut cmd);
+        .stderr(server_instance::open_autostart_stderr());
+    server_instance::detach_daemon_command(&mut cmd);
     cmd.spawn()
         .context("auto-starting background `mitsuro serve --desktop-managed`")?;
+    Ok(())
+}
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+async fn wait_for_local_server(client: &reqwest::Client, timeout: Duration) -> Result<String> {
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Some(instance) = server_instance::detect_running_server().await {
-            return Ok(format!("http://127.0.0.1:{}", instance.port));
+        if let Some((url, _)) = probe_local_server(client).await {
+            return Ok(url);
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
@@ -115,31 +157,126 @@ pub(crate) async fn resolve_or_autostart_server(explicit_url: Option<&str>) -> R
     ))
 }
 
-#[cfg(unix)]
-fn detach_daemon_command(cmd: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: `setsid()` is async-signal-safe and detaches the spawned daemon
-    // into its own session/process group so terminal hangup cannot terminate it.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+async fn probe_local_server(client: &reqwest::Client) -> Option<(String, LocalHealthProbe)> {
+    if let Some(instance) = server_instance::detect_running_server().await {
+        let url = format!("http://127.0.0.1:{}", instance.port);
+        if let Some(health) = fetch_local_health(client, &url).await {
+            return Some((url, health));
+        }
+        return Some((
+            url,
+            LocalHealthProbe {
+                status: "ok".to_string(),
+                identity: Some(server_instance::HEALTH_IDENTITY.to_string()),
+                pid: Some(instance.pid),
+                version: None,
+            },
+        ));
+    }
+
+    let fallback = format!("http://127.0.0.1:{DEFAULT_LOCAL_SERVER_PORT}");
+    fetch_local_health(client, &fallback)
+        .await
+        .map(|health| (fallback, health))
+}
+
+async fn fetch_local_health(client: &reqwest::Client, base_url: &str) -> Option<LocalHealthProbe> {
+    let resp = client.get(format!("{base_url}/health")).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<LocalHealthProbe>().await.ok()?;
+    if body.status == "ok"
+        && body
+            .identity
+            .as_deref()
+            .is_none_or(|id| id == server_instance::HEALTH_IDENTITY)
+    {
+        Some(body)
+    } else {
+        None
     }
 }
 
-#[cfg(windows)]
-fn detach_daemon_command(cmd: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+async fn fetch_active_streams(client: &reqwest::Client, base_url: &str) -> Option<usize> {
+    let resp = client
+        .get(format!("{base_url}/api/server/status"))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<LocalStatusProbe>()
+        .await
+        .ok()
+        .map(|s| s.active_agent_streams)
 }
 
-#[cfg(not(any(unix, windows)))]
-fn detach_daemon_command(_cmd: &mut std::process::Command) {}
+async fn try_upgrade_idle_local_server(
+    client: &reqwest::Client,
+    url: &str,
+    health: &LocalHealthProbe,
+    running_ver: &str,
+) -> Option<String> {
+    if fetch_active_streams(client, url).await != Some(0) {
+        return None;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let systemd_active = std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", "mitsuro-serve.service"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if systemd_active {
+            let systemd_bin = dirs::home_dir()?
+                .join(".local")
+                .join("bin")
+                .join(".mitsuro-current")
+                .join("mitsuro");
+            let out = std::process::Command::new(&systemd_bin)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let candidate_ver =
+                server_instance::parse_cli_version_output(&String::from_utf8_lossy(&out.stdout))?;
+            if !server_instance::is_server_version_older(running_ver, &candidate_ver) {
+                return None;
+            }
+            let status = tokio::process::Command::new("systemctl")
+                .args(["--user", "restart", "mitsuro-serve.service"])
+                .status()
+                .await
+                .ok()?;
+            if !status.success() {
+                return None;
+            }
+            return wait_for_local_server(client, Duration::from_secs(6))
+                .await
+                .ok();
+        }
+    }
+
+    let pid = health
+        .pid
+        .or_else(|| server_instance::read_pid_file().map(|i| i.pid))?;
+    if !server_instance::stop_pid_gracefully(pid, Duration::from_secs(5)).await {
+        return None;
+    }
+    spawn_detached_local_server().ok()?;
+    wait_for_local_server(client, Duration::from_secs(6))
+        .await
+        .ok()
+}
 
 async fn run_against_server(base_url: &str, opts: &OneShotOptions) -> Result<()> {
     let client = reqwest::Client::builder()

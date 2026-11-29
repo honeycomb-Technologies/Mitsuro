@@ -2250,4 +2250,73 @@ mod tests {
         assert!(rt.find("provider-row-opencode_go").is_some());
         assert!(rt.find("provider-row-opencode").is_some());
     }
+
+    #[test]
+    fn connection_settings_renders_remote_access_pairing_and_restart_controls() {
+        let mut state = MitsuroUiState::demo(false);
+        state.active_surface = ActiveSurface::Settings;
+        state.settings_section = SettingsSection::Connection;
+        state.server_runtime = crate::state::ServerRuntimeView {
+            version: Some("0.10.1".to_string()),
+            pid: Some(4242),
+            active_agent_streams: 0,
+            update_available_local: true,
+            desktop_version: "0.11.0".to_string(),
+            restarting: false,
+        };
+        state.server_access = Some(crate::state::ServerAccessView {
+            local_url: "http://localhost:3000".to_string(),
+            remote_access_enabled: true,
+            remote_access_token_available: true,
+            revealed_token: None,
+            remote_launch_url: Some("https://honey-1.example.ts.net:8443".to_string()),
+            tailscale_status: "available".to_string(),
+            tailscale_url: Some("https://honey-1.example.ts.net:8443".to_string()),
+            tailscale_detail: None,
+        });
+
+        let mut rt = Runtime::new(state, view, (1360.0, 1020.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("settings-remote-access-row").is_some());
+        assert!(rt.find("settings-tailscale-row").is_some());
+        assert!(rt.find("settings-pairing-row").is_some());
+
+        let (tx, ty) = rt
+            .find("settings-remote-access-toggle")
+            .expect("remote access toggle button");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(0.016);
+        assert!(
+            rt.state
+                .pending_commands
+                .contains(&UiCommand::SetRemoteAccess { enabled: false }),
+            "expected SetRemoteAccess(false) command, got {:?}",
+            rt.state.pending_commands
+        );
+
+        let (px, py) = rt
+            .find("settings-copy-pairing-link")
+            .expect("copy mobile pair link button");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.032);
+        assert!(rt
+            .state
+            .pending_commands
+            .contains(&UiCommand::CopyRemotePairingLink));
+
+        let (rx, ry) = rt
+            .find("settings-restart-server-btn")
+            .expect("restart server button");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.048);
+        assert!(rt
+            .state
+            .pending_commands
+            .contains(&UiCommand::RestartLocalServer));
+        assert!(rt.state.server_runtime.restarting);
+    }
 }

@@ -108,7 +108,7 @@ impl ServerHttpPolicy {
                 origin
                     .to_str()
                     .ok()
-                    .is_some_and(crate::auth::is_trusted_local_origin)
+                    .is_some_and(crate::auth::is_trusted_cors_origin)
             }))
         }
     }
@@ -497,7 +497,9 @@ async fn build_router_with_runtime_mode(
         auth::auth_middleware,
     ));
 
-    let public_routes = Router::new().route("/health", get(health));
+    let public_routes = Router::new()
+        .route("/", get(root_landing))
+        .route("/health", get(health));
     let public_routes = if restricted {
         public_routes
     } else {
@@ -736,6 +738,25 @@ async fn start_server_with_listener_mode(
     .await?;
 
     Ok(())
+}
+
+async fn root_landing() -> axum::response::Html<String> {
+    let version = env!("CARGO_PKG_VERSION");
+    axum::response::Html(format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>Mitsuro Server</title>\
+         <style>body{{font-family:system-ui,-apple-system,sans-serif;background:#121215;color:#ececf1;\
+         display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}}\
+         main{{max-width:440px;background:#1b1b20;border:1px solid #2b2b33;border-radius:16px;padding:24px}}\
+         h1{{margin:0 0 8px;font-size:20px}}p{{margin:0 0 12px;color:#a5a5b5;line-height:1.5;font-size:14px}}\
+         code{{background:#26262e;padding:2px 6px;border-radius:6px;color:#ececf1}}</style></head>\
+         <body><main><h1>Mitsuro Server v{version}</h1>\
+         <p>This Mitsuro server is online and ready for Mitsuro Mobile, Desktop, and TUI clients.</p>\
+         <p>Connect from the Mitsuro app using this URL and your remote access token from \
+         <strong>Settings &rarr; Connection</strong> on Desktop.</p>\
+         <p>Health check: <code>/health</code></p></main></body></html>"
+    ))
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {

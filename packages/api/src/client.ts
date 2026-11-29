@@ -511,9 +511,60 @@ export class MitsuroClient {
 	}
 
 	async bootstrapAuth(): Promise<boolean> {
-		// The current server authenticates each API request with the bearer token
-		// directly and does not expose a separate bootstrap route.
-		return true;
+		// Verify that the configured bearer token is actually accepted by an
+		// authenticated API route rather than relying on unauthenticated /health.
+		const diagnosticName = "api.auth";
+		const startedAt = monotonicNow();
+		this.observeRequest(diagnosticName, "start");
+		try {
+			const resp = await this.apiFetch("/server/access", {
+				method: "GET",
+				headers: this.headers(),
+			});
+			if (resp.status === 401 || resp.status === 403) {
+				this.observeRequest(
+					diagnosticName,
+					"error",
+					startedAt,
+					httpStatusClass(resp.status),
+				);
+				return false;
+			}
+			if (resp.ok) {
+				this.observeRequest(diagnosticName, "complete", startedAt, "http.2xx");
+				return true;
+			}
+			// Backward compatibility for older servers without /api/server/access.
+			if (resp.status === 404) {
+				const fallback = await this.apiFetch("/sessions?limit=1", {
+					method: "GET",
+					headers: this.headers(),
+				});
+				const ok = fallback.ok;
+				this.observeRequest(
+					diagnosticName,
+					ok ? "complete" : "error",
+					startedAt,
+					httpStatusClass(fallback.status),
+				);
+				return ok;
+			}
+			this.observeRequest(
+				diagnosticName,
+				"error",
+				startedAt,
+				httpStatusClass(resp.status),
+			);
+			return false;
+		} catch (error) {
+			this.observeRequest(
+				diagnosticName,
+				isAbortError(error) ? "cancel" : "error",
+				startedAt,
+				isAbortError(error) ? "request.abort" : "network.error",
+			);
+			return false;
+		}
 	}
 
 	// Notifications

@@ -121,7 +121,11 @@ pub async fn apply_managed_release_update_to(
     ) {
         warn!("Release activation failed: {error}");
         let _ = restore_current_link(&install.current_link, &previous_target);
-        let _ = restart_active_units(install);
+        if install.systemd_managed && !active_units().is_empty() {
+            let _ = restart_active_units(install);
+        } else if crate::server_instance::read_pid_file().is_none() {
+            let _ = spawn_managed_standalone_server(install);
+        }
         return Err(error);
     }
     drop(lock);
@@ -298,7 +302,7 @@ fn activate_release(
         &format!(".mitsuro-releases/{release_id}"),
         &install.current_link,
     )?;
-    if install.systemd_managed {
+    if install.systemd_managed && !active_units().is_empty() {
         let _ = progress_tx.send(UpdateStatus::Installing {
             progress: "Restarting Mitsuro server...".into(),
         });
@@ -307,8 +311,125 @@ fn activate_release(
             .status();
         restart_active_units(install)?;
         verify_active_units(install)?;
+    } else {
+        restart_standalone_server_if_managed(install, progress_tx)?;
     }
     Ok(())
+}
+
+fn restart_standalone_server_if_managed(
+    install: &ManagedInstall,
+    progress_tx: &mpsc::UnboundedSender<UpdateStatus>,
+) -> Result<()> {
+    let Some(instance) = crate::server_instance::read_pid_file() else {
+        return Ok(());
+    };
+    if !standalone_pid_belongs_to_install(instance.pid, install) {
+        return Ok(());
+    }
+
+    if let Some(active) = active_agent_streams_blocking(instance.port) {
+        if active > 0 {
+            warn!(
+                pid = instance.pid,
+                active_agent_streams = active,
+                "Deferring standalone server restart during update while agent streams are active"
+            );
+            let _ = progress_tx.send(UpdateStatus::Installing {
+                progress: "Update installed. Active agent run detected — restart server when idle to apply."
+                    .into(),
+            });
+            return Ok(());
+        }
+    }
+
+    let _ = progress_tx.send(UpdateStatus::Installing {
+        progress: "Restarting Mitsuro server...".into(),
+    });
+    if !crate::server_instance::stop_pid_gracefully_blocking(
+        instance.pid,
+        std::time::Duration::from_secs(5),
+    ) {
+        return Err(anyhow!(
+            "Running Mitsuro server (PID {}) did not exit cleanly after SIGTERM",
+            instance.pid
+        ));
+    }
+
+    spawn_managed_standalone_server(install)?;
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        if server_health_ok() {
+            return Ok(());
+        }
+    }
+    Err(anyhow!(
+        "Upgraded Mitsuro server did not settle healthy after restart"
+    ))
+}
+
+fn spawn_managed_standalone_server(install: &ManagedInstall) -> Result<()> {
+    let bin = install.install_dir.join("mitsuro");
+    let mut cmd = Command::new(&bin);
+    cmd.args(["serve", "--desktop-managed"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(crate::server_instance::open_autostart_stderr());
+    crate::server_instance::detach_daemon_command(&mut cmd);
+    cmd.spawn()
+        .with_context(|| format!("failed to spawn {}", bin.display()))?;
+    Ok(())
+}
+
+fn exe_path_belongs_to_install_dir(exe: &Path, install_dir: &Path) -> bool {
+    if exe.starts_with(install_dir) {
+        return true;
+    }
+    match (fs::canonicalize(exe), fs::canonicalize(install_dir)) {
+        (Ok(canon_exe), Ok(canon_dir)) => canon_exe.starts_with(canon_dir),
+        _ => false,
+    }
+}
+
+fn standalone_pid_belongs_to_install(pid: u32, install: &ManagedInstall) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::server_instance::process_exe_path(pid)
+            .is_some_and(|exe| exe_path_belongs_to_install_dir(&exe, &install.install_dir))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = pid;
+        if cfg!(test) {
+            return false;
+        }
+        install.install_dir.join("mitsuro").is_file()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, install);
+        false
+    }
+}
+
+fn parse_active_agent_streams_json(raw: &str) -> Option<usize> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    value
+        .get("active_agent_streams")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+}
+
+fn active_agent_streams_blocking(port: u16) -> Option<usize> {
+    let url = format!("http://127.0.0.1:{port}/api/server/status");
+    let output = Command::new("curl")
+        .args(["--fail", "--silent", "--max-time", "2", &url])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_active_agent_streams_json(&String::from_utf8_lossy(&output.stdout))
 }
 
 fn publish_command_links(install: &ManagedInstall, has_compat_cli: bool) -> Result<()> {
@@ -674,5 +795,32 @@ mod tests {
     fn rejects_path_traversal_members() {
         let error = normalize_member_path(Path::new("../mitsuro")).expect_err("escape");
         assert!(error.to_string().contains("escapes"));
+    }
+
+    #[test]
+    fn matches_managed_install_exe_and_parses_active_streams() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let install_dir = dir.path().join("bin");
+        let release_bin = install_dir
+            .join(".mitsuro-releases")
+            .join("v0.11.0")
+            .join("mitsuro");
+        fs::create_dir_all(release_bin.parent().unwrap()).expect("release dir");
+        fs::write(&release_bin, b"bin").expect("bin");
+
+        assert!(exe_path_belongs_to_install_dir(&release_bin, &install_dir));
+        assert!(!exe_path_belongs_to_install_dir(
+            Path::new("/mnt/data/Work/Mitsuro/target/debug/mitsuro"),
+            &install_dir
+        ));
+        assert_eq!(
+            parse_active_agent_streams_json(r#"{"active_agent_streams":0,"active_sessions":[]}"#),
+            Some(0)
+        );
+        assert_eq!(
+            parse_active_agent_streams_json(r#"{"active_agent_streams":2}"#),
+            Some(2)
+        );
+        assert_eq!(parse_active_agent_streams_json("not json"), None);
     }
 }
