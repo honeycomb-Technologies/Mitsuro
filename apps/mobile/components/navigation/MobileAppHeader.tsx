@@ -1,5 +1,9 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { MessagesSquare, Toolbox } from "lucide-react-native";
+import {
+  MessagesSquare,
+  PanelLeftOpen,
+  Toolbox,
+} from "lucide-react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { SessionType } from "@mitsuro/api";
 
@@ -15,6 +19,10 @@ interface MobileAppHeaderProps {
   onOpenToolbox: () => void;
   onTitlePress?: () => void;
   onHeightChange?: (height: number) => void;
+  /** Unfolded Fold desktop-mix mode: left pill toggles docked sidebar, right pill hides when right toolbar owns workbench. */
+  foldExpanded?: boolean;
+  sidebarOpen?: boolean;
+  omitTopInset?: boolean;
 }
 
 export function MobileAppHeader({
@@ -23,12 +31,15 @@ export function MobileAppHeader({
   onOpenToolbox,
   onTitlePress,
   onHeightChange,
+  foldExpanded = false,
+  sidebarOpen = false,
+  omitTopInset = false,
 }: MobileAppHeaderProps) {
   const { theme } = useThemeContext();
   const insets = useSafeAreaInsets();
   const t = theme.colors;
   const visibleTitle = title?.trim() ?? "";
-  const topInset = insets.top;
+  const topInset = omitTopInset ? 0 : insets.top;
 
   const impact = () => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -54,27 +65,35 @@ export function MobileAppHeader({
         )
         : null}
       <View style={styles.header}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Open threads"
-          onPress={() => {
-            impact();
-            onOpenThreads();
-          }}
-          style={[
-            styles.headerButton,
-            {
-              borderColor: t.glass.border,
-            },
-          ]}
-        >
-          <AdaptiveMaterial borderRadius={12} tone="regular" />
-          <MessagesSquare
-            size={19}
-            color={t.thinking}
-            strokeWidth={1.9}
-          />
-        </Pressable>
+        {foldExpanded && sidebarOpen ? (
+          <View style={styles.headerSpacer} />
+        ) : (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Open threads"
+            onPress={() => {
+              impact();
+              onOpenThreads();
+            }}
+            style={[
+              styles.headerButton,
+              {
+                borderColor: t.glass.border,
+              },
+            ]}
+          >
+            <AdaptiveMaterial borderRadius={22} tone="regular" />
+            {foldExpanded ? (
+              <PanelLeftOpen size={20} color={t.foreground} strokeWidth={1.9} />
+            ) : (
+              <MessagesSquare
+                size={20}
+                color={t.foreground}
+                strokeWidth={1.9}
+              />
+            )}
+          </Pressable>
+        )}
 
         <View style={styles.centerStack}>
           {visibleTitle ? (
@@ -90,7 +109,7 @@ export function MobileAppHeader({
                 },
               ]}
             >
-              <AdaptiveMaterial borderRadius={12} tone="regular" />
+              <AdaptiveMaterial borderRadius={22} tone="regular" />
               <Text
                 numberOfLines={1}
                 style={[styles.titleText, { color: t.foreground }]}
@@ -101,27 +120,31 @@ export function MobileAppHeader({
           ) : null}
         </View>
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Open toolbox"
-          onPress={() => {
-            impact();
-            onOpenToolbox();
-          }}
-          style={[
-            styles.headerButton,
-            {
-              borderColor: t.glass.border,
-            },
-          ]}
-        >
-          <AdaptiveMaterial borderRadius={12} tone="regular" />
-          <Toolbox
-            size={19}
-            color={t.thinking}
-            strokeWidth={1.9}
-          />
-        </Pressable>
+        {foldExpanded ? (
+          <View style={styles.headerSpacer} />
+        ) : (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Open toolbox"
+            onPress={() => {
+              impact();
+              onOpenToolbox();
+            }}
+            style={[
+              styles.headerButton,
+              {
+                borderColor: t.glass.border,
+              },
+            ]}
+          >
+            <AdaptiveMaterial borderRadius={22} tone="regular" />
+            <Toolbox
+              size={20}
+              color={t.foreground}
+              strokeWidth={1.9}
+            />
+          </Pressable>
+        )}
       </View>
     </View>
   );
@@ -151,13 +174,17 @@ const styles = StyleSheet.create({
   },
   headerButton: {
     position: "relative",
-    width: 40,
-    height: 40,
-    borderRadius: 12,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     borderWidth: StyleSheet.hairlineWidth,
     overflow: "hidden",
     alignItems: "center",
     justifyContent: "center",
+  },
+  headerSpacer: {
+    width: 44,
+    height: 44,
   },
   centerStack: {
     flex: 1,
@@ -170,20 +197,20 @@ const styles = StyleSheet.create({
     position: "relative",
     flexShrink: 1,
     maxWidth: "100%",
-    height: 40,
-    borderRadius: 12,
+    height: 44,
+    borderRadius: 22,
     borderWidth: StyleSheet.hairlineWidth,
     overflow: "hidden",
-    paddingHorizontal: 14,
+    paddingHorizontal: 18,
     justifyContent: "center",
     alignItems: "center",
     zIndex: 41,
   },
   titleText: {
-    fontSize: 14,
-    fontWeight: "700",
-    lineHeight: 18,
-    letterSpacing: -0.1,
+    fontSize: 15,
+    fontWeight: "600",
+    lineHeight: 20,
+    letterSpacing: -0.15,
     textAlign: "center",
   },
 });

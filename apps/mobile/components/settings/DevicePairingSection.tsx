@@ -1,11 +1,13 @@
 import { setStringAsync } from "../../platform/clipboard";
 import { router } from "expo-router";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AppState, Pressable, Text, TextInput, View } from "react-native";
+import { AppState, Text, View } from "react-native";
 import Svg, { Path, Rect } from "react-native-svg";
+import { Copy, QrCode, ScanLine, Smartphone } from "lucide-react-native";
 import { pairingQrGeometry } from "./pairing-qr";
 import {
   MitsuroApiError,
+  type PairedDevice,
   type PairingInvitation,
   pairingLink,
   pairingOrigin,
@@ -13,20 +15,30 @@ import {
 } from "@mitsuro/api";
 import { useConnection } from "../../hooks/useConnection";
 import { useThemeContext } from "../../hooks/useTheme";
-import { GlassCard } from "../ui/GlassCard";
+import {
+  FocusDrawer,
+  ListRow,
+  PillButton,
+  SectionGroup,
+  TonalField,
+} from "../ui/primitives";
+import { MessageBanner } from "./shared";
+import { styles } from "./styles";
 
 function InvitationQr({ value }: { value: string }) {
   const { size, path } = useMemo(() => pairingQrGeometry(value), [value]);
   return (
-    <Svg
-      width={256}
-      height={256}
-      viewBox={`0 0 ${size} ${size}`}
-      accessibilityLabel="One-use Mitsuro pairing QR code"
-    >
-      <Rect width={size} height={size} fill="white" />
-      <Path d={path} fill="black" />
-    </Svg>
+    <View style={styles.qrPad}>
+      <Svg
+        width={216}
+        height={216}
+        viewBox={`0 0 ${size} ${size}`}
+        accessibilityLabel="One-use Mitsuro pairing QR code"
+      >
+        <Rect width={size} height={size} fill="white" />
+        <Path d={path} fill="black" />
+      </Svg>
+    </View>
   );
 }
 
@@ -34,10 +46,13 @@ function InvitationQr({ value }: { value: string }) {
 export function DevicePairingSection() {
   const { client, serverUrl, serverToken } = useConnection();
   const { theme } = useThemeContext();
+  const t = theme.colors;
   const [origin, setOrigin] = useState(serverUrl ?? "");
   const [overview, setOverview] = useState<PairingOverview | null>(null);
   const [invitation, setInvitation] = useState<PairingInvitation | null>(null);
-  const [message, setMessage] = useState("");
+  const [qrDrawerOpen, setQrDrawerOpen] = useState(false);
+  const [selectedDevice, setSelectedDevice] = useState<PairedDevice | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [foreground, setForeground] = useState(
@@ -124,13 +139,13 @@ export function DevicePairingSection() {
     return () => clearInterval(timer);
   }, [invitation]);
 
-  const action = async (run: () => Promise<unknown>) => {
+  const runAction = async (work: () => Promise<unknown>) => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
-    setMessage("");
+    setMessage(null);
     try {
-      await run();
+      await work();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Pairing failed.");
     } finally {
@@ -139,134 +154,224 @@ export function DevicePairingSection() {
     }
   };
 
-  const scanButton = (
-    <Pressable
-      accessibilityRole="button"
-      onPress={() => router.push("/pair")}
-      style={{
-        paddingVertical: 12,
-        paddingHorizontal: 14,
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        alignItems: "center",
-      }}
-    >
-      <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>
-        Scan a server QR code
-      </Text>
-    </Pressable>
+  const activeDevices = useMemo(
+    () => (overview?.devices ?? []).filter((device) => !device.revoked_at),
+    [overview?.devices],
   );
 
-  if (!owner) {
-    return <View style={{ marginTop: 10 }}>{scanButton}</View>;
-  }
-
-  const text = { color: theme.colors.foreground };
-  const button = (label: string, run: () => Promise<unknown>) => (
-    <Pressable
-      accessibilityRole="button"
-      disabled={busy}
-      onPress={() => void action(run)}
-      style={{ paddingVertical: 12, opacity: busy ? 0.5 : 1 }}
-    >
-      <Text style={text}>{label}</Text>
-    </Pressable>
-  );
+  const openPairDrawer = () => {
+    setMessage(null);
+    setQrDrawerOpen(true);
+  };
 
   return (
-    <View style={{ gap: 10, marginTop: 10 }}>
-      {scanButton}
-      <GlassCard compact>
-        <View style={{ gap: 12 }}>
-          <Text style={[text, { fontWeight: "600" }]}>Pair another device</Text>
-          <Text style={text}>
-            Use the HTTPS address your device can reach. Scan the code, then
-            compare the confirmation code on both devices before approving.
-          </Text>
-          <TextInput
-            accessibilityLabel="Pairing server address"
-            value={origin}
-            onChangeText={setOrigin}
-            autoCapitalize="none"
-            autoCorrect={false}
-            placeholder="https://your-server"
-            style={[
-              text,
-              {
-                padding: 10,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                borderRadius: 8,
-              },
-            ]}
+    <>
+      <SectionGroup label="Pairing" topSpacing="compact">
+        {owner ? (
+          <ListRow
+            title="Pair another device"
+            subtitle="Show a one-time QR code"
+            icon={<QrCode size={21} color={t.foreground} strokeWidth={1.8} />}
+            chevron
+            onPress={openPairDrawer}
           />
-          {button(
-            invitation ? "Replace QR code" : "Create QR code",
-            async () => {
-              const destination = pairingOrigin(origin);
-              if (invitation) await client!.cancelPairing(invitation.id);
-              setInvitation(await client!.createPairingInvitation(destination));
-            },
-          )}
-          {invitation && (
-            <View style={{ alignItems: "center", gap: 8 }}>
-              <InvitationQr value={pairingLink(invitation)} />
-              <Text style={text}>Expires in {seconds}s · one use</Text>
-              {button("Copy pairing link", async () => {
-                await setStringAsync(pairingLink(invitation));
-                setMessage(
-                  "One-use pairing link copied. It expires with this QR code.",
-                );
-              })}
-              {button("Cancel pairing", async () => {
-                await client!.cancelPairing(invitation.id);
-                setInvitation(null);
-              })}
-            </View>
-          )}
-          {overview?.pending.map((request) => (
-            <View key={request.id} style={{ gap: 4 }}>
-              <Text style={text}>{request.name}</Text>
-              <Text style={[text, { fontSize: 24, fontWeight: "600" }]}>
+        ) : null}
+        <ListRow
+          title="Scan a server QR code"
+          subtitle="Connect this device using a QR code"
+          icon={<ScanLine size={21} color={t.foreground} strokeWidth={1.8} />}
+          chevron
+          onPress={() => router.push("/pair")}
+        />
+      </SectionGroup>
+
+      {overview?.pending && overview.pending.length > 0 ? (
+        <SectionGroup label="Pending approval">
+          {overview.pending.map((request) => (
+            <View
+              key={request.id}
+              style={[styles.approvalBlock, { backgroundColor: t.inputSurface }]}
+            >
+              <Text
+                style={{
+                  fontSize: 15.5,
+                  fontWeight: "600",
+                  color: t.foreground,
+                }}
+              >
+                {request.name}
+              </Text>
+              <Text style={[styles.approvalCode, { color: t.foreground }]}>
                 {request.comparison_code}
               </Text>
-              <Text style={text}>
-                Allow only if this matches your other device. It will be able to
-                run code and access your workspace.
+              <Text style={[styles.drawerMeta, { color: t.mutedForeground }]}>
+                Allow only if this matches your other device.
               </Text>
-              {button("Codes match — allow device", async () => {
-                await client!.approvePairing(request.id);
-                setInvitation(null);
-                setOverview(await client!.listPairedDevices());
-              })}
-              {button("Deny", async () => {
-                await client!.cancelPairing(request.id);
-                setOverview(await client!.listPairedDevices());
-              })}
+              <View style={styles.approvalRow}>
+                <PillButton
+                  label="Allow device"
+                  compact
+                  disabled={busy}
+                  onPress={() =>
+                    void runAction(async () => {
+                      await client!.approvePairing(request.id);
+                      setInvitation(null);
+                      setOverview(await client!.listPairedDevices());
+                    })
+                  }
+                  style={{ flex: 1 }}
+                />
+                <PillButton
+                  label="Deny"
+                  variant="destructive"
+                  compact
+                  disabled={busy}
+                  onPress={() =>
+                    void runAction(async () => {
+                      await client!.cancelPairing(request.id);
+                      setOverview(await client!.listPairedDevices());
+                    })
+                  }
+                />
+              </View>
             </View>
           ))}
-          {overview?.devices
-            .filter((device) => !device.revoked_at)
-            .map((device) => (
-              <View key={device.id}>
-                <Text style={text}>
-                  {device.name} · expires{" "}
-                  {new Date(device.expires_at * 1000).toLocaleDateString()}
-                </Text>
-                {button(`Revoke ${device.name}`, async () => {
-                  await client!.revokePairedDevice(device.id);
-                  setOverview(await client!.listPairedDevices());
-                })}
-              </View>
-            ))}
-          {!!message && (
-            <Text accessibilityRole="alert" style={text}>
-              {message}
+        </SectionGroup>
+      ) : null}
+
+      {owner && activeDevices.length > 0 ? (
+        <SectionGroup label="Paired devices">
+          {activeDevices.map((device, index) => (
+            <ListRow
+              key={device.id}
+              title={device.name}
+              subtitle={`Expires ${new Date(device.expires_at * 1000).toLocaleDateString()}`}
+              icon={<Smartphone size={20} color={t.foreground} strokeWidth={1.8} />}
+              chevron
+              insetDivider={index < activeDevices.length - 1}
+              onPress={() => setSelectedDevice(device)}
+            />
+          ))}
+        </SectionGroup>
+      ) : null}
+
+      <MessageBanner
+        text={message}
+        tone={message?.includes("copied") ? "info" : "error"}
+      />
+
+      <FocusDrawer
+        visible={qrDrawerOpen}
+        title="Pair a device"
+        subtitle="Scan this one-time code from Mitsuro on your other device, then confirm the matching code."
+        onClose={() => setQrDrawerOpen(false)}
+        footer={
+          <View style={styles.drawerActions}>
+            {invitation ? (
+              <>
+                <PillButton
+                  label="Copy pairing link"
+                  variant="secondary"
+                  icon={<Copy size={16} color={t.foreground} strokeWidth={1.9} />}
+                  disabled={busy}
+                  onPress={() =>
+                    void runAction(async () => {
+                      await setStringAsync(pairingLink(invitation));
+                      setMessage("One-use pairing link copied.");
+                    })
+                  }
+                />
+                <PillButton
+                  label="Done"
+                  onPress={() => setQrDrawerOpen(false)}
+                />
+              </>
+            ) : (
+              <PillButton
+                label="Create QR code"
+                loading={busy}
+                onPress={() =>
+                  void runAction(async () => {
+                    const destination = pairingOrigin(origin);
+                    setInvitation(
+                      await client!.createPairingInvitation(destination),
+                    );
+                  })
+                }
+              />
+            )}
+          </View>
+        }
+      >
+        <TonalField
+          label="Server address"
+          value={origin}
+          onChangeText={setOrigin}
+          placeholder="https://your-server.ts.net"
+          keyboardType="url"
+          accessibilityLabel="Pairing server address"
+        />
+
+        {invitation ? (
+          <>
+            <InvitationQr value={pairingLink(invitation)} />
+            <Text style={[styles.qrCaption, { color: t.mutedForeground }]}>
+              Expires in {seconds}s · one use
             </Text>
-          )}
-        </View>
-      </GlassCard>
-    </View>
+            <PillButton
+              label="Replace code"
+              variant="ghost"
+              compact
+              disabled={busy}
+              onPress={() =>
+                void runAction(async () => {
+                  const destination = pairingOrigin(origin);
+                  await client!.cancelPairing(invitation.id);
+                  setInvitation(
+                    await client!.createPairingInvitation(destination),
+                  );
+                })
+              }
+            />
+          </>
+        ) : null}
+      </FocusDrawer>
+
+      <FocusDrawer
+        visible={Boolean(selectedDevice)}
+        title={selectedDevice?.name ?? "Paired device"}
+        subtitle={
+          selectedDevice
+            ? `Access expires ${new Date(selectedDevice.expires_at * 1000).toLocaleDateString()}. Revoking signs this device out immediately.`
+            : undefined
+        }
+        onClose={() => setSelectedDevice(null)}
+        footer={
+          <View style={styles.drawerActions}>
+            <PillButton
+              label="Revoke access"
+              variant="destructive"
+              loading={busy}
+              onPress={() => {
+                if (!selectedDevice || !client) return;
+                const targetId = selectedDevice.id;
+                void runAction(async () => {
+                  await client.revokePairedDevice(targetId);
+                  setOverview(await client.listPairedDevices());
+                  setSelectedDevice(null);
+                });
+              }}
+            />
+            <PillButton
+              label="Cancel"
+              variant="secondary"
+              onPress={() => setSelectedDevice(null)}
+            />
+          </View>
+        }
+      >
+        <View />
+      </FocusDrawer>
+    </>
   );
 }

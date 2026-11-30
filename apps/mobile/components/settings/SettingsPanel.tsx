@@ -1,18 +1,31 @@
 import { DevicePairingSection } from "./DevicePairingSection";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Pressable, ScrollView, Text, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+	Alert,
+	BackHandler,
+	Pressable,
+	ScrollView,
+	Text,
+	View,
+} from "react-native";
 import {
 	Bell,
 	BellOff,
 	BellRing,
-	ChevronDown,
-	ChevronRight,
+	Blocks,
+	Globe,
+	Info,
 	Monitor,
 	Moon,
+	RefreshCw,
+	Sparkles,
 	Sun,
+	SunMoon,
+	Wifi,
 } from "lucide-react-native";
 
 import type {
+	McpServerResponse,
 	PortEntry,
 	PreviewSettings,
 	PreviewSettingsPatch,
@@ -24,8 +37,15 @@ import type { ColorScheme } from "@mitsuro/ui";
 import * as Haptics from "../../platform/haptics";
 import { openURL } from "../../platform/linking";
 import { useConnection } from "../../hooks/useConnection";
+import { useBreakpoint } from "../../hooks/useBreakpoint";
 import { useNotifications } from "../../hooks/useNotifications";
 import { useThemeContext } from "../../hooks/useTheme";
+import {
+	GlassCircleIconButton,
+	ListRow,
+	NavHeader,
+	SectionGroup,
+} from "../ui/primitives";
 import {
 	AboutSection,
 	AppearanceSection,
@@ -33,9 +53,15 @@ import {
 	NotificationsSection,
 	PreviewSection,
 	ProvidersSection,
-	SettingsHeader,
 	SkillsSection,
 } from "./sections";
+import {
+	compactServerHost,
+	filterSettingsSearch,
+	formatNotificationLabel,
+	formatSchemeLabel,
+	type SettingsSectionKey,
+} from "./settingsCatalog";
 import {
 	type ActiveOAuthFlow,
 	type NotificationOption,
@@ -53,61 +79,15 @@ interface SettingsPanelProps {
 	showHeader?: boolean;
 }
 
-function SettingsDisclosure({
-	title,
-	summary,
-	expanded,
-	onPress,
-	children,
-}: {
-	title: string;
-	summary?: string;
-	expanded: boolean;
-	onPress: () => void;
-	children: ReactNode;
-}) {
-	const { theme } = useThemeContext();
-	const t = theme.colors;
-	return (
-		<View style={[styles.disclosure, { borderColor: t.border }]}>
-			<Pressable
-				accessibilityRole="button"
-				accessibilityState={{ expanded }}
-				onPress={onPress}
-				style={styles.disclosureHeader}
-			>
-				<Text style={[styles.disclosureTitle, { color: t.foreground }]}>
-					{title}
-				</Text>
-				{summary ? (
-					<Text
-						numberOfLines={1}
-						style={[styles.disclosureSummary, { color: t.mutedForeground }]}
-					>
-						{summary}
-					</Text>
-				) : null}
-				{expanded ? (
-					<ChevronDown size={17} color={t.mutedForeground} />
-				) : (
-					<ChevronRight size={17} color={t.mutedForeground} />
-				)}
-			</Pressable>
-			{expanded ? (
-				<View style={[styles.disclosureBody, { borderTopColor: t.border }]}>
-					{children}
-				</View>
-			) : null}
-		</View>
-	);
-}
-
 export function SettingsPanel({
 	active = true,
 	onClose,
 	showHeader = true,
 }: SettingsPanelProps) {
-	const { colorScheme, setColorScheme } = useThemeContext();
+	const { theme, colorScheme, setColorScheme } = useThemeContext();
+	const { isDesktop, isFoldExpanded } = useBreakpoint();
+	const isWideSettings = isDesktop || isFoldExpanded;
+	const t = theme.colors;
 	const {
 		client,
 		isConnected,
@@ -143,10 +123,12 @@ export function SettingsPanel({
 	const [activeOAuthFlow, setActiveOAuthFlow] =
 		useState<ActiveOAuthFlow | null>(null);
 	const [oauthCode, setOauthCode] = useState("");
+
 	const [skills, setSkills] = useState<SkillInfo[]>([]);
+	const [mcpServers, setMcpServers] = useState<McpServerResponse[]>([]);
 	const [skillsLoading, setSkillsLoading] = useState(false);
+	const [skillsBusyKey, setSkillsBusyKey] = useState<string | null>(null);
 	const [skillsMessage, setSkillsMessage] = useState<string | null>(null);
-	const [skillPageStart, setSkillPageStart] = useState(0);
 
 	const [previewSettings, setPreviewSettings] =
 		useState<PreviewSettings | null>(null);
@@ -158,13 +140,18 @@ export function SettingsPanel({
 	const [previewLoading, setPreviewLoading] = useState(false);
 	const [previewBusyKey, setPreviewBusyKey] = useState<string | null>(null);
 	const [previewMessage, setPreviewMessage] = useState<string | null>(null);
-	const [openSection, setOpenSection] = useState<string | null>("connection");
+
+	// Narrow phones open on the calm X-style root menu (`null`), then drill into
+	// pushed pages; wide/unfolded screens keep a live 2-column split.
+	const [activeSection, setActiveSection] =
+		useState<SettingsSectionKey | null>(null);
+	const [searchQuery, setSearchQuery] = useState("");
 
 	const schemeOptions: SchemeOption[] = useMemo(
 		() => [
+			{ key: "system", label: "System", icon: Monitor },
 			{ key: "dark", label: "Dark", icon: Moon },
 			{ key: "light", label: "Light", icon: Sun },
-			{ key: "system", label: "System", icon: Monitor },
 		],
 		[],
 	);
@@ -177,6 +164,16 @@ export function SettingsPanel({
 		],
 		[],
 	);
+
+	// Hardware back pops subpage -> root settings -> chat cleanly on Android.
+	useEffect(() => {
+		if (!active || isWideSettings || !activeSection) return;
+		const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+			setActiveSection(null);
+			return true;
+		});
+		return () => sub.remove();
+	}, [active, activeSection, isWideSettings]);
 
 	const loadProviders = useCallback(async () => {
 		if (!client) {
@@ -212,13 +209,18 @@ export function SettingsPanel({
 	const loadSkills = useCallback(async () => {
 		if (!client) {
 			setSkills([]);
+			setMcpServers([]);
 			return;
 		}
 
 		setSkillsLoading(true);
 		try {
-			const nextSkills = await client.getSkills();
+			const [nextSkills, nextServers] = await Promise.all([
+				client.getSkills(),
+				client.getMcpServers().catch(() => [] as McpServerResponse[]),
+			]);
 			setSkills(nextSkills);
+			setMcpServers(nextServers);
 			setSkillsMessage(null);
 		} catch (err) {
 			setSkillsMessage(toErrorMessage(err, "Failed to load skills."));
@@ -287,7 +289,10 @@ export function SettingsPanel({
 	useEffect(() => {
 		if (!active || !client || !isConnected) return;
 		if (Date.now() - lastAutoRefreshAtRef.current < 15_000) return;
-		void refreshOperationalState();
+		const timer = setTimeout(() => {
+			void refreshOperationalState();
+		}, 140);
+		return () => clearTimeout(timer);
 	}, [active, client, isConnected, refreshOperationalState]);
 
 	const handleConnect = useCallback(async () => {
@@ -394,7 +399,11 @@ export function SettingsPanel({
 					contextWindow = null;
 				} else {
 					const parsed = Number.parseInt(rawCtx, 10);
-					if (!Number.isFinite(parsed) || parsed < 4096 || String(parsed) !== rawCtx) {
+					if (
+						!Number.isFinite(parsed) ||
+						parsed < 4096 ||
+						String(parsed) !== rawCtx
+					) {
 						setProviderMessage(
 							"Context window limit must be an integer of at least 4096 tokens.",
 						);
@@ -590,7 +599,7 @@ export function SettingsPanel({
 			await loadProviders();
 			const count = catalog.models.length;
 			setProviderMessage(
-				`Model catalog refreshed (${count} model${count === 1 ? "" : "s"} available).`,
+				`Model catalog refreshed (${count} model${count === 1 ? "" : "s"}).`,
 			);
 		} catch (err) {
 			setProviderMessage(
@@ -600,6 +609,56 @@ export function SettingsPanel({
 			setProviderBusyKey(null);
 		}
 	}, [client, loadProviders]);
+
+	const handleToggleMcp = useCallback(
+		async (server: McpServerResponse) => {
+			if (!client) return;
+			setSkillsBusyKey(`mcp:${server.name}`);
+			setSkillsMessage(null);
+			try {
+				const updated = server.connected
+					? await client.disconnectMcpServer(server.name)
+					: await client.connectMcpServer(server.name);
+				setMcpServers((current) =>
+					current.map((entry) =>
+						entry.name === updated.name ? updated : entry,
+					),
+				);
+			} catch (err) {
+				setSkillsMessage(
+					toErrorMessage(err, `Failed to update ${server.name}.`),
+				);
+			} finally {
+				setSkillsBusyKey(null);
+			}
+		},
+		[client],
+	);
+
+	const handleToggleSkill = useCallback(
+		async (skill: SkillInfo) => {
+			if (!client) return;
+			setSkillsBusyKey(`skill:${skill.name}`);
+			setSkillsMessage(null);
+			try {
+				const updated = await client.updateSkillPolicy(skill.name, {
+					enabled: !skill.enabled,
+				});
+				setSkills((current) =>
+					current.map((entry) =>
+						entry.name === updated.name ? updated : entry,
+					),
+				);
+			} catch (err) {
+				setSkillsMessage(
+					toErrorMessage(err, `Failed to update ${skill.name}.`),
+				);
+			} finally {
+				setSkillsBusyKey(null);
+			}
+		},
+		[client],
+	);
 
 	const handleUpdatePreviewToggle = useCallback(
 		async (patch: PreviewSettingsPatch) => {
@@ -701,150 +760,445 @@ export function SettingsPanel({
 	const providersReady = providers.filter(
 		(provider) => provider.configured || provider.has_oauth,
 	).length;
-	const toggleDisclosure = (section: string) => {
-		void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-		setOpenSection((current) => (current === section ? null : section));
+	const enabledToolsCount =
+		skills.filter((s) => s.enabled).length +
+		mcpServers.filter((m) => m.connected).length;
+
+	const sections = useMemo(
+		() =>
+			[
+				{
+					key: "connection" as const,
+					title: "Connection",
+					summary: isConnected
+						? (compactServerHost(serverUrl) ?? "Connected")
+						: "Disconnected",
+					icon: Wifi,
+				},
+				{
+					key: "providers" as const,
+					title: "AI Providers",
+					summary: `${providersReady} ready`,
+					icon: Sparkles,
+				},
+				{
+					key: "skills" as const,
+					title: "Skills & Tools",
+					summary: skillsLoading
+						? "Loading…"
+						: `${enabledToolsCount} active`,
+					icon: Blocks,
+				},
+				{
+					key: "preview" as const,
+					title: "Preview & Ports",
+					summary: previewSettings?.enabled ? "On" : "Off",
+					icon: Globe,
+				},
+				{
+					key: "notifications" as const,
+					title: "Notifications",
+					summary: formatNotificationLabel(notificationLevel),
+					icon: Bell,
+				},
+				{
+					key: "appearance" as const,
+					title: "Appearance",
+					summary: formatSchemeLabel(colorScheme),
+					icon: SunMoon,
+				},
+				{
+					key: "about" as const,
+					title: "About",
+					summary: undefined,
+					icon: Info,
+				},
+			] as const,
+		[
+			colorScheme,
+			enabledToolsCount,
+			isConnected,
+			notificationLevel,
+			previewSettings?.enabled,
+			providersReady,
+			serverUrl,
+			skillsLoading,
+		],
+	);
+
+	const searchResults = useMemo(
+		() =>
+			filterSettingsSearch(
+				searchQuery,
+				providers.map((p) => p.name),
+			),
+		[providers, searchQuery],
+	);
+
+	const renderHeaderRightAction = (section: SettingsSectionKey) => {
+		if (section === "providers" && isConnected) {
+			return (
+				<GlassCircleIconButton
+					accessibilityLabel="Refresh model catalog"
+					disabled={providerBusyKey === "refresh:models"}
+					onPress={() => void handleRefreshModels()}
+				>
+					<RefreshCw size={17} color={t.foreground} strokeWidth={1.9} />
+				</GlassCircleIconButton>
+			);
+		}
+		if (section === "preview" && isConnected) {
+			return (
+				<GlassCircleIconButton
+					accessibilityLabel="Refresh ports"
+					disabled={previewLoading}
+					onPress={() => void loadPreview()}
+				>
+					<RefreshCw size={17} color={t.foreground} strokeWidth={1.9} />
+				</GlassCircleIconButton>
+			);
+		}
+		return null;
 	};
 
+	const renderSectionBody = (section: SettingsSectionKey) => {
+		switch (section) {
+			case "connection":
+				return (
+					<>
+						<ConnectionSection
+							isConfigured={isConfigured}
+							isConnected={isConnected}
+							status={status}
+							serverUrl={serverUrl}
+							connectError={connectError ?? connectionError}
+							inputUrl={inputUrl}
+							inputToken={inputToken}
+							isConnecting={isConnecting}
+							onInputUrlChange={setInputUrl}
+							onInputTokenChange={setInputToken}
+							onConnect={() => void handleConnect()}
+							onReconnect={() => void reconnect()}
+							onDisconnect={handleDisconnect}
+						/>
+						{active && <DevicePairingSection />}
+					</>
+				);
+			case "providers":
+				return (
+					<ProvidersSection
+						isConnected={isConnected}
+						providersLoading={providersLoading}
+						providers={providers}
+						providerForms={providerForms}
+						providerUrlForms={providerUrlForms}
+						providerContextForms={providerContextForms}
+						providerBusyKey={providerBusyKey}
+						providerMessage={providerMessage}
+						activeOAuthFlow={activeOAuthFlow}
+						oauthCode={oauthCode}
+						onProviderFormChange={updateProviderForm}
+						onProviderUrlFormChange={updateProviderUrlForm}
+						onProviderContextFormChange={updateProviderContextForm}
+						onSaveCredential={(providerId) =>
+							void handleSaveCredential(providerId)
+						}
+						onDeleteCredential={(providerId) =>
+							void handleDeleteCredential(providerId)
+						}
+						onStartOAuth={(providerId) => void handleStartOAuth(providerId)}
+						onExchangeOAuthCode={() => void handleExchangeOAuthCode()}
+						onRevokeOAuth={(providerId) => void handleRevokeOAuth(providerId)}
+						onOauthCodeChange={setOauthCode}
+					/>
+				);
+			case "skills":
+				return (
+					<SkillsSection
+						isConnected={isConnected}
+						loading={skillsLoading}
+						skills={skills}
+						mcpServers={mcpServers}
+						busyKey={skillsBusyKey}
+						message={skillsMessage}
+						onToggleSkill={(skill) => void handleToggleSkill(skill)}
+						onToggleMcp={(server) => void handleToggleMcp(server)}
+					/>
+				);
+			case "preview":
+				return (
+					<PreviewSection
+						isConnected={isConnected}
+						loading={previewLoading}
+						previewSettings={previewSettings}
+						previewPorts={previewPorts}
+						previewDraft={previewDraft}
+						busyKey={previewBusyKey}
+						message={previewMessage}
+						onToggle={(patch) => void handleUpdatePreviewToggle(patch)}
+						onSaveNumbers={() => void handleSavePreviewNumbers()}
+						onDraftChange={setPreviewDraft}
+						onRefresh={() => void loadPreview()}
+						onTogglePinnedPort={(port) => void handleTogglePinnedPort(port)}
+						onHidePort={(port) => void handleHidePort(port)}
+					/>
+				);
+			case "appearance":
+				return (
+					<AppearanceSection
+						colorScheme={colorScheme as ColorScheme}
+						schemeOptions={schemeOptions}
+						onSelect={setColorScheme}
+					/>
+				);
+			case "notifications":
+				return (
+					<NotificationsSection
+						notificationLevel={notificationLevel}
+						registrationState={registrationState}
+						lastRegistrationError={lastRegistrationError}
+						pendingActionCount={pendingActionCount}
+						notifOptions={notifOptions}
+						onSelect={(level) => void changeNotificationLevel(level)}
+					/>
+				);
+			case "about":
+				return <AboutSection />;
+		}
+	};
+
+	// Wide / Unfolded Fold / Desktop 2-column cardless split
+	if (isWideSettings) {
+		const activeWideKey: SettingsSectionKey = activeSection ?? "connection";
+		const activeMeta =
+			sections.find((item) => item.key === activeWideKey) ?? sections[0];
+		const visibleNav = searchQuery.trim()
+			? sections.filter((s) =>
+					searchResults.some((hit) => hit.section === s.key),
+				)
+			: sections;
+
+		const wideDetailHeader = (
+			<View style={styles.wideDetailHeader}>
+				<Text style={[styles.wideDetailHeading, { color: t.foreground }]}>
+					{activeMeta.title}
+				</Text>
+				{renderHeaderRightAction(activeWideKey)}
+			</View>
+		);
+
+		return (
+			<View style={[styles.wideRoot, { backgroundColor: t.background }]}>
+				<View
+					style={[
+						styles.wideRail,
+						{ backgroundColor: t.background, borderRightColor: t.hairline },
+					]}
+				>
+					{showHeader ? (
+						<NavHeader
+							onBack={onClose}
+							backLabel="Close settings"
+							searchValue={searchQuery}
+							onSearchChange={setSearchQuery}
+						/>
+					) : null}
+					<ScrollView
+						contentContainerStyle={styles.wideRailList}
+						keyboardShouldPersistTaps="handled"
+						showsVerticalScrollIndicator={false}
+					>
+						{visibleNav.map((item) => {
+							const Icon = item.icon;
+							const selected = activeWideKey === item.key;
+							return (
+								<Pressable
+									key={item.key}
+									accessibilityRole="tab"
+									accessibilityState={{ selected }}
+									onPress={() => {
+										void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+										setActiveSection(item.key);
+									}}
+									style={({ pressed }) => [
+										styles.wideNavItem,
+										selected && { backgroundColor: t.surfaceElevated },
+										pressed && !selected && { backgroundColor: t.pressWash },
+									]}
+								>
+									<Icon
+										size={18}
+										color={selected ? t.foreground : t.mutedForeground}
+										strokeWidth={selected ? 2 : 1.8}
+									/>
+									<Text
+										numberOfLines={1}
+										style={[
+											styles.wideNavTitle,
+											{ color: selected ? t.foreground : t.mutedForeground },
+										]}
+									>
+										{item.title}
+									</Text>
+									{item.summary ? (
+										<Text
+											numberOfLines={1}
+											style={[
+												styles.wideNavValue,
+												{ color: t.mutedForeground },
+											]}
+										>
+											{item.summary}
+										</Text>
+									) : null}
+								</Pressable>
+							);
+						})}
+					</ScrollView>
+				</View>
+
+				{activeWideKey === "skills" ? (
+					<View style={styles.wideDetailScroll}>
+						<View style={styles.wideDetailSkillsHost}>
+							<SkillsSection
+								isConnected={isConnected}
+								loading={skillsLoading}
+								skills={skills}
+								mcpServers={mcpServers}
+								busyKey={skillsBusyKey}
+								message={skillsMessage}
+								header={wideDetailHeader}
+								contentContainerStyle={styles.wideDetailSkillsContent}
+								onToggleSkill={(skill) => void handleToggleSkill(skill)}
+								onToggleMcp={(server) => void handleToggleMcp(server)}
+							/>
+						</View>
+					</View>
+				) : (
+					<ScrollView
+						style={styles.wideDetailScroll}
+						contentContainerStyle={styles.wideDetailContent}
+						keyboardShouldPersistTaps="handled"
+						showsVerticalScrollIndicator={false}
+					>
+						<View style={styles.wideDetailColumn}>
+							{wideDetailHeader}
+							{renderSectionBody(activeWideKey)}
+						</View>
+					</ScrollView>
+				)}
+			</View>
+		);
+	}
+
+	// Narrow Phone: Subpage pushed view
+	if (activeSection) {
+		const activeMeta =
+			sections.find((item) => item.key === activeSection) ?? sections[0];
+		return (
+			<View style={[styles.root, { backgroundColor: t.background }]}>
+				<NavHeader
+					title={activeMeta.title}
+					onBack={() => setActiveSection(null)}
+					backLabel="Back to settings"
+					rightAction={renderHeaderRightAction(activeSection)}
+				/>
+				{activeSection === "skills" ? (
+					renderSectionBody(activeSection)
+				) : (
+					<ScrollView
+						style={styles.scroll}
+						contentContainerStyle={styles.scrollContent}
+						keyboardShouldPersistTaps="handled"
+						showsVerticalScrollIndicator={false}
+					>
+						{renderSectionBody(activeSection)}
+					</ScrollView>
+				)}
+			</View>
+		);
+	}
+
+	// Narrow Phone: X-style cardless root settings menu + live search pill
+	const isSearching = searchQuery.trim().length > 0;
+
 	return (
-		<ScrollView
-			contentContainerStyle={styles.content}
-			keyboardShouldPersistTaps="handled"
-			showsVerticalScrollIndicator={false}
-		>
-			{showHeader ? <SettingsHeader onClose={onClose} /> : null}
-
-			<SettingsDisclosure
-				title="Connection"
-				summary={isConnected ? "Connected" : "Disconnected"}
-				expanded={openSection === "connection"}
-				onPress={() => toggleDisclosure("connection")}
-			>
-				<ConnectionSection
-					isConfigured={isConfigured}
-					isConnected={isConnected}
-					status={status}
-					serverUrl={serverUrl}
-					connectError={connectError ?? connectionError}
-					inputUrl={inputUrl}
-					inputToken={inputToken}
-					isConnecting={isConnecting}
-					onInputUrlChange={setInputUrl}
-					onInputTokenChange={setInputToken}
-					onConnect={() => void handleConnect()}
-					onReconnect={() => void reconnect()}
-					onDisconnect={handleDisconnect}
+		<View style={[styles.root, { backgroundColor: t.background }]}>
+			{showHeader ? (
+				<NavHeader
+					onBack={onClose}
+					backLabel="Close settings"
+					searchValue={searchQuery}
+					onSearchChange={setSearchQuery}
 				/>
-				{active && openSection === "connection" && <DevicePairingSection />}
-			</SettingsDisclosure>
-
-			<SettingsDisclosure
-				title="Providers"
-				summary={`${providersReady} ready`}
-				expanded={openSection === "providers"}
-				onPress={() => toggleDisclosure("providers")}
+			) : null}
+			<ScrollView
+				style={styles.scroll}
+				contentContainerStyle={styles.scrollContent}
+				keyboardShouldPersistTaps="handled"
+				showsVerticalScrollIndicator={false}
 			>
-				<ProvidersSection
-					isConnected={isConnected}
-					providersLoading={providersLoading}
-					providers={providers}
-					providerForms={providerForms}
-					providerUrlForms={providerUrlForms}
-					providerContextForms={providerContextForms}
-					providerBusyKey={providerBusyKey}
-					providerMessage={providerMessage}
-					activeOAuthFlow={activeOAuthFlow}
-					oauthCode={oauthCode}
-					onProviderFormChange={updateProviderForm}
-					onProviderUrlFormChange={updateProviderUrlForm}
-					onProviderContextFormChange={updateProviderContextForm}
-					onSaveCredential={(providerId) => void handleSaveCredential(providerId)}
-					onDeleteCredential={(providerId) =>
-						void handleDeleteCredential(providerId)
-					}
-					onStartOAuth={(providerId) => void handleStartOAuth(providerId)}
-					onExchangeOAuthCode={() => void handleExchangeOAuthCode()}
-					onRevokeOAuth={(providerId) => void handleRevokeOAuth(providerId)}
-					onOauthCodeChange={setOauthCode}
-					onRefreshModels={() => void handleRefreshModels()}
-				/>
-			</SettingsDisclosure>
+				{isSearching ? (
+					searchResults.length === 0 ? (
+						<View style={styles.emptyWrap}>
+							<Text style={[styles.emptyText, { color: t.mutedForeground }]}>
+								No settings match "{searchQuery.trim()}".
+							</Text>
+						</View>
+					) : (
+						<SectionGroup topSpacing="none">
+							{searchResults.map((hit, idx) => (
+								<ListRow
+									key={hit.id}
+									title={hit.title}
+									subtitle={hit.sectionLabel}
+									chevron
+									insetDivider={idx < searchResults.length - 1}
+									onPress={() => {
+										setSearchQuery("");
+										setActiveSection(hit.section);
+									}}
+								/>
+							))}
+						</SectionGroup>
+					)
+				) : (
+					<>
+						<SectionGroup topSpacing="none">
+							{sections.map((item) => {
+								const Icon = item.icon;
+								return (
+									<ListRow
+										key={item.key}
+										title={item.title}
+										value={item.summary}
+										icon={
+											<Icon
+												size={21}
+												color={t.foreground}
+												strokeWidth={1.8}
+											/>
+										}
+										chevron
+										onPress={() => setActiveSection(item.key)}
+									/>
+								);
+							})}
+						</SectionGroup>
 
-			<SettingsDisclosure
-				title="Skills"
-				summary={skillsLoading ? "Loading…" : `${skills.length} loaded`}
-				expanded={openSection === "skills"}
-				onPress={() => toggleDisclosure("skills")}
-			>
-				<SkillsSection
-					isConnected={isConnected}
-					loading={skillsLoading}
-					skills={skills}
-					message={skillsMessage}
-					pageStart={skillPageStart}
-					onPageStartChange={setSkillPageStart}
-				/>
-			</SettingsDisclosure>
-
-			<SettingsDisclosure
-				title="Preview & ports"
-				summary={previewSettings?.enabled ? "On" : "Off"}
-				expanded={openSection === "preview"}
-				onPress={() => toggleDisclosure("preview")}
-			>
-				<PreviewSection
-					isConnected={isConnected}
-					loading={previewLoading}
-					previewSettings={previewSettings}
-					previewPorts={previewPorts}
-					previewDraft={previewDraft}
-					busyKey={previewBusyKey}
-					message={previewMessage}
-					onToggle={(patch) => void handleUpdatePreviewToggle(patch)}
-					onSaveNumbers={() => void handleSavePreviewNumbers()}
-					onDraftChange={setPreviewDraft}
-					onRefresh={() => void loadPreview()}
-					onTogglePinnedPort={(port) => void handleTogglePinnedPort(port)}
-					onHidePort={(port) => void handleHidePort(port)}
-				/>
-			</SettingsDisclosure>
-
-			<SettingsDisclosure
-				title="Appearance"
-				summary={colorScheme}
-				expanded={openSection === "appearance"}
-				onPress={() => toggleDisclosure("appearance")}
-			>
-				<AppearanceSection
-					colorScheme={colorScheme as ColorScheme}
-					schemeOptions={schemeOptions}
-					onSelect={setColorScheme}
-				/>
-			</SettingsDisclosure>
-
-			<SettingsDisclosure
-				title="Notifications"
-				summary={notificationLevel}
-				expanded={openSection === "notifications"}
-				onPress={() => toggleDisclosure("notifications")}
-			>
-				<NotificationsSection
-					notificationLevel={notificationLevel}
-					registrationState={registrationState}
-					lastRegistrationError={lastRegistrationError}
-					pendingActionCount={pendingActionCount}
-					notifOptions={notifOptions}
-					onSelect={(level) => void changeNotificationLevel(level)}
-				/>
-			</SettingsDisclosure>
-
-			<SettingsDisclosure
-				title="About"
-				expanded={openSection === "about"}
-				onPress={() => toggleDisclosure("about")}
-			>
-				<AboutSection />
-			</SettingsDisclosure>
-		</ScrollView>
+						<View style={styles.footerStamp}>
+							<Text
+								style={[
+									styles.footerStampText,
+									{ color: t.mutedForeground },
+								]}
+							>
+								Mitsuro · Honeycomb Technologies
+							</Text>
+						</View>
+					</>
+				)}
+			</ScrollView>
+		</View>
 	);
 }

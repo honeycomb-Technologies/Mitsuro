@@ -86,6 +86,46 @@ export const styles = StyleSheet.create({
   },
   container: { flex: 1 },
   flex: { flex: 1 },
+  foldShellRow: {
+    flex: 1,
+    flexDirection: "row",
+    minWidth: 0,
+    minHeight: 0,
+    overflow: "hidden",
+  },
+  foldAnimatedPane: {
+    flexShrink: 0,
+    flexGrow: 0,
+    height: "100%",
+    overflow: "hidden",
+    zIndex: 25,
+  },
+  foldLeftAnimatedPane: {
+    alignItems: "flex-end",
+  },
+  foldRightAnimatedPane: {
+    alignItems: "flex-start",
+  },
+  foldResizeHandle: {
+    width: 18,
+    marginHorizontal: -9,
+    height: "100%",
+    alignItems: "center",
+    justifyContent: "center",
+    zIndex: 45,
+  },
+  foldResizeGrip: {
+    width: 4,
+    height: 40,
+    borderRadius: 2,
+  },
+  foldCenterPane: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 0,
+    position: "relative",
+    overflow: "hidden",
+  },
   mobileTopBarOverlay: {
     position: "absolute",
     top: 0,

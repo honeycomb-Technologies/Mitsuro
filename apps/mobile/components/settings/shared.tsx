@@ -1,16 +1,11 @@
-import { View, Text } from "react-native";
+import { View, Text, StyleSheet } from "react-native";
 import { Bell, Moon } from "lucide-react-native";
 
-import type {
-  OAuthStartResponse,
-  PortEntry,
-  ProviderStatus,
-} from "@mitsuro/api";
+import type { OAuthStartResponse, PortEntry } from "@mitsuro/api";
 import type { ColorScheme } from "@mitsuro/ui";
 
-import { useNotifications, type NotificationLevel } from "../../hooks/useNotifications";
+import type { NotificationLevel } from "../../hooks/useNotifications";
 import { useThemeContext } from "../../hooks/useTheme";
-import { styles } from "./styles";
 
 export type ProviderFormState = Record<string, string>;
 
@@ -44,53 +39,9 @@ export function toErrorMessage(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
 }
 
-export function SectionTitle({
-  title,
-  subtitle,
-}: {
-  title: string;
-  subtitle?: string;
-}) {
-  const { theme } = useThemeContext();
-  return (
-    <View style={styles.sectionHeader}>
-      <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}> 
-        {title}
-      </Text>
-      {subtitle ? (
-        <Text style={[styles.sectionSubtitle, { color: theme.colors.mutedForeground }]}> 
-          {subtitle}
-        </Text>
-      ) : null}
-    </View>
-  );
-}
-
-export function Pill({
-  label,
-  tone = "neutral",
-}: {
-  label: string;
-  tone?: "neutral" | "success" | "warning" | "error" | "info";
-}) {
-  const { theme } = useThemeContext();
-  const t = theme.colors;
-  const palette = {
-    neutral: { backgroundColor: `${t.border}35`, color: t.mutedForeground },
-    success: { backgroundColor: `${t.success}20`, color: t.success },
-    warning: { backgroundColor: `${t.warning}20`, color: t.warning },
-    error: { backgroundColor: `${t.error}20`, color: t.error },
-    info: { backgroundColor: `${t.userMessage}18`, color: t.userMessage },
-  } as const;
-  const selected = palette[tone];
-
-  return (
-    <View style={[styles.pill, { backgroundColor: selected.backgroundColor }]}> 
-      <Text style={[styles.pillText, { color: selected.color }]}>{label}</Text>
-    </View>
-  );
-}
-
+/**
+ * Quiet borderless inline notice banner — no wireframe border box.
+ */
 export function MessageBanner({
   text,
   tone = "error",
@@ -101,15 +52,13 @@ export function MessageBanner({
   const { theme } = useThemeContext();
   if (!text) return null;
 
-  const color = tone === "error" ? theme.colors.error : theme.colors.mutedForeground;
-  const bg =
-    tone === "error"
-      ? `${theme.colors.error}12`
-      : `${theme.colors.userMessage}12`;
+  const t = theme.colors;
+  const color = tone === "error" ? t.error : t.foreground;
+  const bg = tone === "error" ? `${t.error}18` : t.inputSurface;
 
   return (
-    <View style={[styles.banner, { backgroundColor: bg, borderColor: `${color}20` }]}> 
-      <Text style={[styles.bannerText, { color }]}>{text}</Text>
+    <View style={[bannerStyles.wrap, { backgroundColor: bg }]}>
+      <Text style={[bannerStyles.text, { color }]}>{text}</Text>
     </View>
   );
 }
@@ -117,7 +66,9 @@ export function MessageBanner({
 export function previewStatusText(port: PortEntry): string {
   if (!port.active) return "Offline";
   if (port.is_previewable_http) {
-    return port.last_probe_ms ? `HTTP ready • ${port.last_probe_ms}ms` : "HTTP ready";
+    return port.last_probe_ms
+      ? `HTTP ready · ${port.last_probe_ms}ms`
+      : "HTTP ready";
   }
 
   switch (port.probe_status) {
@@ -134,7 +85,9 @@ export function previewStatusText(port: PortEntry): string {
 
 export async function pollOAuthUntilDone(
   provider: string,
-  getOAuthStatus: (provider: string) => Promise<{ has_token: boolean; flow_active: boolean }>,
+  getOAuthStatus: (
+    provider: string,
+  ) => Promise<{ has_token: boolean; flow_active: boolean }>,
 ) {
   const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
@@ -147,3 +100,17 @@ export async function pollOAuthUntilDone(
 
   return getOAuthStatus(provider);
 }
+
+const bannerStyles = StyleSheet.create({
+  wrap: {
+    marginHorizontal: 20,
+    marginVertical: 8,
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+  },
+  text: {
+    fontSize: 13.5,
+    lineHeight: 19,
+  },
+});

@@ -14,7 +14,11 @@
     },
     "preview": {
       "distribution": "internal",
+      "env": {
+        "EXPO_PUBLIC_MITSURO_PERFORMANCE": "1"
+      },
       "android": {
+        "buildType": "apk",
         "autoIncrement": true
       }
     },
@@ -27,6 +31,10 @@
       "env": {
         "EXPO_PUBLIC_MITSURO_PERFORMANCE": "1"
       },
+      "android": {
+        "buildType": "app-bundle",
+        "autoIncrement": true
+      },
       "ios": {
         "autoIncrement": true
       }
@@ -34,9 +42,10 @@
   },
   "submit": {
     "production": {
-      "ios": {
-        "ascAppId": "6761496828"
-      }
+      "android": {
+        "track": "internal"
+      },
+      "ios": {}
     }
   }
 }

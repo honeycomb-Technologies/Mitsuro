@@ -1318,7 +1318,7 @@ function ChatBarComponent(props: ChatBarProps) {
   // the meta row behind the system gesture bar.
   const paddingBottom = showComposerChrome
     ? Platform.OS === 'android'
-      ? Math.max(insets.bottom, 12)
+      ? Math.max(insets.bottom + 14, 26)
       : Math.max(0, closedBottomOffset - metaReserveHeight)
     : closedBottomOffset;
   // Distance from root bottom to the top of the input/Agent row.
@@ -1653,9 +1653,9 @@ function ChatBarComponent(props: ChatBarProps) {
                 ]}
               >
                 <Maximize2
-                  size={17}
+                  size={19}
                   color={t.thinking}
-                  strokeWidth={1.8}
+                  strokeWidth={1.85}
                 />
               </Pressable>
             ) : null}
@@ -1741,6 +1741,12 @@ function ChatBarComponent(props: ChatBarProps) {
         currentModelLabel={currentModelLabel}
         thinkingLabel={thinkingLabel}
         remoteTypist={remoteTypist}
+        pillBackground={
+          theme.scheme === 'dark'
+            ? 'rgba(12, 12, 16, 0.78)'
+            : 'rgba(246, 246, 249, 0.84)'
+        }
+        pillBorder={t.glass.border}
       />
       <ChatBarRunningLine
         active={beamActive && screenActive}
@@ -1998,7 +2004,7 @@ const styles = StyleSheet.create({
     width: '100%',
     // Height is set inline from deterministic text/width layout.
     // Never use height: '100%' or feed contentSize back into it.
-    fontSize: 16,
+    fontSize: 16.5,
     lineHeight: INPUT_LINE_HEIGHT,
     paddingVertical: 0,
     paddingHorizontal: 6,

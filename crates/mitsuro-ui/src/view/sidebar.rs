@@ -1,7 +1,7 @@
 //! Unified Folder/Project collapsible thread tree (Eddie layout in Mitsuro Graphite Brass
 //! styling, zero horizontal cross-lines) + live `/api/files/browse` directory picker.
 
-use rune::{col, el, icon, memo, row, spacer, text, Color, El, ScrollSpec, TextStyle};
+use rune::{col, el, icon, memo, row, spacer, text, Color, El, ScrollSpec};
 use rune_kit::{
     context_menu, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MenuItem,
     Spinner, TextInput,
@@ -15,12 +15,13 @@ use crate::state::{
     folder_basename, ActiveSurface, ConnectionStatus, FolderGroup, MitsuroUiState, ThreadSummary,
     UiCommand,
 };
-use crate::tokens::MitsuroTokens;
+use crate::tokens::{LayoutMetrics, MitsuroTokens};
 
 pub(super) fn build_sidebar(
     s: &MitsuroUiState,
     k: &Kit,
     m: MitsuroTokens,
+    metrics: LayoutMetrics,
     overlays: &mut Vec<El>,
 ) -> El {
     let (status_color, status_text) = match &s.connection {
@@ -32,7 +33,7 @@ pub(super) fn build_sidebar(
     let brand_bar = row()
         .key("sidebar-brand")
         .w_full()
-        .h(46.0)
+        .h(metrics.top_strip_h)
         .px(12.0)
         .gap(8.0)
         .center_y()
@@ -40,7 +41,7 @@ pub(super) fn build_sidebar(
         .child(icon(&MITSURO_HEX_MARK, 18.0).color(m.brass))
         .child(
             text("Mitsuro")
-                .font(TextStyle::new(16.0, 640.0))
+                .font(metrics.brand_title)
                 .color(m.foreground),
         )
         .child(spacer())
@@ -119,8 +120,8 @@ pub(super) fn build_sidebar(
     if !s.search_hits.is_empty() {
         let mut hits_col = col().key("section-search-hits").w_full().gap(4.0);
         hits_col = hits_col.child(
-            text(format!("SEARCH RESULTS ({})", s.search_hits.len()))
-                .font(TextStyle::new(11.0, 620.0))
+            text(format!("Search results ({})", s.search_hits.len()))
+                .font(metrics.group_label)
                 .color(m.muted_foreground)
                 .px(8.0)
                 .pt(4.0),
@@ -187,6 +188,8 @@ pub(super) fn build_sidebar(
                 &s.selected_project_id,
                 proj_key,
                 s.ui_scale,
+                s.zoom_steps,
+                crate::tokens::quantize_scale_bucket(metrics.scale),
                 m.dark,
             ),
             || {
@@ -214,24 +217,16 @@ pub(super) fn build_sidebar(
             .role("button")
             .label("Open Settings")
             .w_full()
-            .h(38.0)
-            .px(10.0)
-            .radius(10.0)
+            .h(40.0)
+            .px(12.0)
+            .radius(11.0)
             .gap(10.0)
             .center_y()
             .fill(if settings_active {
-                m.accent_surface
+                m.surface_elevated
             } else {
                 Color::TRANSPARENT
             })
-            .border(
-                1.0,
-                if settings_active {
-                    m.pulse.alpha(0.45)
-                } else {
-                    m.border
-                },
-            )
             .hover(k.c.hover)
             .hit()
             .on_press(|s: &mut MitsuroUiState| {
@@ -242,9 +237,9 @@ pub(super) fn build_sidebar(
                 }
             })
             .child(icon(&ICON_SETTINGS, 16.0).color(if settings_active {
-                m.pulse
-            } else {
                 m.foreground
+            } else {
+                m.muted_foreground
             }))
             .child(text("Settings").font(k.ty.ui_medium).color(m.foreground))
             .child(spacer())
@@ -258,10 +253,8 @@ pub(super) fn build_sidebar(
         .h_full()
         .fill(m.surface)
         .child(brand_bar)
-        .child(el().w_full().h(1.0).fill(m.border))
         .child(search_bar)
         .child(scroll_tree)
-        .child(el().w_full().h(1.0).fill(m.border))
         .child(footer)
 }
 

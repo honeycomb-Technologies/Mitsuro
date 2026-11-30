@@ -1,5 +1,5 @@
 // @ts-ignore Deno requires an explicit extension; the Expo compiler resolves the same source through its extensionless application imports.
-import { applySessionListOverrides, archivedSessions, chronologicalSessions, chronologicalThreadDayGroups, codeDirectoryToAutoExpand, codeProjectThreadGroups, formatThreadMetric, sessionModelLabel, sessionProjectDirectory, sessionProviderKey, sessionProviderLabel, sessionStateLabel } from "../components/navigation/threadSections.ts";
+import { applySessionListOverrides, archivedSessions, chronologicalSessions, chronologicalThreadDayGroups, codeDirectoryToAutoExpand, codeProjectThreadGroups, formatThreadMetric, prioritySessions, sessionModelLabel, sessionProjectDirectory, sessionProviderKey, sessionProviderLabel, sessionStateLabel } from "../components/navigation/threadSections.ts";
 import type { SessionResponse } from "@mitsuro/api";
 
 declare const Deno: {
@@ -232,6 +232,24 @@ Deno.test("a pinned conversation promotes its project folder", () => {
   assertEquals(groups[0]?.directory, "/work/pinned", "pinned project sorts first");
 });
 
+Deno.test("priority sidebar puts needs-input, working, errors, then pinned and newest first", () => {
+  const idleNew = session("idle-new", "2026-08-16T15:00:00Z", { agent_state: "idle" });
+  const pinnedOld = session("pinned-old", "2026-08-16T10:00:00Z", {
+    agent_state: "idle",
+    pinned_at: "2026-08-16T11:00:00Z",
+  });
+  const errored = session("errored", "2026-08-16T12:00:00Z", { agent_state: "error" });
+  const working = session("working", "2026-08-16T11:00:00Z", { agent_state: "streaming" });
+  const awaiting = session("awaiting", "2026-08-16T09:00:00Z", { agent_state: "awaiting_input" });
+
+  const ordered = prioritySessions([idleNew, pinnedOld, errored, working, awaiting], "code");
+  assertEquals(
+    ordered.map((item) => item.id).join(","),
+    "awaiting,working,errored,pinned-old,idle-new",
+    "inbox priority order surfaces actionable sessions before pinned and recents",
+  );
+});
+
 Deno.test("delegated child agent sessions are excluded from sidebar sections while pinch continuations remain visible", () => {
   const parent = session("parent-1", "2026-11-29T08:07:00Z", {
     title: "Build Lantern Leap",
@@ -239,6 +257,7 @@ Deno.test("delegated child agent sessions are excluded from sidebar sections whi
   const child = session("child-1", "2026-11-29T08:07:25Z", {
     title: "Agent: Create art.js",
     parent_session_id: "parent-1",
+    agent_state: "streaming",
   });
   const pinched = session("pinch-1", "2026-11-29T08:06:00Z", {
     title: "Continued: Build Lantern Leap",
@@ -247,6 +266,9 @@ Deno.test("delegated child agent sessions are excluded from sidebar sections whi
 
   const ids = chronologicalSessions([parent, child, pinched], "code").map((s) => s.id);
   assertEquals(ids.join(","), "parent-1,pinch-1", "child agent thread must not appear in sidebar");
+
+  const priorityIds = prioritySessions([parent, child, pinched], "code").map((s) => s.id);
+  assertEquals(priorityIds.join(","), "parent-1,pinch-1", "child agent thread must not appear in priority inbox");
 
   const projectIds = codeProjectThreadGroups([parent, child, pinched]).flatMap((g) =>
     g.sessions.map((s) => s.id),

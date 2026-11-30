@@ -6,7 +6,6 @@ import {
   Pressable,
   Text,
   TextInput,
-  useWindowDimensions,
   View,
 } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
@@ -31,7 +30,10 @@ import {
 } from "../../components/chat/ChatBar";
 import { SessionDrawer } from "../../components/chat/SessionDrawer";
 import { DesktopShell } from "../../components/layout/DesktopShell";
-import { ToolboxPanel } from "../../components/ToolboxPanel";
+import {
+  ToolboxPanel,
+  ToolboxRightToolbar,
+} from "../../components/ToolboxPanel";
 import { MobileAppHeader } from "../../components/navigation/MobileAppHeader";
 import {
   AdaptiveMaterialBlurTargetProvider,
@@ -44,7 +46,13 @@ import { resolveRouteNavigationIntent } from "../../components/navigation/routeN
 import { displayThreadTitle } from "../../components/navigation/threadTitle";
 import { useSplashState } from "../../hooks/useSplashState";
 import { useEntranceAnimation } from "../../hooks/useEntranceAnimation";
-import Animated, { runOnJS } from "react-native-reanimated";
+import Animated, {
+  Easing,
+  runOnJS,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from "react-native-reanimated";
 
 import {
   draftKeyForContext,
@@ -121,8 +129,12 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
   const isFocused = useIsFocused();
   const { theme } = useThemeContext();
   const { client, isConnected } = useConnection();
-  const { isDesktop } = useBreakpoint();
-  const { width: windowWidth } = useWindowDimensions();
+  const {
+    isDesktop,
+    isFoldExpanded,
+    canDockBothPanes,
+    width: windowWidth,
+  } = useBreakpoint();
   const { splashDone } = useSplashState();
   const entrance = useEntranceAnimation(splashDone);
 
@@ -222,15 +234,255 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
   const [activeToolCallId, setActiveToolCallId] = useState<string | null>(null);
   const [activeSheet, setActiveSheet] = useState<MobileSheet>(null);
   const [desktopToolboxOpen, setDesktopToolboxOpen] = useState(false);
-  const drawerOpen = activeSheet === "threads";
+  const [foldSidebarOpen, setFoldSidebarOpen] = useState(false);
+  const [foldWorkbenchOpen, setFoldWorkbenchOpen] = useState(false);
+  const drawerOpen = !isFoldExpanded && activeSheet === "threads";
   const setDrawerOpen = useCallback((open: boolean) => {
     setActiveSheet(open ? "threads" : null);
   }, []);
   const toolboxOpen = isDesktop
     ? desktopToolboxOpen
+    : isFoldExpanded
+    ? foldWorkbenchOpen
     : activeSheet === "toolbox";
-  const backdropSuspended = drawerOpen || toolboxOpen || !isFocused;
-  const screenActive = isFocused && !drawerOpen && !toolboxOpen;
+  // On unfolded Fold, side panes sit BESIDE chat so live backdrop blur stays active.
+  const backdropSuspended = isFoldExpanded
+    ? !isFocused
+    : (drawerOpen || toolboxOpen || !isFocused);
+  const screenActive = isFoldExpanded
+    ? isFocused
+    : (isFocused && !drawerOpen && !toolboxOpen);
+  const defaultFoldSidebarWidth = Math.min(308, Math.max(276, Math.round(windowWidth * 0.39)));
+  const defaultFoldWorkbenchWidth = Math.min(392, Math.max(344, Math.round(windowWidth * 0.46)));
+  const minFoldSidebarWidth = 220;
+  const maxFoldSidebarWidth = Math.min(460, Math.max(300, Math.round(windowWidth * 0.62)));
+  const minFoldWorkbenchWidth = 240;
+  const maxFoldWorkbenchWidth = Math.min(520, Math.max(340, Math.round(windowWidth * 0.68)));
+  const [customFoldSidebarWidth, setCustomFoldSidebarWidth] = useState<number | null>(null);
+  const [customFoldWorkbenchWidth, setCustomFoldWorkbenchWidth] = useState<number | null>(null);
+  const foldSidebarWidth = Math.min(
+    maxFoldSidebarWidth,
+    Math.max(minFoldSidebarWidth, customFoldSidebarWidth ?? defaultFoldSidebarWidth),
+  );
+  const foldWorkbenchWidth = Math.min(
+    maxFoldWorkbenchWidth,
+    Math.max(minFoldWorkbenchWidth, customFoldWorkbenchWidth ?? defaultFoldWorkbenchWidth),
+  );
+
+  // Smooth open/close + 1:1 finger resize/slide-to-close state for Fold sidebars.
+  const [foldSidebarMounted, setFoldSidebarMounted] = useState(false);
+  const [foldWorkbenchMounted, setFoldWorkbenchMounted] = useState(false);
+  const leftPaneWidthSv = useSharedValue(0);
+  const rightPaneWidthSv = useSharedValue(0);
+  const leftDragStartSv = useSharedValue(foldSidebarWidth);
+  const rightDragStartSv = useSharedValue(foldWorkbenchWidth);
+  const leftDraggingSv = useSharedValue(0);
+  const rightDraggingSv = useSharedValue(0);
+
+  useEffect(() => {
+    if (!isFoldExpanded) {
+      setFoldSidebarMounted(false);
+      leftPaneWidthSv.value = 0;
+      return;
+    }
+    if (foldSidebarOpen) {
+      if (!foldSidebarMounted) {
+        leftPaneWidthSv.value = 0;
+        setFoldSidebarMounted(true);
+        return;
+      }
+      const rafId = requestAnimationFrame(() => {
+        leftPaneWidthSv.value = withTiming(foldSidebarWidth, {
+          duration: 210,
+          easing: Easing.out(Easing.cubic),
+        });
+      });
+      return () => cancelAnimationFrame(rafId);
+    }
+    if (!foldSidebarMounted) {
+      leftPaneWidthSv.value = 0;
+      return;
+    }
+    leftPaneWidthSv.value = withTiming(0, {
+      duration: 165,
+      easing: Easing.in(Easing.cubic),
+    });
+    const timer = setTimeout(() => setFoldSidebarMounted(false), 175);
+    return () => clearTimeout(timer);
+  }, [
+    foldSidebarMounted,
+    foldSidebarOpen,
+    foldSidebarWidth,
+    isFoldExpanded,
+    leftPaneWidthSv,
+  ]);
+
+  useEffect(() => {
+    if (!isFoldExpanded) {
+      setFoldWorkbenchMounted(false);
+      rightPaneWidthSv.value = 0;
+      return;
+    }
+    if (foldWorkbenchOpen) {
+      if (!foldWorkbenchMounted) {
+        rightPaneWidthSv.value = 0;
+        setFoldWorkbenchMounted(true);
+        return;
+      }
+      const rafId = requestAnimationFrame(() => {
+        rightPaneWidthSv.value = withTiming(foldWorkbenchWidth, {
+          duration: 210,
+          easing: Easing.out(Easing.cubic),
+        });
+      });
+      return () => cancelAnimationFrame(rafId);
+    }
+    if (!foldWorkbenchMounted) {
+      rightPaneWidthSv.value = 0;
+      return;
+    }
+    rightPaneWidthSv.value = withTiming(0, {
+      duration: 165,
+      easing: Easing.in(Easing.cubic),
+    });
+    const timer = setTimeout(() => setFoldWorkbenchMounted(false), 175);
+    return () => clearTimeout(timer);
+  }, [
+    foldWorkbenchMounted,
+    foldWorkbenchOpen,
+    foldWorkbenchWidth,
+    isFoldExpanded,
+    rightPaneWidthSv,
+  ]);
+
+  const leftPaneAnimStyle = useAnimatedStyle(() => ({
+    width: leftPaneWidthSv.value,
+  }));
+  const rightPaneAnimStyle = useAnimatedStyle(() => ({
+    width: rightPaneWidthSv.value,
+  }));
+  const gripIdleColor = `${theme.colors.mutedForeground}66`;
+  const gripActiveColor = theme.colors.pulse;
+  const leftGripAnimStyle = useAnimatedStyle(() => ({
+    backgroundColor: leftDraggingSv.value > 0.5 ? gripActiveColor : gripIdleColor,
+    transform: [{ scaleY: leftDraggingSv.value > 0.5 ? 1.25 : 1 }],
+  }), [gripActiveColor, gripIdleColor]);
+  const rightGripAnimStyle = useAnimatedStyle(() => ({
+    backgroundColor: rightDraggingSv.value > 0.5 ? gripActiveColor : gripIdleColor,
+    transform: [{ scaleY: rightDraggingSv.value > 0.5 ? 1.25 : 1 }],
+  }), [gripActiveColor, gripIdleColor]);
+
+  const triggerLightHaptic = useCallback(() => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+  }, []);
+  const commitLeftSidebarWidth = useCallback((nextWidth: number) => {
+    setCustomFoldSidebarWidth(nextWidth);
+  }, []);
+  const commitRightWorkbenchWidth = useCallback((nextWidth: number) => {
+    setCustomFoldWorkbenchWidth(nextWidth);
+  }, []);
+  const closeFoldSidebarFromDrag = useCallback(() => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setFoldSidebarOpen(false);
+  }, []);
+  const closeFoldWorkbenchFromDrag = useCallback(() => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setFoldWorkbenchOpen(false);
+  }, []);
+
+  const leftResizeGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .activeOffsetX([-6, 6])
+        .onBegin(() => {
+          leftDragStartSv.value = leftPaneWidthSv.value;
+          leftDraggingSv.value = 1;
+          runOnJS(triggerLightHaptic)();
+        })
+        .onUpdate((event) => {
+          const next = Math.max(
+            0,
+            Math.min(maxFoldSidebarWidth, leftDragStartSv.value + event.translationX),
+          );
+          leftPaneWidthSv.value = next;
+        })
+        .onEnd((event) => {
+          const raw = leftDragStartSv.value + event.translationX;
+          leftDraggingSv.value = 0;
+          if (raw < 150 || event.velocityX < -650) {
+            runOnJS(closeFoldSidebarFromDrag)();
+            return;
+          }
+          const clamped = Math.round(
+            Math.max(minFoldSidebarWidth, Math.min(maxFoldSidebarWidth, raw)),
+          );
+          leftPaneWidthSv.value = withTiming(clamped, {
+            duration: 120,
+            easing: Easing.out(Easing.cubic),
+          });
+          runOnJS(commitLeftSidebarWidth)(clamped);
+        })
+        .onFinalize(() => {
+          leftDraggingSv.value = 0;
+        }),
+    [
+      closeFoldSidebarFromDrag,
+      commitLeftSidebarWidth,
+      leftDragStartSv,
+      leftDraggingSv,
+      leftPaneWidthSv,
+      maxFoldSidebarWidth,
+      minFoldSidebarWidth,
+      triggerLightHaptic,
+    ],
+  );
+
+  const rightResizeGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .activeOffsetX([-6, 6])
+        .onBegin(() => {
+          rightDragStartSv.value = rightPaneWidthSv.value;
+          rightDraggingSv.value = 1;
+          runOnJS(triggerLightHaptic)();
+        })
+        .onUpdate((event) => {
+          const next = Math.max(
+            0,
+            Math.min(maxFoldWorkbenchWidth, rightDragStartSv.value - event.translationX),
+          );
+          rightPaneWidthSv.value = next;
+        })
+        .onEnd((event) => {
+          const raw = rightDragStartSv.value - event.translationX;
+          rightDraggingSv.value = 0;
+          if (raw < 160 || event.velocityX > 650) {
+            runOnJS(closeFoldWorkbenchFromDrag)();
+            return;
+          }
+          const clamped = Math.round(
+            Math.max(minFoldWorkbenchWidth, Math.min(maxFoldWorkbenchWidth, raw)),
+          );
+          rightPaneWidthSv.value = withTiming(clamped, {
+            duration: 120,
+            easing: Easing.out(Easing.cubic),
+          });
+          runOnJS(commitRightWorkbenchWidth)(clamped);
+        })
+        .onFinalize(() => {
+          rightDraggingSv.value = 0;
+        }),
+    [
+      closeFoldWorkbenchFromDrag,
+      commitRightWorkbenchWidth,
+      maxFoldWorkbenchWidth,
+      minFoldWorkbenchWidth,
+      rightDragStartSv,
+      rightDraggingSv,
+      rightPaneWidthSv,
+      triggerLightHaptic,
+    ],
+  );
   useEffect(() => {
     if (!toolboxOpen) return;
     finishToolboxOpenSpanRef.current?.();
@@ -556,10 +808,12 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
   const handleToolboxClose = useCallback(() => {
     if (isDesktop) {
       setDesktopToolboxOpen(false);
+    } else if (isFoldExpanded) {
+      setFoldWorkbenchOpen(false);
     } else {
       setActiveSheet(null);
     }
-  }, [isDesktop]);
+  }, [isDesktop, isFoldExpanded]);
   const handleToolboxOpen = useCallback(() => {
     finishToolboxOpenSpanRef.current?.();
     finishToolboxOpenSpanRef.current = beginMitsuroPerformanceSpan(
@@ -568,10 +822,27 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     );
     if (isDesktop) {
       setDesktopToolboxOpen(true);
+    } else if (isFoldExpanded) {
+      if (!canDockBothPanes) setFoldSidebarOpen(false);
+      setFoldWorkbenchOpen(true);
     } else {
       setActiveSheet("toolbox");
     }
-  }, [activeMode, isDesktop]);
+  }, [activeMode, canDockBothPanes, isDesktop, isFoldExpanded]);
+  const handleFoldToolbarSelect = useCallback(
+    (tab: number) => {
+      if (foldWorkbenchOpen && toolboxTab === tab) {
+        setFoldWorkbenchOpen(false);
+        return;
+      }
+      if (!canDockBothPanes) {
+        setFoldSidebarOpen(false);
+      }
+      setToolboxTab(tab);
+      setFoldWorkbenchOpen(true);
+    },
+    [canDockBothPanes, foldWorkbenchOpen, setToolboxTab, toolboxTab],
+  );
 
   // Prefer measured host; fall back to window so the band never full-bleeds.
   const effectivePaneWidth = useMemo(() => {
@@ -660,7 +931,20 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
   );
 
   const handleOpenThreads = useCallback(() => {
+    if (isFoldExpanded) {
+      setFoldSidebarOpen((open) => {
+        const next = !open;
+        if (next && !canDockBothPanes) {
+          setFoldWorkbenchOpen(false);
+        }
+        return next;
+      });
+      return;
+    }
     setActiveSheet("threads");
+  }, [canDockBothPanes, isFoldExpanded]);
+  const handleCloseFoldSidebar = useCallback(() => {
+    setFoldSidebarOpen(false);
   }, []);
   const handleCloseDrawer = useCallback(() => {
     setDrawerOpen(false);
@@ -806,6 +1090,9 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
           onOpenThreads={handleOpenThreads}
           onOpenToolbox={handleToolboxOpen}
           onHeightChange={handleMobileHeaderHeightChange}
+          foldExpanded={isFoldExpanded}
+          sidebarOpen={isFoldExpanded && foldSidebarOpen}
+          omitTopInset
           onTitlePress={requestedMode === activeMode &&
               sessionId &&
               requestedModeDisplayTitle &&
@@ -1024,21 +1311,123 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
         style={[styles.container, { backgroundColor: t.background }]}
         edges={["top"]}
       >
-        {mobileConversationSurface}
-        {topBar}
-        {sharedComposer}
-        <ToolboxPanel
-          variant="overlay"
-          visible={toolboxOpen}
-          onClose={handleToolboxClose}
-          activeTab={toolboxTab}
-          onTabChange={setToolboxTab}
-          sessionType={activeMode}
-          projectDirectory={workspaceDirectory}
-          onOpenSettings={handleOpenSettingsSheet}
-          onOpenHiveRun={handleOpenHiveRun}
-          onOpenProject={handleOpenProject}
-        />
+        {/* Single stable shell row keeps mobileConversationSurface and ChatBar
+            mounted at identical tree depth across folded <-> unfolded transitions. */}
+        <View style={styles.foldShellRow}>
+          {isFoldExpanded && foldSidebarMounted ? (
+            <Animated.View
+              key="fold-left-sidebar"
+              style={[
+                styles.foldAnimatedPane,
+                styles.foldLeftAnimatedPane,
+                leftPaneAnimStyle,
+              ]}
+            >
+              <SessionDrawer
+                presentation="sidebar"
+                sidebarWidth={foldSidebarWidth}
+                isOpen={foldSidebarOpen}
+                onClose={handleCloseFoldSidebar}
+                sessions={sessions}
+                activeSessionId={sessionId}
+                onSelectSession={handleOpenSession}
+                onNewSession={handleNewSessionForType}
+                onNewSessionWithDir={handleNewSessionWithDir}
+                onDeleteSession={handleDeleteSession}
+                onSetSessionPinned={handleSetSessionPinned}
+                onSetSessionArchived={handleSetSessionArchived}
+                onSetProjectPinned={handleSetProjectPinned}
+                onSetProjectArchived={handleSetProjectArchived}
+                onDeleteProjectSessions={handleDeleteProjectSessions}
+                activeMode={activeMode}
+              />
+            </Animated.View>
+          ) : null}
+
+          {isFoldExpanded && foldSidebarOpen ? (
+            <GestureDetector gesture={leftResizeGesture}>
+              <View
+                accessible
+                accessibilityRole="adjustable"
+                accessibilityLabel="Resize threads sidebar"
+                accessibilityHint="Drag horizontally to resize, or drag left to close"
+                style={styles.foldResizeHandle}
+              >
+                <Animated.View style={[styles.foldResizeGrip, leftGripAnimStyle]} />
+              </View>
+            </GestureDetector>
+          ) : null}
+
+          <View style={styles.foldCenterPane}>
+            {mobileConversationSurface}
+            {topBar}
+            {sharedComposer}
+          </View>
+
+          {isFoldExpanded && foldWorkbenchOpen ? (
+            <GestureDetector gesture={rightResizeGesture}>
+              <View
+                accessible
+                accessibilityRole="adjustable"
+                accessibilityLabel="Resize workbench panel"
+                accessibilityHint="Drag horizontally to resize, or drag right to close"
+                style={styles.foldResizeHandle}
+              >
+                <Animated.View style={[styles.foldResizeGrip, rightGripAnimStyle]} />
+              </View>
+            </GestureDetector>
+          ) : null}
+
+          {isFoldExpanded && foldWorkbenchMounted ? (
+            <Animated.View
+              key="fold-right-workbench"
+              style={[
+                styles.foldAnimatedPane,
+                styles.foldRightAnimatedPane,
+                rightPaneAnimStyle,
+              ]}
+            >
+              <ToolboxPanel
+                variant="dock"
+                hideTabRail
+                visible={foldWorkbenchOpen}
+                onClose={handleToolboxClose}
+                activeTab={toolboxTab}
+                onTabChange={setToolboxTab}
+                sessionType={activeMode}
+                projectDirectory={workspaceDirectory}
+                onOpenSettings={handleOpenSettingsSheet}
+                onOpenHiveRun={handleOpenHiveRun}
+                onOpenProject={handleOpenProject}
+              />
+            </Animated.View>
+          ) : null}
+
+          {isFoldExpanded ? (
+            <ToolboxRightToolbar
+              sessionType={activeMode}
+              activeTab={toolboxTab}
+              workbenchOpen={foldWorkbenchOpen}
+              onSelectTab={handleFoldToolbarSelect}
+              onOpenSettings={handleOpenSettingsSheet}
+            />
+          ) : null}
+        </View>
+
+        {!isFoldExpanded ? (
+          <ToolboxPanel
+            variant="overlay"
+            visible={toolboxOpen}
+            onClose={handleToolboxClose}
+            activeTab={toolboxTab}
+            onTabChange={setToolboxTab}
+            sessionType={activeMode}
+            projectDirectory={workspaceDirectory}
+            onOpenSettings={handleOpenSettingsSheet}
+            onOpenHiveRun={handleOpenHiveRun}
+            onOpenProject={handleOpenProject}
+          />
+        ) : null}
       </SafeAreaView>
     </AdaptiveMaterialBlurTargetProvider>
   );
@@ -1136,7 +1525,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
         {renameModal}
         {isDesktop ? chatContent : mobileContent}
 
-        {!isDesktop && (
+        {!isDesktop && !isFoldExpanded && (
           <SessionDrawer
             isOpen={drawerOpen}
             onClose={handleCloseDrawer}

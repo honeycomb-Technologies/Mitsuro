@@ -156,15 +156,15 @@ export default function PairScreen() {
       style={({ pressed }) => [
         styles.primaryButton,
         {
-          backgroundColor: pressed ? t.userMessage + "cc" : t.userMessage,
-          opacity: disabled ? 0.5 : 1,
+          backgroundColor: t.ctaBackground,
+          opacity: disabled ? 0.42 : pressed ? 0.8 : 1,
         },
       ]}
     >
       {busy && disabled ? (
-        <ActivityIndicator color={t.onAccent} size="small" />
+        <ActivityIndicator color={t.ctaForeground} size="small" />
       ) : (
-        <Text style={[styles.primaryButtonText, { color: t.onAccent }]}>
+        <Text style={[styles.primaryButtonText, { color: t.ctaForeground }]}>
           {label}
         </Text>
       )}
@@ -183,9 +183,9 @@ export default function PairScreen() {
       style={({ pressed }) => [
         styles.secondaryButton,
         {
-          backgroundColor: pressed ? g.border : g.background,
-          borderColor: g.border,
-          opacity: disabled ? 0.5 : 1,
+          backgroundColor: t.inputSurface,
+          borderColor: "transparent",
+          opacity: disabled ? 0.42 : pressed ? 0.78 : 1,
         },
       ]}
     >
@@ -235,7 +235,7 @@ export default function PairScreen() {
 
             {scanning && foreground && permission?.granted && (
               <View
-                style={[styles.cameraFrame, { borderColor: t.userMessage }]}
+                style={[styles.cameraFrame, { borderColor: t.pulse }]}
               >
                 <CameraView
                   style={styles.camera}
@@ -248,7 +248,7 @@ export default function PairScreen() {
             <View
               style={[
                 styles.card,
-                { backgroundColor: g.background, borderColor: g.border },
+                { backgroundColor: t.surface },
               ]}
             >
               <Text style={[styles.label, { color: t.mutedForeground }]}>
@@ -265,7 +265,7 @@ export default function PairScreen() {
                 secureTextEntry
                 style={[
                   styles.input,
-                  { color: t.foreground, borderColor: t.border },
+                  { color: t.foreground, backgroundColor: t.inputSurface },
                 ]}
               />
               {secondaryButton(
@@ -281,7 +281,7 @@ export default function PairScreen() {
           <View
             style={[
               styles.card,
-              { backgroundColor: g.background, borderColor: g.border },
+              { backgroundColor: t.surface },
             ]}
           >
             <Text style={[styles.label, { color: t.mutedForeground }]}>
@@ -308,7 +308,7 @@ export default function PairScreen() {
                   maxLength={80}
                   style={[
                     styles.input,
-                    { color: t.foreground, borderColor: t.border },
+                    { color: t.foreground, backgroundColor: t.inputSurface },
                   ]}
                 />
                 <Text style={[styles.helper, { color: t.mutedForeground }]}>
@@ -361,7 +361,7 @@ export default function PairScreen() {
                 <View
                   style={[
                     styles.codeBadge,
-                    { borderColor: t.userMessage, backgroundColor: t.background },
+                    { borderColor: t.pulse, backgroundColor: t.inputSurface },
                   ]}
                 >
                   <Text style={[styles.codeText, { color: t.foreground }]}>
@@ -434,35 +434,31 @@ const styles = StyleSheet.create({
     gap: 14,
   },
   card: {
-    borderWidth: 1,
-    borderRadius: 14,
+    borderRadius: 18,
     padding: 16,
-    gap: 10,
+    gap: 12,
   },
   label: {
-    fontSize: 12,
-    fontWeight: "600",
-    textTransform: "uppercase",
-    letterSpacing: 0.6,
+    fontSize: 13,
+    fontWeight: "500",
   },
   originText: {
     fontSize: 15,
     fontWeight: "600",
   },
   helper: {
-    fontSize: 14,
+    fontSize: 13.5,
     lineHeight: 20,
   },
   input: {
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 11,
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
     fontSize: 15,
   },
   cameraFrame: {
     height: 300,
-    borderRadius: 16,
+    borderRadius: 20,
     overflow: "hidden",
     borderWidth: 2,
   },
@@ -475,9 +471,9 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   codeBadge: {
-    borderWidth: 2,
-    borderRadius: 12,
-    paddingHorizontal: 22,
+    borderWidth: 1.5,
+    borderRadius: 16,
+    paddingHorizontal: 24,
     paddingVertical: 14,
   },
   codeText: {
@@ -486,21 +482,20 @@ const styles = StyleSheet.create({
     letterSpacing: 2,
   },
   primaryButton: {
-    borderRadius: 12,
-    paddingVertical: 14,
-    paddingHorizontal: 18,
+    height: 48,
+    borderRadius: 999,
+    paddingHorizontal: 20,
     alignItems: "center",
     justifyContent: "center",
   },
   primaryButtonText: {
-    fontSize: 16,
+    fontSize: 15.5,
     fontWeight: "600",
   },
   secondaryButton: {
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingVertical: 13,
-    paddingHorizontal: 18,
+    height: 48,
+    borderRadius: 999,
+    paddingHorizontal: 20,
     alignItems: "center",
     justifyContent: "center",
   },

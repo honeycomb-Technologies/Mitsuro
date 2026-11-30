@@ -79,6 +79,8 @@ interface ChatTranscriptProps {
   ) => void | Promise<void>;
   emptyState?: ReactNode;
   bottomPadding?: number;
+  /** Optional explicit bottom anchor for the jump-to-latest FAB so it stays inline with bottom docks. */
+  jumpToLatestBottom?: number;
   topFadeHeight?: number;
   topFadeOffset?: number;
   topContentPadding?: number;
@@ -152,6 +154,7 @@ function ChatTranscriptComponent({
   onPlanConfirm,
   emptyState,
   bottomPadding = 130,
+  jumpToLatestBottom,
   topFadeHeight: topFadeHeightOverride,
   topFadeOffset: topFadeOffsetOverride,
   topContentPadding: topContentPaddingOverride,
@@ -1073,7 +1076,7 @@ function ChatTranscriptComponent({
             style={[
               styles.jumpToLatestSlot,
               styles.pointerBoxNone,
-              { bottom: bottomPadding + EDGE_GAP },
+              { bottom: jumpToLatestBottom ?? (bottomPadding + EDGE_GAP) },
             ]}
           >
             <Pressable
@@ -1090,7 +1093,7 @@ function ChatTranscriptComponent({
               <View
                 style={[styles.jumpToLatestInner, styles.ignorePointerEvents]}
               >
-                <ArrowDown size={24} color={t.thinking} strokeWidth={2.2} />
+                <ArrowDown size={22} color={t.foreground} strokeWidth={2.1} />
               </View>
             </Pressable>
           </View>

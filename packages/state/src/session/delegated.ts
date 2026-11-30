@@ -795,6 +795,106 @@ export function settleBackgroundAgentInMessages(
   return messages;
 }
 
+export interface ParsedProcessCompletion {
+  processId: string;
+  status: string;
+  exitCode?: number;
+  success: boolean;
+  outputPreview: string;
+}
+
+const BACKGROUND_PROCESS_COMPLETE_PREFIX = '[BACKGROUND PROCESS COMPLETE]';
+
+/**
+ * Parse an internal `[BACKGROUND PROCESS COMPLETE]` wake payload persisted with
+ * `role = "user"` for the LLM. UI transcripts must suppress this block as a
+ * human bubble and instead settle the corresponding background `bash` call.
+ */
+export function parseBackgroundProcessCompletionText(
+  text: string | null | undefined,
+): ParsedProcessCompletion | undefined {
+  if (!text) return undefined;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith(BACKGROUND_PROCESS_COMPLETE_PREFIX)) return undefined;
+
+  const rest = trimmed.slice(BACKGROUND_PROCESS_COMPLETE_PREFIX.length);
+  let processId = '';
+  let statusLine = '';
+  const previewLines: string[] = [];
+  let inPreview = false;
+
+  for (const rawLine of rest.split('\n')) {
+    if (inPreview) {
+      if (rawLine.trim().startsWith('Continue from this result.')) {
+        break;
+      }
+      previewLines.push(rawLine);
+      continue;
+    }
+    const line = rawLine.trim();
+    if (line.startsWith('process_id:')) {
+      processId = line.slice('process_id:'.length).trim();
+    } else if (line.startsWith('status:')) {
+      statusLine = line.slice('status:'.length).trim();
+    } else if (line === 'output_preview:') {
+      inPreview = true;
+    }
+  }
+
+  if (!processId) return undefined;
+
+  const lower = statusLine.toLowerCase();
+  const exitMatch = /exit_code=(-?\d+)/i.exec(statusLine);
+  const exitCode = exitMatch ? Number.parseInt(exitMatch[1]!, 10) : undefined;
+  const success =
+    lower.startsWith('completed') && (exitCode === undefined || exitCode === 0);
+
+  return {
+    processId,
+    status: statusLine || (success ? 'completed' : 'failed'),
+    exitCode,
+    success,
+    outputPreview: previewLines.join('\n').trim(),
+  };
+}
+
+/**
+ * Settle the background `bash` tool call matching `completion` inside a message
+ * list so `[BACKGROUND PROCESS COMPLETE]` never renders as a user chat bubble.
+ */
+export function settleBackgroundProcessInMessages(
+  messages: ChatMessage[],
+  completion: ParsedProcessCompletion,
+): ChatMessage[] {
+  for (let mIdx = messages.length - 1; mIdx >= 0; mIdx -= 1) {
+    const message = messages[mIdx];
+    const toolCalls = message?.toolCalls;
+    if (!toolCalls || toolCalls.length === 0) continue;
+    const tIdx = toolCalls.findIndex(
+      (call) =>
+        call.name.toLowerCase() === 'bash'
+        && typeof call.output === 'string'
+        && call.output.includes(completion.processId),
+    );
+    if (tIdx >= 0) {
+      const existing = toolCalls[tIdx]!;
+      const nextOutput = completion.outputPreview
+        ? `${completion.status}\n${completion.outputPreview}`
+        : existing.output || completion.status;
+      const nextToolCalls = [...toolCalls];
+      nextToolCalls[tIdx] = {
+        ...existing,
+        status: completion.success ? 'success' : 'error',
+        output: nextOutput,
+      };
+      const nextMessages = [...messages];
+      nextMessages[mIdx] = { ...message, toolCalls: nextToolCalls };
+      return nextMessages;
+    }
+  }
+  return messages;
+}
+
 function conciseDelegatedOutput(
   kind: DelegatedToolKind,
   output?: string,

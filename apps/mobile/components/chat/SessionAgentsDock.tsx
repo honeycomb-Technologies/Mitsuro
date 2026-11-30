@@ -51,12 +51,13 @@ export const SessionAgentsDock = memo(function SessionAgentsDock({
   const t = theme.colors;
   const router = useRouter();
   const [expanded, setExpanded] = useState(false);
+  const [archiveExpanded, setArchiveExpanded] = useState(false);
   const lastSessionIdRef = useRef(sessionId);
   const lastReportedHeightRef = useRef(0);
 
   const model = useMemo(
-    () => buildSessionAgentsDockModel(childAgents, messages),
-    [childAgents, messages],
+    () => buildSessionAgentsDockModel(childAgents, messages, sessionId),
+    [childAgents, messages, sessionId],
   );
 
   useEffect(() => {
@@ -84,6 +85,7 @@ export const SessionAgentsDock = memo(function SessionAgentsDock({
     if (lastSessionIdRef.current === sessionId) return;
     lastSessionIdRef.current = sessionId;
     setExpanded(false);
+    setArchiveExpanded(false);
   }, [sessionId]);
 
   useEffect(() => {
@@ -104,7 +106,10 @@ export const SessionAgentsDock = memo(function SessionAgentsDock({
 
   const toggleExpanded = useCallback(() => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setExpanded((current) => !current);
+    setExpanded((current) => {
+      if (current) setArchiveExpanded(false);
+      return !current;
+    });
   }, []);
 
   const openAgent = useCallback(
@@ -170,11 +175,11 @@ export const SessionAgentsDock = memo(function SessionAgentsDock({
         style={[
           styles.card,
           {
-            borderColor: isRunning ? `${t.pulse}52` : t.glass.border,
+            borderColor: isRunning ? `${t.pulse}48` : t.glass.border,
           },
         ]}
       >
-        <AdaptiveMaterial tone="elevated" borderRadius={14} />
+        <AdaptiveMaterial tone="elevated" borderRadius={18} />
 
         {expanded ? (
           <View style={styles.expandedContent}>
@@ -206,7 +211,7 @@ export const SessionAgentsDock = memo(function SessionAgentsDock({
                   numberOfLines={1}
                   style={[styles.subtitle, { color: t.mutedForeground }]}
                 >
-                  Tap an agent to view its conversation
+                  Tap a subagent to view its conversation
                 </Text>
               </View>
               <View
@@ -254,7 +259,7 @@ export const SessionAgentsDock = memo(function SessionAgentsDock({
                   <Pressable
                     key={agent.id}
                     accessibilityRole={canOpen ? "button" : undefined}
-                    accessibilityLabel={`Inspect agent ${agent.title}`}
+                    accessibilityLabel={`Inspect subagent ${agent.title}`}
                     disabled={!canOpen}
                     onPressIn={() => {
                       if (client && agent.childSessionId) {
@@ -268,8 +273,7 @@ export const SessionAgentsDock = memo(function SessionAgentsDock({
                     onPress={() => openAgent(agent)}
                     style={({ pressed }) => [
                       styles.agentRow,
-                      { borderColor: t.border, backgroundColor: `${t.background}88` },
-                      pressed && canOpen && styles.pressed,
+                      pressed && canOpen && { backgroundColor: t.pressWash },
                     ]}
                   >
                     <View style={styles.rowIcon}>
@@ -306,6 +310,102 @@ export const SessionAgentsDock = memo(function SessionAgentsDock({
                   </Pressable>
                 );
               })}
+
+              {model.archivedCount > 0 ? (
+                <View style={[styles.archiveSection, { borderTopColor: t.hairline }]}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`${archiveExpanded ? "Hide" : "Show"} ${model.archivedCount} previous subagents`}
+                    onPress={() => {
+                      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                      setArchiveExpanded((current) => !current);
+                    }}
+                    style={({ pressed }) => [
+                      styles.archiveToggle,
+                      pressed && { backgroundColor: t.pressWash },
+                    ]}
+                  >
+                    <Text style={[styles.archiveLabel, { color: t.mutedForeground }]}>
+                      Previous subagents ({model.archivedCount})
+                    </Text>
+                    {archiveExpanded ? (
+                      <ChevronDown size={14} color={t.mutedForeground} />
+                    ) : (
+                      <ChevronRight size={14} color={t.mutedForeground} />
+                    )}
+                  </Pressable>
+
+                  {archiveExpanded
+                    ? model.archivedAgents.map((agent) => {
+                        const canOpen = Boolean(sessionId && agent.childSessionId);
+                        const tokenText = formatCompactTokens(agent.tokensUsed);
+                        const metaParts = [
+                          agent.status,
+                          agent.toolCalls > 0
+                            ? `${agent.toolCalls} ${agent.toolCalls === 1 ? "tool" : "tools"}`
+                            : null,
+                          tokenText,
+                        ].filter(Boolean);
+                        return (
+                          <Pressable
+                            key={`arch:${agent.id}`}
+                            accessibilityRole={canOpen ? "button" : undefined}
+                            accessibilityLabel={`Inspect previous subagent ${agent.title}`}
+                            disabled={!canOpen}
+                            onPressIn={() => {
+                              if (client && agent.childSessionId) {
+                                void prefetchChildSession(
+                                  client,
+                                  agent.childSessionId,
+                                  false,
+                                );
+                              }
+                            }}
+                            onPress={() => openAgent(agent)}
+                            style={({ pressed }) => [
+                              styles.agentRow,
+                              styles.archivedRow,
+                              pressed && canOpen && { backgroundColor: t.pressWash },
+                            ]}
+                          >
+                            <View style={styles.rowIcon}>
+                              {agent.status === "completed" ? (
+                                <CheckCircle2
+                                  size={14}
+                                  color={t.mutedForeground}
+                                  strokeWidth={1.9}
+                                />
+                              ) : (
+                                <XCircle
+                                  size={14}
+                                  color={t.mutedForeground}
+                                  strokeWidth={1.9}
+                                />
+                              )}
+                            </View>
+                            <View style={styles.rowBody}>
+                              <Text
+                                numberOfLines={1}
+                                style={[styles.rowTitle, { color: t.mutedForeground }]}
+                              >
+                                {agent.title}
+                              </Text>
+                              <Text
+                                numberOfLines={1}
+                                style={[styles.rowMeta, { color: t.mutedForeground }]}
+                              >
+                                {metaParts.join(" · ")}
+                              </Text>
+                            </View>
+                            {canOpen ? (
+                              <ChevronRight size={14} color={t.mutedForeground} />
+                            ) : null}
+                          </Pressable>
+                        );
+                      })
+                    : null}
+                </View>
+              ) : null}
             </ScrollView>
           </View>
         ) : (
@@ -403,15 +503,16 @@ const styles = StyleSheet.create({
     opacity: 0.82,
   },
   card: {
-    borderRadius: 14,
-    borderWidth: 1,
+    borderRadius: 18,
+    borderWidth: StyleSheet.hairlineWidth,
     overflow: "hidden",
   },
   collapsedRow: {
+    minHeight: 56,
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 12,
-    paddingVertical: 9,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
     gap: 10,
   },
   expandedContent: {
@@ -420,8 +521,8 @@ const styles = StyleSheet.create({
   expandedHeader: {
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
     gap: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
@@ -437,12 +538,12 @@ const styles = StyleSheet.create({
     gap: 1,
   },
   headline: {
-    fontSize: 13,
-    lineHeight: 17,
+    fontSize: 13.5,
+    lineHeight: 18,
     fontWeight: "600",
   },
   subtitle: {
-    fontSize: 11,
+    fontSize: 11.5,
     lineHeight: 15,
   },
   counterPill: {
@@ -461,17 +562,14 @@ const styles = StyleSheet.create({
     maxHeight: 220,
   },
   agentScrollContent: {
-    padding: 8,
-    gap: 6,
+    paddingVertical: 4,
   },
   agentRow: {
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 10,
-    paddingVertical: 9,
-    borderRadius: 10,
-    borderWidth: StyleSheet.hairlineWidth,
-    gap: 9,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    gap: 10,
   },
   rowIcon: {
     width: 18,
@@ -507,5 +605,25 @@ const styles = StyleSheet.create({
   },
   pressed: {
     opacity: 0.72,
+  },
+  archiveSection: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    marginTop: 4,
+    paddingTop: 4,
+  },
+  archiveToggle: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+  },
+  archiveLabel: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: "600",
+  },
+  archivedRow: {
+    opacity: 0.85,
   },
 });

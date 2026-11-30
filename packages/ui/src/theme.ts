@@ -23,6 +23,15 @@ export interface Theme {
     accentSurface: string;
     onAccent: string;
     pulse: string;
+    ctaBackground: string;
+    ctaForeground: string;
+    inputSurface: string;
+    sheetSurface: string;
+    switchTrackOff: string;
+    switchTrackOn: string;
+    switchThumb: string;
+    pressWash: string;
+    hairline: string;
     userMessage: string;
     userMessageBg: string;
     aiMessage: string;
@@ -85,15 +94,24 @@ export function createTheme(scheme: ResolvedScheme): Theme {
       accentPressed: colors.accentPressed,
       accentSurface: colors.accentSurface,
       onAccent: colors.onAccent,
-      pulse: colors.pulse,
+      pulse: isDark ? colors.pulse : colors.light.pulse,
+      ctaBackground: isDark ? colors.ctaBackground : colors.light.ctaBackground,
+      ctaForeground: isDark ? colors.ctaForeground : colors.light.ctaForeground,
+      inputSurface: isDark ? colors.inputSurface : colors.light.inputSurface,
+      sheetSurface: isDark ? colors.sheetSurface : colors.light.sheetSurface,
+      switchTrackOff: isDark ? colors.switchTrackOff : colors.light.switchTrackOff,
+      switchTrackOn: isDark ? colors.switchTrackOn : colors.light.switchTrackOn,
+      switchThumb: isDark ? colors.switchThumb : colors.light.switchThumb,
+      pressWash: isDark ? colors.pressWash : colors.light.pressWash,
+      hairline: isDark ? colors.hairline : colors.light.hairline,
       userMessage: colors.userMessage,
       userMessageBg: isDark ? colors.userMessageBg : colors.light.userMessageBg,
       aiMessage: isDark ? colors.aiMessage : colors.light.aiMessage,
       thinking: colors.thinking,
       thinkingBg: colors.thinkingBg,
-      success: colors.success,
-      error: colors.error,
-      warning: colors.warning,
+      success: isDark ? colors.success : colors.light.success,
+      error: isDark ? colors.error : colors.light.error,
+      warning: isDark ? colors.warning : colors.light.warning,
       info: colors.info,
       card: isDark ? colors.card : colors.light.card,
       muted: isDark ? colors.muted : colors.light.muted,

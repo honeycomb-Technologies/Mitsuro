@@ -5,7 +5,6 @@ import { StyleSheet } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { SettingsPanel } from "../../components/settings/SettingsPanel";
-import { SettingsHeader } from "../../components/settings/sections";
 import { useThemeContext } from "../../hooks/useTheme";
 
 export default function SettingsScreen() {
@@ -21,10 +20,13 @@ export default function SettingsScreen() {
     router.replace("/(tabs)");
   }, [router]);
 
+  if (!isFocused) {
+    return null;
+  }
+
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: theme.colors.background }]}>
-      <SettingsHeader onClose={handleClose} />
-      <SettingsPanel showHeader={false} active={isFocused} />
+      <SettingsPanel active={isFocused} onClose={handleClose} />
     </SafeAreaView>
   );
 }

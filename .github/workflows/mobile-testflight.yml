@@ -1,10 +1,13 @@
 name: Mobile → TestFlight
 
 on:
-  # iOS config is not currently enabled in apps/mobile/app.json; keep manual
-  # dispatch only until iOS returns so GitHub Release publication does not
-  # trigger a failing EAS iOS build.
   workflow_dispatch:
+    inputs:
+      submit:
+        description: "Submit the built io.mitsuro.mobile IPA to TestFlight after EAS build succeeds"
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: mobile-ios-build
@@ -16,7 +19,7 @@ jobs:
     uses: ./.github/workflows/client-quality.yml
 
   build-and-submit:
-    name: Build iOS & Submit to TestFlight
+    name: Build iOS (io.mitsuro.mobile) & Submit to TestFlight
     needs: client-quality
     runs-on: ubuntu-latest
     environment: testflight
@@ -54,6 +57,7 @@ jobs:
           echo "build_id=$build_id" >> "$GITHUB_OUTPUT"
 
       - name: Submit exact build to TestFlight
+        if: ${{ inputs.submit != false }}
         run: eas submit --platform ios --id "${{ steps.eas-build.outputs.build_id }}" --non-interactive
         env:
           EXPO_APPLE_ID: ${{ secrets.EXPO_APPLE_ID }}

@@ -455,7 +455,7 @@ class MitsuroBackdropTargetView(
   }
 
   companion object {
-    private const val DOWNSCALE = 4f
+    private const val DOWNSCALE = 6f
   }
 }
 

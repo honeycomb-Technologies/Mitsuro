@@ -19,11 +19,10 @@ import {
   composedFilterMatrix,
   lineFrameValues,
   multiplier,
-  padTo,
   parseCssColor,
   pingPong,
-  simpleBlob,
-  stopsBlob,
+  writeSimpleBlob,
+  writeStopsBlob,
   type GradientStop,
   type LineKeyframeTables,
 } from './line-runtime';
@@ -142,7 +141,7 @@ export function MitsuroLineBeam({
     [borderRadius, height, preset.borderWidth, width],
   );
 
-  const strokeUniforms = useDerivedValue(() => {
+  const frameState = useDerivedValue(() => {
     'worklet';
     const time = clock.value / 1000;
     const values = lineFrameValues(tables, time, duration);
@@ -154,31 +153,60 @@ export function MitsuroLineBeam({
       brightness,
       finalSaturation,
     );
-    const beamX = values.x * width;
-    const blobs: number[] = [];
-    const highlight = staticData.whiteHighlight;
-
-    blobs.push(
-      ...stopsBlob(
-        highlight.w * values.w,
-        highlight.h * values.h,
-        beamX,
-        height + highlight.yOffset,
-        staticData.whiteHighlightStops,
-      ),
+    const bloomHueRange = finalHueRange + lineSpec.defaults.lineBloomHueRangeBonus;
+    const bloomFilter = composedFilterMatrix(
+      -bloomHueRange +
+        2 *
+          bloomHueRange *
+          pingPong(time / lineSpec.defaults.lineBloomHueShiftPeriod),
+      brightness,
+      finalSaturation,
     );
-    for (const entry of staticData.strokeBlobs) {
-      blobs.push(
-        ...simpleBlob(
-          entry.sizeW * values.w,
-          entry.sizeH * values.h,
-          beamX + entry.offsetX,
-          height + entry.offsetY,
-          entry.color.r,
-          entry.color.g,
-          entry.color.b,
-          entry.color.a,
-        ),
+    return {
+      values,
+      beamX: values.x * width,
+      filter,
+      bloomFilter,
+      opacityBase: fade.value * values.edge * finalStrength,
+    };
+  }, [
+    brightness,
+    duration,
+    finalHueRange,
+    finalSaturation,
+    finalStrength,
+    tables,
+    width,
+  ]);
+
+  const strokeUniforms = useDerivedValue(() => {
+    'worklet';
+    const { values, beamX, filter, opacityBase } = frameState.value;
+    const blobs = new Array<number>(MAX_LAYER_BLOBS * BLOB_FLOATS).fill(0);
+    const highlight = staticData.whiteHighlight;
+    let offset = writeStopsBlob(
+      blobs,
+      0,
+      highlight.w * values.w,
+      highlight.h * values.h,
+      beamX,
+      height + highlight.yOffset,
+      staticData.whiteHighlightStops,
+    );
+    const entries = staticData.strokeBlobs;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      offset = writeSimpleBlob(
+        blobs,
+        offset,
+        entry.sizeW * values.w,
+        entry.sizeH * values.h,
+        beamX + entry.offsetX,
+        height + entry.offsetY,
+        entry.color.r,
+        entry.color.g,
+        entry.color.b,
+        entry.color.a,
       );
     }
 
@@ -195,52 +223,32 @@ export function MitsuroLineBeam({
         mask.softStop[1],
         1,
       ],
-      uBlobs: padTo(blobs, MAX_LAYER_BLOBS * BLOB_FLOATS),
-      uBlobCount: blobs.length / BLOB_FLOATS,
+      uBlobs: blobs,
+      uBlobCount: offset / BLOB_FLOATS,
       uCM: filter,
-      uOpacity: fade.value * values.edge * finalStrength * colors.strokeOpacity,
+      uOpacity: opacityBase * colors.strokeOpacity,
     };
-  }, [
-    base,
-    brightness,
-    colors.strokeOpacity,
-    duration,
-    finalHueRange,
-    finalSaturation,
-    finalStrength,
-    height,
-    mask,
-    staticData,
-    tables,
-    width,
-  ]);
+  }, [base, colors.strokeOpacity, frameState, height, mask, staticData]);
 
   const innerUniforms = useDerivedValue(() => {
     'worklet';
-    const time = clock.value / 1000;
-    const values = lineFrameValues(tables, time, duration);
-    const filter = composedFilterMatrix(
-      -finalHueRange +
-        2 *
-          finalHueRange *
-          pingPong(time / lineSpec.defaults.rotateHueShiftPeriod),
-      brightness,
-      finalSaturation,
-    );
-    const beamX = values.x * width;
-    const blobs: number[] = [];
-    for (const entry of staticData.innerBlobs) {
-      blobs.push(
-        ...simpleBlob(
-          entry.sizeW * values.w,
-          entry.sizeH * values.h,
-          beamX + entry.offsetX,
-          height - Math.abs(entry.offsetY),
-          entry.color.r,
-          entry.color.g,
-          entry.color.b,
-          entry.color.a,
-        ),
+    const { values, beamX, filter, opacityBase } = frameState.value;
+    const blobs = new Array<number>(MAX_LAYER_BLOBS * BLOB_FLOATS).fill(0);
+    const entries = staticData.innerBlobs;
+    let offset = 0;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      offset = writeSimpleBlob(
+        blobs,
+        offset,
+        entry.sizeW * values.w,
+        entry.sizeH * values.h,
+        beamX + entry.offsetX,
+        height - Math.abs(entry.offsetY),
+        entry.color.r,
+        entry.color.g,
+        entry.color.b,
+        entry.color.a,
       );
     }
 
@@ -257,52 +265,31 @@ export function MitsuroLineBeam({
         mask.softStop[1],
         1,
       ],
-      uBlobs: padTo(blobs, MAX_LAYER_BLOBS * BLOB_FLOATS),
-      uBlobCount: blobs.length / BLOB_FLOATS,
+      uBlobs: blobs,
+      uBlobCount: offset / BLOB_FLOATS,
       uCM: filter,
-      uOpacity: fade.value * values.edge * finalStrength * colors.innerOpacity,
+      uOpacity: opacityBase * colors.innerOpacity,
     };
-  }, [
-    base,
-    brightness,
-    colors.innerOpacity,
-    duration,
-    finalHueRange,
-    finalSaturation,
-    finalStrength,
-    height,
-    mask,
-    staticData,
-    tables,
-    width,
-  ]);
+  }, [base, colors.innerOpacity, frameState, height, mask, staticData]);
 
   const bloomUniforms = useDerivedValue(() => {
     'worklet';
-    const time = clock.value / 1000;
-    const values = lineFrameValues(tables, time, duration);
-    const bloomHueRange = finalHueRange + lineSpec.defaults.lineBloomHueRangeBonus;
-    const filter = composedFilterMatrix(
-      -bloomHueRange +
-        2 *
-          bloomHueRange *
-          pingPong(time / lineSpec.defaults.lineBloomHueShiftPeriod),
-      brightness,
-      finalSaturation,
-    );
-    const beamX = values.x * width;
-    const blobs: number[] = [];
-    for (const entry of staticData.bloom) {
+    const { values, beamX, bloomFilter, opacityBase } = frameState.value;
+    const blobs = new Array<number>(MAX_LAYER_BLOBS * BLOB_FLOATS).fill(0);
+    const entries = staticData.bloom;
+    let offset = 0;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
       const centerX =
         entry.xPct == null ? beamX : (entry.xPct / 100) * width;
-      blobs.push(
-        ...stopsBlob(
-          entry.w.base * multiplier(entry.w.mult, values),
-          entry.h.base * multiplier(entry.h.mult, values),
-          centerX,
-          height + entry.yOffPx,
-          entry.stops,
-        ),
+      offset = writeStopsBlob(
+        blobs,
+        offset,
+        entry.w.base * multiplier(entry.w.mult, values),
+        entry.h.base * multiplier(entry.h.mult, values),
+        centerX,
+        height + entry.yOffPx,
+        entry.stops,
       );
     }
 
@@ -319,25 +306,12 @@ export function MitsuroLineBeam({
         bloomMask.softStop[1],
         1,
       ],
-      uBlobs: padTo(blobs, MAX_LAYER_BLOBS * BLOB_FLOATS),
-      uBlobCount: blobs.length / BLOB_FLOATS,
-      uCM: filter,
-      uOpacity: fade.value * values.edge * finalStrength * colors.bloomOpacity,
+      uBlobs: blobs,
+      uBlobCount: offset / BLOB_FLOATS,
+      uCM: bloomFilter,
+      uOpacity: opacityBase * colors.bloomOpacity,
     };
-  }, [
-    base,
-    bloomMask,
-    brightness,
-    colors.bloomOpacity,
-    duration,
-    finalHueRange,
-    finalSaturation,
-    finalStrength,
-    height,
-    staticData,
-    tables,
-    width,
-  ]);
+  }, [base, bloomMask, colors.bloomOpacity, frameState, height, staticData, width]);
 
   if (!blobEffect || width <= 0 || height <= 0) return null;
 

@@ -22,6 +22,8 @@ export interface ChatBarMetaRowProps {
   currentModelLabel: string;
   thinkingLabel: string;
   remoteTypist?: string | null;
+  pillBackground?: string;
+  pillBorder?: string;
 }
 
 function ChatBarMetaRowComponent({
@@ -39,9 +41,18 @@ function ChatBarMetaRowComponent({
   currentModelLabel,
   thinkingLabel,
   remoteTypist,
+  pillBackground,
+  pillBorder,
 }: ChatBarMetaRowProps) {
   const modelColor = foreground ?? mutedForeground;
   const accentColor = thinkingColor ?? mutedForeground;
+  const chipStyle = pillBackground
+    ? {
+        backgroundColor: pillBackground,
+        borderColor: pillBorder ?? 'transparent',
+        borderWidth: StyleSheet.hairlineWidth,
+      }
+    : null;
   return (
     <View
       pointerEvents="none"
@@ -82,7 +93,7 @@ function ChatBarMetaRowComponent({
             </View>
           ) : null}
           {remoteTypist ? (
-            <View style={styles.metaWorkspace}>
+            <View style={[styles.metaWorkspace, chipStyle && styles.metaChip, chipStyle]}>
               <View
                 style={{
                   width: 6,
@@ -99,7 +110,7 @@ function ChatBarMetaRowComponent({
               </Text>
             </View>
           ) : workspaceContext ? (
-            <View style={styles.metaWorkspace}>
+            <View style={[styles.metaWorkspace, chipStyle && styles.metaChip, chipStyle]}>
               {workspaceContext.hasBranch ? (
                 <GitBranch size={12} color={accentColor} strokeWidth={1.9} />
               ) : (
@@ -116,24 +127,26 @@ function ChatBarMetaRowComponent({
         </View>
       ) : null}
       <View style={styles.metaRight}>
-        <Text
-          style={[styles.metaModel, { color: modelColor }]}
-          numberOfLines={1}
-        >
-          {currentModelLabel}
-        </Text>
-        <Text
-          style={[styles.metaDivider, { color: `${mutedForeground}70` }]}
-          numberOfLines={1}
-        >
-          ·
-        </Text>
-        <Text
-          style={[styles.metaThinking, { color: accentColor }]}
-          numberOfLines={1}
-        >
-          {thinkingLabel}
-        </Text>
+        <View style={[styles.metaRightChip, chipStyle && styles.metaChip, chipStyle]}>
+          <Text
+            style={[styles.metaModel, { color: modelColor }]}
+            numberOfLines={1}
+          >
+            {currentModelLabel}
+          </Text>
+          <Text
+            style={[styles.metaDivider, { color: `${mutedForeground}70` }]}
+            numberOfLines={1}
+          >
+            ·
+          </Text>
+          <Text
+            style={[styles.metaThinking, { color: accentColor }]}
+            numberOfLines={1}
+          >
+            {thinkingLabel}
+          </Text>
+        </View>
       </View>
     </View>
   );
@@ -163,7 +176,18 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'flex-end',
+  },
+  metaRightChip: {
+    flexShrink: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
     gap: 6,
+  },
+  metaChip: {
+    borderRadius: 9,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
   },
   metaWorkspace: {
     flex: 1,
@@ -175,27 +199,27 @@ const styles = StyleSheet.create({
   metaWorkspaceText: {
     flex: 1,
     minWidth: 0,
-    fontSize: 11,
+    fontSize: 12.5,
     fontWeight: '600',
     letterSpacing: 0,
   },
   metaModel: {
     flexShrink: 1,
     minWidth: 0,
-    fontSize: 11,
+    fontSize: 12.5,
     fontWeight: '700',
     letterSpacing: 0,
     textAlign: 'right',
   },
   metaDivider: {
     flexShrink: 0,
-    fontSize: 11,
+    fontSize: 12.5,
     fontWeight: '600',
     letterSpacing: 0,
   },
   metaThinking: {
     flexShrink: 0,
-    fontSize: 11,
+    fontSize: 12.5,
     fontWeight: '700',
     letterSpacing: 0,
   },

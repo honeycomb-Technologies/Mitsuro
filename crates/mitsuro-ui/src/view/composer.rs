@@ -8,11 +8,12 @@ use rune::{
     col, el, icon, row, spacer, text, text_input, Color, El, Key, KeyEvent, ScrollSpec, TextEdit,
     Tx,
 };
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, TextInput};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput};
 
 use crate::brand::{
-    provider_icon, ICON_BOLT, ICON_BRAIN, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CODE, ICON_MODEL,
-    ICON_PLAN, ICON_PLAY, ICON_QUESTION, ICON_REFRESH, ICON_SEND, ICON_SHIELD, ICON_STOP,
+    provider_icon, ICON_AGENT, ICON_ARROW_DOWN, ICON_BOLT, ICON_BRAIN, ICON_CHECK,
+    ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CODE, ICON_MODEL, ICON_PLAN, ICON_PLAY,
+    ICON_QUESTION, ICON_REFRESH, ICON_SEND, ICON_SHIELD, ICON_STOP,
 };
 use crate::liquid_glass::{liquid_glass_backdrop, LiquidGlassKind, COMPOSER_CORNER_RADIUS};
 use crate::state::{
@@ -20,7 +21,11 @@ use crate::state::{
     PermissionModeUi, PlanTaskPreviewUi, QuestionItemUi, RecoveryNoticeView, ThinkingLevelUi,
     ToolFamily, UiCommand, WorkModeUi,
 };
-use crate::tokens::MitsuroTokens;
+use crate::tokens::{LayoutMetrics, MitsuroTokens};
+use crate::work_phase::{
+    build_subagent_dock_model, format_compact_tokens, ChildAgentStatus, DockSubagentItem,
+    SubagentDockModel,
+};
 
 /// Apply either Mitsuro's calm matte-elevated Graphite Brass card chrome (default) or
 /// optional WGSL Liquid Glass optics (when enabled in Settings → Appearance).
@@ -54,26 +59,30 @@ fn apply_surface_chrome(
 }
 
 /// Build the floating bottom dock (error banner, recovery banner, interactive prompts,
-/// and matte-elevated two-tier composer bar).
+/// subagent stack + inline jump-to-bottom bar, and two-tier composer bar).
 pub(super) fn build_composer_dock(
     s: &MitsuroUiState,
     k: &Kit,
     m: MitsuroTokens,
-    compact: bool,
-    side_pad: f32,
+    metrics: LayoutMetrics,
 ) -> El {
     let mut dock = col()
         .key("floating-composer-dock")
-        .pin(Some(side_pad), None, Some(side_pad), Some(24.0))
+        .pin(
+            Some(metrics.side_pad),
+            None,
+            Some(metrics.side_pad),
+            Some(20.0),
+        )
         .items_center()
-        .gap(12.0);
+        .gap(10.0);
 
     if let Some(ref banner) = s.status_banner {
         dock = dock.child(
             row()
                 .key("status-banner")
                 .w_full()
-                .max_w(860.0)
+                .max_w(metrics.composer_max_w)
                 .px(16.0)
                 .py(10.0)
                 .radius(14.0)
@@ -133,7 +142,389 @@ pub(super) fn build_composer_dock(
         }
     }
 
-    dock.child(build_liquid_glass_composer(s, k, m, compact))
+    let subagent_model =
+        build_subagent_dock_model(&s.child_agents, &s.turns, s.active_thread_id.as_deref());
+    let show_jump = !s.turns.is_empty() && !s.transcript_at_bottom && s.active_subagent.is_none();
+
+    if subagent_model.is_some() || show_jump {
+        let mut action_row = row()
+            .key("subagent-jump-inline-row")
+            .w_full()
+            .max_w(metrics.composer_max_w)
+            .gap(10.0)
+            .items_end();
+
+        if let Some(ref model) = subagent_model {
+            action_row = action_row.child(build_subagent_dock_card(s, model, k, m));
+        } else {
+            action_row = action_row.child(spacer());
+        }
+
+        if show_jump {
+            action_row = action_row.child(build_jump_to_latest_pill(k, m, metrics));
+        }
+
+        dock = dock.child(action_row);
+    }
+
+    dock.child(build_liquid_glass_composer(s, k, m, metrics))
+}
+
+fn build_jump_to_latest_pill(k: &Kit, m: MitsuroTokens, metrics: LayoutMetrics) -> El {
+    row()
+        .key("scroll-to-bottom-btn")
+        .role("button")
+        .label("Jump to latest message")
+        .h(metrics.control_h.max(34.0))
+        .px(13.0)
+        .radius(999.0)
+        .gap(6.0)
+        .center_y()
+        .fill(m.surface_elevated)
+        .border(1.0, m.glass_border_light)
+        .shadow(
+            4.0,
+            14.0,
+            Color::BLACK.alpha(if m.dark { 0.34 } else { 0.10 }),
+        )
+        .hover(k.c.hover)
+        .hit()
+        .on_press_tx(|s: &mut MitsuroUiState, tx: &mut Tx| {
+            s.transcript_at_bottom = true;
+            tx.scroll_to_bottom("transcript-scroll");
+        })
+        .child(icon(&ICON_ARROW_DOWN, 14.0).color(m.pulse))
+        .child(text("Latest").font(k.ty.small_medium).color(m.foreground))
+}
+
+fn build_subagent_dock_card(
+    s: &MitsuroUiState,
+    model: &SubagentDockModel,
+    k: &Kit,
+    m: MitsuroTokens,
+) -> El {
+    let is_running = model.running_count > 0;
+    let accent = if is_running {
+        m.pulse
+    } else if model.failed_count > 0 && model.completed_count == 0 {
+        m.error
+    } else {
+        m.success
+    };
+    let expanded = s.subagent_dock_expanded;
+    let has_stack_peek = !expanded && model.total_count > 1;
+
+    let card_border = Some(if is_running {
+        m.pulse.alpha(0.36)
+    } else {
+        m.glass_border
+    });
+
+    let card_body = if expanded {
+        let header = row()
+            .key("subagent-dock-toggle")
+            .role("button")
+            .label("Collapse active subagents")
+            .w_full()
+            .px(14.0)
+            .py(10.0)
+            .gap(10.0)
+            .center_y()
+            .hover(k.c.hover)
+            .hit()
+            .on_press(|s: &mut MitsuroUiState| {
+                s.subagent_dock_expanded = false;
+                s.subagent_archive_expanded = false;
+            })
+            .child(if is_running {
+                Spinner::new().size(14.0).color(m.pulse).build(k)
+            } else {
+                icon(&ICON_AGENT, 15.0).color(accent)
+            })
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(model.headline.clone())
+                            .font(k.ty.ui_medium)
+                            .color(m.foreground)
+                            .truncate(),
+                    )
+                    .child(
+                        text("Click a subagent to view its conversation")
+                            .font(k.ty.small)
+                            .color(m.muted_foreground)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                row()
+                    .px(9.0)
+                    .py(3.0)
+                    .radius(999.0)
+                    .fill(accent.alpha(0.16))
+                    .child(
+                        text(model.counter_label.clone())
+                            .font(k.ty.small_medium)
+                            .color(accent),
+                    ),
+            )
+            .child(icon(&ICON_CHEVRON_DOWN, 14.0).color(m.muted_foreground));
+
+        let mut list = col().w_full().px(8.0).py(6.0).gap(2.0);
+        for agent in &model.agents {
+            list = list.child(build_subagent_dock_item_row(agent, false, k, m));
+        }
+
+        if model.archived_count > 0 {
+            let arch_open = s.subagent_archive_expanded;
+            let mut arch_section = col()
+                .key("subagent-archive-section")
+                .w_full()
+                .pt(4.0)
+                .gap(2.0)
+                .child(el().w_full().h(1.0).fill(m.border))
+                .child(
+                    row()
+                        .key("subagent-archive-toggle")
+                        .role("button")
+                        .label(format!("Previous subagents ({})", model.archived_count))
+                        .w_full()
+                        .px(8.0)
+                        .py(7.0)
+                        .radius(8.0)
+                        .gap(6.0)
+                        .center_y()
+                        .hover(k.c.hover)
+                        .hit()
+                        .on_press(|s: &mut MitsuroUiState| {
+                            s.subagent_archive_expanded = !s.subagent_archive_expanded;
+                        })
+                        .child(
+                            text(format!("Previous subagents ({})", model.archived_count))
+                                .font(k.ty.small_medium)
+                                .color(m.muted_foreground)
+                                .grow(1.0),
+                        )
+                        .child(
+                            icon(
+                                if arch_open {
+                                    &ICON_CHEVRON_DOWN
+                                } else {
+                                    &ICON_CHEVRON_RIGHT
+                                },
+                                12.0,
+                            )
+                            .color(m.muted_foreground),
+                        ),
+                );
+            if arch_open {
+                for arch in &model.archived_agents {
+                    arch_section =
+                        arch_section.child(build_subagent_dock_item_row(arch, true, k, m));
+                }
+            }
+            list = list.child(arch_section);
+        }
+
+        col()
+            .w_full()
+            .child(header)
+            .child(el().w_full().h(1.0).fill(m.border))
+            .child(
+                col()
+                    .w_full()
+                    .max_h(260.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list),
+            )
+    } else {
+        row()
+            .key("subagent-dock-toggle")
+            .role("button")
+            .label(format!("{}. Click to expand subagents", model.headline))
+            .w_full()
+            .px(14.0)
+            .py(10.0)
+            .gap(10.0)
+            .center_y()
+            .hover(k.c.hover)
+            .hit()
+            .on_press(|s: &mut MitsuroUiState| {
+                s.subagent_dock_expanded = true;
+            })
+            .child(if is_running {
+                Spinner::new().size(14.0).color(m.pulse).build(k)
+            } else {
+                el().size(8.0, 8.0).radius(4.0).fill(accent)
+            })
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(model.headline.clone())
+                            .font(k.ty.ui_medium)
+                            .color(m.foreground)
+                            .truncate(),
+                    )
+                    .child(
+                        text(model.subtitle.clone())
+                            .font(k.ty.small)
+                            .color(m.muted_foreground)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                row()
+                    .px(9.0)
+                    .py(3.0)
+                    .radius(999.0)
+                    .fill(accent.alpha(0.16))
+                    .child(
+                        text(model.counter_label.clone())
+                            .font(k.ty.small_medium)
+                            .color(accent),
+                    ),
+            )
+            .child(icon(&ICON_CHEVRON_RIGHT, 14.0).color(m.muted_foreground))
+    };
+
+    let main_card = apply_surface_chrome(
+        el().key("subagent-dock-card").w_full().radius(15.0),
+        "subagent-dock-glass",
+        LiquidGlassKind::Card,
+        s.liquid_glass_enabled,
+        15.0,
+        card_border,
+        m,
+    )
+    .child(card_body);
+
+    let mut stack = col().key("subagent-dock-wrapper").grow(1.0).min_w(0.0);
+    if has_stack_peek {
+        stack = stack.child(row().w_full().px(14.0).child(
+            el().w_full().h(5.0).radius(8.0).fill(m.surface).border(
+                1.0,
+                if is_running {
+                    m.pulse.alpha(0.24)
+                } else {
+                    m.border
+                },
+            ),
+        ));
+    }
+    stack.child(main_card)
+}
+
+fn build_subagent_dock_item_row(
+    agent: &DockSubagentItem,
+    archived: bool,
+    k: &Kit,
+    m: MitsuroTokens,
+) -> El {
+    let row_color = if archived {
+        m.muted_foreground
+    } else {
+        match agent.status {
+            ChildAgentStatus::Running => m.pulse,
+            ChildAgentStatus::Completed => m.success,
+            ChildAgentStatus::Failed | ChildAgentStatus::Cancelled => m.error,
+        }
+    };
+    let mut meta_parts: Vec<String> = Vec::new();
+    if agent.status == ChildAgentStatus::Running {
+        if let Some(ref tool) = agent.current_tool {
+            meta_parts.push(format!("running {tool}"));
+        } else {
+            meta_parts.push("working".to_string());
+        }
+    } else {
+        meta_parts.push(agent.status.badge().to_ascii_lowercase());
+    }
+    if agent.tool_calls > 0 {
+        meta_parts.push(if agent.tool_calls == 1 {
+            "1 tool".to_string()
+        } else {
+            format!("{} tools", agent.tool_calls)
+        });
+    }
+    if let Some(tok) = format_compact_tokens(agent.tokens_used) {
+        meta_parts.push(tok);
+    }
+
+    let mut item = row()
+        .key(format!(
+            "subagent-row-{}{}",
+            if archived { "arch-" } else { "" },
+            agent.id
+        ))
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .radius(10.0)
+        .gap(10.0)
+        .center_y()
+        .hover(k.c.hover);
+
+    if let Some(cid) = agent.child_session_id.clone() {
+        let title = agent.title.clone();
+        item = item
+            .role("button")
+            .label(format!("Inspect subagent {}", agent.title))
+            .hit()
+            .on_press(move |s: &mut MitsuroUiState| {
+                s.open_subagent(cid.clone(), title.clone());
+            });
+    }
+
+    item = item
+        .child(if agent.status == ChildAgentStatus::Running {
+            Spinner::new().size(13.0).color(m.pulse).build(k)
+        } else {
+            el().size(7.0, 7.0).radius(4.0).fill(row_color)
+        })
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(agent.title.clone())
+                        .font(if archived {
+                            k.ty.text_small
+                        } else {
+                            k.ty.ui_medium
+                        })
+                        .color(if archived {
+                            m.muted_foreground
+                        } else {
+                            m.foreground
+                        })
+                        .truncate(),
+                )
+                .child(
+                    text(meta_parts.join(" · "))
+                        .font(k.ty.small)
+                        .color(m.muted_foreground)
+                        .truncate(),
+                ),
+        )
+        .child(
+            text(agent.status.badge())
+                .font(k.ty.small_medium)
+                .color(row_color),
+        );
+
+    if agent.child_session_id.is_some() {
+        item = item.child(icon(&ICON_CHEVRON_RIGHT, 13.0).color(m.muted_foreground));
+    }
+    item
 }
 
 pub(super) fn build_thinking_picker_popover(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
@@ -1107,7 +1498,13 @@ fn build_plan_confirm_glass_card(
     card.child(inner.child(footer))
 }
 
-fn build_liquid_glass_composer(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: bool) -> El {
+fn build_liquid_glass_composer(
+    s: &MitsuroUiState,
+    k: &Kit,
+    m: MitsuroTokens,
+    metrics: LayoutMetrics,
+) -> El {
+    let compact = metrics.compact;
     let field = text_input(&s.composer, k.ty.body)
         .key("composer-input")
         .grow(1.0)
@@ -1517,7 +1914,7 @@ fn build_liquid_glass_composer(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, co
     let shell = apply_surface_chrome(
         el().key("composer-liquid-glass")
             .w_full()
-            .max_w(860.0)
+            .max_w(metrics.composer_max_w)
             .radius(radius),
         "composer-glass-layer",
         LiquidGlassKind::Bar,

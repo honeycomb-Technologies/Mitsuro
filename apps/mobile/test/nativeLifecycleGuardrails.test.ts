@@ -7,20 +7,34 @@ function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
-Deno.test("Android companion app config stays free of iOS targets", async () => {
+Deno.test("mobile app config keeps canonical io.mitsuro.mobile across iOS and Android", async () => {
   const appConfig = JSON.parse(
     await Deno.readTextFile(
       new URL("../app.json", import.meta.url).pathname,
     ),
   );
   assert(
-    appConfig.expo?.ios === undefined,
-    "the Android companion must not carry retired iOS app config",
+    appConfig.expo?.ios?.bundleIdentifier === "io.mitsuro.mobile" &&
+      appConfig.expo?.ios?.supportsTablet === true &&
+      appConfig.expo?.ios?.config?.usesNonExemptEncryption === false,
+    "iOS must target canonical io.mitsuro.mobile with iPad support and export compliance",
   );
   assert(
-    typeof appConfig.expo?.android?.package === "string" &&
-      appConfig.expo.android.package.length > 0,
-    "the Android companion must keep its Android package identifier",
+    appConfig.expo?.android?.package === "io.mitsuro.mobile",
+    "Android must use the canonical io.mitsuro.mobile package identifier",
+  );
+  const easConfig = JSON.parse(
+    await Deno.readTextFile(
+      new URL("../eas.json", import.meta.url).pathname,
+    ),
+  );
+  assert(
+    easConfig.build?.preview?.android?.buildType === "apk" &&
+      easConfig.build?.production?.android?.buildType === "app-bundle" &&
+      easConfig.build?.production?.ios?.autoIncrement === true &&
+      easConfig.submit?.production?.android?.track === "internal" &&
+      easConfig.submit?.production?.ios?.ascAppId !== "6761496828",
+    "EAS config must expose Android preview APK, Play Store internal-track AAB, and clean io.mitsuro.mobile iOS config",
   );
   const plugins = Array.isArray(appConfig.expo?.plugins)
     ? appConfig.expo.plugins
@@ -29,8 +43,8 @@ Deno.test("Android companion app config stays free of iOS targets", async () => 
     plugin === "./plugins/withGhosttyHostAccessory"
   );
   assert(
-    !hasIosGhosttyPlugin,
-    "retired iOS Ghostty host accessory plugin must stay removed",
+    hasIosGhosttyPlugin,
+    "iOS builds must keep withGhosttyHostAccessory so Ghostty does not duplicate TerminalQuickBar",
   );
 });
 
@@ -149,6 +163,9 @@ Deno.test("settings and transcript secondary surfaces stay bounded", async () =>
   const settings = await Deno.readTextFile(
     new URL("../components/settings/SettingsPanel.tsx", import.meta.url).pathname,
   );
+  const settingsSections = await Deno.readTextFile(
+    new URL("../components/settings/sections.tsx", import.meta.url).pathname,
+  );
   const transcript = await Deno.readTextFile(
     new URL("../components/chat/ChatTranscript.tsx", import.meta.url).pathname,
   );
@@ -156,10 +173,11 @@ Deno.test("settings and transcript secondary surfaces stay bounded", async () =>
     settings.includes("<ScrollView")
       && !settings.includes("<FlatList")
       && settings.includes("<ConnectionSection")
-      && settings.includes("const [skillPageStart, setSkillPageStart] = useState(0)")
-      && settings.includes("pageStart={skillPageStart}")
-      && settings.includes("onPageStartChange={setSkillPageStart}"),
-    "settings must mount every stable section shell in one reachable scroll surface while keeping large skills data paged",
+      && settings.includes("<SkillsSection")
+      && settingsSections.includes("<FlatList")
+      && settingsSections.includes("initialNumToRender={16}")
+      && settingsSections.includes("windowSize={7}"),
+    "settings must keep standard sections in a calm ScrollView while virtualizing scrollable skills cleanly without manual pagination",
   );
   assert(
     transcript.match(/contentHeightRef\.current = 0;/g)?.length === 2
@@ -293,8 +311,11 @@ Deno.test("Android glass, Skia overlays, drawer, and toolbox keep O(1) lifecycle
 
   assert(
     adaptiveMaterial.includes("MitsuroGlassLensView") &&
-      adaptiveMaterial.includes("paused={blurTarget.suspended}"),
-    "Android glass lenses must sample the shared backdrop target and pause when covered",
+      adaptiveMaterial.includes("paused={blurTarget.suspended}") &&
+      adaptiveMaterial.includes("expo-glass-effect") &&
+      adaptiveMaterial.includes("NativeGlassView") &&
+      adaptiveMaterial.includes("resolveLiquidGlassTintColor"),
+    "AdaptiveMaterial must pair standard Apple expo-glass-effect Liquid Glass on iOS with our shared RenderNode MitsuroGlassLensView on Android",
   );
   assert(
     transcript.includes("MitsuroBackdropTargetView") &&
@@ -322,12 +343,78 @@ Deno.test("Android glass, Skia overlays, drawer, and toolbox keep O(1) lifecycle
     !connections.includes("  function ToggleRow(") &&
       !connections.includes("  function ConnectionSection(") &&
       connections.includes("const ToggleRow = memo(") &&
-      connections.includes("SKILLS_PAGE_SIZE"),
-    "ToolboxConnections must keep row components at module scope and page skills",
+      connections.includes("<FlatList") &&
+      connections.includes("initialNumToRender={16}") &&
+      connections.includes("windowSize={7}"),
+    "ToolboxConnections must keep row components at module scope and virtualize scrollable skills",
   );
   assert(
     settingsScreen.includes("useIsFocused") &&
       settingsScreen.includes("active={isFocused}"),
     "Settings tab must gate background refreshes on focus",
+  );
+});
+
+Deno.test("Fold desktop-mix shell and Android Skia beam keep structural invariants", async () => {
+  const breakpoint = await Deno.readTextFile(
+    new URL("../hooks/useBreakpoint.ts", import.meta.url).pathname,
+  );
+  const chatScreen = await Deno.readTextFile(
+    new URL("../app/(tabs)/index.tsx", import.meta.url).pathname,
+  );
+  const toolbox = await Deno.readTextFile(
+    new URL("../components/ToolboxPanel.tsx", import.meta.url).pathname,
+  );
+  const drawer = await Deno.readTextFile(
+    new URL("../components/chat/SessionDrawer.tsx", import.meta.url).pathname,
+  );
+  const runningLine = await Deno.readTextFile(
+    new URL("../components/chat/ChatBarRunningLine.native.tsx", import.meta.url).pathname,
+  );
+
+  assert(
+    breakpoint.includes("FOLD_MIN = 600") &&
+      breakpoint.includes("isFoldExpanded") &&
+      breakpoint.includes("canDockBothPanes"),
+    "useBreakpoint must expose Fold expanded and dual-pane thresholds",
+  );
+  assert(
+    chatScreen.includes("ToolboxRightToolbar") &&
+      chatScreen.includes('presentation="sidebar"') &&
+      chatScreen.includes('variant="dock"') &&
+      chatScreen.includes("leftResizeGesture") &&
+      chatScreen.includes("rightResizeGesture") &&
+      chatScreen.includes("foldShellRow") &&
+      chatScreen.includes("foldLeftAnimatedPane") &&
+      chatScreen.includes("requestAnimationFrame"),
+    "Chat screen must preserve the single unified tree with animated draggable Liquid Glass Fold sidebars and right toolbar",
+  );
+  assert(
+    !drawer.includes("if (!props.isOpen && (isSidebar || !mounted))") &&
+      drawer.includes("if (!isSidebar && !props.isOpen && !mounted)"),
+    "Docked Fold SessionDrawer must stay mounted during parent close animations instead of popping out on frame 0",
+  );
+  assert(
+    toolbox.includes("export const ToolboxRightToolbar") &&
+      toolbox.includes('justifyContent: "center"') &&
+      toolbox.includes("hideTitle={isDock && hideTabRail}"),
+    "ToolboxPanel must vertically center ToolboxRightToolbar and suppress duplicate docked tab titles",
+  );
+  assert(
+    drawer.includes("SIDEBAR_VIEW_OPTIONS") &&
+      drawer.includes("ListFilter") &&
+      drawer.includes("cycleCodeView") &&
+      drawer.includes("MotionPressIconButton") &&
+      !drawer.includes("sortPopover") &&
+      !drawer.includes("MitsuroMark") &&
+      !drawer.includes("toggleThreadDensity") &&
+      drawer.includes("!isSidebar && onOpenSettings"),
+    "SessionDrawer must use the logo-free 1-tap MotionPress 3-line sort + left-unfolding search pill without dropdowns, held sort highlights, density toggles, or duplicate unfolded Settings",
+  );
+  assert(
+    runningLine.includes("AndroidPacedLineBeam") &&
+      runningLine.includes("MitsuroLineBeam") &&
+      runningLine.includes("ANDROID_BEAM_FRAME_INTERVAL_MS"),
+    "Android live streaming must keep the real Skia MitsuroLineBeam aura paced cleanly at 60Hz",
   );
 });

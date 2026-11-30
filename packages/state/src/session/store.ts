@@ -46,8 +46,10 @@ import {
 } from "./persistence";
 import {
   applyDelegatedSessionState,
+  parseBackgroundProcessCompletionText,
   parseChildCompletionText,
   settleBackgroundAgentInMessages,
+  settleBackgroundProcessInMessages,
 } from "./delegated";
 import {
   applySessionSnapshot,
@@ -736,6 +738,7 @@ export function createSessionStore(
       if (!isCurrent()) return;
       settlement.readyForSnapshot = true;
       await get().loadSession(sessionId, true);
+      void get().refreshChildAgents(sessionId);
       if (!isCurrent()) return;
       // loadSession also handles errors internally. If it could not establish
       // terminal state, retain pending ownership and retry through normal polls.
@@ -4676,6 +4679,19 @@ export function createSessionStore(
               : {};
           });
           void get().refreshChildAgents(sessionId);
+          return;
+        }
+        const processCompletion = parseBackgroundProcessCompletionText(text);
+        if (processCompletion) {
+          set((state) => {
+            const settledMessages = settleBackgroundProcessInMessages(
+              state.messages,
+              processCompletion,
+            );
+            return settledMessages !== state.messages
+              ? { messages: settledMessages }
+              : {};
+          });
           return;
         }
 

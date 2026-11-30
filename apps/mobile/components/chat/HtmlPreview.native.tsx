@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Check, Copy, Maximize2 } from "lucide-react-native";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { WebView } from "react-native-webview";
 import { useThemeContext } from "../../hooks/useTheme";
 import * as Clipboard from "../../platform/clipboard";
 import * as Haptics from "../../platform/haptics";
+import { buildArtifactPreviewHtml } from "../artifacts/artifactModel";
 
 interface HtmlPreviewProps {
   html: string;
@@ -16,6 +17,14 @@ export function HtmlPreview({ html, onOpenArtifact }: HtmlPreviewProps) {
   const t = theme.colors;
   const [showSource, setShowSource] = useState(false);
   const [copied, setCopied] = useState(false);
+  const previewHtml = useMemo(
+    () =>
+      buildArtifactPreviewHtml(
+        { kind: "html", content: html, title: "HTML Preview" },
+        theme.scheme,
+      ),
+    [html, theme.scheme],
+  );
 
   const copySource = () => {
     void Clipboard.setStringAsync(html);
@@ -94,10 +103,11 @@ export function HtmlPreview({ html, onOpenArtifact }: HtmlPreviewProps) {
         </ScrollView>
       ) : (
         <WebView
-          source={{ html }}
-          style={styles.webView}
-          containerStyle={styles.webView}
+          source={{ html: previewHtml, baseUrl: "about:blank" }}
+          style={[styles.webView, { backgroundColor: t.background }]}
+          containerStyle={[styles.webView, { backgroundColor: t.background }]}
           originWhitelist={["about:blank"]}
+          nestedScrollEnabled
           javaScriptEnabled
           domStorageEnabled={false}
           incognito

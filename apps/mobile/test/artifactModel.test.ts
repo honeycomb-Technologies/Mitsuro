@@ -6,6 +6,7 @@ import {
   classifyArtifactContent,
   extractInlineArtifacts,
   extractSessionArtifacts,
+  isWorkspaceImagePath,
   matchesArtifactFilter,
   parseWorkspaceFileLink,
   reportSummaryToArtifact,
@@ -143,6 +144,32 @@ Deno.test("parses sandbox and file links and extracts write-tool artifacts", () 
   assert(
     parseWorkspaceFileLink("https://example.com/pong") === null,
     "HTTP links remain external",
+  );
+  assert(
+    parseWorkspaceFileLink(
+      "reviews/v0.40-resume/README.md",
+      "/mnt/data/Work/Games/sd-prototype",
+    ) === "/mnt/data/Work/Games/sd-prototype/reviews/v0.40-resume/README.md",
+    "relative workspace markdown links resolve against workingDir",
+  );
+  assert(
+    parseWorkspaceFileLink(
+      "./reviews/v0.40-resume/field-views.jpg",
+      "/mnt/data/Work/Games/sd-prototype/",
+    ) === "/mnt/data/Work/Games/sd-prototype/reviews/v0.40-resume/field-views.jpg",
+    "relative workspace image links resolve against workingDir",
+  );
+  assert(
+    parseWorkspaceFileLink("../secret.txt", "/mnt/data/Work/Games/sd-prototype") === null,
+    "parent traversal links are rejected",
+  );
+  assert(
+    isWorkspaceImagePath("/mnt/data/Work/Games/sd-prototype/reviews/v0.40-resume/field-views.jpg") === true,
+    "jpg workspace links are classified as images",
+  );
+  assert(
+    isWorkspaceImagePath("/mnt/data/Work/Games/sd-prototype/reviews/v0.40-resume/README.md") === false,
+    "markdown links stay document artifacts",
   );
 
   const fileArtifact = buildWorkspaceFileArtifact(

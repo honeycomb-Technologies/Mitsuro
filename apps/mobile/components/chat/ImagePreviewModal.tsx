@@ -11,6 +11,7 @@ export interface ImagePreviewCandidate {
 interface ImagePreviewModalProps {
   visible: boolean;
   uri?: string | null;
+  headers?: Record<string, string>;
   title?: string | null;
   onClose: () => void;
 }
@@ -32,6 +33,7 @@ export function imagePreviewUri(
 export function ImagePreviewModal({
   visible,
   uri,
+  headers,
   title,
   onClose,
 }: ImagePreviewModalProps) {
@@ -80,7 +82,7 @@ export function ImagePreviewModal({
           <View style={styles.imageWrap}>
             {uri ? (
               <Image
-                source={{ uri }}
+                source={headers ? { uri, headers } : { uri }}
                 style={styles.image}
                 resizeMode="contain"
                 accessibilityLabel={title || "Image preview"}

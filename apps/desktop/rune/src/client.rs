@@ -14,12 +14,12 @@ use mitsuro_protocol::{
 };
 use mitsuro_ui::{
     draft_key_for_context, ArtifactDetailView, ArtifactSummaryView, BrowseDirEntry, BrowserTabView,
-    ChatTurn, CitationView, ConnectionStatus, GitChangedFileView, GitFileDiffView, GitStatusView,
-    McpServerView, MemorySummaryView, MitsuroUiState, ModelOption, NoticeTone, PendingApprovalView,
-    PendingInteractionUi, PermissionModeUi, PlanTaskPreviewUi, PreviewPortView, ProcessSummaryView,
-    ProviderStatusView, QuestionItemUi, QuestionOptionUi, RecoveryNoticeView, ScheduleSummary,
-    ServerAccessView, SkillSummaryView, ThinkingLevelUi, ThreadSummary, ToolCallStatus,
-    ToolCallView, ToolFamily, UiCommand, WorkModeUi,
+    ChatTurn, ChildAgentStatus, ChildAgentView, CitationView, ConnectionStatus, GitChangedFileView,
+    GitFileDiffView, GitStatusView, McpServerView, MemorySummaryView, MitsuroUiState, ModelOption,
+    NoticeTone, PendingApprovalView, PendingInteractionUi, PermissionModeUi, PlanTaskPreviewUi,
+    PreviewPortView, ProcessSummaryView, ProviderStatusView, QuestionItemUi, QuestionOptionUi,
+    RecoveryNoticeView, ScheduleSummary, ServerAccessView, SkillSummaryView, ThinkingLevelUi,
+    ThreadSummary, ToolCallStatus, ToolCallView, ToolFamily, UiCommand, WorkModeUi,
 };
 use rune::{AppHandle, TextEdit};
 use serde::Deserialize;
@@ -30,8 +30,9 @@ use crate::artifact_server::ArtifactHttpServer;
 use crate::browser_stream::{ActiveInputChannels, BrowserInputMsg, BrowserStreamManager};
 use crate::projection::{
     apply_unwrapped_result_to_tool, extract_citations_from_value, extract_message_markdown,
-    messages_to_turns, parse_tool_arguments, sanitize_terminal_text, unwrap_tool_result,
-    WireMessage, MAX_TOOL_OUTPUT_BYTES,
+    messages_to_turns, parse_child_completion_text, parse_process_completion_text,
+    parse_tool_arguments, sanitize_terminal_text, settle_background_process_turn,
+    unwrap_tool_result, WireMessage, MAX_TOOL_OUTPUT_BYTES,
 };
 use crate::server::{
     is_local_url, is_server_version_older, resolve_or_autostart_server, restart_local_server,
@@ -60,6 +61,80 @@ struct WireSession {
     token_count: Option<usize>,
     #[serde(default)]
     permission_mode: Option<String>,
+    #[serde(default)]
+    parent_session_id: Option<String>,
+    #[serde(default)]
+    is_pinch: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireChildAgent {
+    child_session_id: String,
+    #[serde(default)]
+    parent_session_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    task: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    worktree: bool,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    current_tool: Option<String>,
+    #[serde(default)]
+    tool_calls: usize,
+    #[serde(default)]
+    tokens_used: usize,
+    #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    started_at_ms: Option<u64>,
+    #[serde(default)]
+    updated_at: String,
+}
+
+impl WireChildAgent {
+    fn into_view(self, fallback_parent: &str) -> ChildAgentView {
+        ChildAgentView {
+            child_session_id: self.child_session_id,
+            parent_session_id: if self.parent_session_id.is_empty() {
+                fallback_parent.to_string()
+            } else {
+                self.parent_session_id
+            },
+            title: self.title,
+            task: self.task,
+            mode: if self.mode.is_empty() {
+                "write".to_string()
+            } else {
+                self.mode
+            },
+            model: if self.model.is_empty() {
+                "inherit".to_string()
+            } else {
+                self.model
+            },
+            background: self.background,
+            worktree: self.worktree,
+            status: ChildAgentStatus::from_wire(&self.status),
+            current_tool: self.current_tool,
+            tool_calls: self.tool_calls,
+            tokens_used: self.tokens_used,
+            stop_reason: self.stop_reason,
+            summary: self.summary,
+            started_at_ms: self.started_at_ms,
+            updated_at: self.updated_at,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -906,6 +981,13 @@ pub fn spawn_worker(
                     };
                     // Commands that work even before or without a Honey server connection
                     match cmd {
+                        UiCommand::SaveUiPrefs => {
+                            handle.update(|s, _| {
+                                let snapshot = crate::prefs::snapshot_ui_prefs(s);
+                                crate::prefs::save_ui_prefs(&snapshot);
+                            });
+                            continue;
+                        }
                         UiCommand::UpdateDraft {
                             draft_key,
                             session_id,
@@ -2101,6 +2183,7 @@ pub fn spawn_worker(
                                     s.set_pending_interaction(None);
                                     s.recovery_notice = None;
                                     s.status_banner = None;
+                                    s.sync_markdown_images_for_turns();
                                 });
                             }
 
@@ -2257,6 +2340,13 @@ pub fn spawn_worker(
                                     .send()
                                     .await;
                                 refresh_sessions(&client, url, &handle).await;
+                                refresh_child_agents(
+                                    &client,
+                                    url,
+                                    &sid,
+                                    Selected::session(&handle, &sid),
+                                )
+                                .await;
                             }
                         }
                         UiCommand::ApproveTool {
@@ -2761,7 +2851,42 @@ pub fn spawn_worker(
                                 refresh_processes(&c, &u, &h).await;
                             });
                         }
-                        UiCommand::CreateTerminal { .. }
+                        UiCommand::OpenSubagent {
+                            child_session_id,
+                            title,
+                        } => {
+                            let c = client.clone();
+                            let u = url.clone();
+                            let h = handle.clone();
+                            tokio::spawn(async move {
+                                load_subagent_transcript(&c, &u, &child_session_id, &title, &h)
+                                    .await;
+                            });
+                        }
+                        UiCommand::RefreshSubagents { session_id } => {
+                            let c = client.clone();
+                            let u = url.clone();
+                            let h = handle.clone();
+                            tokio::spawn(async move {
+                                refresh_child_agents(
+                                    &c,
+                                    &u,
+                                    &session_id,
+                                    Selected::session(&h, &session_id),
+                                )
+                                .await;
+                            });
+                        }
+                        UiCommand::FetchMarkdownImage { src, resolved_path } => {
+                            let c = client.clone();
+                            let u = url.clone();
+                            let h = handle.clone();
+                            tokio::spawn(async move {
+                                fetch_markdown_image(&c, &u, src, &resolved_path, &h).await;
+                            });
+                        }
+                        UiCommand::SaveUiPrefs
+                        | UiCommand::CreateTerminal { .. }
                         | UiCommand::CloseTerminal { .. }
                         | UiCommand::TerminalInput { .. }
                         | UiCommand::TerminalResize { .. }
@@ -4018,6 +4143,158 @@ async fn lookup_project_root(
         .and_then(|p| p.root_path)
 }
 
+async fn refresh_child_agents(
+    client: &reqwest::Client,
+    base_url: &str,
+    session_id: &str,
+    selected: Selected<'_>,
+) {
+    if let Ok(resp) = client
+        .get(format!("{base_url}/api/sessions/{session_id}/children"))
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(list) = resp.json::<Vec<WireChildAgent>>().await {
+                let sid_owned = session_id.to_string();
+                let mapped: Vec<ChildAgentView> = list
+                    .into_iter()
+                    .filter(|c| c.child_session_id != sid_owned)
+                    .map(|c| c.into_view(&sid_owned))
+                    .collect();
+                selected.update(move |s, _| {
+                    if let Some(ref mut open) = s.active_subagent {
+                        if let Some(found) = mapped
+                            .iter()
+                            .find(|c| c.child_session_id == open.child_session_id)
+                        {
+                            open.status = found.status;
+                            open.tool_calls = open.tool_calls.max(found.tool_calls);
+                            open.tokens_used = open.tokens_used.max(found.tokens_used);
+                        }
+                    }
+                    s.child_agents = mapped;
+                });
+            }
+        }
+    }
+}
+
+async fn load_subagent_transcript(
+    client: &reqwest::Client,
+    base_url: &str,
+    child_session_id: &str,
+    fallback_title: &str,
+    handle: &AppHandle<MitsuroUiState>,
+) {
+    let cid = child_session_id.to_string();
+    let title_fb = fallback_title.to_string();
+    let Ok(resp) = client
+        .get(format!("{base_url}/api/sessions/{child_session_id}"))
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    else {
+        handle.update(move |s, _| {
+            if let Some(ref mut open) = s.active_subagent {
+                if open.child_session_id == cid {
+                    open.loading = false;
+                }
+            }
+        });
+        return;
+    };
+    if !resp.status().is_success() {
+        handle.update(move |s, _| {
+            if let Some(ref mut open) = s.active_subagent {
+                if open.child_session_id == cid {
+                    open.loading = false;
+                }
+            }
+        });
+        return;
+    }
+    if let Ok(detail) = resp.json::<WireSessionWithMessages>().await {
+        let turns = messages_to_turns(&detail.messages);
+        let status = ChildAgentStatus::from_wire(&detail.session.agent_state);
+        let session_title = detail
+            .session
+            .title
+            .trim()
+            .strip_prefix("Agent:")
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| {
+                let raw = detail.session.title.trim();
+                if raw.is_empty() {
+                    title_fb.as_str()
+                } else {
+                    raw
+                }
+            })
+            .to_string();
+        let tokens = detail.session.token_count.unwrap_or(0);
+        let tool_calls: usize = turns.iter().map(|t| t.tools.len()).sum();
+        handle.update(move |s, _| {
+            if let Some(ref mut open) = s.active_subagent {
+                if open.child_session_id == cid {
+                    open.title = session_title;
+                    open.status = status;
+                    open.loading = false;
+                    open.turns = turns;
+                    open.tool_calls = open.tool_calls.max(tool_calls);
+                    open.tokens_used = open.tokens_used.max(tokens);
+                    s.sync_markdown_images_for_turns();
+                }
+            }
+        });
+    }
+}
+
+async fn fetch_markdown_image(
+    client: &reqwest::Client,
+    base_url: &str,
+    src: String,
+    resolved_path: &str,
+    handle: &AppHandle<MitsuroUiState>,
+) {
+    let Ok(mut preview_url) = url::Url::parse(&format!("{base_url}/api/files/preview")) else {
+        return;
+    };
+    preview_url
+        .query_pairs_mut()
+        .append_pair("path", resolved_path);
+    let Ok(resp) = client
+        .get(preview_url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    else {
+        return;
+    };
+    if !resp.status().is_success() {
+        return;
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/png")
+        .to_string();
+    let Ok(bytes) = resp.bytes().await else {
+        return;
+    };
+    // Cap inline preview decode at 24 MB for memory safety.
+    if bytes.is_empty() || bytes.len() > 24 * 1024 * 1024 {
+        return;
+    }
+    let payload = bytes.to_vec();
+    handle.update(move |s, _| {
+        s.store_markdown_image_bytes(src, payload, &content_type);
+    });
+}
+
 async fn hydrate_thread(
     client: &reqwest::Client,
     base_url: &str,
@@ -4025,7 +4302,7 @@ async fn hydrate_thread(
     selected: Selected<'_>,
     thread_cache: Arc<Mutex<ThreadCache>>,
 ) -> HydratedThread {
-    let (session_res, tasks_res, queue_res, state_res) = tokio::join!(
+    let (session_res, tasks_res, queue_res, state_res, children_res) = tokio::join!(
         client
             .get(format!("{base_url}/api/sessions/{session_id}"))
             .send(),
@@ -4037,6 +4314,10 @@ async fn hydrate_thread(
             .send(),
         client
             .get(format!("{base_url}/api/sessions/{session_id}/state"))
+            .send(),
+        client
+            .get(format!("{base_url}/api/sessions/{session_id}/children"))
+            .timeout(Duration::from_secs(4))
             .send(),
     );
 
@@ -4107,6 +4388,23 @@ async fn hydrate_thread(
                     s.set_pending_interaction(None);
                     s.recovery_notice = None;
                     s.status_banner = None;
+                    s.sync_markdown_images_for_turns();
+                });
+            }
+        }
+    }
+
+    if let Ok(resp) = children_res {
+        if resp.status().is_success() {
+            if let Ok(list) = resp.json::<Vec<WireChildAgent>>().await {
+                let sid_owned = session_id.to_string();
+                let mapped: Vec<ChildAgentView> = list
+                    .into_iter()
+                    .filter(|c| c.child_session_id != sid_owned)
+                    .map(|c| c.into_view(&sid_owned))
+                    .collect();
+                selected.update(move |s, _| {
+                    s.child_agents = mapped;
                 });
             }
         }
@@ -5696,15 +5994,43 @@ fn apply_sse_event(
             let desc = event
                 .get("description")
                 .and_then(Value::as_str)
-                .unwrap_or("Running background agent")
+                .unwrap_or("Running background subagent")
                 .to_string();
+            let parent_id = active_session_id.unwrap_or("").to_string();
             selected.update(move |s, _| {
+                let mode = if agent_type.eq_ignore_ascii_case("read") {
+                    "read".to_string()
+                } else {
+                    "write".to_string()
+                };
+                s.upsert_child_agent(ChildAgentView {
+                    child_session_id: id.clone(),
+                    parent_session_id: parent_id.clone(),
+                    title: desc.clone(),
+                    task: desc.clone(),
+                    mode,
+                    model: "inherit".to_string(),
+                    background: true,
+                    worktree: false,
+                    status: ChildAgentStatus::Running,
+                    current_tool: None,
+                    tool_calls: 0,
+                    tokens_used: 0,
+                    stop_reason: None,
+                    summary: None,
+                    started_at_ms: None,
+                    updated_at: String::new(),
+                });
                 s.update_tool_call_with(&id, &agent_type, |tool| {
                     tool.family = ToolFamily::Agent;
+                    tool.child_session_id = Some(id.clone());
                     tool.status = ToolCallStatus::Running;
                     tool.summary = desc;
                     tool.meta = Some("background".to_string());
                 });
+                if let Some(pid) = s.active_thread_id.clone() {
+                    s.emit(UiCommand::RefreshSubagents { session_id: pid });
+                }
             });
         }
         "agent_background_completed" => {
@@ -5727,9 +6053,50 @@ fn apply_sse_event(
                 .and_then(Value::as_str)
                 .unwrap_or("completed")
                 .to_string();
+            let parent_id = active_session_id.unwrap_or("").to_string();
             selected.update(move |s, _| {
+                let prev = s
+                    .child_agents
+                    .iter()
+                    .find(|c| c.child_session_id == id)
+                    .cloned();
+                let next_status = if success {
+                    ChildAgentStatus::Completed
+                } else {
+                    ChildAgentStatus::Failed
+                };
+                let updated = match prev {
+                    Some(mut existing) => {
+                        existing.status = next_status;
+                        existing.current_tool = None;
+                        if !summary.is_empty() {
+                            existing.summary = Some(summary.clone());
+                        }
+                        existing
+                    }
+                    None => ChildAgentView {
+                        child_session_id: id.clone(),
+                        parent_session_id: parent_id.clone(),
+                        title: format!("{agent_type} subagent"),
+                        task: String::new(),
+                        mode: agent_type.clone(),
+                        model: "inherit".to_string(),
+                        background: true,
+                        worktree: false,
+                        status: next_status,
+                        current_tool: None,
+                        tool_calls: 0,
+                        tokens_used: 0,
+                        stop_reason: None,
+                        summary: Some(summary.clone()),
+                        started_at_ms: None,
+                        updated_at: String::new(),
+                    },
+                };
+                s.upsert_child_agent(updated);
                 s.update_tool_call_with(&id, &agent_type, |tool| {
                     tool.family = ToolFamily::Agent;
+                    tool.child_session_id = Some(id.clone());
                     tool.status = if success {
                         ToolCallStatus::Completed
                     } else {
@@ -5738,11 +6105,14 @@ fn apply_sse_event(
                     tool.output = Some(summary.clone());
                     tool.meta = Some(if success { "done" } else { "failed" }.to_string());
                 });
+                if let Some(pid) = s.active_thread_id.clone() {
+                    s.emit(UiCommand::RefreshSubagents { session_id: pid });
+                }
             });
         }
         "steering_injected" => {
             if let Some(msg) = event.get("message").and_then(Value::as_str) {
-                if let Some(completion) = crate::projection::parse_child_completion_text(msg) {
+                if let Some(completion) = parse_child_completion_text(msg) {
                     let id = completion.child_session_id.clone();
                     let agent_type = if completion.mode.is_empty() {
                         "agent".to_string()
@@ -5751,11 +6121,13 @@ fn apply_sse_event(
                     };
                     let success = completion.success;
                     let summary = completion.result.clone();
-                    let meta = if completion.tool_calls > 0 {
+                    let tool_calls = completion.tool_calls;
+                    let tokens_used = completion.tokens_used;
+                    let meta = if tool_calls > 0 {
                         format!(
                             "{} · {} tools",
                             if success { "done" } else { "failed" },
-                            completion.tool_calls
+                            tool_calls
                         )
                     } else if success {
                         "done".to_string()
@@ -5763,8 +6135,24 @@ fn apply_sse_event(
                         "failed".to_string()
                     };
                     selected.update(move |s, _| {
+                        if let Some(existing) =
+                            s.child_agents.iter_mut().find(|c| c.child_session_id == id)
+                        {
+                            existing.status = if success {
+                                ChildAgentStatus::Completed
+                            } else {
+                                ChildAgentStatus::Failed
+                            };
+                            existing.current_tool = None;
+                            existing.tool_calls = existing.tool_calls.max(tool_calls);
+                            existing.tokens_used = existing.tokens_used.max(tokens_used);
+                            if !summary.is_empty() {
+                                existing.summary = Some(summary.clone());
+                            }
+                        }
                         s.update_tool_call_with(&id, &agent_type, |tool| {
                             tool.family = ToolFamily::Agent;
+                            tool.child_session_id = Some(id.clone());
                             tool.status = if success {
                                 ToolCallStatus::Completed
                             } else {
@@ -5775,6 +6163,10 @@ fn apply_sse_event(
                             }
                             tool.meta = Some(meta);
                         });
+                    });
+                } else if let Some(process_completion) = parse_process_completion_text(msg) {
+                    selected.update(move |s, _| {
+                        settle_background_process_turn(&mut s.turns, &process_completion);
                     });
                 } else {
                     let text = msg.to_string();
@@ -5868,6 +6260,10 @@ fn apply_sse_event(
 
 fn map_sessions(list: Vec<WireSession>) -> Vec<ThreadSummary> {
     list.into_iter()
+        .filter(|s| {
+            // Defensively exclude delegated child subagents from the sidebar while preserving pinch continuations.
+            s.parent_session_id.is_none() || s.is_pinch.unwrap_or(false)
+        })
         .map(|s| ThreadSummary {
             id: s.id,
             title: s.title,

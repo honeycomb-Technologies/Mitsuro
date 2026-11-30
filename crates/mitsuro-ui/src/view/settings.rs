@@ -15,20 +15,21 @@ use crate::state::{
     ActiveSurface, ConnectionStatus, FollowUpMode, MitsuroUiState, PermissionModeUi,
     SettingsSection, ToolVisibilityMode, UiCommand, WorkModeUi,
 };
-use crate::tokens::{rgb_hex, MitsuroTokens, UiScale};
+use crate::tokens::{rgb_hex, FontPreset, LayoutMetrics, MitsuroTokens, UiScale};
 
 pub(super) fn build_settings_surface(
     s: &MitsuroUiState,
     k: &Kit,
     m: MitsuroTokens,
-    compact: bool,
+    metrics: LayoutMetrics,
 ) -> El {
-    let content = build_section_content(s, k, m);
+    let compact = metrics.compact;
+    let content = build_section_content(s, k, m, metrics);
 
     let mut detail_col = col()
         .key("settings-detail-inner")
         .w_full()
-        .max_w(720.0)
+        .max_w((720.0 * metrics.scale).clamp(640.0, 920.0).round())
         .px(if compact { 18.0 } else { 44.0 })
         .py(if compact { 20.0 } else { 36.0 })
         .gap(24.0);
@@ -42,7 +43,6 @@ pub(super) fn build_settings_surface(
                 .py(10.0)
                 .radius(12.0)
                 .fill(m.accent_surface)
-                .border(1.0, m.pulse.alpha(0.35))
                 .gap(10.0)
                 .center_y()
                 .child(
@@ -111,19 +111,16 @@ pub(super) fn build_settings_surface(
             .h_full()
             .fill(m.background)
             .child(top_bar)
-            .child(el().w_full().h(1.0).fill(m.border))
             .child(tabs)
-            .child(el().w_full().h(1.0).fill(m.border))
             .child(detail_scroll)
     } else {
-        let nav_rail = build_desktop_nav_rail(s, k, m);
+        let nav_rail = build_desktop_nav_rail(s, k, m, metrics);
         row()
             .key("settings-surface")
             .w_full()
             .h_full()
             .fill(m.background)
             .child(nav_rail)
-            .child(el().w(1.0).h_full().fill(m.border))
             .child(detail_scroll)
     }
 }
@@ -157,7 +154,12 @@ fn build_back_button(k: &Kit, m: MitsuroTokens, full_width: bool) -> El {
     }
 }
 
-fn build_desktop_nav_rail(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+fn build_desktop_nav_rail(
+    s: &MitsuroUiState,
+    k: &Kit,
+    m: MitsuroTokens,
+    metrics: LayoutMetrics,
+) -> El {
     let (status_color, status_label) = match &s.connection {
         ConnectionStatus::Connected { .. } => (m.success, "Server connected"),
         ConnectionStatus::Connecting => (m.brass, "Connecting…"),
@@ -177,32 +179,30 @@ fn build_desktop_nav_rail(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
 
     col()
         .key("settings-nav")
-        .w(248.0)
+        .w((240.0 * metrics.scale).clamp(228.0, 290.0).round())
         .h_full()
         .fill(m.surface)
-        .px(14.0)
+        .px(12.0)
         .py(18.0)
         .gap(16.0)
         .child(build_back_button(k, m, true))
-        .child(el().w_full().h(1.0).fill(m.border))
         .child(
             col()
                 .w_full()
-                .gap(8.0)
+                .gap(6.0)
                 .child(
-                    text("SETTINGS")
-                        .font(TextStyle::new(11.0, 620.0))
+                    text("Settings")
+                        .font(metrics.group_label)
                         .color(m.muted_foreground)
-                        .px(10.0),
+                        .px(12.0),
                 )
                 .child(list),
         )
         .child(spacer())
-        .child(el().w_full().h(1.0).fill(m.border))
         .child(
             row()
                 .w_full()
-                .px(8.0)
+                .px(10.0)
                 .gap(8.0)
                 .center_y()
                 .child(icon(&MITSURO_HEX_MARK, 14.0).color(m.brass))
@@ -229,23 +229,26 @@ fn build_nav_item(
         .key(format!("settings-tab-{}", section.label()))
         .role("button")
         .label(section.label())
-        .h(34.0)
-        .px(10.0)
-        .radius(9.0)
-        .gap(10.0)
+        .h(38.0)
+        .px(12.0)
+        .radius(11.0)
+        .gap(12.0)
         .center_y()
         .fill(if active {
             m.surface_elevated
         } else {
             Color::TRANSPARENT
         })
-        .border(1.0, if active { m.border } else { Color::TRANSPARENT })
         .hover(k.c.hover)
         .hit()
         .on_press(move |s: &mut MitsuroUiState| {
             s.settings_section = section;
         })
-        .child(icon(glyph, 15.0).color(if active { m.pulse } else { m.muted_foreground }))
+        .child(icon(glyph, 16.0).color(if active {
+            m.foreground
+        } else {
+            m.muted_foreground
+        }))
         .child(
             text(section.label())
                 .font(if active { k.ty.ui_medium } else { k.ty.ui })
@@ -275,9 +278,14 @@ fn section_icon(section: SettingsSection) -> &'static rune::Icon {
     }
 }
 
-fn build_section_content(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+fn build_section_content(
+    s: &MitsuroUiState,
+    k: &Kit,
+    m: MitsuroTokens,
+    metrics: LayoutMetrics,
+) -> El {
     match s.settings_section {
-        SettingsSection::Appearance => build_appearance_section(s, k, m),
+        SettingsSection::Appearance => build_appearance_section(s, k, m, metrics),
         SettingsSection::Chat => build_chat_section(s, k, m),
         SettingsSection::Connection => build_connection_section(s, k, m),
         SettingsSection::Providers => build_providers_section(s, k, m),
@@ -299,16 +307,14 @@ fn section_header(
     k: &Kit,
     m: MitsuroTokens,
 ) -> El {
+    let base = k.ty.body.size;
+    let title_style = rune::TextStyle::new((base * 1.42).round(), 620.0).lh((base * 1.75).round());
     let mut top = row().w_full().gap(12.0).center_y().child(
         col()
             .grow(1.0)
             .min_w(0.0)
             .gap(4.0)
-            .child(
-                text(title)
-                    .font(TextStyle::new(22.0, 620.0))
-                    .color(m.foreground),
-            )
+            .child(text(title).font(title_style).color(m.foreground))
             .child(
                 text(subtitle)
                     .font(k.ty.ui)
@@ -324,17 +330,15 @@ fn section_header(
 
 fn group_label(label: &'static str, m: MitsuroTokens) -> El {
     text(label)
-        .font(TextStyle::new(12.0, 600.0))
+        .font(rune::TextStyle::new(13.0, 540.0))
         .color(m.muted_foreground)
         .px(4.0)
 }
 
+/// Cardless settings row group matching Mobile's X-style rhythm: rows sit
+/// directly on the canvas separated only by whisper-quiet inset hairlines.
 fn setting_group(rows: Vec<El>, m: MitsuroTokens) -> El {
-    let mut container = col()
-        .w_full()
-        .radius(14.0)
-        .fill(m.surface)
-        .border(1.0, m.border);
+    let mut container = col().w_full();
 
     let count = rows.len();
     for (idx, item) in rows.into_iter().enumerate() {
@@ -355,7 +359,7 @@ fn setting_row(
 ) -> El {
     row()
         .w_full()
-        .px(18.0)
+        .px(4.0)
         .py(15.0)
         .gap(20.0)
         .center_y()
@@ -379,9 +383,8 @@ fn segmented_track(items: Vec<El>, m: MitsuroTokens) -> El {
     let mut track = row()
         .px(3.0)
         .py(3.0)
-        .radius(10.0)
-        .fill(m.background)
-        .border(1.0, m.border)
+        .radius(999.0)
+        .fill(m.surface)
         .gap(2.0)
         .center_y();
     for item in items {
@@ -398,30 +401,63 @@ fn segment_btn(
     m: MitsuroTokens,
     on_press: impl Fn(&mut MitsuroUiState) + 'static,
 ) -> El {
+    let h = (26.0 * (k.ty.ui.size / 14.0)).clamp(28.0, 36.0).round();
     row()
         .key(key.into())
         .role("button")
         .label(label)
-        .h(28.0)
-        .px(11.0)
-        .radius(7.0)
+        .h(h)
+        .px(12.0)
+        .radius(999.0)
         .center()
         .fill(if active {
             m.surface_strong
         } else {
             Color::TRANSPARENT
         })
-        .border(
-            1.0,
-            if active {
-                m.glass_border_light
-            } else {
-                Color::TRANSPARENT
-            },
-        )
         .hover(k.c.hover)
         .hit()
         .on_press(on_press)
+        .child(
+            text(label)
+                .font(if active {
+                    k.ty.text_small_medium
+                } else {
+                    k.ty.text_small
+                })
+                .color(if active {
+                    m.foreground
+                } else {
+                    m.muted_foreground
+                }),
+        )
+}
+
+fn segment_btn_tx(
+    key: impl Into<String>,
+    label: &'static str,
+    active: bool,
+    k: &Kit,
+    m: MitsuroTokens,
+    on_press: impl Fn(&mut MitsuroUiState, &mut Tx) + 'static,
+) -> El {
+    let h = (26.0 * (k.ty.ui.size / 14.0)).clamp(28.0, 36.0).round();
+    row()
+        .key(key.into())
+        .role("button")
+        .label(label)
+        .h(h)
+        .px(12.0)
+        .radius(999.0)
+        .center()
+        .fill(if active {
+            m.surface_strong
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(k.c.hover)
+        .hit()
+        .on_press_tx(on_press)
         .child(
             text(label)
                 .font(if active {
@@ -441,7 +477,12 @@ fn segment_btn(
 // Sections
 // ---------------------------------------------------------------------------
 
-fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+fn build_appearance_section(
+    s: &MitsuroUiState,
+    k: &Kit,
+    m: MitsuroTokens,
+    metrics: LayoutMetrics,
+) -> El {
     let theme_seg = segmented_track(
         vec![
             segment_btn(
@@ -450,7 +491,10 @@ fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                 s.dark_override == Some(true),
                 k,
                 m,
-                |s| s.dark_override = Some(true),
+                |s| {
+                    s.dark_override = Some(true);
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
             ),
             segment_btn(
                 "settings-theme-light",
@@ -458,7 +502,10 @@ fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                 s.dark_override == Some(false),
                 k,
                 m,
-                |s| s.dark_override = Some(false),
+                |s| {
+                    s.dark_override = Some(false);
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
             ),
             segment_btn(
                 "settings-theme-system",
@@ -466,7 +513,10 @@ fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                 s.dark_override.is_none(),
                 k,
                 m,
-                |s| s.dark_override = None,
+                |s| {
+                    s.dark_override = None;
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
             ),
         ],
         m,
@@ -475,12 +525,28 @@ fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
     let scale_seg = segmented_track(
         vec![
             segment_btn(
+                "settings-scale-Auto",
+                "Auto",
+                s.ui_scale == UiScale::Auto,
+                k,
+                m,
+                |s| {
+                    s.ui_scale = UiScale::Auto;
+                    s.zoom_steps = 0;
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
+            ),
+            segment_btn(
                 "settings-scale-Standard",
                 "Standard",
                 s.ui_scale == UiScale::Standard,
                 k,
                 m,
-                |s| s.ui_scale = UiScale::Standard,
+                |s| {
+                    s.ui_scale = UiScale::Standard;
+                    s.zoom_steps = 0;
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
             ),
             segment_btn(
                 "settings-scale-Comfortable",
@@ -488,7 +554,11 @@ fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                 s.ui_scale == UiScale::Comfortable,
                 k,
                 m,
-                |s| s.ui_scale = UiScale::Comfortable,
+                |s| {
+                    s.ui_scale = UiScale::Comfortable;
+                    s.zoom_steps = 0;
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
             ),
             segment_btn(
                 "settings-scale-Large",
@@ -496,9 +566,47 @@ fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                 s.ui_scale == UiScale::Large,
                 k,
                 m,
-                |s| s.ui_scale = UiScale::Large,
+                |s| {
+                    s.ui_scale = UiScale::Large;
+                    s.zoom_steps = 0;
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
+            ),
+            segment_btn(
+                "settings-scale-XL",
+                "XL",
+                s.ui_scale == UiScale::XLarge,
+                k,
+                m,
+                |s| {
+                    s.ui_scale = UiScale::XLarge;
+                    s.zoom_steps = 0;
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
             ),
         ],
+        m,
+    );
+
+    let font_seg = segmented_track(
+        FontPreset::ALL
+            .into_iter()
+            .map(|preset| {
+                segment_btn_tx(
+                    format!("settings-font-{}", preset.as_wire_str()),
+                    preset.label(),
+                    s.font_preset == preset,
+                    k,
+                    m,
+                    move |s, tx| {
+                        s.font_preset = preset;
+                        let (sans, mono) = preset.families();
+                        tx.set_font_families(sans, mono);
+                        s.emit(UiCommand::SaveUiPrefs);
+                    },
+                )
+            })
+            .collect(),
         m,
     );
 
@@ -510,7 +618,10 @@ fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                 !s.liquid_glass_enabled,
                 k,
                 m,
-                |s| s.liquid_glass_enabled = false,
+                |s| {
+                    s.liquid_glass_enabled = false;
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
             ),
             segment_btn(
                 "settings-glass-on",
@@ -518,18 +629,28 @@ fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                 s.liquid_glass_enabled,
                 k,
                 m,
-                |s| s.liquid_glass_enabled = true,
+                |s| {
+                    s.liquid_glass_enabled = true;
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
             ),
         ],
         m,
     );
+
+    let scale_pct = (metrics.scale * 100.0).round() as i32;
+    let zoom_note = if s.zoom_steps != 0 {
+        format!("Active: {scale_pct}% (Ctrl+0 resets zoom)")
+    } else {
+        format!("Adapts automatically to screen size · Active {scale_pct}% (Ctrl+/- to fine-tune)")
+    };
 
     col()
         .w_full()
         .gap(18.0)
         .child(section_header(
             "Appearance",
-            "Customize theme, interface density, and Mitsuro WGSL glass rendering.",
+            "Customize theme, screen-adaptive typography, and Mitsuro WGSL glass rendering.",
             None,
             k,
             m,
@@ -538,7 +659,7 @@ fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
             col()
                 .w_full()
                 .gap(8.0)
-                .child(group_label("DISPLAY & OPTICS", m))
+                .child(group_label("Display & typography", m))
                 .child(setting_group(
                     vec![
                         setting_row(
@@ -548,10 +669,34 @@ fn build_appearance_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                             k,
                             m,
                         ),
+                        row()
+                            .w_full()
+                            .px(4.0)
+                            .py(15.0)
+                            .gap(20.0)
+                            .center_y()
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(3.0)
+                                    .child(
+                                        text("Interface scale")
+                                            .font(k.ty.ui_medium)
+                                            .color(m.foreground),
+                                    )
+                                    .child(
+                                        text(zoom_note)
+                                            .font(k.ty.text_small)
+                                            .color(m.muted_foreground)
+                                            .wrap(),
+                                    ),
+                            )
+                            .child(scale_seg),
                         setting_row(
-                            "Interface scale",
-                            "Adjust text and control density across the workspace.",
-                            scale_seg,
+                            "Typography",
+                            "Crisp UI sans paired with dedicated monospace for code, diffs, and logs.",
+                            font_seg,
                             k,
                             m,
                         ),
@@ -577,7 +722,10 @@ fn build_chat_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 s.tool_visibility == ToolVisibilityMode::Compact,
                 k,
                 m,
-                |s| s.tool_visibility = ToolVisibilityMode::Compact,
+                |s| {
+                    s.tool_visibility = ToolVisibilityMode::Compact;
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
             ),
             segment_btn(
                 "settings-tools-Expanded",
@@ -585,7 +733,10 @@ fn build_chat_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 s.tool_visibility == ToolVisibilityMode::Expanded,
                 k,
                 m,
-                |s| s.tool_visibility = ToolVisibilityMode::Expanded,
+                |s| {
+                    s.tool_visibility = ToolVisibilityMode::Expanded;
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
             ),
             segment_btn(
                 "settings-tools-Zen",
@@ -593,7 +744,10 @@ fn build_chat_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 s.tool_visibility == ToolVisibilityMode::Zen,
                 k,
                 m,
-                |s| s.tool_visibility = ToolVisibilityMode::Zen,
+                |s| {
+                    s.tool_visibility = ToolVisibilityMode::Zen;
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
             ),
         ],
         m,
@@ -607,7 +761,10 @@ fn build_chat_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 s.follow_up_mode == FollowUpMode::Queue,
                 k,
                 m,
-                |s| s.follow_up_mode = FollowUpMode::Queue,
+                |s| {
+                    s.follow_up_mode = FollowUpMode::Queue;
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
             ),
             segment_btn(
                 "settings-followup-Steer",
@@ -615,7 +772,10 @@ fn build_chat_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 s.follow_up_mode == FollowUpMode::Steer,
                 k,
                 m,
-                |s| s.follow_up_mode = FollowUpMode::Steer,
+                |s| {
+                    s.follow_up_mode = FollowUpMode::Steer;
+                    s.emit(UiCommand::SaveUiPrefs);
+                },
             ),
         ],
         m,
@@ -699,7 +859,7 @@ fn build_chat_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
             col()
                 .w_full()
                 .gap(8.0)
-                .child(group_label("TRANSCRIPT", m))
+                .child(group_label("Transcript", m))
                 .child(setting_group(
                     vec![
                         setting_row(
@@ -724,7 +884,7 @@ fn build_chat_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
             col()
                 .w_full()
                 .gap(8.0)
-                .child(group_label("AGENT DEFAULTS", m))
+                .child(group_label("Agent defaults", m))
                 .child(setting_group(
                     vec![
                         setting_row(
@@ -1114,12 +1274,11 @@ fn compact_copy_pill(
         .role("button")
         .label(label)
         .h(30.0)
-        .px(10.0)
-        .radius(8.0)
+        .px(12.0)
+        .radius(999.0)
         .gap(6.0)
         .center_y()
         .fill(m.surface_elevated)
-        .border(1.0, m.border)
         .hover(k.c.hover)
         .hit()
         .on_press_tx(move |s: &mut MitsuroUiState, tx: &mut Tx| {
@@ -1544,9 +1703,8 @@ fn build_connection_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El
                         .w_full()
                         .px(12.0)
                         .py(9.0)
-                        .radius(9.0)
-                        .fill(m.background)
-                        .border(1.0, m.border)
+                        .radius(10.0)
+                        .fill(m.surface_elevated)
                         .child(
                             text(token_display)
                                 .font(k.ty.mono)
@@ -1668,7 +1826,6 @@ fn build_provider_row(
                 .radius(8.0)
                 .center()
                 .fill(m.surface_elevated)
-                .border(1.0, m.border)
                 .child(icon(provider_glyph, 15.0).color(if prov.configured {
                     m.foreground
                 } else {
@@ -2050,7 +2207,7 @@ fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El 
                 col()
                     .w_full()
                     .gap(8.0)
-                    .child(group_label("CLOUD PROVIDERS", m))
+                    .child(group_label("Cloud providers", m))
                     .child(setting_group(cloud_rows, m)),
             );
         }
@@ -2059,7 +2216,7 @@ fn build_providers_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El 
                 col()
                     .w_full()
                     .gap(8.0)
-                    .child(group_label("LOCAL & SELF-HOSTED", m))
+                    .child(group_label("Local & self-hosted", m))
                     .child(setting_group(local_rows, m)),
             );
         }
@@ -2298,8 +2455,12 @@ fn build_about_section(k: &Kit, m: MitsuroTokens) -> El {
         ("Toggle Tasks / Schedules / Git inspector", "Ctrl / Cmd + I"),
         ("Open or close Settings", "Ctrl / Cmd + ,"),
         ("Toggle Model picker in message bar", "Ctrl / Cmd + M"),
+        (
+            "Zoom text larger / smaller / reset",
+            "Ctrl / Cmd + = / - / 0",
+        ),
         ("Send message / insert newline", "Enter / Shift + Enter"),
-        ("Close popover or cancel active stream", "Escape"),
+        ("Close popover, subagent, or cancel stream", "Escape"),
     ];
 
     let shortcut_rows: Vec<El> = shortcuts
@@ -2355,14 +2516,14 @@ fn build_about_section(k: &Kit, m: MitsuroTokens) -> El {
             col()
                 .w_full()
                 .gap(8.0)
-                .child(group_label("KEYBOARD SHORTCUTS", m))
+                .child(group_label("Keyboard shortcuts", m))
                 .child(setting_group(shortcut_rows, m)),
         )
         .child(
             col()
                 .w_full()
                 .gap(8.0)
-                .child(group_label("APPLICATION", m))
+                .child(group_label("Application", m))
                 .child(setting_group(vec![about_row], m)),
         )
 }

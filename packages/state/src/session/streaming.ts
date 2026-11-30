@@ -18,10 +18,12 @@ import {
 	createDelegatedArtifactState,
 	formatToolOutputForDisplay,
 	mergeDelegatedArtifactState,
+	parseBackgroundProcessCompletionText,
 	parseChildCompletionText,
 	parseDelegatedArtifactState,
 	resolveDelegatedKind,
 	settleBackgroundAgentInMessages,
+	settleBackgroundProcessInMessages,
 } from "./delegated";
 import {
 	createChatMessageId,
@@ -939,6 +941,17 @@ export function createStreamCallbacks(
 					};
 				});
 				onChildAgentsChanged?.();
+				return;
+			}
+			const processCompletion = parseBackgroundProcessCompletionText(message);
+			if (processCompletion) {
+				set((state) => {
+					const settledMessages = settleBackgroundProcessInMessages(
+						state.messages,
+						processCompletion,
+					);
+					return settledMessages !== state.messages ? { messages: settledMessages } : {};
+				});
 				return;
 			}
 			const id = pendingId

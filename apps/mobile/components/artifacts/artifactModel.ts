@@ -74,7 +74,30 @@ const EXTENSION_LANGUAGE_MAP: Record<string, string> = {
   hpp: "cpp",
 };
 
-export function parseWorkspaceFileLink(rawUrl: string): string | null {
+const WORKSPACE_IMAGE_EXTENSIONS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "avif",
+  "bmp",
+  "ico",
+]);
+
+export function isWorkspaceImagePath(filePath: string): boolean {
+  const withoutQueryOrHash = filePath.trim().split(/[?#]/, 1)[0] ?? "";
+  const dot = withoutQueryOrHash.lastIndexOf(".");
+  if (dot <= 0 || dot === withoutQueryOrHash.length - 1) return false;
+  return WORKSPACE_IMAGE_EXTENSIONS.has(
+    withoutQueryOrHash.slice(dot + 1).toLowerCase(),
+  );
+}
+
+export function parseWorkspaceFileLink(
+  rawUrl: string,
+  workingDir?: string | null,
+): string | null {
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
 
@@ -97,6 +120,34 @@ export function parseWorkspaceFileLink(rawUrl: string): string | null {
     } else {
       return null;
     }
+  } else if (workingDir && workingDir.trim().length > 0) {
+    // Resolve clean relative workspace links like `reviews/v0.40-resume/README.md`
+    // or `./field-views.jpg` against the active session's working directory.
+    if (
+      /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ||
+      trimmed.startsWith("//") ||
+      trimmed.startsWith("#")
+    ) {
+      return null;
+    }
+    const cleanRel = trimmed.split(/[?#]/, 1)[0] ?? "";
+    if (!cleanRel) return null;
+    let decodedRel: string;
+    try {
+      decodedRel = decodeURIComponent(cleanRel);
+    } catch {
+      decodedRel = cleanRel;
+    }
+    if (decodedRel.startsWith("/")) {
+      return decodedRel;
+    }
+    const normalizedRel = decodedRel.replace(/^\.\//, "");
+    const segments = normalizedRel.split("/").filter(Boolean);
+    if (segments.length === 0 || segments.some((seg) => seg === "..")) {
+      return null;
+    }
+    const base = workingDir.trim().replace(/\/+$/, "");
+    return `${base}/${segments.join("/")}`;
   } else {
     return null;
   }

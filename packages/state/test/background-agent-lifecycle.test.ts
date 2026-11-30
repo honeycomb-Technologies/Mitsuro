@@ -182,3 +182,62 @@ Deno.test("processStoredMessages ignores internal pending_user wake rows", () =>
   assertEquals(messages.length, 2, "pending_user wake row must not appear in transcript");
   assertEquals(messages[1]?.content, "Smoke test passed.", "final assistant reply remains intact");
 });
+
+Deno.test("processStoredMessages suppresses promoted [BACKGROUND PROCESS COMPLETE] user wakes and settles matching bash call", () => {
+  const messages = processStoredMessages([
+    {
+      role: "user",
+      content: [{ type: "text", text: "Audit the game" }],
+    },
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "tool_use",
+          id: "call-bash-bg",
+          name: "bash",
+          input: { command: "godot --headless --script probe.gd", run_in_background: true },
+        },
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "call-bash-bg",
+          output: JSON.stringify({
+            is_error: false,
+            result: { process_id: "proc-999", message: "Process started in background" },
+          }),
+        },
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: "[BACKGROUND PROCESS COMPLETE]\nprocess_id: proc-999\nstatus: completed exit_code=0 duration_ms=1141\ncommand: /usr/bin/bwrap --die-with-parent ...\noutput_preview:\nPROBE PASS\n\nContinue from this result.",
+        },
+      ],
+    },
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "Audit complete." }],
+    },
+  ]);
+
+  const userMessages = messages.filter((m) => m.role === "user");
+  assertEquals(
+    userMessages.length,
+    1,
+    "promoted [BACKGROUND PROCESS COMPLETE] must never appear as a user chat bubble",
+  );
+  assertEquals(userMessages[0]?.content, "Audit the game", "original prompt remains");
+
+  const bashCall = messages
+    .flatMap((m) => m.toolCalls ?? [])
+    .find((tc) => tc.id === "call-bash-bg");
+  assertEquals(bashCall?.status, "success", "matching bash call settles cleanly");
+});

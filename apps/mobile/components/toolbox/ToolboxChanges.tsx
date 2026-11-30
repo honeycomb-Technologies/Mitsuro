@@ -21,11 +21,13 @@ import { ToolDiffViewer } from "../chat/ToolDiffViewer";
 interface ToolboxChangesProps {
   visible: boolean;
   projectDirectory?: string | null;
+  hideTitle?: boolean;
 }
 
 export function ToolboxChanges({
   visible,
   projectDirectory,
+  hideTitle = false,
 }: ToolboxChangesProps) {
   const { client } = useConnection();
   const { theme } = useThemeContext();
@@ -134,7 +136,9 @@ export function ToolboxChanges({
     >
       <View style={styles.headingRow}>
         <View style={styles.headingCopy}>
-          <Text style={[styles.title, { color: t.foreground }]}>Changes</Text>
+          {!hideTitle ? (
+            <Text style={[styles.title, { color: t.foreground }]}>Changes</Text>
+          ) : null}
           <Text
             numberOfLines={2}
             style={[styles.subtitle, { color: t.mutedForeground }]}

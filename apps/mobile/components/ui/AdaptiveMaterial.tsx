@@ -1,4 +1,11 @@
 import {
+  GlassView,
+  type GlassViewProps,
+  isGlassEffectAPIAvailable,
+  isLiquidGlassAvailable,
+} from "expo-glass-effect";
+import {
+  type ComponentType,
   createContext,
   memo,
   type ReactNode,
@@ -29,10 +36,21 @@ import {
   resolveAdaptiveMaterialBlurIntensity,
   resolveAdaptiveMaterialMode,
   resolveAdaptiveMaterialOverlayColor,
+  resolveLiquidGlassTintColor,
   type AdaptiveMaterialTone,
 } from "./adaptiveMaterialPolicy";
 
 const platform = Platform.OS;
+const glassApiAvailable =
+  platform === "ios" && isGlassEffectAPIAvailable();
+const liquidGlassAvailable =
+  platform === "ios" && isLiquidGlassAvailable();
+
+// expo-glass-effect binds a native `borderRadius` prop on iOS GlassView
+// so Apple's UIGlassEffect clips and samples its corners natively.
+const NativeGlassView = GlassView as ComponentType<
+  GlassViewProps & { borderRadius?: number }
+>;
 
 function toNativeColor(color: string | undefined): number | undefined {
   if (!color) return undefined;
@@ -153,10 +171,13 @@ function AdaptiveMaterialComponent({
   fallbackColor,
   testID,
   active = true,
+  interactive = false,
   liquidGlassOnly = false,
+  respectMotionGate = false,
 }: AdaptiveMaterialProps) {
   const { theme } = useThemeContext();
   const reduceTransparency = useReduceTransparency();
+  const motionSafe = useAdaptiveMaterialMotionSafe();
   const blurTarget = useAdaptiveMaterialBlurTarget();
   const t = theme.colors;
   const isDark = theme.scheme === "dark";
@@ -175,12 +196,21 @@ function AdaptiveMaterialComponent({
   const materialMode = resolveAdaptiveMaterialMode({
     platform,
     reduceTransparency,
-    glassApiAvailable: false,
-    liquidGlassAvailable: false,
+    glassApiAvailable,
+    liquidGlassAvailable,
   });
 
+  // Never sample an iOS native GlassView through an actively transformed
+  // ancestor; hold an identical solid endpoint until the motion gate clears.
+  const glassMotionSafe = !respectMotionGate || motionSafe;
   const resolvedMaterialMode =
-    liquidGlassOnly && !hasAndroidBackdropTarget ? "solid" : materialMode;
+    materialMode === "liquid-glass" && glassMotionSafe
+      ? "liquid-glass"
+      : materialMode === "liquid-glass"
+        ? "solid"
+        : liquidGlassOnly && !hasAndroidBackdropTarget
+          ? "solid"
+          : materialMode;
 
   const materialSurfaces = {
     glassBackground: t.glass.background,
@@ -198,6 +228,7 @@ function AdaptiveMaterialComponent({
     tone,
     materialSurfaces,
   );
+  const glassTintColor = resolveLiquidGlassTintColor(tone, materialSurfaces);
   const solidColor = fallbackColor ??
     (tone === "strong"
       ? t.surfaceStrong
@@ -212,6 +243,23 @@ function AdaptiveMaterialComponent({
   ];
 
   if (!active) return null;
+
+  if (resolvedMaterialMode === "liquid-glass") {
+    // Standard Apple iOS 26 UIGlassEffect: never stack a scrim over the native
+    // glass surface; tone tint provides the subtle readability layer.
+    return (
+      <NativeGlassView
+        testID={testID}
+        colorScheme={theme.scheme}
+        glassEffectStyle={tone === "strong" ? "regular" : "clear"}
+        tintColor={glassTintColor}
+        isInteractive={interactive}
+        borderRadius={borderRadius}
+        pointerEvents="none"
+        style={materialStyle}
+      />
+    );
+  }
 
   if (resolvedMaterialMode === "blur") {
     // Match Mitsuro Graphite Brass tokens (`rgba(14, 14, 17, ...)`): clear dark

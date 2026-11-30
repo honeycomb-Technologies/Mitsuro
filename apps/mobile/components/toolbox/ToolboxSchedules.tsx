@@ -9,23 +9,31 @@ import {
   View,
 } from "react-native";
 import {
+  CalendarClock,
   Pause,
   Play,
   Plus,
   RefreshCw,
   Trash2,
-  X,
 } from "lucide-react-native";
 import type { RecurrenceV1, Schedule } from "@mitsuro/api";
 
 import { useConnection } from "../../hooks/useConnection";
 import { useThemeContext } from "../../hooks/useTheme";
 import * as Haptics from "../../platform/haptics";
+import {
+  FocusDrawer,
+  ListRow,
+  PillButton,
+  SectionGroup,
+  TonalField,
+} from "../ui/primitives";
 
 interface ToolboxSchedulesProps {
   visible: boolean;
   projectDirectory?: string | null;
   onOpenSession?: (sessionId: string) => void;
+  hideTitle?: boolean;
 }
 
 type RecurrencePreset = "daily" | "weekdays";
@@ -69,17 +77,18 @@ export function ToolboxSchedules({
   visible,
   projectDirectory,
   onOpenSession,
+  hideTitle = false,
 }: ToolboxSchedulesProps) {
   const { client } = useConnection();
   const { theme } = useThemeContext();
   const t = theme.colors;
-  const g = theme.colors.glass;
 
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const [selectedSchedule, setSelectedSchedule] = useState<Schedule | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
   const [draftPrompt, setDraftPrompt] = useState("");
   const [draftTime, setDraftTime] = useState("09:00");
@@ -134,6 +143,7 @@ export function ToolboxSchedules({
         setSchedules((current) =>
           current.map((item) => (item.id === updated.id ? updated : item)),
         );
+        setSelectedSchedule((curr) => (curr?.id === updated.id ? updated : curr));
       } catch (error) {
         setMessage(
           error instanceof Error
@@ -160,6 +170,7 @@ export function ToolboxSchedules({
             item.id === result.schedule.id ? result.schedule : item,
           ),
         );
+        setSelectedSchedule(null);
         if (result.session_id && onOpenSession) {
           onOpenSession(result.session_id);
         } else {
@@ -189,6 +200,7 @@ export function ToolboxSchedules({
         setSchedules((current) =>
           current.filter((item) => item.id !== schedule.id),
         );
+        setSelectedSchedule(null);
       } catch (error) {
         setMessage(
           error instanceof Error
@@ -245,273 +257,225 @@ export function ToolboxSchedules({
     }
   }, [client, draftPreset, draftPrompt, draftTime, draftTitle, projectDirectory]);
 
+  const selectedPaused = selectedSchedule?.status === "paused";
+  const selectedBusy =
+    selectedSchedule !== null &&
+    (busyId === selectedSchedule.id ||
+      busyId === `run:${selectedSchedule.id}` ||
+      busyId === `delete:${selectedSchedule.id}`);
+
   return (
-    <ScrollView
-      style={styles.root}
-      contentContainerStyle={styles.content}
-      showsVerticalScrollIndicator={false}
-    >
-      <View style={styles.headerRow}>
-        <Text style={[styles.headerTitle, { color: t.foreground }]}>
-          Schedules
-        </Text>
-        <View style={styles.headerActions}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Refresh schedules"
-            onPress={() => void load()}
-            hitSlop={6}
-            style={styles.iconBtn}
+    <>
+      <ScrollView
+        style={styles.root}
+        contentContainerStyle={styles.content}
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={styles.headerRow}>
+          <Text
+            style={[
+              hideTitle ? styles.subtitleHeader : styles.headerTitle,
+              { color: hideTitle ? t.mutedForeground : t.foreground },
+            ]}
           >
-            <RefreshCw size={15} color={t.mutedForeground} strokeWidth={1.8} />
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={creating ? "Close new schedule" : "New schedule"}
-            onPress={() => setCreating((current) => !current)}
-            hitSlop={6}
-            style={styles.iconBtn}
-          >
-            {creating ? (
-              <X size={16} color={t.foreground} strokeWidth={1.9} />
-            ) : (
-              <Plus size={16} color={t.foreground} strokeWidth={1.9} />
-            )}
-          </Pressable>
+            {hideTitle ? "Recurring runs" : "Schedules"}
+          </Text>
+          <View style={styles.headerActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Refresh schedules"
+              onPress={() => void load()}
+              hitSlop={8}
+              style={({ pressed }) => [styles.iconBtn, pressed && styles.pressed]}
+            >
+              <RefreshCw size={17} color={t.mutedForeground} strokeWidth={1.8} />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="New schedule"
+              onPress={() => {
+                setMessage(null);
+                setCreating(true);
+              }}
+              hitSlop={8}
+              style={({ pressed }) => [styles.iconBtn, pressed && styles.pressed]}
+            >
+              <Plus size={19} color={t.foreground} strokeWidth={2} />
+            </Pressable>
+          </View>
         </View>
-      </View>
 
-      {message ? (
-        <Text style={[styles.message, { color: t.mutedForeground }]}>
-          {message}
-        </Text>
-      ) : null}
+        {message ? (
+          <Text style={[styles.message, { color: t.mutedForeground }]}>
+            {message}
+          </Text>
+        ) : null}
 
-      {creating ? (
-        <View
-          style={[
-            styles.card,
-            { borderColor: t.border, backgroundColor: g.background },
-          ]}
-        >
-          <Text style={[styles.formLabel, { color: t.mutedForeground }]}>
-            TITLE
-          </Text>
-          <TextInput
-            value={draftTitle}
-            onChangeText={setDraftTitle}
-            placeholder="Morning repo check"
-            placeholderTextColor={`${t.mutedForeground}70`}
-            style={[
-              styles.input,
-              { color: t.foreground, borderColor: t.border },
-            ]}
-          />
-          <Text style={[styles.formLabel, { color: t.mutedForeground }]}>
-            PROMPT
-          </Text>
-          <TextInput
-            value={draftPrompt}
-            onChangeText={setDraftPrompt}
-            placeholder="Check git status, tests, and open PRs…"
-            placeholderTextColor={`${t.mutedForeground}70`}
-            multiline
-            style={[
-              styles.input,
-              styles.promptInput,
-              { color: t.foreground, borderColor: t.border },
-            ]}
-          />
-          <View style={styles.formRow}>
-            {(["daily", "weekdays"] as const).map((preset) => {
-              const selected = draftPreset === preset;
+        {loading && schedules.length === 0 ? (
+          <View style={styles.center}>
+            <ActivityIndicator color={t.pulse} />
+          </View>
+        ) : schedules.length === 0 ? (
+          <View style={styles.emptyWrap}>
+            <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
+              No schedules yet.
+            </Text>
+          </View>
+        ) : (
+          <SectionGroup topSpacing="none">
+            {schedules.map((schedule, idx) => {
+              const statusColor =
+                schedule.status === "enabled"
+                  ? t.success
+                  : schedule.status === "paused"
+                    ? t.warning
+                    : t.mutedForeground;
               return (
-                <Pressable
-                  key={preset}
-                  onPress={() => setDraftPreset(preset)}
-                  style={[
-                    styles.presetChip,
-                    {
-                      borderColor: selected ? t.userMessage : t.border,
-                      backgroundColor: selected
-                        ? `${t.userMessage}20`
-                        : "transparent",
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.presetText,
-                      { color: selected ? t.foreground : t.mutedForeground },
-                    ]}
-                  >
-                    {preset === "daily" ? "Daily" : "Weekdays"}
-                  </Text>
-                </Pressable>
+                <ListRow
+                  key={schedule.id}
+                  title={schedule.title}
+                  subtitle={`${formatRecurrence(schedule.recurrence)} · ${formatNextFire(schedule.next_fire_at)}`}
+                  value={schedule.status}
+                  valueColor={statusColor}
+                  icon={
+                    <CalendarClock
+                      size={19}
+                      color={t.foreground}
+                      strokeWidth={1.8}
+                    />
+                  }
+                  chevron
+                  insetDivider={idx < schedules.length - 1}
+                  onPress={() => setSelectedSchedule(schedule)}
+                />
               );
             })}
+          </SectionGroup>
+        )}
+      </ScrollView>
+
+      <FocusDrawer
+        visible={creating}
+        title="New schedule"
+        subtitle="Run an automated prompt on a recurring schedule."
+        onClose={() => setCreating(false)}
+        footer={
+          <PillButton
+            label="Create schedule"
+            loading={busyId === "create"}
+            disabled={!draftTitle.trim() || !draftPrompt.trim()}
+            onPress={() => void handleCreate()}
+          />
+        }
+      >
+        <TonalField
+          label="Title"
+          value={draftTitle}
+          onChangeText={setDraftTitle}
+          placeholder="Morning repo check"
+          autoCapitalize="sentences"
+        />
+
+        <View style={styles.promptGroup}>
+          <Text style={[styles.fieldLabel, { color: t.mutedForeground }]}>
+            Prompt
+          </Text>
+          <View style={[styles.promptWrap, { backgroundColor: t.inputSurface }]}>
+            <TextInput
+              value={draftPrompt}
+              onChangeText={setDraftPrompt}
+              placeholder="Check git status, tests, and open PRs…"
+              placeholderTextColor={`${t.mutedForeground}80`}
+              multiline
+              style={[styles.promptInput, { color: t.foreground }]}
+            />
+          </View>
+        </View>
+
+        <View style={styles.presetRow}>
+          {(["daily", "weekdays"] as const).map((preset) => {
+            const selected = draftPreset === preset;
+            return (
+              <PillButton
+                key={preset}
+                label={preset === "daily" ? "Daily" : "Weekdays"}
+                variant={selected ? "primary" : "secondary"}
+                compact
+                onPress={() => setDraftPreset(preset)}
+              />
+            );
+          })}
+          <View style={[styles.timeWrap, { backgroundColor: t.inputSurface }]}>
             <TextInput
               value={draftTime}
               onChangeText={setDraftTime}
               placeholder="09:00"
-              placeholderTextColor={`${t.mutedForeground}70`}
-              style={[
-                styles.timeInput,
-                { color: t.foreground, borderColor: t.border },
-              ]}
+              placeholderTextColor={`${t.mutedForeground}80`}
+              style={[styles.timeInput, { color: t.foreground }]}
             />
           </View>
-          <Pressable
-            accessibilityRole="button"
-            disabled={busyId === "create"}
-            onPress={() => void handleCreate()}
-            style={[
-              styles.createButton,
-              {
-                backgroundColor: t.userMessage,
-                opacity: busyId === "create" ? 0.6 : 1,
-              },
-            ]}
-          >
-            <Text style={[styles.createButtonText, { color: t.onAccent }]}>
-              {busyId === "create" ? "Saving…" : "Create Schedule"}
-            </Text>
-          </Pressable>
         </View>
-      ) : null}
+      </FocusDrawer>
 
-      {loading && schedules.length === 0 ? (
-        <View style={styles.center}>
-          <ActivityIndicator color={t.thinking} />
-        </View>
-      ) : schedules.length === 0 ? (
-        <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
-          No schedules yet.
-        </Text>
-      ) : (
-        schedules.map((schedule) => {
-          const paused = schedule.status === "paused";
-          const statusColor =
-            schedule.status === "enabled"
-              ? t.success
-              : schedule.status === "paused"
-                ? t.warning
-                : t.mutedForeground;
-          const busy =
-            busyId === schedule.id ||
-            busyId === `run:${schedule.id}` ||
-            busyId === `delete:${schedule.id}`;
-
-          return (
-            <View
-              key={schedule.id}
-              style={[
-                styles.card,
-                { borderColor: t.border, backgroundColor: t.card },
-              ]}
-            >
-              <View style={styles.cardTop}>
-                <View style={styles.cardCopy}>
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.cardTitle, { color: t.foreground }]}
-                  >
-                    {schedule.title}
-                  </Text>
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.cardMeta, { color: t.mutedForeground }]}
-                  >
-                    {formatRecurrence(schedule.recurrence)} ·{" "}
-                    {formatNextFire(schedule.next_fire_at)}
-                  </Text>
-                </View>
-                <Text style={[styles.statusBadge, { color: statusColor }]}>
-                  {schedule.status}
-                </Text>
-              </View>
-
-              <Text
-                numberOfLines={2}
-                style={[styles.cardPrompt, { color: t.mutedForeground }]}
-              >
-                {schedule.prompt}
-              </Text>
-
-              {schedule.last_error ? (
-                <Text
-                  numberOfLines={2}
-                  style={[styles.errorText, { color: t.error }]}
-                >
-                  {schedule.last_error}
-                </Text>
-              ) : null}
-
-              <View style={styles.cardActions}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Run ${schedule.title} now`}
-                  disabled={busy}
-                  onPress={() => void handleRunNow(schedule)}
-                  style={[styles.actionBtn, { borderColor: t.border }]}
-                >
-                  <Play size={13} color={t.foreground} strokeWidth={2} />
-                  <Text style={[styles.actionLabel, { color: t.foreground }]}>
-                    Run
-                  </Text>
-                </Pressable>
-
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={
-                    paused
-                      ? `Resume ${schedule.title}`
-                      : `Pause ${schedule.title}`
-                  }
-                  disabled={busy}
-                  onPress={() => void handleTogglePause(schedule)}
-                  style={[styles.actionBtn, { borderColor: t.border }]}
-                >
-                  {paused ? (
-                    <Play size={13} color={t.success} strokeWidth={2} />
+      <FocusDrawer
+        visible={Boolean(selectedSchedule)}
+        title={selectedSchedule?.title ?? "Schedule"}
+        subtitle={
+          selectedSchedule
+            ? `${formatRecurrence(selectedSchedule.recurrence)} · ${formatNextFire(selectedSchedule.next_fire_at)}`
+            : undefined
+        }
+        onClose={() => setSelectedSchedule(null)}
+        footer={
+          selectedSchedule ? (
+            <View style={styles.drawerActions}>
+              <PillButton
+                label="Run now"
+                icon={<Play size={15} color={t.ctaForeground} strokeWidth={2} />}
+                loading={busyId === `run:${selectedSchedule.id}`}
+                disabled={selectedBusy}
+                onPress={() => void handleRunNow(selectedSchedule)}
+              />
+              <PillButton
+                label={selectedPaused ? "Resume schedule" : "Pause schedule"}
+                variant="secondary"
+                icon={
+                  selectedPaused ? (
+                    <Play size={15} color={t.foreground} strokeWidth={1.9} />
                   ) : (
-                    <Pause size={13} color={t.warning} strokeWidth={2} />
-                  )}
-                  <Text style={[styles.actionLabel, { color: t.foreground }]}>
-                    {paused ? "Resume" : "Pause"}
-                  </Text>
-                </Pressable>
-
-                {schedule.last_session_id && onOpenSession ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Open latest run for ${schedule.title}`}
-                    onPress={() => onOpenSession(schedule.last_session_id!)}
-                    style={[styles.actionBtn, { borderColor: t.border }]}
-                  >
-                    <Text style={[styles.actionLabel, { color: t.thinking }]}>
-                      Last run
-                    </Text>
-                  </Pressable>
-                ) : null}
-
-                <View style={styles.spacer} />
-
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Delete ${schedule.title}`}
-                  disabled={busy}
-                  onPress={() => void handleDelete(schedule)}
-                  style={[styles.iconBtn, { borderColor: t.border }]}
-                >
-                  <Trash2 size={14} color={t.error} strokeWidth={1.8} />
-                </Pressable>
-              </View>
+                    <Pause size={15} color={t.foreground} strokeWidth={1.9} />
+                  )
+                }
+                loading={busyId === selectedSchedule.id}
+                disabled={selectedBusy}
+                onPress={() => void handleTogglePause(selectedSchedule)}
+              />
+              <PillButton
+                label="Delete schedule"
+                variant="destructive"
+                icon={<Trash2 size={15} color={t.error} strokeWidth={1.9} />}
+                loading={busyId === `delete:${selectedSchedule.id}`}
+                disabled={selectedBusy}
+                onPress={() => void handleDelete(selectedSchedule)}
+              />
             </View>
-          );
-        })
-      )}
-    </ScrollView>
+          ) : null
+        }
+      >
+        {selectedSchedule ? (
+          <>
+            <Text style={[styles.promptPreview, { color: t.foreground }]}>
+              {selectedSchedule.prompt}
+            </Text>
+            {selectedSchedule.last_error ? (
+              <Text style={[styles.errorText, { color: t.error }]}>
+                {selectedSchedule.last_error}
+              </Text>
+            ) : null}
+          </>
+        ) : null}
+      </FocusDrawer>
+    </>
   );
 }
 
@@ -520,163 +484,104 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   content: {
-    paddingHorizontal: 14,
-    paddingTop: 12,
-    paddingBottom: 24,
-    gap: 10,
+    paddingTop: 6,
+    paddingBottom: 32,
   },
   headerRow: {
+    paddingHorizontal: 20,
+    paddingBottom: 8,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
   },
-  headerTitleWrap: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
   headerTitle: {
-    fontSize: 15,
-    fontWeight: "700",
+    fontSize: 19,
+    fontWeight: "600",
+    letterSpacing: -0.2,
+  },
+  subtitleHeader: {
+    fontSize: 13,
+    fontWeight: "500",
   },
   headerActions: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 10,
   },
   iconBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 9,
-    borderWidth: StyleSheet.hairlineWidth,
+    width: 34,
+    height: 34,
+    borderRadius: 999,
     alignItems: "center",
     justifyContent: "center",
   },
+  pressed: {
+    opacity: 0.65,
+  },
   message: {
-    fontSize: 12,
-    lineHeight: 17,
+    paddingHorizontal: 20,
+    paddingBottom: 8,
+    fontSize: 13,
+    lineHeight: 18,
   },
   center: {
     paddingVertical: 32,
     alignItems: "center",
   },
+  emptyWrap: {
+    paddingHorizontal: 20,
+    paddingVertical: 14,
+  },
   emptyText: {
-    fontSize: 13,
-    lineHeight: 19,
-    textAlign: "center",
-    marginTop: 28,
-    paddingHorizontal: 16,
-  },
-  card: {
-    borderRadius: 14,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: 12,
-    gap: 8,
-  },
-  cardTop: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    gap: 8,
-  },
-  cardCopy: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2,
-  },
-  cardTitle: {
     fontSize: 14,
-    fontWeight: "600",
   },
-  cardMeta: {
-    fontSize: 11,
-    lineHeight: 15,
+  promptGroup: {
+    gap: 7,
   },
-  statusBadge: {
-    fontSize: 11,
-    fontWeight: "600",
-    textTransform: "capitalize",
-  },
-  cardPrompt: {
-    fontSize: 12,
-    lineHeight: 17,
-  },
-  errorText: {
-    fontSize: 11,
-    lineHeight: 15,
-  },
-  cardActions: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingTop: 2,
-  },
-  actionBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    height: 30,
-    paddingHorizontal: 10,
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  actionLabel: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  spacer: {
-    flex: 1,
-  },
-  formLabel: {
-    fontSize: 10,
-    fontWeight: "700",
-    letterSpacing: 0.6,
-  },
-  input: {
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
+  fieldLabel: {
     fontSize: 13,
+    lineHeight: 18,
+    fontWeight: "500",
+    paddingLeft: 2,
+  },
+  promptWrap: {
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    minHeight: 92,
   },
   promptInput: {
-    minHeight: 68,
+    fontSize: 15,
+    lineHeight: 21,
     textAlignVertical: "top",
   },
-  formRow: {
+  presetRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
+    flexWrap: "wrap",
   },
-  presetChip: {
-    height: 32,
-    paddingHorizontal: 10,
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
-    alignItems: "center",
+  timeWrap: {
+    height: 36,
+    borderRadius: 999,
+    paddingHorizontal: 14,
     justifyContent: "center",
-  },
-  presetText: {
-    fontSize: 12,
-    fontWeight: "600",
+    minWidth: 82,
   },
   timeInput: {
-    width: 72,
-    height: 32,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 8,
-    paddingHorizontal: 8,
-    fontSize: 12,
+    fontSize: 14,
     textAlign: "center",
+    padding: 0,
   },
-  createButton: {
-    height: 36,
-    borderRadius: 10,
-    alignItems: "center",
-    justifyContent: "center",
-    marginTop: 2,
+  drawerActions: {
+    gap: 10,
   },
-  createButtonText: {
+  promptPreview: {
+    fontSize: 14.5,
+    lineHeight: 21,
+  },
+  errorText: {
     fontSize: 13,
-    fontWeight: "700",
+    lineHeight: 18,
   },
 });

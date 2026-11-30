@@ -1,269 +1,188 @@
-import { colors } from '@mitsuro/ui';
 import { StyleSheet } from "react-native";
 
 export const styles = StyleSheet.create({
-  content: {
-    paddingHorizontal: 14,
-    paddingBottom: 32,
-    gap: 8,
+  root: {
+    flex: 1,
   },
-  header: {
+  scroll: {
+    flex: 1,
+  },
+  scrollContent: {
+    paddingBottom: 40,
+  },
+  footerStamp: {
+    paddingTop: 32,
+    paddingBottom: 24,
+    paddingHorizontal: 20,
+    alignItems: "center",
+  },
+  footerStampText: {
+    fontSize: 12.5,
+    lineHeight: 18,
+    opacity: 0.65,
+  },
+  loadingWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 20,
+    paddingVertical: 18,
+  },
+  loadingText: {
+    fontSize: 14.5,
+  },
+  emptyWrap: {
+    paddingHorizontal: 20,
+    paddingVertical: 16,
+  },
+  emptyText: {
+    fontSize: 14.5,
+    lineHeight: 21,
+  },
+  statusDot: {
+    width: 9,
+    height: 9,
+    borderRadius: 999,
+  },
+  hairlineBlock: {
+    height: StyleSheet.hairlineWidth,
+    marginHorizontal: 20,
+    marginVertical: 8,
+  },
+  skillsSectionHeader: {
+    paddingHorizontal: 20,
+    paddingBottom: 6,
+  },
+  skillsSectionHeaderCompact: {
+    paddingTop: 12,
+  },
+  skillsSectionHeaderRegular: {
+    paddingTop: 24,
+  },
+  skillsSectionHeaderText: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: "600",
+    letterSpacing: 0.1,
+  },
+  drawerActions: {
+    gap: 10,
+  },
+  drawerMeta: {
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  oauthCodeBox: {
+    borderRadius: 14,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    alignItems: "center",
+    gap: 4,
+  },
+  oauthCodeValue: {
+    fontSize: 22,
+    fontWeight: "700",
+    letterSpacing: 2,
+  },
+  qrPad: {
+    alignSelf: "center",
+    backgroundColor: "#ffffff",
+    padding: 14,
+    borderRadius: 20,
+  },
+  qrCaption: {
+    fontSize: 13,
+    textAlign: "center",
+  },
+  approvalBlock: {
+    marginHorizontal: 20,
+    marginTop: 8,
+    marginBottom: 8,
+    borderRadius: 18,
+    padding: 16,
+    gap: 10,
+  },
+  approvalCode: {
+    fontSize: 26,
+    fontWeight: "700",
+    letterSpacing: 3,
+  },
+  approvalRow: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 4,
+  },
+  // Wide / Unfolded Fold 2-column split (borderless tonal separation)
+  wideRoot: {
+    flex: 1,
+    flexDirection: "row",
+    minWidth: 0,
+    minHeight: 0,
+  },
+  wideRail: {
+    width: 268,
+    flexShrink: 0,
+    paddingTop: 6,
+    borderRightWidth: StyleSheet.hairlineWidth,
+  },
+  wideDetailSkillsHost: {
+    flex: 1,
+    width: "100%",
+    maxWidth: 676,
+    alignSelf: "center",
+    paddingHorizontal: 28,
+  },
+  wideDetailSkillsContent: {
+    paddingTop: 22,
+    paddingBottom: 48,
+  },
+  wideRailList: {
+    paddingHorizontal: 10,
+    paddingBottom: 24,
+    gap: 2,
+  },
+  wideNavItem: {
+    height: 46,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+  wideNavTitle: {
+    flex: 1,
+    fontSize: 15,
+    fontWeight: "500",
+  },
+  wideNavValue: {
+    maxWidth: 88,
+    fontSize: 12.5,
+  },
+  wideDetailScroll: {
+    flex: 1,
+    minWidth: 0,
+  },
+  wideDetailContent: {
+    paddingHorizontal: 28,
+    paddingTop: 22,
+    paddingBottom: 48,
+    alignItems: "center",
+  },
+  wideDetailColumn: {
+    width: "100%",
+    maxWidth: 620,
+  },
+  wideDetailHeader: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 20,
-    paddingTop: 12,
-    paddingBottom: 10,
-    marginBottom: 4,
+    paddingBottom: 14,
   },
-  title: {
+  wideDetailHeading: {
     fontSize: 24,
-    fontWeight: "700",
-    letterSpacing: -0.5,
-  },
-  closeBtn: {
-    width: 34,
-    height: 34,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  sectionHeader: {
-    gap: 2,
-    marginTop: 4,
-  },
-  disclosure: {
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 12,
-    overflow: "hidden",
-  },
-  disclosureHeader: {
-    minHeight: 54,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    paddingHorizontal: 14,
-  },
-  disclosureTitle: {
-    flex: 1,
-    fontSize: 15,
+    lineHeight: 30,
     fontWeight: "600",
-  },
-  disclosureSummary: {
-    maxWidth: "42%",
-    fontSize: 12,
-    textTransform: "capitalize",
-  },
-  disclosureBody: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    padding: 10,
-  },
-  sectionTitle: {
-    fontSize: 14,
-    fontWeight: "600",
-  },
-  sectionSubtitle: {
-    fontSize: 12,
-    lineHeight: 18,
-  },
-  row: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-  },
-  rowContent: {
-    flex: 1,
-    gap: 2,
-  },
-  rowTitle: {
-    fontSize: 14,
-    fontWeight: "600",
-  },
-  rowSubtitle: {
-    fontSize: 11,
-    lineHeight: 16,
-  },
-  separator: {
-    height: StyleSheet.hairlineWidth,
-    marginVertical: 12,
-  },
-  actions: {
-    flexDirection: "row",
-    gap: 18,
-    flexWrap: "wrap",
-  },
-  actionBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  actionText: {
-    fontSize: 15,
-    fontWeight: "600",
-  },
-  connectForm: {
-    gap: 14,
-  },
-  inputWrap: {
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: 10,
-  },
-  inputLabel: {
-    fontSize: 11,
-    fontWeight: "600",
-    marginBottom: 6,
-  },
-  input: {
-    fontSize: 14,
-    padding: 0,
-  },
-  inlineInput: {
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 12,
-    paddingVertical: 12,
-  },
-  errorText: {
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  connectBtn: {
-    borderRadius: 10,
-    paddingVertical: 14,
-    alignItems: "center",
-  },
-  connectBtnText: {
-    color: colors.onAccent,
-    fontSize: 16,
-    fontWeight: "700",
-  },
-  schemeRow: {
-    flexDirection: "row",
-    gap: 10,
-    flexWrap: "wrap",
-  },
-  schemeBtn: {
-    minWidth: 110,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    paddingVertical: 10,
-    paddingHorizontal: 14,
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  schemeBtnText: {
-    fontSize: 14,
-    fontWeight: "600",
-  },
-  banner: {
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-  },
-  bannerText: {
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  loadingRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-  },
-  loadingText: {
-    fontSize: 14,
-  },
-  stack: {
-    gap: 0,
-  },
-  subsection: {
-    borderWidth: 0,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderRadius: 0,
-    paddingHorizontal: 4,
-    paddingVertical: 12,
-    gap: 8,
-  },
-  subsectionHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 12,
-  },
-  providerLogoBadge: {
-    width: 28,
-    height: 28,
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
-    alignItems: "center",
-    justifyContent: "center",
-    flexShrink: 0,
-  },
-  compactHeader: {
-    marginTop: 2,
-  },
-  pillRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    flexWrap: "wrap",
-  },
-  pill: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 8,
-  },
-  pillText: {
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  actionsWrap: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 8,
-  },
-  smallActionBtn: {
-    minHeight: 32,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  smallActionText: {
-    fontSize: 13,
-    fontWeight: "600",
-  },
-  oauthCodeHint: {
-    fontSize: 15,
-    fontWeight: "700",
-  },
-  twoCol: {
-    flexDirection: "row",
-    gap: 10,
-  },
-  toggle: {
-    width: 48,
-    borderRadius: 12,
-    padding: 3,
-  },
-  toggleKnob: {
-    width: 20,
-    height: 20,
-    borderRadius: 8,
-    backgroundColor: colors.onAccent,
-  },
-  portRow: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 12,
-    gap: 8,
-  },
-  emptyText: {
-    fontSize: 14,
-    lineHeight: 20,
+    letterSpacing: -0.4,
   },
 });

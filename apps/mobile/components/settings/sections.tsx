@@ -1,32 +1,28 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, type ReactNode, useCallback, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Pressable,
+  FlatList,
+  type StyleProp,
   Text,
-  TextInput,
   View,
+  type ViewStyle,
 } from "react-native";
 import {
   Bell,
-  ChevronDown,
-  ChevronRight,
   Cpu,
   ExternalLink,
+  Globe,
+  Info,
   Link,
   LogOut,
-  Moon,
   RefreshCw,
-  Sun,
-  Monitor,
-  Play,
-  Wifi,
-  WifiOff,
-  Square,
-  Upload,
-  X,
+  Server,
+  SlidersHorizontal,
+  SunMoon,
 } from "lucide-react-native";
 
 import type {
+  McpServerResponse,
   PortEntry,
   PreviewSettings,
   PreviewSettingsPatch,
@@ -35,53 +31,34 @@ import type {
 } from "@mitsuro/api";
 import type { ColorScheme } from "@mitsuro/ui";
 
-import * as Haptics from "../../platform/haptics";
 import { openURL } from "../../platform/linking";
 import { useThemeContext } from "../../hooks/useTheme";
 import { ProviderLogo, hasProviderLogoSvg } from "../brand";
-import { GlassCard } from "../ui/GlassCard";
 import {
-  ActiveOAuthFlow,
+  FocusDrawer,
+  GlassPopoverMenu,
+  ListRow,
+  MitsuroSwitch,
+  PillButton,
+  SectionGroup,
+  TonalField,
+  type PopoverAnchor,
+} from "../ui/primitives";
+import {
+  compactServerHost,
+  formatNotificationLabel,
+  formatSchemeLabel,
+} from "./settingsCatalog";
+import {
+  type ActiveOAuthFlow,
   MessageBanner,
-  NotificationOption,
-  Pill,
-  PreviewDraftState,
-  ProviderFormState,
-  SchemeOption,
+  type NotificationOption,
+  type PreviewDraftState,
+  type ProviderFormState,
+  type SchemeOption,
   previewStatusText,
 } from "./shared";
 import { styles } from "./styles";
-import {
-  clampSkillPageStart,
-  nextSkillPageStart,
-  previousSkillPageStart,
-  SKILL_PAGE_SIZE,
-} from "./skillWindow";
-
-export function SettingsHeader({ onClose }: { onClose?: () => void }) {
-  const { theme } = useThemeContext();
-  const t = theme.colors;
-
-  return (
-    <View style={styles.header}>
-      <Text style={[styles.title, { color: t.foreground }]}>Settings</Text>
-      {onClose ? (
-        <Pressable
-          accessibilityLabel="Close settings"
-          accessibilityRole="button"
-          hitSlop={10}
-          onPress={() => {
-            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            onClose();
-          }}
-          style={[styles.closeBtn, { backgroundColor: `${t.border}40` }]}
-        >
-          <X size={18} color={t.foreground} strokeWidth={2} />
-        </Pressable>
-      ) : null}
-    </View>
-  );
-}
 
 export function ConnectionSection({
   isConfigured,
@@ -114,135 +91,121 @@ export function ConnectionSection({
 }) {
   const { theme } = useThemeContext();
   const t = theme.colors;
-  const g = theme.colors.glass;
+  const [manualDrawerOpen, setManualDrawerOpen] = useState(false);
+
+  const statusLabel = isConnected
+    ? "Connected"
+    : status === "disconnecting"
+      ? "Disconnecting…"
+      : status === "connecting"
+        ? "Connecting…"
+        : "Disconnected";
+
+  const statusColor = isConnected
+    ? t.success
+    : status === "connecting"
+      ? t.warning
+      : t.error;
+
+  const hostLabel = compactServerHost(serverUrl) ?? "No server connected";
+  const canConnect = Boolean(inputUrl.trim() && inputToken.trim());
+
+  const handleSubmitConnect = () => {
+    onConnect();
+    setManualDrawerOpen(false);
+  };
 
   return (
     <>
-      {isConfigured ? (
-        <GlassCard compact>
-          <View style={styles.row}>
-            {isConnected ? (
-              <Wifi size={20} color={t.success} strokeWidth={1.8} />
-            ) : (
-              <WifiOff size={20} color={t.error} strokeWidth={1.8} />
-            )}
-            <View style={styles.rowContent}>
-              <Text style={[styles.rowTitle, { color: t.foreground }]}>
-                {isConnected
-                  ? "Connected"
-                  : status === "disconnecting"
-                    ? "Removing saved connection..."
-                    : status === "connecting"
-                      ? "Connecting..."
-                    : "Disconnected"}
-              </Text>
-              {serverUrl ? (
-                <Text
-                  style={[styles.rowSubtitle, { color: t.mutedForeground }]}
-                  numberOfLines={1}
-                >
-                  {serverUrl}
-                </Text>
-              ) : null}
-            </View>
-          </View>
-
-          <MessageBanner text={connectError} />
-
-          <View style={[styles.separator, { backgroundColor: t.border }]} />
-
-          <View style={styles.actions}>
-            <Pressable
+      <SectionGroup topSpacing="none">
+        {isConfigured ? (
+          <>
+            <ListRow
+              title={hostLabel}
+              subtitle={serverUrl ?? undefined}
+              value={statusLabel}
+              valueColor={statusColor}
+              icon={
+                <View
+                  style={[styles.statusDot, { backgroundColor: statusColor }]}
+                />
+              }
+            />
+            <MessageBanner text={connectError} />
+            <View
+              style={[styles.hairlineBlock, { backgroundColor: t.hairline }]}
+            />
+            <ListRow
+              title="Reconnect"
+              icon={<RefreshCw size={20} color={t.foreground} strokeWidth={1.8} />}
               disabled={isConnecting}
-              onPress={() => {
-                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                onReconnect();
-              }}
-              style={[styles.actionBtn, isConnecting && { opacity: 0.5 }]}
-            >
-              <RefreshCw size={18} color={t.userMessage} strokeWidth={1.8} />
-              <Text style={[styles.actionText, { color: t.userMessage }]}>Reconnect</Text>
-            </Pressable>
-
-            <Pressable
+              onPress={onReconnect}
+            />
+            <ListRow
+              title="Switch server manually"
+              icon={<Server size={20} color={t.foreground} strokeWidth={1.8} />}
+              chevron
+              onPress={() => setManualDrawerOpen(true)}
+            />
+            <ListRow
+              title="Disconnect"
+              icon={<LogOut size={20} color={t.error} strokeWidth={1.8} />}
+              destructive
               disabled={isConnecting}
               onPress={onDisconnect}
-              style={[styles.actionBtn, isConnecting && { opacity: 0.5 }]}
-            >
-              <LogOut size={18} color={t.error} strokeWidth={1.8} />
-              <Text style={[styles.actionText, { color: t.error }]}>Disconnect</Text>
-            </Pressable>
-          </View>
-        </GlassCard>
-      ) : (
-        <GlassCard compact>
-          <View style={styles.connectForm}>
-            <View style={styles.row}>
-              <Link size={20} color={t.mutedForeground} strokeWidth={1.8} />
-              <Text style={[styles.rowTitle, { color: t.foreground }]}>Connect to Server</Text>
-            </View>
-
-            <View
-              style={[
-                styles.inputWrap,
-                { backgroundColor: g.background, borderColor: g.border },
-              ]}
-            >
-              <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>SERVER URL</Text>
-              <TextInput
-                style={[styles.input, { color: t.foreground }]}
-                value={inputUrl}
-                onChangeText={onInputUrlChange}
-                placeholder="https://device.tail123.ts.net:8443"
-                placeholderTextColor={`${t.mutedForeground}60`}
-                autoCapitalize="none"
-                autoCorrect={false}
-                keyboardType="url"
-              />
-            </View>
-
-            <View
-              style={[
-                styles.inputWrap,
-                { backgroundColor: g.background, borderColor: g.border },
-              ]}
-            >
-              <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>TOKEN</Text>
-              <TextInput
-                style={[styles.input, { color: t.foreground }]}
-                value={inputToken}
-                onChangeText={onInputTokenChange}
-                placeholder="mitsuro_remote_..."
-                placeholderTextColor={`${t.mutedForeground}60`}
-                autoCapitalize="none"
-                autoCorrect={false}
-                secureTextEntry
-              />
-            </View>
-
+            />
+          </>
+        ) : (
+          <>
+            <ListRow
+              title="Not connected"
+              subtitle="Pair with a QR code or enter your server URL"
+              icon={
+                <View style={[styles.statusDot, { backgroundColor: t.error }]} />
+              }
+            />
             <MessageBanner text={connectError} />
+            <ListRow
+              title="Connect manually"
+              subtitle="Enter server URL and access token"
+              icon={<Link size={20} color={t.foreground} strokeWidth={1.8} />}
+              chevron
+              onPress={() => setManualDrawerOpen(true)}
+            />
+          </>
+        )}
+      </SectionGroup>
 
-            <Pressable
-              onPress={onConnect}
-              disabled={isConnecting || !inputUrl.trim() || !inputToken.trim()}
-              style={[
-                styles.connectBtn,
-                {
-                  backgroundColor: t.userMessage,
-                  opacity:
-                    isConnecting || !inputUrl.trim() || !inputToken.trim() ? 0.5 : 1,
-                },
-              ]}
-            >
-              {isConnecting ? (
-                <ActivityIndicator color={t.onAccent} size="small" />
-              ) : (
-                <Text style={styles.connectBtnText}>Connect</Text>
-              )}
-            </Pressable>
-          </View>
-        </GlassCard>
-      )}
+      <FocusDrawer
+        visible={manualDrawerOpen}
+        title="Connect to server"
+        subtitle="Enter your Mitsuro server address and remote access token."
+        onClose={() => setManualDrawerOpen(false)}
+        footer={
+          <PillButton
+            label="Connect"
+            loading={isConnecting}
+            disabled={!canConnect}
+            onPress={handleSubmitConnect}
+          />
+        }
+      >
+        <TonalField
+          label="Server URL"
+          value={inputUrl}
+          onChangeText={onInputUrlChange}
+          placeholder="https://device.tail123.ts.net:8443"
+          keyboardType="url"
+        />
+        <TonalField
+          label="Access token"
+          value={inputToken}
+          onChangeText={onInputTokenChange}
+          placeholder="mitsuro_remote_…"
+          secureTextEntry
+        />
+        <MessageBanner text={connectError} />
+      </FocusDrawer>
     </>
   );
 }
@@ -267,7 +230,6 @@ export function ProvidersSection({
   onExchangeOAuthCode,
   onRevokeOAuth,
   onOauthCodeChange,
-  onRefreshModels,
 }: {
   isConnected: boolean;
   providersLoading: boolean;
@@ -288,349 +250,337 @@ export function ProvidersSection({
   onExchangeOAuthCode: () => void;
   onRevokeOAuth: (providerId: string) => void;
   onOauthCodeChange: (value: string) => void;
-  onRefreshModels?: () => void;
 }) {
   const { theme } = useThemeContext();
   const t = theme.colors;
-  const g = theme.colors.glass;
-  const [expandedProviderId, setExpandedProviderId] = useState<string | null>(
+  const [selectedProviderId, setSelectedProviderId] = useState<string | null>(
     null,
   );
-  const cloudProviders = providers.filter((provider) => !provider.is_local);
-  const localProviders = providers.filter((provider) => Boolean(provider.is_local));
 
-  const renderProviderRow = (provider: ProviderStatus) => {
-    const draft = providerForms[provider.id] ?? "";
-    const urlDraft =
-      providerUrlForms[provider.id] ??
-      provider.base_url ??
-      provider.default_base_url ??
-      "";
-    const contextDraft =
-      providerContextForms[provider.id] ??
-      (provider.context_window != null ? String(provider.context_window) : "");
-    const expanded = expandedProviderId === provider.id;
+  const cloudProviders = useMemo(
+    () => providers.filter((provider) => !provider.is_local),
+    [providers],
+  );
+  const localProviders = useMemo(
+    () => providers.filter((provider) => Boolean(provider.is_local)),
+    [providers],
+  );
+
+  const selectedProvider = useMemo(
+    () => providers.find((p) => p.id === selectedProviderId) ?? null,
+    [providers, selectedProviderId],
+  );
+
+  if (!isConnected) {
+    return (
+      <View style={styles.emptyWrap}>
+        <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
+          Connect to a server to manage AI providers.
+        </Text>
+      </View>
+    );
+  }
+
+  if (providersLoading && providers.length === 0) {
+    return (
+      <View style={styles.loadingWrap}>
+        <ActivityIndicator color={t.pulse} size="small" />
+        <Text style={[styles.loadingText, { color: t.mutedForeground }]}>
+          Loading providers…
+        </Text>
+      </View>
+    );
+  }
+
+  const renderProviderRow = (
+    provider: ProviderStatus,
+    index: number,
+    total: number,
+  ) => {
     const isLocal = Boolean(provider.is_local);
     const ready = provider.configured || provider.has_oauth;
-    const canSave = isLocal ? Boolean(urlDraft.trim()) : Boolean(draft.trim());
+    const statusText = provider.has_oauth
+      ? "OAuth"
+      : provider.configured
+        ? isLocal
+          ? "Connected"
+          : "API key"
+        : undefined;
+
+    const subtitle =
+      isLocal && (provider.base_url || provider.default_base_url)
+        ? `${provider.base_url ?? provider.default_base_url}${
+            provider.context_window ? ` · ${provider.context_window} ctx` : ""
+          }`
+        : undefined;
+
+    const logo = hasProviderLogoSvg(provider.id) ? (
+      <ProviderLogo
+        providerId={provider.id}
+        label={provider.name}
+        color={ready ? t.foreground : t.mutedForeground}
+        size={19}
+      />
+    ) : (
+      <Cpu
+        size={19}
+        color={ready ? t.foreground : t.mutedForeground}
+        strokeWidth={1.8}
+      />
+    );
 
     return (
-      <View key={provider.id} style={[styles.subsection, { borderColor: t.border }]}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ expanded }}
-          onPress={() =>
-            setExpandedProviderId((current) =>
-              current === provider.id ? null : provider.id,
-            )
-          }
-          style={styles.subsectionHeader}
-        >
-          <View
-            style={[
-              styles.providerLogoBadge,
-              {
-                backgroundColor: g.background,
-                borderColor: ready ? t.border : g.border,
-              },
-            ]}
-          >
-            {hasProviderLogoSvg(provider.id) ? (
-              <ProviderLogo
-                providerId={provider.id}
-                label={provider.name}
-                color={ready ? t.foreground : t.mutedForeground}
-                size={16}
-              />
-            ) : (
-              <Cpu
-                size={15}
-                color={ready ? t.foreground : t.mutedForeground}
-                strokeWidth={1.8}
-              />
-            )}
-          </View>
-          <View style={styles.rowContent}>
-            <Text style={[styles.rowTitle, { color: t.foreground }]}>{provider.name}</Text>
-            {isLocal && (provider.base_url || provider.default_base_url) ? (
-              <Text
-                numberOfLines={1}
-                style={[styles.rowSubtitle, { color: t.mutedForeground }]}
-              >
-                {provider.base_url ?? provider.default_base_url}
-                {provider.context_window ? ` · ${provider.context_window} ctx` : ""}
-              </Text>
-            ) : null}
-          </View>
-          <Text
-            style={[
-              styles.rowSubtitle,
-              { color: ready ? t.success : t.mutedForeground },
-            ]}
-          >
-            {ready ? (isLocal ? "Connected" : "Ready") : "Not configured"}
-          </Text>
-          {expanded ? (
-            <ChevronDown size={16} color={t.mutedForeground} />
-          ) : (
-            <ChevronRight size={16} color={t.mutedForeground} />
-          )}
-        </Pressable>
-
-        {expanded ? (
-          <>
-            {isLocal ? (
-              <>
-                <View
-                  style={[
-                    styles.inputWrap,
-                    { backgroundColor: g.background, borderColor: g.border },
-                  ]}
-                >
-                  <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>
-                    ENDPOINT URL
-                  </Text>
-                  <TextInput
-                    style={[styles.input, { color: t.foreground }]}
-                    value={urlDraft}
-                    onChangeText={(value) => onProviderUrlFormChange(provider.id, value)}
-                    placeholder={provider.default_base_url ?? "http://127.0.0.1:8080"}
-                    placeholderTextColor={`${t.mutedForeground}60`}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                  />
-                </View>
-
-                <View
-                  style={[
-                    styles.inputWrap,
-                    { backgroundColor: g.background, borderColor: g.border },
-                  ]}
-                >
-                  <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>
-                    CONTEXT LIMIT (OPTIONAL)
-                  </Text>
-                  <TextInput
-                    style={[styles.input, { color: t.foreground }]}
-                    value={contextDraft}
-                    onChangeText={(value) =>
-                      onProviderContextFormChange(provider.id, value)
-                    }
-                    placeholder="Auto (e.g. 10240 for 12GB GPU)"
-                    placeholderTextColor={`${t.mutedForeground}60`}
-                    keyboardType="number-pad"
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                  />
-                </View>
-              </>
-            ) : null}
-
-            <View
-              style={[
-                styles.inputWrap,
-                { backgroundColor: g.background, borderColor: g.border },
-              ]}
-            >
-              <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>
-                {isLocal ? "API KEY (OPTIONAL)" : "API KEY"}
-              </Text>
-              <TextInput
-                style={[styles.input, { color: t.foreground }]}
-                value={draft}
-                onChangeText={(value) => onProviderFormChange(provider.id, value)}
-                placeholder={
-                  isLocal
-                    ? "Optional bearer token for remote/protected server"
-                    : provider.id === "opencode_go" || provider.id === "opencode"
-                      ? "oc_sk_... (OpenCode Console API key)"
-                      : `Set ${provider.name} key`
-                }
-                placeholderTextColor={`${t.mutedForeground}60`}
-                autoCapitalize="none"
-                autoCorrect={false}
-                secureTextEntry
-              />
-            </View>
-
-            <View style={styles.actionsWrap}>
-              <Pressable
-                onPress={() => onSaveCredential(provider.id)}
-                disabled={!canSave || providerBusyKey === `save:${provider.id}`}
-                style={[styles.smallActionBtn, { borderColor: t.border }]}
-              >
-                {providerBusyKey === `save:${provider.id}` ? (
-                  <ActivityIndicator color={t.userMessage} size="small" />
-                ) : (
-                  <Text style={[styles.smallActionText, { color: t.userMessage }]}>
-                    {isLocal ? (ready ? "Save Endpoint" : "Connect") : "Save Key"}
-                  </Text>
-                )}
-              </Pressable>
-
-              {provider.configured ? (
-                <Pressable
-                  onPress={() => onDeleteCredential(provider.id)}
-                  disabled={providerBusyKey === `delete:${provider.id}`}
-                  style={[styles.smallActionBtn, { borderColor: t.border }]}
-                >
-                  <Text style={[styles.smallActionText, { color: t.error }]}>
-                    {isLocal ? "Disconnect" : "Delete Key"}
-                  </Text>
-                </Pressable>
-              ) : null}
-
-              {provider.supports_oauth ? (
-                <Pressable
-                  onPress={() => onStartOAuth(provider.id)}
-                  disabled={providerBusyKey === `oauth:${provider.id}`}
-                  style={[styles.smallActionBtn, { borderColor: t.border }]}
-                >
-                  <Text style={[styles.smallActionText, { color: t.foreground }]}>
-                    Start OAuth
-                  </Text>
-                </Pressable>
-              ) : null}
-
-              {provider.has_oauth ? (
-                <Pressable
-                  onPress={() => onRevokeOAuth(provider.id)}
-                  disabled={providerBusyKey === `revoke:${provider.id}`}
-                  style={[styles.smallActionBtn, { borderColor: t.border }]}
-                >
-                  <Text style={[styles.smallActionText, { color: t.warning }]}>
-                    Revoke OAuth
-                  </Text>
-                </Pressable>
-              ) : null}
-            </View>
-          </>
-        ) : null}
-      </View>
+      <ListRow
+        key={provider.id}
+        title={provider.name}
+        subtitle={subtitle}
+        value={statusText}
+        valueColor={ready ? t.success : t.mutedForeground}
+        icon={logo}
+        chevron
+        insetDivider={index < total - 1}
+        onPress={() => setSelectedProviderId(provider.id)}
+      />
     );
   };
 
+  const bannerTone =
+    providerMessage?.includes("saved") ||
+    providerMessage?.includes("connected") ||
+    providerMessage?.includes("disconnected") ||
+    providerMessage?.includes("revoked") ||
+    providerMessage?.includes("refreshed")
+      ? "info"
+      : "error";
+
+  const selectedIsLocal = Boolean(selectedProvider?.is_local);
+  const selectedDraft = selectedProvider
+    ? (providerForms[selectedProvider.id] ?? "")
+    : "";
+  const selectedUrlDraft = selectedProvider
+    ? (providerUrlForms[selectedProvider.id] ??
+      selectedProvider.base_url ??
+      selectedProvider.default_base_url ??
+      "")
+    : "";
+  const selectedContextDraft = selectedProvider
+    ? (providerContextForms[selectedProvider.id] ??
+      (selectedProvider.context_window != null
+        ? String(selectedProvider.context_window)
+        : ""))
+    : "";
+  const selectedReady = Boolean(
+    selectedProvider && (selectedProvider.configured || selectedProvider.has_oauth),
+  );
+  const selectedCanSave = selectedProvider
+    ? selectedIsLocal
+      ? Boolean(selectedUrlDraft.trim())
+      : Boolean(selectedDraft.trim())
+    : false;
+  const selectedOAuthActive = Boolean(
+    selectedProvider && activeOAuthFlow?.provider === selectedProvider.id,
+  );
+
   return (
     <>
-      <GlassCard compact>
-        {!isConnected ? (
-          <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
-            Connect to a server to manage provider credentials.
-          </Text>
-        ) : providersLoading ? (
-          <View style={styles.loadingRow}>
-            <ActivityIndicator color={t.userMessage} size="small" />
-            <Text style={[styles.loadingText, { color: t.mutedForeground }]}>Loading providers…</Text>
-          </View>
-        ) : (
-          <View style={styles.stack}>
-            <MessageBanner
-              text={providerMessage}
-              tone={
-                providerMessage?.includes("saved") ||
-                providerMessage?.includes("connected") ||
-                providerMessage?.includes("disconnected") ||
-                providerMessage?.includes("revoked") ||
-                providerMessage?.includes("refreshed")
-                  ? "info"
-                  : "error"
-              }
-            />
-            {onRefreshModels ? (
-              <View style={styles.actionsWrap}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Refresh model catalog"
-                  disabled={providerBusyKey === "refresh:models"}
-                  onPress={onRefreshModels}
-                  style={[styles.smallActionBtn, { borderColor: t.border }]}
-                >
-                  <RefreshCw size={14} color={t.foreground} strokeWidth={1.8} />
-                  <Text style={[styles.smallActionText, { color: t.foreground }]}>
-                    {providerBusyKey === "refresh:models"
-                      ? "Refreshing models…"
-                      : "Refresh models"}
-                  </Text>
-                </Pressable>
+      <MessageBanner text={providerMessage} tone={bannerTone} />
+
+      {cloudProviders.length > 0 ? (
+        <SectionGroup label="Cloud" topSpacing="compact">
+          {cloudProviders.map((provider, i) =>
+            renderProviderRow(provider, i, cloudProviders.length),
+          )}
+        </SectionGroup>
+      ) : null}
+
+      {localProviders.length > 0 ? (
+        <SectionGroup label="Local & self-hosted">
+          {localProviders.map((provider, i) =>
+            renderProviderRow(provider, i, localProviders.length),
+          )}
+        </SectionGroup>
+      ) : null}
+
+      <FocusDrawer
+        visible={Boolean(selectedProvider)}
+        title={selectedProvider?.name ?? "Provider"}
+        subtitle={
+          selectedIsLocal
+            ? "Connect to a local or self-hosted OpenAI-compatible model endpoint."
+            : "Sign in with your account or save an API key. Credentials stay encrypted on your server."
+        }
+        onClose={() => setSelectedProviderId(null)}
+        footer={
+          selectedProvider ? (
+            <View style={styles.drawerActions}>
+              <PillButton
+                label={
+                  selectedIsLocal
+                    ? selectedReady
+                      ? "Save endpoint"
+                      : "Connect"
+                    : "Save API key"
+                }
+                loading={providerBusyKey === `save:${selectedProvider.id}`}
+                disabled={!selectedCanSave}
+                onPress={() => onSaveCredential(selectedProvider.id)}
+              />
+              {selectedProvider.configured ? (
+                <PillButton
+                  label={selectedIsLocal ? "Disconnect" : "Remove API key"}
+                  variant="destructive"
+                  loading={providerBusyKey === `delete:${selectedProvider.id}`}
+                  onPress={() => onDeleteCredential(selectedProvider.id)}
+                />
+              ) : null}
+            </View>
+          ) : null
+        }
+      >
+        {selectedProvider ? (
+          <>
+            {selectedProvider.supports_oauth ? (
+              <View style={styles.drawerActions}>
+                <PillButton
+                  label={
+                    selectedProvider.has_oauth
+                      ? `Reconnect ${selectedProvider.name} OAuth`
+                      : `Sign in with ${selectedProvider.name}`
+                  }
+                  variant="secondary"
+                  loading={providerBusyKey === `oauth:${selectedProvider.id}`}
+                  onPress={() => onStartOAuth(selectedProvider.id)}
+                />
+                {selectedProvider.has_oauth ? (
+                  <PillButton
+                    label="Revoke OAuth"
+                    variant="destructive"
+                    compact
+                    loading={providerBusyKey === `revoke:${selectedProvider.id}`}
+                    onPress={() => onRevokeOAuth(selectedProvider.id)}
+                  />
+                ) : null}
               </View>
             ) : null}
-            {cloudProviders.map(renderProviderRow)}
-            {localProviders.length > 0 ? (
-              <>
-                <Text
-                  style={[
-                    styles.inputLabel,
-                    { color: t.mutedForeground, marginTop: 8 },
-                  ]}
-                >
-                  LOCAL & SELF-HOSTED
-                </Text>
-                {localProviders.map(renderProviderRow)}
-              </>
-            ) : null}
 
-            {activeOAuthFlow ? (
-              <View style={[styles.subsection, { borderColor: t.border }]}> 
-                <Text style={[styles.rowTitle, { color: t.foreground }]}>OAuth in progress: {activeOAuthFlow.provider}</Text>
-                <Text style={[styles.rowSubtitle, { color: t.mutedForeground }]}> 
-                  Flow: {activeOAuthFlow.flowType.replace(/_/g, " ")}
-                </Text>
+            {selectedOAuthActive && activeOAuthFlow ? (
+              <View style={styles.drawerActions}>
                 {activeOAuthFlow.userCode ? (
-                  <Text style={[styles.oauthCodeHint, { color: t.foreground }]}>Device code: {activeOAuthFlow.userCode}</Text>
+                  <View
+                    style={[
+                      styles.oauthCodeBox,
+                      { backgroundColor: t.inputSurface },
+                    ]}
+                  >
+                    <Text
+                      style={[styles.drawerMeta, { color: t.mutedForeground }]}
+                    >
+                      Device code
+                    </Text>
+                    <Text
+                      selectable
+                      style={[styles.oauthCodeValue, { color: t.foreground }]}
+                    >
+                      {activeOAuthFlow.userCode}
+                    </Text>
+                  </View>
                 ) : null}
+
                 {activeOAuthFlow.pasteCode ? (
                   <>
-                    <TextInput
-                      style={[
-                        styles.input,
-                        styles.inlineInput,
-                        {
-                          color: t.foreground,
-                          borderColor: g.border,
-                          backgroundColor: g.background,
-                        },
-                      ]}
+                    <TonalField
+                      label="Authorization code"
                       value={oauthCode}
                       onChangeText={onOauthCodeChange}
-                      placeholder="Paste OAuth code"
-                      placeholderTextColor={`${t.mutedForeground}60`}
-                      autoCapitalize="none"
-                      autoCorrect={false}
+                      placeholder="Paste code from browser"
                     />
-                    <View style={styles.actionsWrap}>
-                      <Pressable
-                        onPress={onExchangeOAuthCode}
-                        disabled={
-                          !oauthCode.trim() ||
-                          providerBusyKey === `exchange:${activeOAuthFlow.provider}`
+                    <View style={styles.approvalRow}>
+                      <PillButton
+                        label="Complete sign-in"
+                        compact
+                        loading={
+                          providerBusyKey ===
+                          `exchange:${activeOAuthFlow.provider}`
                         }
-                        style={[styles.smallActionBtn, { borderColor: t.border }]}
-                      >
-                        <Text style={[styles.smallActionText, { color: t.userMessage }]}>Exchange Code</Text>
-                      </Pressable>
-                      <Pressable
+                        disabled={!oauthCode.trim()}
+                        onPress={onExchangeOAuthCode}
+                        style={{ flex: 1 }}
+                      />
+                      <PillButton
+                        label="Open link"
+                        variant="secondary"
+                        compact
+                        icon={
+                          <ExternalLink
+                            size={14}
+                            color={t.foreground}
+                            strokeWidth={1.9}
+                          />
+                        }
                         onPress={() =>
                           void openURL(
-                            activeOAuthFlow.verificationUriComplete ?? activeOAuthFlow.authUrl,
+                            activeOAuthFlow.verificationUriComplete ??
+                              activeOAuthFlow.authUrl,
                           )
                         }
-                        style={[styles.smallActionBtn, { borderColor: t.border }]}
-                      >
-                        <ExternalLink size={14} color={t.foreground} strokeWidth={1.8} />
-                        <Text style={[styles.smallActionText, { color: t.foreground }]}>Open Auth</Text>
-                      </Pressable>
+                      />
                     </View>
                   </>
                 ) : (
-                  <Text style={[styles.rowSubtitle, { color: t.mutedForeground }]}> 
-                    Finish the sign-in flow in the browser. This panel will refresh provider status automatically.
+                  <Text
+                    style={[styles.drawerMeta, { color: t.mutedForeground }]}
+                  >
+                    Finish signing in in your browser. Status updates
+                    automatically.
                   </Text>
                 )}
               </View>
             ) : null}
-          </View>
-        )}
-      </GlassCard>
+
+            {selectedIsLocal ? (
+              <>
+                <TonalField
+                  label="Endpoint URL"
+                  value={selectedUrlDraft}
+                  onChangeText={(value) =>
+                    onProviderUrlFormChange(selectedProvider.id, value)
+                  }
+                  placeholder={
+                    selectedProvider.default_base_url ?? "http://127.0.0.1:8080"
+                  }
+                  keyboardType="url"
+                />
+                <TonalField
+                  label="Context limit (optional)"
+                  value={selectedContextDraft}
+                  onChangeText={(value) =>
+                    onProviderContextFormChange(selectedProvider.id, value)
+                  }
+                  placeholder="Auto (e.g. 32768)"
+                  keyboardType="number-pad"
+                />
+              </>
+            ) : null}
+
+            <TonalField
+              label={selectedIsLocal ? "API key (optional)" : "API key"}
+              value={selectedDraft}
+              onChangeText={(value) =>
+                onProviderFormChange(selectedProvider.id, value)
+              }
+              placeholder={
+                selectedIsLocal
+                  ? "Optional bearer token"
+                  : selectedProvider.id === "opencode_go" ||
+                      selectedProvider.id === "opencode"
+                    ? "oc_sk_…"
+                    : `Paste ${selectedProvider.name} key`
+              }
+              secureTextEntry
+            />
+          </>
+        ) : null}
+      </FocusDrawer>
     </>
   );
 }
@@ -639,135 +589,176 @@ export function SkillsSection({
   isConnected,
   loading,
   skills,
+  mcpServers = [],
+  busyKey,
   message,
-  pageStart,
-  onPageStartChange,
+  header,
+  contentContainerStyle,
+  onToggleSkill,
+  onToggleMcp,
 }: {
   isConnected: boolean;
   loading: boolean;
   skills: SkillInfo[];
+  mcpServers?: McpServerResponse[];
+  busyKey?: string | null;
   message: string | null;
-  pageStart: number;
-  onPageStartChange: (nextStart: number) => void;
+  header?: ReactNode;
+  contentContainerStyle?: StyleProp<ViewStyle>;
+  onToggleSkill?: (skill: SkillInfo) => void;
+  onToggleMcp?: (server: McpServerResponse) => void;
 }) {
   const { theme } = useThemeContext();
   const t = theme.colors;
-  const clampedSkillPageStart = clampSkillPageStart(
-    pageStart,
-    skills.length,
+  const enabledSkillCount = useMemo(
+    () => skills.filter((skill) => skill.enabled).length,
+    [skills],
   );
-  const visibleSkills = useMemo(
-    () =>
-      skills.slice(
-        clampedSkillPageStart,
-        clampedSkillPageStart + SKILL_PAGE_SIZE,
-      ),
-    [clampedSkillPageStart, skills],
+
+  const renderSkillItem = useCallback(
+    ({ item, index }: { item: SkillInfo; index: number }) => (
+      <SkillRow
+        skill={item}
+        disabled={busyKey === `skill:${item.name}` || !onToggleSkill}
+        insetDivider={index < skills.length - 1}
+        onToggle={onToggleSkill ? () => onToggleSkill(item) : undefined}
+      />
+    ),
+    [busyKey, onToggleSkill, skills.length],
   );
-  const skillPageEnd = clampedSkillPageStart + visibleSkills.length;
-  const hasPreviousSkillPage = clampedSkillPageStart > 0;
-  const hasNextSkillPage = skillPageEnd < skills.length;
+
+  const keyExtractor = useCallback(
+    (skill: SkillInfo) => `${skill.source}:${skill.name}`,
+    [],
+  );
+
+  if (!isConnected) {
+    return (
+      <View style={[styles.scroll, contentContainerStyle]}>
+        {header}
+        <View style={styles.emptyWrap}>
+          <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
+            Connect to a server to manage skills and MCP servers.
+          </Text>
+        </View>
+      </View>
+    );
+  }
+
+  if (loading && skills.length === 0 && mcpServers.length === 0) {
+    return (
+      <View style={[styles.scroll, contentContainerStyle]}>
+        {header}
+        <View style={styles.loadingWrap}>
+          <ActivityIndicator color={t.pulse} size="small" />
+          <Text style={[styles.loadingText, { color: t.mutedForeground }]}>
+            Loading skills &amp; tools…
+          </Text>
+        </View>
+      </View>
+    );
+  }
+
+  const listHeader = (
+    <>
+      {header}
+      <MessageBanner text={message} />
+
+      {mcpServers.length > 0 ? (
+        <SectionGroup label="MCP servers" topSpacing="compact">
+          {mcpServers.map((server, idx) => (
+            <ListRow
+              key={server.name}
+              title={server.name}
+              subtitle={
+                server.connected
+                  ? `${server.tool_count} ${server.tool_count === 1 ? "tool" : "tools"}`
+                  : server.error || "Disconnected"
+              }
+              insetDivider={idx < mcpServers.length - 1}
+              trailing={
+                <MitsuroSwitch
+                  value={server.connected}
+                  disabled={busyKey === `mcp:${server.name}` || !onToggleMcp}
+                  accessibilityLabel={`Toggle ${server.name}`}
+                  onValueChange={() => onToggleMcp?.(server)}
+                />
+              }
+            />
+          ))}
+        </SectionGroup>
+      ) : null}
+
+      <View
+        style={[
+          styles.skillsSectionHeader,
+          mcpServers.length > 0
+            ? styles.skillsSectionHeaderRegular
+            : styles.skillsSectionHeaderCompact,
+        ]}
+      >
+        <Text
+          style={[styles.skillsSectionHeaderText, { color: t.mutedForeground }]}
+        >
+          {skills.length > 0
+            ? `Skills · ${enabledSkillCount} of ${skills.length} on`
+            : "Skills"}
+        </Text>
+      </View>
+    </>
+  );
 
   return (
-    <>
-      <GlassCard compact>
-        {!isConnected ? (
-          <Text style={[styles.emptyText, { color: t.mutedForeground }]}>Connect to a server to inspect loaded skills.</Text>
-        ) : loading ? (
-          <View style={styles.loadingRow}>
-            <ActivityIndicator color={t.userMessage} size="small" />
-            <Text style={[styles.loadingText, { color: t.mutedForeground }]}>Loading skills…</Text>
-          </View>
-        ) : (
-          <View style={styles.stack}>
-            <MessageBanner text={message} />
-            {skills.length === 0 ? (
-              <Text style={[styles.emptyText, { color: t.mutedForeground }]}>No skills reported by the current server.</Text>
-            ) : (
-              visibleSkills.map((skill) => (
-                <SkillRow
-                  key={`${skill.source}:${skill.name}`}
-                  skill={skill}
-                />
-              ))
-            )}
-            {hasPreviousSkillPage || hasNextSkillPage ? (
-              <View style={styles.actionsWrap}>
-                {hasPreviousSkillPage ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Show previous skills"
-                    onPress={() =>
-                      onPageStartChange(
-                        previousSkillPageStart(clampedSkillPageStart),
-                      )
-                    }
-                    style={[styles.smallActionBtn, { borderColor: t.border }]}
-                  >
-                    <Text style={[styles.smallActionText, { color: t.userMessage }]}>
-                      Previous
-                    </Text>
-                  </Pressable>
-                ) : null}
-                <Pill
-                  label={`${clampedSkillPageStart + 1}-${skillPageEnd} of ${skills.length}`}
-                  tone="info"
-                />
-                {hasNextSkillPage ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Show next skills"
-                    onPress={() =>
-                      onPageStartChange(
-                        nextSkillPageStart(
-                          clampedSkillPageStart,
-                          skills.length,
-                        ),
-                      )
-                    }
-                    style={[styles.smallActionBtn, { borderColor: t.border }]}
-                  >
-                    <Text style={[styles.smallActionText, { color: t.userMessage }]}>
-                      Next
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            ) : null}
-          </View>
-        )}
-      </GlassCard>
-    </>
+    <FlatList
+      style={styles.scroll}
+      contentContainerStyle={contentContainerStyle ?? styles.scrollContent}
+      data={skills}
+      keyExtractor={keyExtractor}
+      renderItem={renderSkillItem}
+      ListHeaderComponent={listHeader}
+      ListEmptyComponent={
+        <View style={styles.emptyWrap}>
+          <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
+            No skills installed on this server.
+          </Text>
+        </View>
+      }
+      initialNumToRender={16}
+      maxToRenderPerBatch={12}
+      windowSize={7}
+      keyboardShouldPersistTaps="handled"
+      showsVerticalScrollIndicator={false}
+    />
   );
 }
 
-const SkillRow = memo(function SkillRow({ skill }: { skill: SkillInfo }) {
-  const { theme } = useThemeContext();
-  const t = theme.colors;
-
+const SkillRow = memo(function SkillRow({
+  skill,
+  disabled,
+  insetDivider,
+  onToggle,
+}: {
+  skill: SkillInfo;
+  disabled: boolean;
+  insetDivider: boolean;
+  onToggle?: () => void;
+}) {
   return (
-    <View style={[styles.subsection, { borderColor: t.border }]}>
-      <View style={styles.subsectionHeader}>
-        <View style={styles.rowContent}>
-          <Text style={[styles.rowTitle, { color: t.foreground }]}>{skill.name}</Text>
-          <Text style={[styles.rowSubtitle, { color: t.mutedForeground }]}>
-            {skill.description}
-          </Text>
-        </View>
-        <Pill
-          label={skill.source}
-          tone={skill.source === "project" ? "info" : "neutral"}
-        />
-      </View>
-
-      <View style={styles.pillRow}>
-        {skill.version ? <Pill label={`v${skill.version}`} /> : null}
-        {skill.author ? <Pill label={skill.author} /> : null}
-        {skill.tags.slice(0, 4).map((tag) => (
-          <Pill key={tag} label={`#${tag}`} tone="info" />
-        ))}
-      </View>
-    </View>
+    <ListRow
+      title={skill.name}
+      subtitle={skill.description}
+      insetDivider={insetDivider}
+      trailing={
+        onToggle ? (
+          <MitsuroSwitch
+            value={skill.enabled}
+            disabled={disabled}
+            accessibilityLabel={`Toggle ${skill.name}`}
+            onValueChange={onToggle}
+          />
+        ) : undefined
+      }
+    />
   );
 });
 
@@ -782,7 +773,6 @@ export function PreviewSection({
   onToggle,
   onSaveNumbers,
   onDraftChange,
-  onRefresh,
   onTogglePinnedPort,
   onHidePort,
 }: {
@@ -802,213 +792,198 @@ export function PreviewSection({
 }) {
   const { theme } = useThemeContext();
   const t = theme.colors;
-  const g = theme.colors.glass;
+  const [timingDrawerOpen, setTimingDrawerOpen] = useState(false);
+  const [selectedPort, setSelectedPort] = useState<PortEntry | null>(null);
+
+  if (!isConnected) {
+    return (
+      <View style={styles.emptyWrap}>
+        <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
+          Connect to a server to manage preview &amp; port forwarding.
+        </Text>
+      </View>
+    );
+  }
+
+  if (loading && !previewSettings) {
+    return (
+      <View style={styles.loadingWrap}>
+        <ActivityIndicator color={t.pulse} size="small" />
+        <Text style={[styles.loadingText, { color: t.mutedForeground }]}>
+          Loading preview settings…
+        </Text>
+      </View>
+    );
+  }
+
+  if (!previewSettings) {
+    return (
+      <View style={styles.emptyWrap}>
+        <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
+          Preview settings are unavailable on this server.
+        </Text>
+      </View>
+    );
+  }
+
+  const handleSaveTiming = () => {
+    onSaveNumbers();
+    setTimingDrawerOpen(false);
+  };
 
   return (
     <>
-      <GlassCard compact>
-        {!isConnected ? (
-          <Text style={[styles.emptyText, { color: t.mutedForeground }]}>Connect to a server to manage preview settings.</Text>
-        ) : loading ? (
-          <View style={styles.loadingRow}>
-            <ActivityIndicator color={t.userMessage} size="small" />
-            <Text style={[styles.loadingText, { color: t.mutedForeground }]}>Loading preview settings…</Text>
-          </View>
-        ) : !previewSettings ? (
-          <Text style={[styles.emptyText, { color: t.mutedForeground }]}>Preview settings are unavailable.</Text>
-        ) : (
-          <View style={styles.stack}>
-            <MessageBanner
-              text={message}
-              tone={message?.includes("failed") ? "error" : "info"}
+      <MessageBanner
+        text={message}
+        tone={message?.includes("failed") ? "error" : "info"}
+      />
+
+      <SectionGroup topSpacing="none">
+        <ListRow
+          title="Port forwarding"
+          subtitle="Proxy local development servers"
+          insetDivider
+          trailing={
+            <MitsuroSwitch
+              value={previewSettings.enabled}
+              disabled={busyKey === "toggle"}
+              accessibilityLabel="Toggle port forwarding"
+              onValueChange={(enabled) => onToggle({ enabled })}
             />
+          }
+        />
+        <ListRow
+          title="HTTP servers only"
+          subtitle="Hide non-web listeners"
+          insetDivider
+          trailing={
+            <MitsuroSwitch
+              value={previewSettings.show_only_http_like}
+              disabled={busyKey === "toggle"}
+              accessibilityLabel="Toggle HTTP servers only"
+              onValueChange={(show_only_http_like) =>
+                onToggle({ show_only_http_like })
+              }
+            />
+          }
+        />
+        <ListRow
+          title="Allow non-HTTP embed"
+          insetDivider
+          trailing={
+            <MitsuroSwitch
+              value={previewSettings.allow_force_open_non_http}
+              disabled={busyKey === "toggle"}
+              accessibilityLabel="Toggle non-HTTP embed"
+              onValueChange={(allow_force_open_non_http) =>
+                onToggle({ allow_force_open_non_http })
+              }
+            />
+          }
+        />
+        <ListRow
+          title="Probe timing"
+          value={`${previewSettings.auto_refresh_secs}s · ${previewSettings.probe_timeout_ms}ms`}
+          icon={
+            <SlidersHorizontal
+              size={20}
+              color={t.foreground}
+              strokeWidth={1.8}
+            />
+          }
+          chevron
+          onPress={() => setTimingDrawerOpen(true)}
+        />
+      </SectionGroup>
 
-            <View style={[styles.subsection, { borderColor: t.border }]}> 
-              <View style={styles.subsectionHeader}>
-                <View style={styles.rowContent}>
-                  <Text style={[styles.rowTitle, { color: t.foreground }]}>Forwarding enabled</Text>
-                  <Text style={[styles.rowSubtitle, { color: t.mutedForeground }]}>Detect and proxy local development servers.</Text>
-                </View>
-                <Pressable
-                  onPress={() => onToggle({ enabled: !previewSettings.enabled })}
-                  disabled={busyKey === "toggle"}
-                  style={[
-                    styles.toggle,
-                    { backgroundColor: previewSettings.enabled ? t.userMessage : t.border },
-                  ]}
-                >
-                  <View
-                    style={[
-                      styles.toggleKnob,
-                      { alignSelf: previewSettings.enabled ? "flex-end" : "flex-start" },
-                    ]}
-                  />
-                </Pressable>
-              </View>
-            </View>
-
-            <View style={[styles.subsection, { borderColor: t.border }]}> 
-              <View style={styles.subsectionHeader}>
-                <View style={styles.rowContent}>
-                  <Text style={[styles.rowTitle, { color: t.foreground }]}>HTTP-like only</Text>
-                  <Text style={[styles.rowSubtitle, { color: t.mutedForeground }]}>Filter the preview list to ports that look like web servers.</Text>
-                </View>
-                <Pressable
-                  onPress={() => onToggle({ show_only_http_like: !previewSettings.show_only_http_like })}
-                  style={[
-                    styles.toggle,
-                    {
-                      backgroundColor: previewSettings.show_only_http_like
-                        ? t.userMessage
-                        : t.border,
-                    },
-                  ]}
-                >
-                  <View
-                    style={[
-                      styles.toggleKnob,
-                      {
-                        alignSelf: previewSettings.show_only_http_like
-                          ? "flex-end"
-                          : "flex-start",
-                      },
-                    ]}
-                  />
-                </Pressable>
-              </View>
-
-              <View style={[styles.subsectionHeader, styles.compactHeader]}>
-                <View style={styles.rowContent}>
-                  <Text style={[styles.rowTitle, { color: t.foreground }]}>Allow non-HTTP embed</Text>
-                  <Text style={[styles.rowSubtitle, { color: t.mutedForeground }]}>Keep non-HTTP listeners available to advanced preview flows.</Text>
-                </View>
-                <Pressable
-                  onPress={() =>
-                    onToggle({
-                      allow_force_open_non_http: !previewSettings.allow_force_open_non_http,
-                    })
-                  }
-                  style={[
-                    styles.toggle,
-                    {
-                      backgroundColor: previewSettings.allow_force_open_non_http
-                        ? t.userMessage
-                        : t.border,
-                    },
-                  ]}
-                >
-                  <View
-                    style={[
-                      styles.toggleKnob,
-                      {
-                        alignSelf: previewSettings.allow_force_open_non_http
-                          ? "flex-end"
-                          : "flex-start",
-                      },
-                    ]}
-                  />
-                </Pressable>
-              </View>
-            </View>
-
-            <View style={[styles.subsection, { borderColor: t.border }]}> 
-              <Text style={[styles.rowTitle, { color: t.foreground }]}>Probe timing</Text>
-              <View style={styles.twoCol}>
-                <View
-                  style={[
-                    styles.inputWrap,
-                    { flex: 1, backgroundColor: g.background, borderColor: g.border },
-                  ]}
-                >
-                  <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>AUTO REFRESH (s)</Text>
-                  <TextInput
-                    style={[styles.input, { color: t.foreground }]}
-                    value={previewDraft.autoRefreshSecs}
-                    onChangeText={(value) =>
-                      onDraftChange({ ...previewDraft, autoRefreshSecs: value })
-                    }
-                    keyboardType="number-pad"
-                  />
-                </View>
-                <View
-                  style={[
-                    styles.inputWrap,
-                    { flex: 1, backgroundColor: g.background, borderColor: g.border },
-                  ]}
-                >
-                  <Text style={[styles.inputLabel, { color: t.mutedForeground }]}>PROBE TIMEOUT (ms)</Text>
-                  <TextInput
-                    style={[styles.input, { color: t.foreground }]}
-                    value={previewDraft.probeTimeoutMs}
-                    onChangeText={(value) =>
-                      onDraftChange({ ...previewDraft, probeTimeoutMs: value })
-                    }
-                    keyboardType="number-pad"
-                  />
-                </View>
-              </View>
-
-              <View style={styles.actionsWrap}>
-                <Pressable
-                  onPress={onSaveNumbers}
-                  disabled={busyKey === "numbers"}
-                  style={[styles.smallActionBtn, { borderColor: t.border }]}
-                >
-                  <Text style={[styles.smallActionText, { color: t.userMessage }]}>Save Timing</Text>
-                </Pressable>
-                <Pressable
-                  onPress={onRefresh}
-                  style={[styles.smallActionBtn, { borderColor: t.border }]}
-                >
-                  <RefreshCw size={14} color={t.foreground} strokeWidth={1.8} />
-                  <Text style={[styles.smallActionText, { color: t.foreground }]}>Refresh Ports</Text>
-                </Pressable>
-              </View>
-            </View>
-
-            <View style={[styles.subsection, { borderColor: t.border }]}> 
-              <Text style={[styles.rowTitle, { color: t.foreground }]}>Visible ports</Text>
-              {previewPorts.length === 0 ? (
-                <Text style={[styles.emptyText, { color: t.mutedForeground }]}>No forwardable ports are currently visible.</Text>
-              ) : (
-                previewPorts.map((port) => (
-                  <View key={port.port} style={[styles.portRow, { borderColor: t.border }]}> 
-                    <View style={styles.rowContent}>
-                      <View style={styles.pillRow}>
-                        <Text style={[styles.rowTitle, { color: t.foreground }]}>{port.name}</Text>
-                        <Pill label={`:${port.port}`} tone="info" />
-                        {port.pinned ? <Pill label="Pinned" tone="success" /> : null}
-                      </View>
-                      <Text style={[styles.rowSubtitle, { color: t.mutedForeground }]}> 
-                        {previewStatusText(port)}
-                      </Text>
-                    </View>
-
-                    <View style={styles.actionsWrap}>
-                      <Pressable
-                        onPress={() => onTogglePinnedPort(port)}
-                        disabled={busyKey === `pin:${port.port}`}
-                        style={[styles.smallActionBtn, { borderColor: t.border }]}
-                      >
-                        <Text style={[styles.smallActionText, { color: t.userMessage }]}> 
-                          {port.pinned ? "Unpin" : "Pin"}
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        onPress={() => onHidePort(port)}
-                        disabled={busyKey === `hide:${port.port}`}
-                        style={[styles.smallActionBtn, { borderColor: t.border }]}
-                      >
-                        <Text style={[styles.smallActionText, { color: t.warning }]}>Hide</Text>
-                      </Pressable>
-                    </View>
-                  </View>
-                ))
-              )}
-            </View>
+      <SectionGroup label="Visible ports">
+        {previewPorts.length === 0 ? (
+          <View style={styles.emptyWrap}>
+            <Text style={[styles.emptyText, { color: t.mutedForeground }]}>
+              No local ports detected right now.
+            </Text>
           </View>
+        ) : (
+          previewPorts.map((port, idx) => (
+            <ListRow
+              key={port.port}
+              title={port.name}
+              subtitle={`:${port.port} · ${previewStatusText(port)}`}
+              value={port.pinned ? "Pinned" : undefined}
+              valueColor={port.pinned ? t.pulse : undefined}
+              icon={<Globe size={19} color={t.foreground} strokeWidth={1.8} />}
+              chevron
+              insetDivider={idx < previewPorts.length - 1}
+              onPress={() => setSelectedPort(port)}
+            />
+          ))
         )}
-      </GlassCard>
+      </SectionGroup>
+
+      <FocusDrawer
+        visible={timingDrawerOpen}
+        title="Probe timing"
+        subtitle="Control how frequently Mitsuro checks local development ports."
+        onClose={() => setTimingDrawerOpen(false)}
+        footer={
+          <PillButton
+            label="Save"
+            loading={busyKey === "numbers"}
+            onPress={handleSaveTiming}
+          />
+        }
+      >
+        <TonalField
+          label="Auto refresh (seconds)"
+          value={previewDraft.autoRefreshSecs}
+          onChangeText={(value) =>
+            onDraftChange({ ...previewDraft, autoRefreshSecs: value })
+          }
+          keyboardType="number-pad"
+        />
+        <TonalField
+          label="Probe timeout (ms)"
+          value={previewDraft.probeTimeoutMs}
+          onChangeText={(value) =>
+            onDraftChange({ ...previewDraft, probeTimeoutMs: value })
+          }
+          keyboardType="number-pad"
+        />
+      </FocusDrawer>
+
+      <FocusDrawer
+        visible={Boolean(selectedPort)}
+        title={selectedPort ? `${selectedPort.name} (:${selectedPort.port})` : "Port"}
+        subtitle={selectedPort ? previewStatusText(selectedPort) : undefined}
+        onClose={() => setSelectedPort(null)}
+        footer={
+          selectedPort ? (
+            <View style={styles.drawerActions}>
+              <PillButton
+                label={selectedPort.pinned ? "Unpin port" : "Pin port"}
+                loading={busyKey === `pin:${selectedPort.port}`}
+                onPress={() => {
+                  const target = selectedPort;
+                  setSelectedPort(null);
+                  onTogglePinnedPort(target);
+                }}
+              />
+              <PillButton
+                label="Hide port"
+                variant="destructive"
+                loading={busyKey === `hide:${selectedPort.port}`}
+                onPress={() => {
+                  const target = selectedPort;
+                  setSelectedPort(null);
+                  onHidePort(target);
+                }}
+              />
+            </View>
+          ) : null
+        }
+      >
+        <View />
+      </FocusDrawer>
     </>
   );
 }
@@ -1024,47 +999,55 @@ export function AppearanceSection({
 }) {
   const { theme } = useThemeContext();
   const t = theme.colors;
+  const triggerRef = useRef<View | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [anchor, setAnchor] = useState<PopoverAnchor | null>(null);
+
+  const openMenu = useCallback(() => {
+    triggerRef.current?.measureInWindow((x, y, width, height) => {
+      setAnchor({ x, y, width, height });
+      setMenuOpen(true);
+    });
+  }, []);
+
+  const popoverOptions = useMemo(
+    () =>
+      schemeOptions.map((opt) => ({
+        key: opt.key,
+        label: opt.label,
+      })),
+    [schemeOptions],
+  );
 
   return (
     <>
-      <GlassCard compact>
-        <View style={styles.schemeRow}>
-          {schemeOptions.map((opt) => {
-            const Icon = opt.icon;
-            const selected = colorScheme === opt.key;
-            return (
-              <Pressable
-                key={opt.key}
-                onPress={() => {
-                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                  onSelect(opt.key);
-                }}
-                style={[
-                  styles.schemeBtn,
-                  {
-                    backgroundColor: selected ? `${t.userMessage}20` : "transparent",
-                    borderColor: selected ? t.userMessage : t.border,
-                  },
-                ]}
-              >
-                <Icon
-                  size={18}
-                  color={selected ? t.userMessage : t.mutedForeground}
-                  strokeWidth={1.8}
-                />
-                <Text
-                  style={[
-                    styles.schemeBtnText,
-                    { color: selected ? t.userMessage : t.mutedForeground },
-                  ]}
-                >
-                  {opt.label}
-                </Text>
-              </Pressable>
-            );
-          })}
+      <SectionGroup
+        topSpacing="none"
+        footnote={
+          theme.scheme === "dark"
+            ? "Using Refined Graphite Brass with Pulse Violet accents."
+            : "Using Warm Alabaster with calibrated Pulse Violet accents."
+        }
+      >
+        <View ref={triggerRef} collapsable={false}>
+          <ListRow
+            title="Theme"
+            value={formatSchemeLabel(colorScheme)}
+            icon={<SunMoon size={20} color={t.foreground} strokeWidth={1.8} />}
+            dropdownChevron
+            onPress={openMenu}
+          />
         </View>
-      </GlassCard>
+      </SectionGroup>
+
+      <GlassPopoverMenu
+        visible={menuOpen}
+        anchor={anchor}
+        options={popoverOptions}
+        selectedKey={colorScheme}
+        onSelect={onSelect}
+        onClose={() => setMenuOpen(false)}
+      />
     </>
   );
 }
@@ -1086,65 +1069,70 @@ export function NotificationsSection({
 }) {
   const { theme } = useThemeContext();
   const t = theme.colors;
+  const triggerRef = useRef<View | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [anchor, setAnchor] = useState<PopoverAnchor | null>(null);
+
+  const openMenu = useCallback(() => {
+    triggerRef.current?.measureInWindow((x, y, width, height) => {
+      setAnchor({ x, y, width, height });
+      setMenuOpen(true);
+    });
+  }, []);
+
+  const popoverOptions = useMemo(
+    () =>
+      notifOptions.map((opt) => ({
+        key: opt.key,
+        label: opt.label,
+        subtitle:
+          opt.key === "all"
+            ? "Every reply and update"
+            : opt.key === "important"
+              ? "Approvals and completed runs"
+              : "Mute all push alerts",
+      })),
+    [notifOptions],
+  );
+
+  const deliveryValue = registrationState.replaceAll("_", " ");
 
   return (
     <>
-      <GlassCard compact>
-        <View style={styles.row}>
-          <Bell size={20} color={t.mutedForeground} strokeWidth={1.8} />
-          <View style={styles.rowContent}>
-            <Text style={[styles.rowTitle, { color: t.foreground }]}>Delivery level</Text>
-            <Text style={[styles.rowSubtitle, { color: t.mutedForeground }]}>
-              Delivery: {registrationState.replaceAll("_", " ")}
-              {pendingActionCount > 0 ? ` · ${pendingActionCount} pending action` : ""}
-            </Text>
-            {lastRegistrationError ? (
-              <Text style={[styles.rowSubtitle, { color: t.error }]}>
-                {lastRegistrationError}
-              </Text>
-            ) : null}
-          </View>
+      <SectionGroup topSpacing="none">
+        <View ref={triggerRef} collapsable={false}>
+          <ListRow
+            title="Alert level"
+            value={formatNotificationLabel(notificationLevel)}
+            icon={<Bell size={20} color={t.foreground} strokeWidth={1.8} />}
+            dropdownChevron
+            insetDivider
+            onPress={openMenu}
+          />
         </View>
+        <ListRow
+          title="Push delivery"
+          value={deliveryValue}
+          subtitle={
+            pendingActionCount > 0
+              ? `${pendingActionCount} pending ${
+                  pendingActionCount === 1 ? "action" : "actions"
+                }`
+              : undefined
+          }
+        />
+      </SectionGroup>
 
-        <View style={[styles.separator, { backgroundColor: t.border }]} />
+      <MessageBanner text={lastRegistrationError} />
 
-        <View style={styles.schemeRow}>
-          {notifOptions.map((opt) => {
-            const Icon = opt.icon;
-            const selected = notificationLevel === opt.key;
-            return (
-              <Pressable
-                key={opt.key}
-                onPress={() => {
-                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                  onSelect(opt.key);
-                }}
-                style={[
-                  styles.schemeBtn,
-                  {
-                    backgroundColor: selected ? `${t.userMessage}20` : "transparent",
-                    borderColor: selected ? t.userMessage : t.border,
-                  },
-                ]}
-              >
-                <Icon
-                  size={18}
-                  color={selected ? t.userMessage : t.mutedForeground}
-                  strokeWidth={1.8}
-                />
-                <Text
-                  style={[
-                    styles.schemeBtnText,
-                    { color: selected ? t.userMessage : t.mutedForeground },
-                  ]}
-                >
-                  {opt.label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-      </GlassCard>
+      <GlassPopoverMenu
+        visible={menuOpen}
+        anchor={anchor}
+        options={popoverOptions}
+        selectedKey={notificationLevel as NotificationOption["key"]}
+        onSelect={onSelect}
+        onClose={() => setMenuOpen(false)}
+      />
     </>
   );
 }
@@ -1154,18 +1142,12 @@ export function AboutSection() {
   const t = theme.colors;
 
   return (
-    <>
-      <GlassCard compact>
-        <View style={styles.row}>
-          <Cpu size={20} color={t.mutedForeground} strokeWidth={1.8} />
-          <View style={styles.rowContent}>
-            <Text style={[styles.rowTitle, { color: t.foreground }]}>Mitsuro</Text>
-            <Text style={[styles.rowSubtitle, { color: t.mutedForeground }]}>
-              By Honeycomb Technologies
-            </Text>
-          </View>
-        </View>
-      </GlassCard>
-    </>
+    <SectionGroup topSpacing="none">
+      <ListRow
+        title="Mitsuro"
+        subtitle="By Honeycomb Technologies"
+        icon={<Info size={20} color={t.foreground} strokeWidth={1.8} />}
+      />
+    </SectionGroup>
   );
 }

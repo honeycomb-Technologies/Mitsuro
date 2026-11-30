@@ -6,9 +6,11 @@ import {
 } from './constants';
 import {
   formatToolOutputForDisplay,
+  parseBackgroundProcessCompletionText,
   parseChildCompletionText,
   parseDelegatedArtifactState,
   settleBackgroundAgentInMessages,
+  settleBackgroundProcessInMessages,
 } from './delegated';
 import { buildStoredMessageId } from './transient';
 import type {
@@ -339,13 +341,21 @@ function appendParsedStoredMessage(
   const hasCitations = parsed.renderParts?.some((part) => part.type === 'text' && part.citations?.length);
   if (!hasContent && !hasThinking && !hasToolCalls && !hasAttachments && !hasCitations) return;
 
-  // Internal `[BACKGROUND AGENT COMPLETE]` wakes are persisted as `role = "user"`
-  // for the LLM. Never project them as human chat bubbles; settle the matching
-  // `spawn_agent` tool call instead.
+  // Internal `[BACKGROUND AGENT COMPLETE]` and `[BACKGROUND PROCESS COMPLETE]`
+  // wakes are persisted as `role = "user"` for the LLM. Never project them as
+  // human chat bubbles; settle the matching tool call instead.
   if (parsed.role === 'user' && !hasAttachments && !hasToolCalls && hasContent) {
     const completion = parseChildCompletionText(parsed.content);
     if (completion) {
       const settled = settleBackgroundAgentInMessages(result, completion);
+      if (settled !== result) {
+        result.splice(0, result.length, ...settled);
+      }
+      return;
+    }
+    const processCompletion = parseBackgroundProcessCompletionText(parsed.content);
+    if (processCompletion) {
+      const settled = settleBackgroundProcessInMessages(result, processCompletion);
       if (settled !== result) {
         result.splice(0, result.length, ...settled);
       }

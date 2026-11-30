@@ -254,8 +254,7 @@ export const MessageBubble = memo(function MessageBubble({
                 style={[
                   styles.userMessage,
                   {
-                    borderColor: `${t.thinking}4c`,
-                    backgroundColor: t.userMessageBg,
+                    backgroundColor: t.surfaceElevated,
                   },
                 ]}
               >
@@ -509,10 +508,9 @@ const styles = StyleSheet.create({
   userMessage: {
     alignSelf: "flex-end",
     maxWidth: "100%",
-    paddingVertical: 10,
-    paddingHorizontal: 14,
-    borderWidth: 1,
-    borderRadius: 16,
+    paddingVertical: 11,
+    paddingHorizontal: 15,
+    borderRadius: 20,
     borderBottomRightRadius: 6,
   },
   attachmentStrip: {

@@ -25,16 +25,23 @@ use rune_kit::{
 
 use crate::artifacts::{extract_turn_artifacts, strip_xml_artifact_blocks, ArtifactKind};
 use crate::brand::{
-    ICON_AGENT, ICON_ARROW_DOWN, ICON_ARTIFACT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
+    ICON_AGENT, ICON_ARTIFACT, ICON_BACK, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
     ICON_CLOSE, ICON_COMPRESS, ICON_COPY, ICON_DIFF, ICON_EDIT, ICON_EXTERNAL, ICON_FILE, ICON_GIT,
-    ICON_GLOBE, ICON_LINK, ICON_PANEL_RIGHT, ICON_SEARCH, ICON_TERMINAL, ICON_TOOL,
+    ICON_GLOBE, ICON_LINK, ICON_PANEL_RIGHT, ICON_REFRESH, ICON_SEARCH, ICON_STOP, ICON_TERMINAL,
+    ICON_TOOL,
 };
 use crate::liquid_glass::running_line_beam;
 use crate::state::{
-    ActiveSurface, ChatTurn, InspectorTab, MitsuroUiState, NoticeTone, PendingInteractionUi,
-    ToolCallStatus, ToolCallView, ToolFamily, ToolVisibilityMode, TurnRole,
+    ActiveSurface, ChatTurn, InspectorTab, LightboxImageView, MitsuroUiState, NoticeTone,
+    PendingInteractionUi, SubagentInspectView, ToolCallStatus, ToolCallView, ToolFamily,
+    ToolVisibilityMode, TurnRole, UiCommand,
 };
-use crate::tokens::{kit_scaled, MitsuroTokens};
+use crate::tokens::{kit_for_factor, quantize_scale_bucket, LayoutMetrics, MitsuroTokens};
+use crate::work_phase::{
+    build_subagent_dock_model, build_work_phases, format_amp_tool_step, format_compact_tokens,
+    strip_leading_thinking_heading, summarize_work_phase, ChildAgentStatus, WorkPhase,
+    WorkPhaseStep,
+};
 
 /// Breakpoint below which the desktop `SplitView` collapses to a mobile-ready
 /// single-column workspace with a floating drawer.
@@ -46,24 +53,33 @@ const COMPOSER_CLEARANCE: f32 = 176.0;
 /// Root Mitsuro view function (`AppSpec::new(..., view)`).
 pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
     let dark = s.dark_override.unwrap_or_else(|| cx.system_dark());
-    let k = kit_scaled(dark, s.ui_scale);
-    let m = MitsuroTokens::for_appearance(dark);
-    let compact = cx
+    let viewport_w = cx
         .layout_size("mitsuro-root")
-        .is_some_and(|[w, _]| w > 0.0 && w < COMPACT_BREAKPOINT);
+        .map(|[w, _]| w)
+        .filter(|&w| w > 0.0)
+        .unwrap_or(1400.0);
+    let effective_scale = s.ui_scale.effective_factor(viewport_w, s.zoom_steps);
+    let k = kit_for_factor(dark, effective_scale);
+    let m = MitsuroTokens::for_appearance(dark);
+    let metrics = LayoutMetrics::for_viewport(viewport_w, effective_scale, k);
+    let compact = metrics.compact;
 
     cx.foreground(m.foreground);
     cx.focus_ring(1.5, 1.0, m.pulse);
 
     let mut overlays: Vec<El> = Vec::new();
-    let side_pad = if compact { 16.0 } else { 36.0 };
+    let side_pad = metrics.side_pad;
 
     // Settings takes over the full window in a clean 2-column T3/Linear layout
     // (no double sidebars, no squeezed middle column, no right workbench clutter).
     let root_content = if s.active_surface == ActiveSurface::Settings {
-        settings::build_settings_surface(s, k, m, compact)
+        settings::build_settings_surface(s, k, m, metrics)
     } else {
-        let workspace_pane = build_workspace_pane(s, k, m, compact);
+        let workspace_pane = if let Some(ref subagent) = s.active_subagent {
+            build_subagent_workspace(subagent, s, k, m, metrics)
+        } else {
+            build_workspace_pane(s, k, m, metrics)
+        };
         if compact {
             let mut stack = el()
                 .key("compact-shell")
@@ -74,7 +90,7 @@ pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
                     col()
                         .w_full()
                         .h_full()
-                        .child(build_top_strip(s, k, m, true))
+                        .child(build_top_strip(s, k, m, metrics))
                         .child(el().w_full().h(1.0).fill(m.border))
                         .child(el().w_full().grow(1.0).min_h(0.0).child(workspace_pane)),
                 );
@@ -92,7 +108,7 @@ pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
                     .w(284.0)
                     .fill(m.surface)
                     .border(1.0, m.border)
-                    .child(sidebar::build_sidebar(s, k, m, &mut overlays));
+                    .child(sidebar::build_sidebar(s, k, m, metrics, &mut overlays));
                 stack = stack.child(drawer_scrim).child(drawer);
             }
             stack
@@ -104,7 +120,7 @@ pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
                         el().key("sidebar-pane")
                             .w(s.sidebar.width())
                             .h_full()
-                            .child(sidebar::build_sidebar(s, k, m, &mut overlays)),
+                            .child(sidebar::build_sidebar(s, k, m, metrics, &mut overlays)),
                     )
                     .child(build_pane_resize_divider(
                         "sidebar-resize-handle",
@@ -120,7 +136,7 @@ pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
                 .min_w(0.0)
                 .h_full()
                 .fill(m.background)
-                .child(build_top_strip(s, k, m, false))
+                .child(build_top_strip(s, k, m, metrics))
                 .child(el().w_full().h(1.0).fill(m.border))
                 .child(workspace_pane.grow(1.0).min_h(0.0));
             shell = shell.child(center);
@@ -138,7 +154,7 @@ pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
                         el().key("inspector-pane")
                             .w(s.inspector.width())
                             .h_full()
-                            .child(inspector::build_inspector(s, k, m)),
+                            .child(inspector::build_inspector(s, k, m, metrics)),
                     );
             }
             shell
@@ -161,6 +177,7 @@ pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
     // Root-level popovers with click-outside scrim so Model / Thinking menus
     // dismiss cleanly on any outside click and never get clipped by pane bounds.
     if s.active_surface == ActiveSurface::Workspace
+        && s.active_subagent.is_none()
         && (s.model_picker_open || s.thinking_picker_open)
     {
         overlays.push(scrim("composer-popover-scrim", |s: &mut MitsuroUiState| {
@@ -177,7 +194,7 @@ pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
         } else {
             side_pad
         };
-        let bottom_offset = (146.0 * s.ui_scale.factor()).round();
+        let bottom_offset = (146.0 * metrics.scale).round();
         let popover = if s.model_picker_open {
             composer::build_model_picker_popover(s, k, m)
         } else {
@@ -194,6 +211,67 @@ pub fn view(s: &MitsuroUiState, cx: &mut Cx<MitsuroUiState>) -> El {
                 )
                 .items_center()
                 .child(popover),
+        );
+    }
+
+    // Fullscreen lightbox overlay for clicked inline workspace visualizations / images.
+    if let Some(ref lb) = s.lightbox_image {
+        overlays.push(scrim("lightbox-scrim", |s: &mut MitsuroUiState| {
+            s.lightbox_image = None;
+        }));
+        let caption = if lb.alt.trim().is_empty() {
+            lb.src.clone()
+        } else {
+            lb.alt.clone()
+        };
+        let mut frame = el()
+            .key("lightbox-image-frame")
+            .max_w((viewport_w * 0.86).clamp(360.0, 1320.0))
+            .radius(12.0)
+            .pixels(lb.image.pixels());
+        if let Some([iw, ih]) = lb.image.size() {
+            if iw > 0 && ih > 0 {
+                frame = frame.w(iw as f32);
+            }
+        }
+        overlays.push(
+            col()
+                .key("lightbox-overlay")
+                .pin(Some(32.0), Some(32.0), Some(32.0), Some(32.0))
+                .center()
+                .gap(12.0)
+                .child(
+                    col()
+                        .padding(14.0)
+                        .radius(16.0)
+                        .gap(10.0)
+                        .fill(m.surface_elevated)
+                        .border(1.0, m.glass_border_light)
+                        .shadow(14.0, 38.0, Color::BLACK.alpha(0.55))
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(12.0)
+                                .center_y()
+                                .child(
+                                    text(caption)
+                                        .font(k.ty.ui_medium)
+                                        .color(m.foreground)
+                                        .truncate()
+                                        .grow(1.0),
+                                )
+                                .child(
+                                    IconButton::new(&ICON_CLOSE)
+                                        .label("Close image preview")
+                                        .variant(IconButtonVariant::Ghost)
+                                        .control_size(ControlSize::Regular)
+                                        .on_press(|s: &mut MitsuroUiState| s.lightbox_image = None)
+                                        .build(k)
+                                        .key("lightbox-close-btn"),
+                                ),
+                        )
+                        .child(frame),
+                ),
         );
     }
 
@@ -252,11 +330,12 @@ fn build_pane_resize_divider(
 /// Minimal 46px workspace top strip aligned with the full-height sidebar and right workbench.
 /// Carries only the git branch pill (clicking opens Diffs) and quick workbench launch controls —
 /// no redundant folder dropdown or centered title bar chrome.
-fn build_top_strip(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: bool) -> El {
+fn build_top_strip(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, metrics: LayoutMetrics) -> El {
+    let compact = metrics.compact;
     let mut strip = row()
         .key("workspace-top-strip")
         .w_full()
-        .h(46.0)
+        .h(metrics.top_strip_h)
         .px(14.0)
         .gap(8.0)
         .center_y()
@@ -293,12 +372,11 @@ fn build_top_strip(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: bool)
             .role("button")
             .label(format!("Git branch: {branch}"))
             .h(28.0)
-            .px(9.0)
-            .radius(8.0)
+            .px(11.0)
+            .radius(999.0)
             .gap(6.0)
             .center_y()
             .fill(m.surface)
-            .border(1.0, m.border)
             .hover(k.c.hover)
             .hit()
             .on_press(|s: &mut MitsuroUiState| {
@@ -390,8 +468,16 @@ fn build_top_strip(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: bool)
     strip
 }
 
-fn composer_clearance(s: &MitsuroUiState) -> f32 {
-    let mut pad = (COMPOSER_CLEARANCE * s.ui_scale.factor()).round();
+fn composer_clearance(s: &MitsuroUiState, metrics: LayoutMetrics) -> f32 {
+    let mut pad = (COMPOSER_CLEARANCE * metrics.scale).round();
+    if build_subagent_dock_model(&s.child_agents, &s.turns, s.active_thread_id.as_deref()).is_some()
+    {
+        pad += if s.subagent_dock_expanded {
+            240.0
+        } else {
+            78.0
+        };
+    }
     if s.recovery_notice.is_some() {
         pad += 76.0;
     }
@@ -405,17 +491,190 @@ fn composer_clearance(s: &MitsuroUiState) -> f32 {
     pad
 }
 
-fn build_workspace_pane(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: bool) -> El {
-    let side_pad = if compact { 16.0 } else { 36.0 };
-    let clearance = composer_clearance(s);
+fn build_subagent_workspace(
+    sub: &SubagentInspectView,
+    s: &MitsuroUiState,
+    k: &Kit,
+    m: MitsuroTokens,
+    metrics: LayoutMetrics,
+) -> El {
+    let status_color = match sub.status {
+        ChildAgentStatus::Running => m.pulse,
+        ChildAgentStatus::Completed => m.success,
+        ChildAgentStatus::Failed | ChildAgentStatus::Cancelled => m.error,
+    };
+    let mut meta_parts = vec![sub.mode.clone()];
+    if !sub.model.is_empty() && sub.model != "inherit" {
+        meta_parts.push(sub.model.clone());
+    }
+    if sub.tool_calls > 0 {
+        meta_parts.push(if sub.tool_calls == 1 {
+            "1 tool".to_string()
+        } else {
+            format!("{} tools", sub.tool_calls)
+        });
+    }
+    if let Some(tok) = format_compact_tokens(sub.tokens_used) {
+        meta_parts.push(tok);
+    }
+
+    let refresh_cid = sub.child_session_id.clone();
+    let refresh_title = sub.title.clone();
+    let stop_cid = sub.child_session_id.clone();
+
+    let mut header = row()
+        .key("subagent-view-header")
+        .w_full()
+        .px(metrics.side_pad)
+        .py(12.0)
+        .gap(12.0)
+        .center_y()
+        .fill(m.surface)
+        .child(
+            row()
+                .key("subagent-back-btn")
+                .role("button")
+                .label("Back to main thread")
+                .h(metrics.control_h)
+                .px(10.0)
+                .radius(9.0)
+                .gap(6.0)
+                .center_y()
+                .fill(m.surface_elevated)
+                .hover(k.c.hover)
+                .hit()
+                .on_press(|s: &mut MitsuroUiState| s.close_subagent())
+                .child(icon(&ICON_BACK, 14.0).color(m.foreground))
+                .child(text("Back").font(k.ty.small_medium).color(m.foreground)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(if sub.status == ChildAgentStatus::Running {
+                            Spinner::new().size(13.0).color(m.pulse).build(k)
+                        } else {
+                            el().size(7.0, 7.0).radius(4.0).fill(status_color)
+                        })
+                        .child(
+                            text(sub.title.clone())
+                                .font(k.ty.body_medium)
+                                .color(m.foreground)
+                                .truncate()
+                                .grow(1.0),
+                        ),
+                )
+                .child(
+                    text(format!("Subagent · {}", meta_parts.join(" · ")))
+                        .font(k.ty.small)
+                        .color(m.muted_foreground)
+                        .truncate(),
+                ),
+        )
+        .child(
+            IconButton::new(&ICON_REFRESH)
+                .label("Refresh subagent transcript")
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut MitsuroUiState| {
+                    s.open_subagent(refresh_cid.clone(), refresh_title.clone());
+                })
+                .build(k)
+                .key("subagent-refresh-btn"),
+        );
+
+    if sub.status == ChildAgentStatus::Running {
+        header = header.child(
+            Button::new("Stop")
+                .icon(&ICON_STOP)
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut MitsuroUiState| {
+                    s.emit(UiCommand::CancelStream {
+                        session_id: Some(stop_cid.clone()),
+                    });
+                })
+                .build(k)
+                .key("subagent-stop-btn"),
+        );
+    }
+
+    let body = if sub.loading && sub.turns.is_empty() {
+        col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(10.0)
+            .child(Spinner::new().size(18.0).color(m.pulse).build(k))
+            .child(
+                text("Loading subagent conversation…")
+                    .font(k.ty.ui)
+                    .color(m.muted_foreground),
+            )
+    } else if sub.turns.is_empty() {
+        col().w_full().grow(1.0).center().child(
+            text("Waiting for subagent activity…")
+                .font(k.ty.ui)
+                .color(m.muted_foreground),
+        )
+    } else {
+        let mut list = col()
+            .key("subagent-transcript-turns")
+            .w_full()
+            .max_w(metrics.transcript_max_w)
+            .pt(24.0)
+            .pb(40.0)
+            .px(metrics.side_pad)
+            .gap(24.0);
+        for turn in &sub.turns {
+            list = list.child(build_turn_row(turn, s, k, m, metrics));
+        }
+        col()
+            .key("subagent-transcript-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .scroll(ScrollSpec {
+                stick_bottom: sub.status == ChildAgentStatus::Running,
+            })
+            .scroll_edge_fade(16.0)
+            .child(list)
+    };
+
+    col()
+        .key("subagent-workspace")
+        .w_full()
+        .h_full()
+        .fill(m.background)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(m.border))
+        .child(body)
+}
+
+fn build_workspace_pane(
+    s: &MitsuroUiState,
+    k: &Kit,
+    m: MitsuroTokens,
+    metrics: LayoutMetrics,
+) -> El {
+    let side_pad = metrics.side_pad;
+    let clearance = composer_clearance(s, metrics);
+    let scale_bucket = quantize_scale_bucket(metrics.scale);
+    let img_count = s.markdown_images.len();
 
     let transcript_body = if s.turns.is_empty() {
-        build_empty_hero(s, k, m)
+        build_empty_hero(s, k, m, metrics)
     } else {
         let mut list = col()
             .key("transcript-turns")
             .w_full()
-            .max_w(840.0)
+            .max_w(metrics.transcript_max_w)
             .pt(28.0)
             .pb(clearance)
             .px(side_pad)
@@ -424,7 +683,24 @@ fn build_workspace_pane(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: 
             .virtualize(140.0);
 
         for turn in &s.turns {
-            let expanded_act = s.is_activity_expanded(&turn.id);
+            let zen = s.tool_visibility == ToolVisibilityMode::Zen;
+            let phases = build_work_phases(turn, zen);
+            let mut phase_mask: u64 = 0;
+            let mut thought_mask: u64 = 0;
+            let mut thought_bit = 0usize;
+            for (pidx, phase) in phases.iter().take(64).enumerate() {
+                if s.is_activity_expanded(&phase.id) {
+                    phase_mask |= 1u64 << pidx;
+                }
+                for step in &phase.steps {
+                    if let WorkPhaseStep::Thought { id, .. } = step {
+                        if thought_bit < 64 && s.is_thought_expanded(id) {
+                            thought_mask |= 1u64 << thought_bit;
+                        }
+                        thought_bit += 1;
+                    }
+                }
+            }
             let mut tool_mask: u64 = 0;
             for (idx, tool) in turn.tools.iter().take(64).enumerate() {
                 if s.is_tool_expanded(&tool.id) {
@@ -435,16 +711,18 @@ fn build_workspace_pane(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: 
             let active_art = s.active_artifact_record.as_ref().map(|a| a.id.as_str());
             let version = (
                 turn,
-                expanded_act,
+                phase_mask,
+                thought_mask,
                 s.tool_visibility,
                 tool_mask,
                 copied,
                 active_art,
-                s.ui_scale,
+                scale_bucket,
+                img_count,
                 m.dark,
             );
             list = list.child(memo(format!("turn-memo-{}", turn.id), version, || {
-                build_turn_row(turn, s, k, m)
+                build_turn_row(turn, s, k, m, metrics)
             }));
         }
 
@@ -472,7 +750,6 @@ fn build_workspace_pane(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: 
                         .gap(10.0)
                         .center_y()
                         .fill(m.thinking_bg)
-                        .border(1.0, m.glass_border)
                         .child(
                             text(preview)
                                 .font(k.ty.ui)
@@ -511,59 +788,18 @@ fn build_workspace_pane(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, compact: 
             .child(list)
     };
 
-    let floating_dock = composer::build_composer_dock(s, k, m, compact, side_pad);
+    let floating_dock = composer::build_composer_dock(s, k, m, metrics);
 
-    let mut workspace = el()
-        .key("main-workspace")
+    el().key("main-workspace")
         .w_full()
         .h_full()
         .fill(m.background)
-        .child(transcript_body);
-
-    if !s.turns.is_empty() && !s.transcript_at_bottom {
-        workspace = workspace.child(
-            row()
-                .key("scroll-to-bottom-anchor")
-                .pin(
-                    Some(side_pad),
-                    None,
-                    Some(side_pad),
-                    Some((154.0 * s.ui_scale.factor()).round()),
-                )
-                .justify_center()
-                .child(
-                    row()
-                        .key("scroll-to-bottom-btn")
-                        .role("button")
-                        .label("Jump to latest message")
-                        .h(30.0)
-                        .px(12.0)
-                        .radius(999.0)
-                        .gap(6.0)
-                        .center_y()
-                        .fill(m.surface_elevated)
-                        .border(1.0, m.glass_border_light)
-                        .hover(k.c.hover)
-                        .hit()
-                        .on_press_tx(|s: &mut MitsuroUiState, tx: &mut Tx| {
-                            s.transcript_at_bottom = true;
-                            tx.scroll_to_bottom("transcript-scroll");
-                        })
-                        .child(icon(&ICON_ARROW_DOWN, 13.0).color(m.pulse))
-                        .child(
-                            text("Jump to latest")
-                                .font(k.ty.small_medium)
-                                .color(m.foreground),
-                        ),
-                ),
-        );
-    }
-
-    workspace.child(floating_dock)
+        .child(transcript_body)
+        .child(floating_dock)
 }
 
 /// Quiet, understated T3 Code / Amp empty-thread surface — no giant boxed logo.
-fn build_empty_hero(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+fn build_empty_hero(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, metrics: LayoutMetrics) -> El {
     let starters = [
         (
             "Review git diff",
@@ -617,7 +853,7 @@ fn build_empty_hero(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
         .gap(14.0)
         .child(
             text("What are we building?")
-                .font(TextStyle::new(26.0, 600.0))
+                .font(metrics.hero_title)
                 .color(m.foreground),
         )
         .child(text(context_line).font(k.ty.ui).color(m.muted_foreground))
@@ -666,7 +902,13 @@ pub(crate) fn mitsuro_markdown_style(k: &Kit, m: MitsuroTokens) -> MarkdownStyle
 /// - Assistant turns render cardless directly on the canvas with an Antigravity/Amp/T3
 ///   expandable tool & thinking accordion above the Markdown prose.
 /// - Notice turns render as quiet hairline dividers (compaction, mode switch, milestones).
-fn build_turn_row(turn: &ChatTurn, s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+fn build_turn_row(
+    turn: &ChatTurn,
+    s: &MitsuroUiState,
+    k: &Kit,
+    m: MitsuroTokens,
+    metrics: LayoutMetrics,
+) -> El {
     match turn.role {
         TurnRole::Notice => build_notice_divider(turn, k, m),
         TurnRole::User => row()
@@ -675,14 +917,13 @@ fn build_turn_row(turn: &ChatTurn, s: &MitsuroUiState, k: &Kit, m: MitsuroTokens
             .justify_end()
             .child(
                 col()
-                    .max_w(640.0)
+                    .max_w((metrics.transcript_max_w * 0.78).round())
                     .shrink()
                     .min_w(0.0)
                     .px(16.0)
                     .py(11.0)
-                    .radius(18.0)
+                    .radius(20.0)
                     .fill(m.user_bubble_bg)
-                    .border(1.0, m.glass_border)
                     .child(
                         text(turn.markdown.clone())
                             .font(k.ty.body)
@@ -694,18 +935,55 @@ fn build_turn_row(turn: &ChatTurn, s: &MitsuroUiState, k: &Kit, m: MitsuroTokens
         TurnRole::Assistant => {
             let mut body = col().key(format!("turn-{}", turn.id)).w_full().gap(10.0);
 
-            if let Some(accordion) = build_activity_accordion(turn, s, k, m) {
-                body = body.child(accordion);
+            let zen = s.tool_visibility == ToolVisibilityMode::Zen;
+            let phases = build_work_phases(turn, zen);
+            if !phases.is_empty() {
+                let mut phase_col = col()
+                    .key(format!("work-phases-{}", turn.id))
+                    .w_full()
+                    .gap(4.0);
+                for phase in &phases {
+                    phase_col = phase_col.child(build_work_phase_accordion(
+                        phase,
+                        turn.is_streaming,
+                        s,
+                        k,
+                        m,
+                    ));
+                }
+                body = body.child(phase_col);
             }
 
             if !turn.markdown.is_empty() {
                 let display_md = strip_xml_artifact_blocks(&turn.markdown);
                 if !display_md.is_empty() {
+                    let img_map = s.markdown_images.clone();
+                    let border_col = m.border;
+                    let surface_col = m.surface;
                     let md = Markdown::new(display_md)
                         .style(mitsuro_markdown_style(k, m))
                         .streaming(turn.is_streaming)
                         .selectable(true)
                         .scroll_wide(true)
+                        .images(move |src| img_map.get(src).cloned())
+                        .image_frame(move |img_el, frame| {
+                            let src = frame.src.to_string();
+                            let alt = frame.alt.to_string();
+                            let picture = frame.image.clone();
+                            col()
+                                .radius(10.0)
+                                .fill(surface_col)
+                                .border(1.0, border_col)
+                                .hit()
+                                .on_press(move |s: &mut MitsuroUiState| {
+                                    s.lightbox_image = Some(LightboxImageView {
+                                        src: src.clone(),
+                                        alt: alt.clone(),
+                                        image: picture.clone(),
+                                    });
+                                })
+                                .child(img_el.radius(10.0))
+                        })
                         .build(k)
                         .key(format!("md-{}", turn.id));
                     body = body.child(md);
@@ -967,97 +1245,88 @@ fn build_notice_divider(turn: &ChatTurn, k: &Kit, m: MitsuroTokens) -> El {
         .child(el().grow(1.0).h(1.0).fill(m.border))
 }
 
-/// Compact Antigravity / Amp / T3-style expandable disclosure for thinking + tool calls.
-fn build_activity_accordion(
-    turn: &ChatTurn,
+/// Amp-style milestone work phase accordion matching Mobile's `WorkPhaseAccordion`:
+/// - Quiet single-line milestone header (`Building ... >`, optional live violet spinner + error badge)
+/// - Expands into a sleek left hairline rail with collapsible Reasoning bodies and ultra-dense
+///   1-line tool rows (`Read app.rs L70-250`, `Ran cargo test`, `Subagent Create art.js`).
+fn build_work_phase_accordion(
+    phase: &WorkPhase,
+    turn_is_streaming: bool,
     s: &MitsuroUiState,
     k: &Kit,
     m: MitsuroTokens,
-) -> Option<El> {
-    let zen = s.tool_visibility == ToolVisibilityMode::Zen;
-    let thinking_text = turn
-        .thinking
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty() && !zen);
+) -> El {
+    let summary = summarize_work_phase(phase, turn_is_streaming);
+    let expanded = s.is_activity_expanded(&phase.id);
 
-    let visible_tools: Vec<&ToolCallView> = turn
-        .tools
+    let rail_steps: Vec<&WorkPhaseStep> = phase
+        .steps
         .iter()
-        .filter(|t| !zen || t.status != ToolCallStatus::Completed)
-        .collect();
-
-    if thinking_text.is_none() && visible_tools.is_empty() {
-        return None;
-    }
-
-    let expanded = s.is_activity_expanded(&turn.id);
-    let running_tools: Vec<&ToolCallView> = visible_tools
-        .iter()
-        .copied()
-        .filter(|t| t.status == ToolCallStatus::Running)
-        .collect();
-    let has_failed = visible_tools
-        .iter()
-        .any(|t| t.status == ToolCallStatus::Failed);
-
-    let summary_text = if let Some(first_running) = running_tools.first() {
-        let label = ToolFamily::display_label(&first_running.name);
-        if running_tools.len() == 1 {
-            if !first_running.summary.is_empty()
-                && first_running.summary != "running…"
-                && first_running.summary != "preparing…"
-            {
-                format!("Running {label} · {}…", first_running.summary)
-            } else {
-                format!("Running {label}…")
+        .filter(|step| match step {
+            WorkPhaseStep::Tool(_) => true,
+            WorkPhaseStep::Thought {
+                heading, content, ..
+            } => {
+                let body = strip_leading_thinking_heading(content);
+                if body.is_empty()
+                    && (heading.is_none()
+                        || heading.as_deref() == summary.single_heading_title.as_deref())
+                {
+                    false
+                } else {
+                    !body.is_empty() || heading.is_some()
+                }
             }
-        } else {
-            format!("Running {label} (+{} more)…", running_tools.len() - 1)
-        }
-    } else {
-        let mut parts: Vec<String> = Vec::new();
-        if thinking_text.is_some() {
-            parts.push("Thought".to_string());
-        }
-        if !visible_tools.is_empty() {
-            let names: Vec<String> = visible_tools
-                .iter()
-                .take(3)
-                .map(|t| ToolFamily::display_label(&t.name))
-                .collect();
-            let more = visible_tools.len().saturating_sub(3);
-            let name_list = if more > 0 {
-                format!("{}, +{more}", names.join(", "))
-            } else {
-                names.join(", ")
-            };
-            let noun = if visible_tools.len() == 1 {
-                "tool"
-            } else {
-                "tools"
-            };
-            parts.push(format!("Used {} {noun} ({name_list})", visible_tools.len()));
-        }
-        parts.join(" · ")
-    };
+        })
+        .collect();
 
-    let turn_id = turn.id.clone();
+    let can_expand = !rail_steps.is_empty();
+    let phase_id = phase.id.clone();
+
     let mut header = row()
-        .key(format!("activity-toggle-{}", turn.id))
-        .role("button")
-        .label(format!("Toggle tool activity: {summary_text}"))
-        .h(28.0)
-        .px(8.0)
+        .key(format!("activity-toggle-{}", phase.id))
+        .h((26.0 * (k.ty.ui.size / 14.0)).clamp(26.0, 34.0).round())
+        .px(6.0)
         .radius(8.0)
         .gap(7.0)
-        .center_y()
-        .hover(k.c.hover)
-        .hit()
-        .on_press(move |s: &mut MitsuroUiState| {
-            s.toggle_activity(&turn_id);
-        })
-        .child(
+        .center_y();
+
+    if can_expand {
+        header = header
+            .role("button")
+            .label(format!("Toggle work phase: {}", summary.title))
+            .hover(k.c.hover)
+            .hit()
+            .on_press(move |s: &mut MitsuroUiState| {
+                s.toggle_activity(&phase_id);
+            });
+    }
+
+    if summary.is_running {
+        header = header.child(Spinner::new().size(13.0).color(m.pulse).build(k));
+    }
+
+    header = header.child(
+        text(summary.title.clone())
+            .font(k.ty.text_small_medium)
+            .color(if summary.is_running {
+                m.foreground
+            } else {
+                m.muted_foreground
+            })
+            .truncate(),
+    );
+
+    if summary.error_count > 0 {
+        header = header.child(
+            text(format!("· {} failed", summary.error_count))
+                .font(k.ty.small_medium)
+                .color(m.error),
+        );
+    }
+
+    if can_expand {
+        header = header.child(
             icon(
                 if expanded {
                     &ICON_CHEVRON_DOWN
@@ -1068,74 +1337,109 @@ fn build_activity_accordion(
             )
             .color(m.muted_foreground),
         );
-
-    if !running_tools.is_empty() {
-        header = header
-            .child(el().size(7.0, 7.0).radius(4.0).fill(m.pulse))
-            .child(Spinner::new().size(13.0).color(m.pulse).build(k));
-    } else {
-        let dot_color = if has_failed { m.error } else { m.success };
-        header = header.child(el().size(6.0, 6.0).radius(3.0).fill(dot_color));
     }
 
-    header = header.child(
-        text(summary_text)
-            .font(k.ty.text_small_medium)
-            .color(if !running_tools.is_empty() {
-                m.foreground
-            } else {
-                m.muted_foreground
-            })
-            .truncate(),
-    );
-
     let mut wrap = col()
-        .key(format!("activity-accordion-{}", turn.id))
+        .key(format!("activity-accordion-{}", phase.id))
         .w_full()
         .items_start()
-        .gap(6.0)
+        .gap(4.0)
         .child(header);
 
-    if expanded {
-        let mut steps = col().grow(1.0).min_w(0.0).gap(6.0).py(2.0);
-
-        if let Some(thought) = thinking_text {
-            steps = steps.child(
-                col()
-                    .key(format!("thinking-{}", turn.id))
-                    .w_full()
-                    .gap(3.0)
-                    .pb(4.0)
-                    .child(text("Thinking").font(k.ty.small_medium).color(m.thinking))
-                    .child(
-                        text(thought.to_string())
-                            .font(k.ty.text_small)
-                            .color(m.muted_foreground)
-                            .wrap()
-                            .selectable(true),
-                    ),
-            );
-        }
-
-        for tool in visible_tools {
-            steps = steps.child(build_timeline_tool_row(tool, s, k, m));
+    if expanded && can_expand {
+        let mut steps_col = col().grow(1.0).min_w(0.0).gap(4.0).py(2.0);
+        for step in rail_steps {
+            match step {
+                WorkPhaseStep::Thought {
+                    id,
+                    heading,
+                    content,
+                } => {
+                    let body_text = strip_leading_thinking_heading(content);
+                    let label = match heading.as_deref() {
+                        Some(h) if Some(h) != summary.single_heading_title.as_deref() => h,
+                        _ => "Reasoning",
+                    };
+                    let is_open = s.is_thought_expanded(id);
+                    let can_open = !body_text.is_empty();
+                    let tid = id.clone();
+                    let mut thought_hdr = row()
+                        .key(format!("thought-toggle-{id}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(7.0)
+                        .gap(6.0)
+                        .center_y();
+                    if can_open {
+                        thought_hdr = thought_hdr
+                            .role("button")
+                            .label(format!("Toggle {label}"))
+                            .hover(k.c.hover)
+                            .hit()
+                            .on_press(move |s: &mut MitsuroUiState| s.toggle_thought(&tid));
+                    }
+                    thought_hdr = thought_hdr.child(
+                        text(label.to_string())
+                            .font(k.ty.small_medium)
+                            .color(m.thinking)
+                            .truncate(),
+                    );
+                    if can_open {
+                        thought_hdr = thought_hdr.child(
+                            icon(
+                                if is_open {
+                                    &ICON_CHEVRON_DOWN
+                                } else {
+                                    &ICON_CHEVRON_RIGHT
+                                },
+                                12.0,
+                            )
+                            .color(m.muted_foreground),
+                        );
+                    }
+                    let mut thought_wrap = col().key(format!("thinking-{id}")).w_full().gap(4.0);
+                    thought_wrap = thought_wrap.child(thought_hdr);
+                    if is_open && !body_text.is_empty() {
+                        thought_wrap = thought_wrap.child(
+                            col()
+                                .w_full()
+                                .px(12.0)
+                                .py(9.0)
+                                .radius(9.0)
+                                .fill(m.surface)
+                                .child(
+                                    text(body_text)
+                                        .font(k.ty.text_small)
+                                        .color(m.muted_foreground)
+                                        .wrap()
+                                        .selectable(true),
+                                ),
+                        );
+                    }
+                    steps_col = steps_col.child(thought_wrap);
+                }
+                WorkPhaseStep::Tool(tool) => {
+                    steps_col = steps_col.child(build_timeline_tool_row(tool, s, k, m));
+                }
+            }
         }
 
         let timeline = el()
-            .key(format!("activity-timeline-{}", turn.id))
+            .key(format!("activity-timeline-{}", phase.id))
             .w_full()
             .child(
-                el().pin(Some(13.0), Some(3.0), None, Some(3.0))
+                el().pin(Some(10.0), Some(3.0), None, Some(3.0))
                     .w(1.5)
                     .radius(1.0)
-                    .fill(m.glass_border_light),
+                    .fill(m.border),
             )
-            .child(steps.w_full().pl(26.0));
+            .child(steps_col.w_full().pl(22.0));
 
         wrap = wrap.child(timeline);
     }
 
-    Some(wrap)
+    wrap
 }
 
 fn tool_family_icon(family: ToolFamily) -> &'static rune::Icon {
@@ -1155,23 +1459,19 @@ fn build_timeline_tool_row(
     k: &Kit,
     m: MitsuroTokens,
 ) -> El {
-    let (dot_color, status_label, status_color) = match tool.status {
-        ToolCallStatus::Running => (m.pulse, "running", m.pulse),
-        ToolCallStatus::Completed => (m.success, "done", m.muted_foreground),
-        ToolCallStatus::Failed => (m.error, "failed", m.error),
-    };
-    let expandable = tool.has_expandable_body();
+    let amp = format_amp_tool_step(tool);
+    let can_open_subagent = amp.is_agent && amp.child_session_id.is_some();
+    let expandable = !can_open_subagent && tool.has_expandable_body();
     let expanded = expandable && s.is_tool_expanded(&tool.id);
-    let label = ToolFamily::display_label(&tool.name);
     let family_glyph = tool_family_icon(tool.family);
 
     let mut header = row()
         .key(format!("tool-{}", tool.id))
         .w_full()
         .px(8.0)
-        .py(5.0)
-        .radius(8.0)
-        .gap(8.0)
+        .py(4.0)
+        .radius(7.0)
+        .gap(7.0)
         .center_y()
         .fill(if expanded {
             m.surface
@@ -1179,36 +1479,61 @@ fn build_timeline_tool_row(
             Color::TRANSPARENT
         });
 
-    if expandable {
+    if let Some(cid) = amp.child_session_id.clone().filter(|_| amp.is_agent) {
+        let title = amp.target.clone();
+        header = header
+            .role("button")
+            .label(format!("Open subagent {}", amp.target))
+            .hover(k.c.hover)
+            .hit()
+            .on_press(move |s: &mut MitsuroUiState| {
+                s.open_subagent(cid.clone(), title.clone());
+            });
+    } else if expandable {
         let tid = tool.id.clone();
         header = header
             .role("button")
-            .label(format!("Inspect tool {label}: {}", tool.summary))
+            .label(format!("Inspect {} {}", amp.verb, amp.target))
             .hover(k.c.hover)
             .hit()
             .on_press(move |s: &mut MitsuroUiState| s.toggle_tool(&tid));
     }
 
-    if tool.status == ToolCallStatus::Running {
+    if amp.is_running {
         header = header.child(Spinner::new().size(12.0).color(m.pulse).build(k));
-    } else {
-        header = header.child(el().size(6.0, 6.0).radius(3.0).fill(dot_color));
+    } else if amp.is_agent {
+        header = header.child(icon(family_glyph, 13.0).color(if amp.is_error {
+            m.error
+        } else {
+            m.pulse
+        }));
     }
 
-    header = header
-        .child(icon(family_glyph, 13.0).color(match tool.status {
-            ToolCallStatus::Running => m.pulse,
-            ToolCallStatus::Failed => m.error,
-            ToolCallStatus::Completed => m.muted_foreground,
-        }))
-        .child(text(label).font(k.ty.text_small_medium).color(m.foreground))
-        .child(
-            text(tool.summary.clone())
-                .font(k.ty.mono)
-                .color(m.muted_foreground)
+    header = header.child(
+        text(amp.verb)
+            .font(k.ty.text_small_medium)
+            .color(if amp.is_error {
+                m.error
+            } else {
+                m.muted_foreground
+            }),
+    );
+
+    if !amp.target.is_empty() {
+        header = header.child(
+            text(amp.target)
+                .font(if amp.mono_target {
+                    k.ty.mono
+                } else {
+                    k.ty.text_small
+                })
+                .color(if amp.is_error { m.error } else { m.foreground })
                 .truncate()
                 .grow(1.0),
         );
+    } else {
+        header = header.child(spacer());
+    }
 
     if let (Some(adds), Some(dels)) = (tool.additions, tool.deletions) {
         if adds > 0 || dels > 0 {
@@ -1229,19 +1554,17 @@ fn build_timeline_tool_row(
             }
             header = header.child(stats);
         }
-    } else if let Some(ref meta) = tool.meta {
-        header = header.child(text(meta.clone()).font(k.ty.small).color(
-            if tool.status == ToolCallStatus::Failed {
-                m.error
-            } else {
-                m.muted_foreground
-            },
-        ));
+    } else if let Some(ref meta) = amp.meta {
+        header = header.child(text(meta.clone()).font(k.ty.small).color(if amp.is_error {
+            m.error
+        } else {
+            m.muted_foreground
+        }));
     }
 
-    header = header.child(text(status_label).font(k.ty.small).color(status_color));
-
-    if expandable {
+    if can_open_subagent {
+        header = header.child(icon(&ICON_CHEVRON_RIGHT, 12.0).color(m.muted_foreground));
+    } else if expandable {
         header = header.child(
             icon(
                 if expanded {
@@ -2394,5 +2717,75 @@ mod tests {
             .contains(&UiCommand::RevokePairedDevice {
                 device_id: "dev-1".to_string(),
             }));
+    }
+
+    #[test]
+    fn subagent_dock_archive_inline_jump_and_amp_milestone_phases_work_end_to_end() {
+        let state = MitsuroUiState::demo_subagents();
+        let mut rt = Runtime::new(state, view, (1360.0, 960.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // Two distinct Amp milestone phase rows render for the current assistant turn.
+        assert!(rt.find("activity-toggle-t-curr").is_some());
+        assert!(rt.find("activity-toggle-t-curr::phase-1").is_some());
+
+        // Subagent dock and jump-to-bottom pill live inline on the same horizontal row.
+        let (dx, dy) = rt
+            .find("subagent-dock-toggle")
+            .expect("collapsed subagent dock");
+        let (jx, jy) = rt
+            .find("scroll-to-bottom-btn")
+            .expect("inline jump-to-bottom pill");
+        assert!(
+            jx > dx,
+            "jump-to-bottom should sit to the right of the subagent dock"
+        );
+        assert!(
+            (jy - dy).abs() < 40.0,
+            "jump-to-bottom should align inline with the subagent dock (dy={dy}, jy={jy})"
+        );
+
+        // Expanding the subagent dock shows the active subagent + collapsed archive toggle.
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.016);
+        assert!(rt.state.subagent_dock_expanded);
+        assert!(rt.find("subagent-row-child-live-1").is_some());
+        assert!(rt.find("subagent-row-arch-child-old-1").is_none());
+
+        // Expanding archive reveals prior-turn subagent.
+        let (ax, ay) = rt
+            .find("subagent-archive-toggle")
+            .expect("previous subagents archive toggle");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(0.032);
+        assert!(rt.state.subagent_archive_expanded);
+        assert!(rt.find("subagent-row-arch-child-old-1").is_some());
+
+        // Clicking an active subagent opens the dedicated subagent transcript view.
+        let (sx, sy) = rt
+            .find("subagent-row-child-live-1")
+            .expect("active subagent row");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.048);
+        assert!(rt.state.active_subagent.is_some());
+        assert!(rt.find("subagent-workspace").is_some());
+        assert!(matches!(
+            rt.state.pending_commands.last(),
+            Some(UiCommand::OpenSubagent { child_session_id, .. })
+                if child_session_id == "child-live-1"
+        ));
+
+        // Clicking Back returns cleanly to the main thread.
+        let (bx, by) = rt
+            .find("subagent-back-btn")
+            .expect("back to main thread button");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.064);
+        assert!(rt.state.active_subagent.is_none());
+        assert!(rt.find("main-workspace").is_some());
     }
 }

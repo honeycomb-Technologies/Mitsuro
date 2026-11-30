@@ -300,7 +300,7 @@ function buildLabel(
   if (family === "delegated") {
     if (name === "spawn_agent") {
       const mode = args.mode === "write" ? "write" : "read";
-      return delegatedName || `${mode} agent`;
+      return firstString(args.name, delegatedName) || `${mode} agent`;
     }
     if (name === "agent") {
       return firstString(args.name, delegatedName, args.agent_type) || "agent";

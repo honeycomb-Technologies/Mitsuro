@@ -335,13 +335,24 @@ export function formatAmpToolStepLine(
   }
 
   if (presentation.family === "delegated" || normalized === "spawn_agent") {
+    const outputName = (() => {
+      if (!toolCall.output) return undefined;
+      try {
+        const parsed = JSON.parse(toolCall.output) as Record<string, unknown>;
+        const inner = (parsed.data ?? parsed.result ?? parsed) as Record<string, unknown>;
+        return firstString(inner.name);
+      } catch {
+        return undefined;
+      }
+    })();
     const task = firstString(
-      args.description,
       args.name,
+      outputName,
+      toolCall.delegated?.name,
+      args.description,
       args.task,
       args.instructions,
       args.prompt,
-      toolCall.delegated?.name,
     );
     const childSessionId = extractChildSessionId(toolCall);
     const toolCount = extractAgentToolCallsCount(toolCall);

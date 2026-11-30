@@ -11,7 +11,7 @@ use mitsuro_protocol::{
     ProjectDto, QueuedInputDto, SessionDraftDto, SyncPresenceClientDto, SyncSessionSummaryDto,
     ThreadSearchHitDto, ThreadTaskDto, ThreadTaskStatusDto,
 };
-use rune::{NativeSurface, TextEdit};
+use rune::{Image, ImageCache, NativeSurface, TextEdit, Waker};
 use rune_kit::PaneState;
 use serde_json::Value;
 
@@ -20,7 +20,11 @@ use crate::artifacts::{
     ArtifactRecord, ArtifactViewMode,
 };
 use crate::terminal::{TerminalEmulator, TerminalViewportSnapshot};
-use crate::tokens::UiScale;
+use crate::tokens::{FontPreset, UiScale};
+use crate::work_phase::{
+    extract_markdown_image_refs, resolve_workspace_image_path, ChildAgentStatus, ChildAgentView,
+    WorkStep,
+};
 
 /// Callback invoked synchronously when the user triggers an action in the UI.
 pub type CommandSink = Arc<dyn Fn(UiCommand) + Send + Sync>;
@@ -267,6 +271,22 @@ pub enum UiCommand {
     RevokePairedDevice {
         device_id: String,
     },
+    /// Open a delegated child subagent's live/persisted transcript inside the workspace.
+    OpenSubagent {
+        child_session_id: String,
+        title: String,
+    },
+    /// Refresh live/persisted child subagents (`GET /api/sessions/:id/children`).
+    RefreshSubagents {
+        session_id: String,
+    },
+    /// Fetch a remote workspace image via `GET /api/files/preview?path=...` for inline Markdown.
+    FetchMarkdownImage {
+        src: String,
+        resolved_path: String,
+    },
+    /// Persist desktop appearance & readability preferences locally.
+    SaveUiPrefs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -786,6 +806,7 @@ pub struct ToolCallView {
     pub args_preview: Option<String>,
     pub additions: Option<usize>,
     pub deletions: Option<usize>,
+    pub child_session_id: Option<String>,
 }
 
 impl ToolCallView {
@@ -811,6 +832,7 @@ impl ToolCallView {
             args_preview: None,
             additions: None,
             deletions: None,
+            child_session_id: None,
         }
     }
 
@@ -835,6 +857,7 @@ pub struct ChatTurn {
     pub markdown: String,
     pub thinking: Option<String>,
     pub tools: Vec<ToolCallView>,
+    pub work_steps: Vec<WorkStep>,
     pub citations: Vec<CitationView>,
     pub notice_tone: NoticeTone,
     pub is_streaming: bool,
@@ -848,6 +871,7 @@ impl ChatTurn {
             markdown: markdown.into(),
             thinking: None,
             tools: Vec::new(),
+            work_steps: Vec::new(),
             citations: Vec::new(),
             notice_tone: NoticeTone::Neutral,
             is_streaming: false,
@@ -861,6 +885,7 @@ impl ChatTurn {
             markdown: String::new(),
             thinking: None,
             tools: Vec::new(),
+            work_steps: Vec::new(),
             citations: Vec::new(),
             notice_tone: NoticeTone::Neutral,
             is_streaming: false,
@@ -874,11 +899,34 @@ impl ChatTurn {
             markdown: label.into(),
             thinking: None,
             tools: Vec::new(),
+            work_steps: Vec::new(),
             citations: Vec::new(),
             notice_tone: tone,
             is_streaming: false,
         }
     }
+}
+
+/// Active drill-down view inspecting a delegated child subagent's live or persisted transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentInspectView {
+    pub child_session_id: String,
+    pub title: String,
+    pub status: ChildAgentStatus,
+    pub mode: String,
+    pub model: String,
+    pub tool_calls: usize,
+    pub tokens_used: usize,
+    pub loading: bool,
+    pub turns: Vec<ChatTurn>,
+}
+
+/// Active fullscreen image lightbox overlay opened by clicking an inline Markdown visualization.
+#[derive(Clone, Debug)]
+pub struct LightboxImageView {
+    pub src: String,
+    pub alt: String,
+    pub image: Image,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -982,7 +1030,6 @@ pub struct DevicePairingView {
     pub loading: bool,
     pub error: Option<String>,
 }
-
 /// Unified Folder/Project group rendered in the collapsible sidebar tree.
 #[derive(Debug, Clone)]
 pub struct FolderGroup<'a> {
@@ -1115,13 +1162,29 @@ pub struct MitsuroUiState {
     pub compact_drawer_open: bool,
     pub dark_override: Option<bool>,
     pub ui_scale: UiScale,
+    pub font_preset: FontPreset,
+    /// Keyboard zoom offset (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`), clamped to `-4..=+6` (6% per step).
+    pub zoom_steps: i8,
     pub liquid_glass_enabled: bool,
     pub tool_visibility: ToolVisibilityMode,
     pub follow_up_mode: FollowUpMode,
-    /// Turn IDs whose tool/thinking activity accordion is explicitly toggled open (or closed when Expanded).
+    /// Authoritative parent-scoped delegated child subagents (`GET /api/sessions/:id/children`).
+    pub child_agents: Vec<ChildAgentView>,
+    pub subagent_dock_expanded: bool,
+    pub subagent_archive_expanded: bool,
+    /// Optional drill-down transcript view for an inspected delegated child subagent.
+    pub active_subagent: Option<SubagentInspectView>,
+    /// Phase / turn IDs whose Amp work phase accordion is explicitly toggled.
     pub toggled_activity_turns: BTreeSet<String>,
+    /// Individual reasoning block IDs explicitly expanded inside a work phase.
+    pub expanded_thought_ids: BTreeSet<String>,
     /// Individual tool call IDs explicitly expanded inside an activity accordion.
     pub expanded_tool_ids: BTreeSet<String>,
+    /// Off-thread Rune image cache for inline workspace visualizations (`sandbox:/...`, GIF, PNG, SVG).
+    pub image_cache: Option<Arc<ImageCache>>,
+    pub markdown_images: BTreeMap<String, Image>,
+    pub markdown_images_requested: BTreeSet<String>,
+    pub lightbox_image: Option<LightboxImageView>,
     /// Whether the transcript scroll viewport is currently pinned at the bottom.
     pub transcript_at_bottom: bool,
     /// Turn ID most recently copied via the quiet Copy action.
@@ -1256,12 +1319,23 @@ impl MitsuroUiState {
             inspector: PaneState::new(420.0).range(300.0, 920.0).collapsed(),
             compact_drawer_open: false,
             dark_override: None,
-            ui_scale: UiScale::Comfortable,
+            ui_scale: UiScale::Auto,
+            font_preset: FontPreset::InterMono,
+            zoom_steps: 0,
             liquid_glass_enabled: false,
             tool_visibility: ToolVisibilityMode::Compact,
             follow_up_mode: FollowUpMode::Queue,
+            child_agents: Vec::new(),
+            subagent_dock_expanded: false,
+            subagent_archive_expanded: false,
+            active_subagent: None,
             toggled_activity_turns: BTreeSet::new(),
+            expanded_thought_ids: BTreeSet::new(),
             expanded_tool_ids: BTreeSet::new(),
+            image_cache: None,
+            markdown_images: BTreeMap::new(),
+            markdown_images_requested: BTreeSet::new(),
+            lightbox_image: None,
             transcript_at_bottom: true,
             copied_turn_id: None,
             thread_context_menu: None,
@@ -1315,6 +1389,161 @@ impl MitsuroUiState {
     pub fn toggle_tool(&mut self, tool_id: &str) {
         if !self.expanded_tool_ids.remove(tool_id) {
             self.expanded_tool_ids.insert(tool_id.to_string());
+        }
+    }
+
+    /// Whether an individual reasoning body inside a work phase is expanded.
+    pub fn is_thought_expanded(&self, thought_id: &str) -> bool {
+        self.expanded_thought_ids.contains(thought_id)
+    }
+
+    /// Toggle expansion of an individual reasoning body inside a work phase.
+    pub fn toggle_thought(&mut self, thought_id: &str) {
+        if !self.expanded_thought_ids.remove(thought_id) {
+            self.expanded_thought_ids.insert(thought_id.to_string());
+        }
+    }
+
+    /// Initialize the off-thread Rune `ImageCache` once during `AppSpec::setup`.
+    pub fn init_image_cache(&mut self, waker: Waker) {
+        if self.image_cache.is_none() {
+            self.image_cache = Some(Arc::new(ImageCache::new(waker)));
+        }
+        self.sync_markdown_images_for_turns();
+    }
+
+    /// Pure render-time lookup of a decoded inline Markdown image.
+    pub fn lookup_markdown_image(&self, src: &str) -> Option<Image> {
+        self.markdown_images.get(src).cloned()
+    }
+
+    /// Scan current transcript turns (and any open subagent transcript) for Markdown image refs
+    /// and kick off off-thread decoding (local file) or remote server fetch (never during `view()`).
+    pub fn sync_markdown_images_for_turns(&mut self) {
+        let mut refs = Vec::new();
+        for turn in &self.turns {
+            if turn.role == TurnRole::Assistant && turn.markdown.contains("![") {
+                refs.extend(extract_markdown_image_refs(&turn.markdown));
+            }
+        }
+        if let Some(ref sub) = self.active_subagent {
+            for turn in &sub.turns {
+                if turn.role == TurnRole::Assistant && turn.markdown.contains("![") {
+                    refs.extend(extract_markdown_image_refs(&turn.markdown));
+                }
+            }
+        }
+        let working_dir = self.active_directory.clone();
+        for img_ref in refs {
+            if self.markdown_images.contains_key(&img_ref.src)
+                || self.markdown_images_requested.contains(&img_ref.src)
+            {
+                continue;
+            }
+            let Some(resolved) = resolve_workspace_image_path(&img_ref.src, working_dir.as_deref())
+            else {
+                continue;
+            };
+            self.markdown_images_requested.insert(img_ref.src.clone());
+            let path = std::path::Path::new(&resolved);
+            if path.is_file() {
+                if let Some(ref cache) = self.image_cache {
+                    let img = cache.file(path, 760.0, 2.0);
+                    self.markdown_images.insert(img_ref.src, img);
+                    continue;
+                }
+            }
+            self.emit(UiCommand::FetchMarkdownImage {
+                src: img_ref.src,
+                resolved_path: resolved,
+            });
+        }
+    }
+
+    /// Store fetched workspace image bytes (from remote Honey `/api/files/preview`) into `ImageCache`.
+    pub fn store_markdown_image_bytes(&mut self, src: String, bytes: Vec<u8>, content_type: &str) {
+        if let Some(ref cache) = self.image_cache {
+            let img = cache.load_mime(bytes, content_type, 760.0, 2.0);
+            self.markdown_images.insert(src, img);
+        }
+    }
+
+    /// Adjust keyboard zoom (`Ctrl+=` / `Ctrl+-`) and persist preferences.
+    pub fn adjust_zoom(&mut self, delta: i8) {
+        let next = self.zoom_steps.saturating_add(delta).clamp(-4, 6);
+        if next != self.zoom_steps {
+            self.zoom_steps = next;
+            self.emit(UiCommand::SaveUiPrefs);
+        }
+    }
+
+    /// Reset keyboard zoom (`Ctrl+0`) back to baseline and persist preferences.
+    pub fn reset_zoom(&mut self) {
+        if self.zoom_steps != 0 {
+            self.zoom_steps = 0;
+            self.emit(UiCommand::SaveUiPrefs);
+        }
+    }
+
+    /// Open a delegated child subagent transcript inside the workspace.
+    pub fn open_subagent(&mut self, child_session_id: String, title: String) {
+        if self.active_thread_id.as_deref() == Some(child_session_id.as_str()) {
+            return;
+        }
+        let existing_meta = self
+            .child_agents
+            .iter()
+            .find(|c| c.child_session_id == child_session_id);
+        self.active_subagent = Some(SubagentInspectView {
+            child_session_id: child_session_id.clone(),
+            title: title.clone(),
+            status: existing_meta
+                .map(|m| m.status)
+                .unwrap_or(ChildAgentStatus::Completed),
+            mode: existing_meta
+                .map(|m| m.mode.clone())
+                .unwrap_or_else(|| "write".to_string()),
+            model: existing_meta
+                .map(|m| m.model.clone())
+                .unwrap_or_else(|| "inherit".to_string()),
+            tool_calls: existing_meta.map(|m| m.tool_calls).unwrap_or(0),
+            tokens_used: existing_meta.map(|m| m.tokens_used).unwrap_or(0),
+            loading: true,
+            turns: Vec::new(),
+        });
+        self.subagent_dock_expanded = false;
+        self.subagent_archive_expanded = false;
+        self.emit(UiCommand::OpenSubagent {
+            child_session_id,
+            title,
+        });
+    }
+
+    /// Return from an inspected subagent transcript back to the main parent thread.
+    pub fn close_subagent(&mut self) {
+        self.active_subagent = None;
+    }
+
+    /// Upsert a live child subagent snapshot (from SSE `agent_background_started`/`completed`).
+    pub fn upsert_child_agent(&mut self, child: ChildAgentView) {
+        if self.active_thread_id.as_deref() == Some(child.child_session_id.as_str()) {
+            return;
+        }
+        if let Some(existing) = self
+            .child_agents
+            .iter_mut()
+            .find(|c| c.child_session_id == child.child_session_id)
+        {
+            *existing = child.clone();
+        } else {
+            self.child_agents.insert(0, child.clone());
+        }
+        if let Some(ref mut open) = self.active_subagent {
+            if open.child_session_id == child.child_session_id {
+                open.status = child.status;
+                open.tool_calls = open.tool_calls.max(child.tool_calls);
+                open.tokens_used = open.tokens_used.max(child.tokens_used);
+            }
         }
     }
 
@@ -1842,7 +2071,13 @@ impl MitsuroUiState {
         self.queued_inputs.clear();
         self.token_count = 0;
         self.toggled_activity_turns.clear();
+        self.expanded_thought_ids.clear();
         self.expanded_tool_ids.clear();
+        self.child_agents.clear();
+        self.subagent_dock_expanded = false;
+        self.subagent_archive_expanded = false;
+        self.active_subagent = None;
+        self.lightbox_image = None;
         self.transcript_at_bottom = true;
         self.copied_turn_id = None;
         self.thread_context_menu = None;
@@ -2041,6 +2276,9 @@ impl MitsuroUiState {
             self.remote_typist = None;
         }
         if !queued {
+            self.subagent_dock_expanded = false;
+            self.subagent_archive_expanded = false;
+            self.active_subagent = None;
             let next_idx = self.turns.len() + 1;
             self.turns
                 .push(ChatTurn::user(format!("local-user-{next_idx}"), prompt));
@@ -2193,6 +2431,15 @@ impl MitsuroUiState {
             last.thinking
                 .get_or_insert_with(String::new)
                 .push_str(delta);
+            if let Some(WorkStep::Thought { content, .. }) = last.work_steps.last_mut() {
+                content.push_str(delta);
+            } else {
+                let idx = last.work_steps.len();
+                last.work_steps.push(WorkStep::Thought {
+                    id: format!("{}-thought-{idx}", last.id),
+                    content: delta.to_string(),
+                });
+            }
             last.is_streaming = true;
         }
     }
@@ -2223,6 +2470,23 @@ impl MitsuroUiState {
                 .is_none_or(|existing| existing.trim().is_empty());
             if needs_fill {
                 last.thinking = Some(thinking.to_string());
+            }
+            let has_matching_last = matches!(
+                last.work_steps.last(),
+                Some(WorkStep::Thought { content, .. }) if content.trim() == thinking.trim()
+            );
+            if !has_matching_last {
+                if let Some(WorkStep::Thought { content, .. }) = last.work_steps.last_mut() {
+                    if content.trim().is_empty() {
+                        *content = thinking.to_string();
+                    }
+                } else {
+                    let idx = last.work_steps.len();
+                    last.work_steps.push(WorkStep::Thought {
+                        id: format!("{}-thought-{idx}", last.id),
+                        content: thinking.to_string(),
+                    });
+                }
             }
         }
     }
@@ -2307,8 +2571,10 @@ impl MitsuroUiState {
                 existing.summary = summary;
             }
         } else {
+            let tid = id.clone();
             last.tools
                 .push(ToolCallView::new(id, name, status, summary));
+            last.work_steps.push(WorkStep::Tool { tool_id: tid });
         }
     }
 
@@ -2340,7 +2606,9 @@ impl MitsuroUiState {
             String::new(),
         );
         updater(&mut view);
+        let tid = view.id.clone();
         last.tools.push(view);
+        last.work_steps.push(WorkStep::Tool { tool_id: tid });
     }
 
     /// Append a bounded live output chunk (e.g. `tool_output_delta` from bash) to a tool call.
@@ -2368,6 +2636,7 @@ impl MitsuroUiState {
         if let Some(last) = self.turns.last_mut() {
             last.is_streaming = false;
         }
+        self.sync_markdown_images_for_turns();
     }
 
     /// Immediately stop the active stream in the UI and notify the host/server
@@ -3238,6 +3507,7 @@ impl MitsuroUiState {
                         args_preview: None,
                         additions: Some(3),
                         deletions: Some(1),
+                        child_session_id: None,
                     },
                     ToolCallView {
                         id: "call-2".to_string(),
@@ -3265,6 +3535,19 @@ impl MitsuroUiState {
                         args_preview: None,
                         additions: None,
                         deletions: None,
+                        child_session_id: None,
+                    },
+                ],
+                work_steps: vec![
+                    WorkStep::Thought {
+                        id: "t2-thought-0".to_string(),
+                        content: "**Refining composer layout & verifying tests**\nAligned desktop layout proportions and control placement with Mitsuro's iOS/Expo ChatBar and SettingsPanel.".to_string(),
+                    },
+                    WorkStep::Tool {
+                        tool_id: "call-1".to_string(),
+                    },
+                    WorkStep::Tool {
+                        tool_id: "call-2".to_string(),
                     },
                 ],
                 citations: Vec::new(),
@@ -3417,6 +3700,117 @@ impl MitsuroUiState {
             created_at: "2026-11-27T23:00:00Z".to_string(),
             updated_at: "2026-11-27T23:00:00Z".to_string(),
         }];
+        state
+    }
+
+    /// Showcase state with multi-milestone Amp work phases, active + archived subagents,
+    /// and inline jump-to-bottom alignment above the composer.
+    pub fn demo_subagents() -> Self {
+        let mut state = Self::demo(false);
+        let mut prior_spawn = ToolCallView::new(
+            "call-old-sub",
+            "spawn_agent",
+            ToolCallStatus::Completed,
+            "Build index.html arcade cabinet",
+        );
+        prior_spawn.child_session_id = Some("child-old-1".to_string());
+        prior_spawn.meta = Some("completed · 9 tools".to_string());
+
+        let mut prior_turn = ChatTurn::assistant("t-prior");
+        prior_turn.markdown = "Built the initial cabinet and renderer.".to_string();
+        prior_turn.tools = vec![prior_spawn];
+        prior_turn.work_steps = vec![
+            WorkStep::Thought {
+                id: "th-prior".to_string(),
+                content: "**Scaffolding initial game shell**".to_string(),
+            },
+            WorkStep::Tool {
+                tool_id: "call-old-sub".to_string(),
+            },
+        ];
+
+        let mut curr_spawn = ToolCallView::new(
+            "call-new-sub",
+            "spawn_agent",
+            ToolCallStatus::Running,
+            "Add Aurora Mill parallax renderer in art.js",
+        );
+        curr_spawn.child_session_id = Some("child-live-1".to_string());
+        curr_spawn.meta = Some("running".to_string());
+
+        let mut curr_read =
+            ToolCallView::new("call-read-1", "read", ToolCallStatus::Completed, "art.js");
+        curr_read.file_path = Some("/workspace/lantern-leap/art.js".to_string());
+        curr_read.meta = Some("L1-140".to_string());
+
+        let mut curr_turn = ChatTurn::assistant("t-curr");
+        curr_turn.markdown =
+            "Delegating the Aurora Mill artwork pass while checking level collision bounds."
+                .to_string();
+        curr_turn.tools = vec![curr_read, curr_spawn];
+        curr_turn.work_steps = vec![
+            WorkStep::Thought {
+                id: "th-c1".to_string(),
+                content: "**Inspecting level geometry**\nChecking platform collision bands before delegating art.".to_string(),
+            },
+            WorkStep::Tool {
+                tool_id: "call-read-1".to_string(),
+            },
+            WorkStep::Thought {
+                id: "th-c2".to_string(),
+                content: "**Delegating Aurora Mill level art**".to_string(),
+            },
+            WorkStep::Tool {
+                tool_id: "call-new-sub".to_string(),
+            },
+        ];
+
+        state.turns = vec![
+            ChatTurn::user("u-prior", "Build Lantern Leap browser platformer"),
+            prior_turn,
+            ChatTurn::user("u-curr", "Add Aurora Mill level with parallax dusk art"),
+            curr_turn,
+        ];
+        state.child_agents = vec![
+            ChildAgentView {
+                child_session_id: "child-live-1".to_string(),
+                parent_session_id: "thread-liquid-glass".to_string(),
+                title: "Add Aurora Mill parallax renderer in art.js".to_string(),
+                task: "Add Aurora Mill parallax renderer in art.js".to_string(),
+                mode: "write".to_string(),
+                model: "inherit".to_string(),
+                background: true,
+                worktree: false,
+                status: ChildAgentStatus::Running,
+                current_tool: Some("edit".to_string()),
+                tool_calls: 5,
+                tokens_used: 14_200,
+                stop_reason: None,
+                summary: None,
+                started_at_ms: Some(1_764_453_956_000),
+                updated_at: "2026-11-29T22:05:56Z".to_string(),
+            },
+            ChildAgentView {
+                child_session_id: "child-old-1".to_string(),
+                parent_session_id: "thread-liquid-glass".to_string(),
+                title: "Build index.html arcade cabinet".to_string(),
+                task: "Build index.html arcade cabinet".to_string(),
+                mode: "write".to_string(),
+                model: "inherit".to_string(),
+                background: true,
+                worktree: false,
+                status: ChildAgentStatus::Completed,
+                current_tool: None,
+                tool_calls: 9,
+                tokens_used: 21_188,
+                stop_reason: Some("completed".to_string()),
+                summary: Some("Updated index.html with responsive cabinet.".to_string()),
+                started_at_ms: Some(1_764_403_604_000),
+                updated_at: "2026-11-29T08:06:44Z".to_string(),
+            },
+        ];
+        state.transcript_at_bottom = false;
+        state.inspector.set_open(false);
         state
     }
 }

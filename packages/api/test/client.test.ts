@@ -528,4 +528,28 @@ describe("MitsuroClient bootstrapAuth token verification", () => {
 		expect(await client.bootstrapAuth()).toBe(true);
 		expect(paths).toEqual(["/api/server/access", "/api/sessions?limit=1"]);
 	});
+
+	it("builds authenticated file preview sources without leaking tokens in query strings", () => {
+		const authed = new MitsuroClient({
+			baseUrl: "https://honey.ts.net:8443/",
+			token: "mitsuro_device_secret",
+		});
+		const source = authed.getFilePreviewSource("/mnt/data/Work/lantern-leap/gameplay-preview.gif");
+		expect(source.uri).toBe(
+			"https://honey.ts.net:8443/api/files/preview?path=%2Fmnt%2Fdata%2FWork%2Flantern-leap%2Fgameplay-preview.gif",
+		);
+		expect(source.uri).not.toContain("mitsuro_device_secret");
+		expect(source.headers).toEqual({
+			Authorization: "Bearer mitsuro_device_secret",
+		});
+
+		const local = new MitsuroClient({
+			baseUrl: "http://127.0.0.1:3000",
+		});
+		const localSource = local.getFilePreviewSource("shots/demo.png");
+		expect(localSource.uri).toBe(
+			"http://127.0.0.1:3000/api/files/preview?path=shots%2Fdemo.png",
+		);
+		expect(localSource.headers).toBeUndefined();
+	});
 });

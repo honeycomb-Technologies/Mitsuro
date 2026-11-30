@@ -59,13 +59,19 @@ function formatRelativeTime(dateStr: string): string {
   return new Date(dateStr).toLocaleDateString();
 }
 
-export function ArtifactsContent({ visible }: { visible: boolean }) {
+export function ArtifactsContent({
+  visible,
+  hideTitle = false,
+}: {
+  visible: boolean;
+  hideTitle?: boolean;
+}) {
   // Keep hidden Toolbox free of active-transcript subscriptions.
   if (!visible) return null;
-  return <ArtifactsContentActive />;
+  return <ArtifactsContentActive hideTitle={hideTitle} />;
 }
 
-function ArtifactsContentActive() {
+function ArtifactsContentActive({ hideTitle }: { hideTitle: boolean }) {
   const { theme } = useThemeContext();
   const { client } = useConnection();
   const t = theme.colors;
@@ -243,10 +249,18 @@ function ArtifactsContentActive() {
     <View style={styles.container}>
       <View style={[styles.headerBar, { borderBottomColor: t.border }]}>
         <View style={styles.headerTitleRow}>
-          <Text style={[styles.headerTitle, { color: t.foreground }]}>
-            Artifacts
-          </Text>
-          {allArtifacts.length > 0 ? (
+          {!hideTitle ? (
+            <Text style={[styles.headerTitle, { color: t.foreground }]}>
+              Artifacts
+            </Text>
+          ) : (
+            <Text style={[styles.countText, { color: t.mutedForeground }]}>
+              {allArtifacts.length > 0
+                ? `${allArtifacts.length} saved`
+                : "Session & saved"}
+            </Text>
+          )}
+          {!hideTitle && allArtifacts.length > 0 ? (
             <Text style={[styles.countText, { color: t.mutedForeground }]}>
               {allArtifacts.length}
             </Text>

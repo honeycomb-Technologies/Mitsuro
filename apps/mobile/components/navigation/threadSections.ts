@@ -1,7 +1,7 @@
 import type { SessionResponse, SessionType } from "@mitsuro/api";
 
 export type ThreadDensity = "comfortable" | "compact";
-export type CodeThreadView = "projects" | "recent";
+export type CodeThreadView = "priority" | "recent" | "projects";
 export type SessionProviderKey =
   | "openai"
   | "anthropic"
@@ -179,6 +179,45 @@ export function chronologicalSessions(
     )
     .slice()
     .sort(compareThreadOrder);
+}
+
+function priorityBucket(agentState: string | null | undefined): number {
+  switch (agentState) {
+    case "awaiting_input":
+      return 0;
+    case "streaming":
+    case "thinking":
+    case "tool_executing":
+      return 1;
+    case "error":
+    case "failed":
+      return 2;
+    default:
+      return 3;
+  }
+}
+
+/**
+ * OpenCode-Android Inbox Sidebar ordering: sessions awaiting user input lead,
+ * followed by actively working streams, errors, pinned threads, then newest.
+ */
+export function prioritySessions(
+  sessions: SessionResponse[],
+  type: SessionType,
+): SessionResponse[] {
+  return sessions
+    .filter(
+      (session) => matchesSessionMode(session, type) && !session.archived_at,
+    )
+    .slice()
+    .sort((left, right) => {
+      const leftBucket = priorityBucket(left.agent_state);
+      const rightBucket = priorityBucket(right.agent_state);
+      if (leftBucket !== rightBucket) {
+        return leftBucket - rightBucket;
+      }
+      return compareThreadOrder(left, right);
+    });
 }
 
 function localDayKey(date: Date): string {

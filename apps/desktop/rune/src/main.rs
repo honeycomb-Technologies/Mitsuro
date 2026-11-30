@@ -15,6 +15,7 @@ mod browser_stream;
 mod client;
 mod ghostty;
 mod local_cdp;
+mod prefs;
 mod projection;
 mod server;
 mod sync_client;
@@ -24,13 +25,22 @@ mod webview_host;
 use std::sync::{Arc, OnceLock};
 
 use mitsuro_ui::{
-    view, ActiveSurface, InspectorTab, MitsuroCompositor, MitsuroUiState, SettingsSection,
-    UiCommand,
+    view, ActiveSurface, FontPreset, InspectorTab, MitsuroCompositor, MitsuroUiState,
+    SettingsSection, UiCommand,
 };
 use rune::{App, AppSpec, Key, KeyEvent, Tx};
 use tokio::sync::mpsc::UnboundedSender;
 
 static CMD_TX: OnceLock<UnboundedSender<UiCommand>> = OnceLock::new();
+
+fn init_desktop_state() -> MitsuroUiState {
+    let mut state = MitsuroUiState::new();
+    if !is_static_scene_run() {
+        let loaded = prefs::load_ui_prefs();
+        prefs::apply_ui_prefs(&mut state, &loaded);
+    }
+    state
+}
 
 fn dispatch_global_key(s: &mut MitsuroUiState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     match ev.key {
@@ -63,7 +73,27 @@ fn dispatch_global_key(s: &mut MitsuroUiState, ev: &KeyEvent, _tx: &mut Tx) -> b
             s.emit(UiCommand::NewThreadInDirectory { directory });
             return true;
         }
+        Key::Command('=') | Key::Command('+') => {
+            s.adjust_zoom(1);
+            return true;
+        }
+        Key::Command('-') => {
+            s.adjust_zoom(-1);
+            return true;
+        }
+        Key::Command('0') => {
+            s.reset_zoom();
+            return true;
+        }
         Key::Escape => {
+            if s.lightbox_image.is_some() {
+                s.lightbox_image = None;
+                return true;
+            }
+            if s.active_subagent.is_some() {
+                s.close_subagent();
+                return true;
+            }
             if s.thread_context_menu.is_some() {
                 s.thread_context_menu = None;
                 return true;
@@ -207,7 +237,27 @@ fn main() {
                 *s = MitsuroUiState::demo(false);
                 s.inspector.set_open(false);
             }),
+            ("subagents", |s| {
+                *s = MitsuroUiState::demo_subagents();
+            }),
+            ("subagents-expanded", |s| {
+                *s = MitsuroUiState::demo_subagents();
+                s.subagent_dock_expanded = true;
+                s.subagent_archive_expanded = true;
+                s.toggle_activity("t-curr");
+            }),
         ],
+        families: if static_scene {
+            FontPreset::InterMono.families()
+        } else {
+            let loaded = prefs::load_ui_prefs();
+            FontPreset::from_wire(&loaded.font_preset)
+                .unwrap_or(FontPreset::InterMono)
+                .families()
+        },
+        setup: Some(|s, waker| {
+            s.init_image_cache(waker);
+        }),
         on_key: Some(dispatch_global_key),
         poll: Some(|s, t, _| {
             if s.is_streaming {
@@ -217,7 +267,7 @@ fn main() {
                 false
             }
         }),
-        ..AppSpec::new("Mitsuro", (1400.0, 900.0), MitsuroUiState::new, view)
+        ..AppSpec::new("Mitsuro", (1400.0, 900.0), init_desktop_state, view)
     })
     .compositor(MitsuroCompositor::default());
 
@@ -230,6 +280,8 @@ fn main() {
             handle.update(move |s, _| {
                 let browser_surface = s.browser_surface.clone();
                 let artifact_surface = s.artifact_preview_surface.clone();
+                let image_cache = s.image_cache.clone();
+                let loaded_prefs = prefs::load_ui_prefs();
                 let tx =
                     client::spawn_worker(h_init, browser_surface.clone(), artifact_surface.clone());
                 let _ = CMD_TX.set(tx.clone());
@@ -237,8 +289,10 @@ fn main() {
                     let _ = tx.send(cmd);
                 });
                 let mut fresh = std::mem::take(s).with_command_sink(sink);
+                prefs::apply_ui_prefs(&mut fresh, &loaded_prefs);
                 fresh.browser_surface = browser_surface;
                 fresh.artifact_preview_surface = artifact_surface;
+                fresh.image_cache = image_cache;
                 *s = fresh;
                 s.emit(UiCommand::RefreshWorkspace);
             });

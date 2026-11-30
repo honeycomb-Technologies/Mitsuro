@@ -3,6 +3,7 @@ import {
   Platform,
   Pressable,
   StyleSheet,
+  Text,
   View,
 } from "react-native";
 import {
@@ -11,6 +12,7 @@ import {
   FileCode2,
   Globe2,
   Layers,
+  Settings,
   TerminalSquare,
   X,
   type LucideIcon,
@@ -19,8 +21,10 @@ import type { SessionType } from "@mitsuro/api";
 
 import { useThemeContext } from "../hooks/useTheme";
 import { useBreakpoint } from "../hooks/useBreakpoint";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Haptics from "../platform/haptics";
 import { AppBottomSheet } from "./sheets/AppBottomSheet";
+import { AdaptiveMaterial } from "./ui/AdaptiveMaterial";
 import { ToolboxTerminal } from "./toolbox/ToolboxTerminal";
 import { ToolboxBrowser } from "./toolbox/ToolboxBrowser";
 import { ToolboxChanges } from "./toolbox/ToolboxChanges";
@@ -33,7 +37,7 @@ interface ToolTab {
   icon: LucideIcon;
 }
 
-const TOOL_TABS: Record<SessionType, ToolTab[]> = {
+export const TOOL_TABS: Record<SessionType, ToolTab[]> = {
   chat: [
     { label: "Artifacts", icon: Layers },
     { label: "Schedules", icon: CalendarClock },
@@ -54,6 +58,131 @@ const TOOL_TABS: Record<SessionType, ToolTab[]> = {
   ],
 };
 
+interface ToolboxRightToolbarProps {
+  sessionType: SessionType;
+  activeTab: number;
+  workbenchOpen: boolean;
+  onSelectTab: (tab: number) => void;
+  onOpenSettings?: () => void;
+}
+
+/**
+ * Unfolded Fold / tablet vertical Liquid Glass activity rail anchored on the
+ * right edge. Tapping a tool opens the docked Right Workbench to that tab;
+ * tapping the active open tool collapses the workbench cleanly.
+ */
+export const ToolboxRightToolbar = memo(function ToolboxRightToolbar({
+  sessionType,
+  activeTab,
+  workbenchOpen,
+  onSelectTab,
+  onOpenSettings,
+}: ToolboxRightToolbarProps) {
+  const { theme } = useThemeContext();
+  const insets = useSafeAreaInsets();
+  const t = theme.colors;
+  const isDark = theme.scheme === "dark";
+  const tabs = TOOL_TABS[sessionType];
+  const bottomOffset = Math.max(insets.bottom + 16, 28);
+
+  return (
+    <View
+      accessibilityRole="tablist"
+      style={[
+        styles.rightToolbar,
+        {
+          backgroundColor: t.glass.background,
+          borderLeftColor: isDark
+            ? "rgba(154, 130, 165, 0.18)"
+            : "rgba(0, 0, 0, 0.10)",
+        },
+      ]}
+    >
+      <View
+        style={[
+          styles.rightToolbarCapsule,
+          {
+            backgroundColor:
+              Platform.OS === "ios" ? "transparent" : t.glass.backgroundElevated,
+            borderColor: isDark
+              ? "rgba(154, 130, 165, 0.20)"
+              : "rgba(255, 255, 255, 0.55)",
+            borderTopColor: isDark
+              ? "rgba(232, 229, 234, 0.14)"
+              : "rgba(255, 255, 255, 0.78)",
+          },
+        ]}
+      >
+        {Platform.OS === "ios" ? (
+          <AdaptiveMaterial tone="elevated" borderRadius={18} />
+        ) : null}
+        {tabs.map((tab, index) => {
+          const Icon = tab.icon;
+          const active = workbenchOpen && index === activeTab;
+          return (
+            <Pressable
+              key={tab.label}
+              accessibilityRole="tab"
+              accessibilityLabel={tab.label}
+              accessibilityState={{ selected: active }}
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                onSelectTab(index);
+              }}
+              style={({ pressed }) => [
+                styles.rightToolbarBtn,
+                active && {
+                  backgroundColor: t.pressWash,
+                },
+                pressed && !active && {
+                  backgroundColor: t.glass.backgroundPressed,
+                },
+              ]}
+            >
+              <Icon
+                size={21}
+                color={active ? t.foreground : t.mutedForeground}
+                strokeWidth={active ? 2.1 : 1.8}
+              />
+            </Pressable>
+          );
+        })}
+      </View>
+
+      {onOpenSettings ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Open settings"
+          onPress={() => {
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            onOpenSettings();
+          }}
+          style={({ pressed }) => [
+            styles.rightToolbarSettingsBtn,
+            {
+              bottom: bottomOffset,
+              backgroundColor:
+                Platform.OS === "ios"
+                  ? "transparent"
+                  : pressed
+                  ? t.glass.backgroundPressed
+                  : t.glass.backgroundElevated,
+              borderColor: isDark
+                ? "rgba(154, 130, 165, 0.20)"
+                : "rgba(0, 0, 0, 0.10)",
+            },
+          ]}
+        >
+          {Platform.OS === "ios" ? (
+            <AdaptiveMaterial tone="elevated" borderRadius={14} interactive />
+          ) : null}
+          <Settings size={22} color={t.mutedForeground} strokeWidth={1.9} />
+        </Pressable>
+      ) : null}
+    </View>
+  );
+});
+
 interface ToolboxPanelProps {
   visible: boolean;
   onClose: () => void;
@@ -65,9 +194,13 @@ interface ToolboxPanelProps {
   onOpenHiveRun?: (sessionId: string) => void;
   onOpenProject?: (projectDir: string, targetBranch?: string | null) => void;
   /**
-   * `dock` is the wide-web rail. `overlay` is the shared mobile bottom drawer.
+   * `dock` is the wide/Fold right-hand workbench. `overlay` is the compact mobile bottom drawer.
    */
   variant?: "dock" | "overlay";
+  /** Custom docked panel width (used on unfolded Fold screens). */
+  dockWidth?: number;
+  /** Hide the top tab rail when ToolboxRightToolbar owns tab switching. */
+  hideTabRail?: boolean;
 }
 
 export const ToolboxPanel = memo(function ToolboxPanel({
@@ -80,24 +213,41 @@ export const ToolboxPanel = memo(function ToolboxPanel({
   onOpenSettings,
   onOpenHiveRun,
   variant,
+  dockWidth,
+  hideTabRail = false,
 }: ToolboxPanelProps) {
   const { theme } = useThemeContext();
   const { isDesktop } = useBreakpoint();
+  const insets = useSafeAreaInsets();
   const t = theme.colors;
+  const isDark = theme.scheme === "dark";
   const mode = variant ?? (isDesktop ? "dock" : "overlay");
   const isDock = mode === "dock";
   const tabs = TOOL_TABS[sessionType];
-  const showTabRail = true;
-  // Mount stateful WebView / Terminal tabs lazily on first visit, and keep
-  // pure list tabs mounted ONLY while visible + active.
-  const [browserVisited, setBrowserVisited] = useState(false);
-  const [terminalVisited, setTerminalVisited] = useState(false);
+  const activeTabMeta = tabs[activeTab] ?? tabs[0];
+  const showTabRail = !hideTabRail;
+  // Mount stateful WebView / Terminal tabs lazily on first visit, and tear
+  // them down cleanly when the overlay sheet closes so hidden tabs never
+  // retain idle views or GL buffers.
+  const [browserVisited, setBrowserVisited] = useState(
+    () => visible && sessionType === "code" && activeTab === 0,
+  );
+  const [terminalVisited, setTerminalVisited] = useState(
+    () => visible && sessionType === "code" && activeTab === 1,
+  );
 
   useEffect(() => {
-    if (!visible || sessionType !== "code") return;
+    if (!visible) {
+      if (!isDock) {
+        setBrowserVisited(false);
+        setTerminalVisited(false);
+      }
+      return;
+    }
+    if (sessionType !== "code") return;
     if (activeTab === 0 && !browserVisited) setBrowserVisited(true);
     if (activeTab === 1 && !terminalVisited) setTerminalVisited(true);
-  }, [activeTab, browserVisited, sessionType, terminalVisited, visible]);
+  }, [activeTab, browserVisited, isDock, sessionType, terminalVisited, visible]);
 
   useEffect(() => {
     if (activeTab >= tabs.length) {
@@ -118,7 +268,9 @@ export const ToolboxPanel = memo(function ToolboxPanel({
     [onTabChange],
   );
 
-  if (isDock && !visible) {
+  // Docked Fold workbench stays mounted during its parent's 165ms close slide
+  // (desktop dock unmounts conditionally at the call site).
+  if (isDock && !hideTabRail && !visible) {
     return null;
   }
 
@@ -163,16 +315,37 @@ export const ToolboxPanel = memo(function ToolboxPanel({
     </View>
   ) : null;
 
+  const ActiveTabIcon = activeTabMeta?.icon ?? Layers;
   const header = (
-    <View style={[styles.header, { borderBottomColor: t.border }]}>
-      {tabRail}
+    <View
+      style={[
+        styles.header,
+        !showTabRail && styles.headerCompact,
+        {
+          borderBottomColor: t.border,
+          backgroundColor: isDock
+            ? t.glass.backgroundElevated
+            : t.glass.background,
+        },
+      ]}
+    >
+      {showTabRail ? (
+        tabRail
+      ) : (
+        <View style={styles.dockTitleRow}>
+          <ActiveTabIcon size={18} color={t.pulse} strokeWidth={2.05} />
+          <Text style={[styles.dockTitleText, { color: t.foreground }]}>
+            {activeTabMeta?.label ?? "Workbench"}
+          </Text>
+        </View>
+      )}
       <Pressable
         onPress={handleClose}
         accessibilityRole="button"
         accessibilityLabel="Close toolbox"
         style={styles.closeBtn}
       >
-        <X size={18} color={t.mutedForeground} strokeWidth={1.8} />
+        <X size={20} color={t.mutedForeground} strokeWidth={1.9} />
       </Pressable>
     </View>
   );
@@ -183,6 +356,7 @@ export const ToolboxPanel = memo(function ToolboxPanel({
     </View>
   );
 
+  const renderTabBody = isDock || visible;
   let body;
   if (sessionType === "code") {
     // Keep browser/terminal warm after first visit so tab switches only hide
@@ -191,7 +365,7 @@ export const ToolboxPanel = memo(function ToolboxPanel({
       <View style={styles.body}>
         {browserVisited ? (
           <View style={[styles.tabContent, activeTab !== 0 && styles.hidden]}>
-            <ToolboxBrowser visible={visible && activeTab === 0} />
+            <ToolboxBrowser visible={renderTabBody && activeTab === 0} />
           </View>
         ) : null}
         {terminalVisited ? (
@@ -199,33 +373,36 @@ export const ToolboxPanel = memo(function ToolboxPanel({
             <ToolboxTerminal visible={visible && activeTab === 1} />
           </View>
         ) : null}
-        {visible && activeTab === 2 ? (
+        {renderTabBody && activeTab === 2 ? (
           <View style={styles.tabContent}>
             <ToolboxChanges
               visible
               projectDirectory={projectDirectory}
+              hideTitle={isDock && hideTabRail}
             />
           </View>
         ) : null}
-        {visible && activeTab === 3 ? (
+        {renderTabBody && activeTab === 3 ? (
           <View style={styles.tabContent}>
             <ToolboxSchedules
               visible
               projectDirectory={projectDirectory}
               onOpenSession={onOpenHiveRun}
+              hideTitle={isDock && hideTabRail}
             />
           </View>
         ) : null}
-        {visible && activeTab === 4 ? (
+        {renderTabBody && activeTab === 4 ? (
           <View style={styles.tabContent}>
-            <ArtifactsContent visible />
+            <ArtifactsContent visible hideTitle={isDock && hideTabRail} />
           </View>
         ) : null}
-        {visible && activeTab === 5 ? (
+        {renderTabBody && activeTab === 5 ? (
           <View style={styles.tabContent}>
             <ToolboxConnections
               visible
               onOpenSettings={onOpenSettings}
+              hideTitle={isDock && hideTabRail}
             />
           </View>
         ) : null}
@@ -234,25 +411,27 @@ export const ToolboxPanel = memo(function ToolboxPanel({
   } else {
     body = (
       <View style={styles.body}>
-        {visible && activeTab === 0 ? (
+        {renderTabBody && activeTab === 0 ? (
           <View style={styles.tabContent}>
-            <ArtifactsContent visible />
+            <ArtifactsContent visible hideTitle={isDock && hideTabRail} />
           </View>
         ) : null}
-        {visible && activeTab === 1 ? (
+        {renderTabBody && activeTab === 1 ? (
           <View style={styles.tabContent}>
             <ToolboxSchedules
               visible
               projectDirectory={projectDirectory}
               onOpenSession={onOpenHiveRun}
+              hideTitle={isDock && hideTabRail}
             />
           </View>
         ) : null}
-        {visible && activeTab === 2 ? (
+        {renderTabBody && activeTab === 2 ? (
           <View style={styles.tabContent}>
             <ToolboxConnections
               visible
               onOpenSettings={onOpenSettings}
+              hideTitle={isDock && hideTabRail}
             />
           </View>
         ) : null}
@@ -270,9 +449,18 @@ export const ToolboxPanel = memo(function ToolboxPanel({
   if (isDock) {
     return (
       <View
+        testID="fold-workbench-dock"
         style={[
-          styles.dockPanel,
-          { borderLeftColor: t.border, backgroundColor: t.background },
+          dockWidth != null
+            ? [styles.dockPanel, { width: dockWidth, flexBasis: dockWidth }]
+            : styles.dockPanelFill,
+          {
+            borderLeftColor: isDark
+              ? "rgba(154, 130, 165, 0.20)"
+              : "rgba(0, 0, 0, 0.12)",
+            backgroundColor: t.glass.background,
+            paddingBottom: Math.max(insets.bottom + 8, 16),
+          },
         ]}
       >
         {content}
@@ -287,8 +475,9 @@ export const ToolboxPanel = memo(function ToolboxPanel({
       footer={showTabRail ? drawerDock : undefined}
       accessibilityLabel={`${sessionType} toolbox`}
       testID="mobile-toolbox-sheet"
-      // Code toolbox hosts browser/terminal: mount once, then keep warm.
-      retainContent={sessionType === 'code'}
+      // Unmount overlay content on close so hidden Browser/Terminal chrome does
+      // not accumulate native views when returning to chat.
+      retainContent={false}
     >
       {content}
     </AppBottomSheet>
@@ -306,6 +495,15 @@ const styles = StyleSheet.create({
     overflow: "hidden",
     borderLeftWidth: StyleSheet.hairlineWidth,
   },
+  dockPanelFill: {
+    flex: 1,
+    width: "100%",
+    height: "100%",
+    minWidth: 240,
+    flexDirection: "column",
+    overflow: "hidden",
+    borderLeftWidth: StyleSheet.hairlineWidth,
+  },
   surface: {
     flex: 1,
     minHeight: 0,
@@ -318,6 +516,60 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 10,
+  },
+  headerCompact: {
+    minHeight: 48,
+    justifyContent: "flex-start",
+    paddingLeft: 14,
+    paddingRight: 48,
+  },
+  dockTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  dockTitleText: {
+    fontSize: 15.5,
+    fontWeight: "700",
+    letterSpacing: -0.1,
+  },
+  rightToolbar: {
+    width: 62,
+    flexShrink: 0,
+    flexGrow: 0,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 6,
+    borderLeftWidth: StyleSheet.hairlineWidth,
+    zIndex: 35,
+  },
+  rightToolbarCapsule: {
+    width: 50,
+    borderRadius: 18,
+    overflow: "hidden",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderTopWidth: 1,
+    paddingVertical: 6,
+    alignItems: "center",
+    gap: 6,
+  },
+  rightToolbarBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 13,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  rightToolbarSettingsBtn: {
+    position: "absolute",
+    bottom: 16,
+    width: 46,
+    height: 46,
+    borderRadius: 14,
+    overflow: "hidden",
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
   },
   drawerDock: {
     minHeight: 58,
@@ -356,8 +608,7 @@ const styles = StyleSheet.create({
   tabContent: {
     ...StyleSheet.absoluteFillObject,
   },
-  hidden:
-    Platform.OS === "web"
-      ? ({ display: "none" } as const)
-      : { opacity: 0, pointerEvents: "none" as const },
+  hidden: {
+    display: "none",
+  },
 });

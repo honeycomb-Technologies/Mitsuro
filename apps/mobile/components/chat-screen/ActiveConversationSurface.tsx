@@ -190,6 +190,7 @@ function ActiveConversationSurfaceComponent({
         )}
         bottomPadding={conversationBottomPadding +
           (showTranscriptError ? errorBannerHeight + 10 : 0)}
+        jumpToLatestBottom={bottomPadding + 8}
         topFadeHeight={topFadeHeight}
         topFadeOffset={topFadeOffset}
         topContentPadding={topContentPadding}

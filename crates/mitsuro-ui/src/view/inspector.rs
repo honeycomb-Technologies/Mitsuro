@@ -30,15 +30,20 @@ use crate::brand::{
 };
 use crate::state::{InspectorTab, MitsuroUiState, UiCommand};
 use crate::terminal::{key_event_to_pty_bytes, paste_to_pty_bytes};
-use crate::tokens::MitsuroTokens;
+use crate::tokens::{LayoutMetrics, MitsuroTokens};
 use crate::view::mitsuro_markdown_style;
 
-pub(super) fn build_inspector(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
+pub(super) fn build_inspector(
+    s: &MitsuroUiState,
+    k: &Kit,
+    m: MitsuroTokens,
+    metrics: LayoutMetrics,
+) -> El {
     let artifact_count = s.artifact_count();
     let header = row()
         .key("inspector-tabs")
         .w_full()
-        .h(46.0)
+        .h(metrics.top_strip_h)
         .px(8.0)
         .gap(3.0)
         .center_y()
@@ -153,7 +158,6 @@ fn workbench_tab(
         } else {
             Color::TRANSPARENT
         })
-        .border(1.0, if active { m.border } else { Color::TRANSPARENT })
         .hover(k.c.hover)
         .hit()
         .on_press(move |s: &mut MitsuroUiState| {
@@ -168,7 +172,7 @@ fn workbench_tab(
     if let Some(n) = count {
         tab_el = tab_el.child(
             text(n.to_string())
-                .font(TextStyle::new(k.ty.small.size - 1.0, 600.0).mono())
+                .font(TextStyle::new(k.ty.small.size, 600.0).mono())
                 .color(if active { m.brass } else { m.muted_foreground }),
         );
     }
@@ -303,14 +307,6 @@ fn build_changes_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 } else {
                     Color::TRANSPARENT
                 })
-                .border(
-                    1.0,
-                    if is_selected {
-                        m.border
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
                 .hover(k.c.hover)
                 .hit()
                 .on_press(move |s: &mut MitsuroUiState| {
@@ -611,11 +607,11 @@ fn build_artifacts_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 .role("button")
                 .label(format!("Load artifact {}", art.title))
                 .w_full()
-                .padding(11.0)
+                .px(12.0)
+                .py(11.0)
                 .radius(10.0)
                 .gap(5.0)
                 .fill(m.surface_elevated)
-                .border(1.0, m.border)
                 .hover(k.c.hover)
                 .hit()
                 .on_press(move |s: &mut MitsuroUiState| {
@@ -1254,14 +1250,6 @@ fn build_terminal_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 } else {
                     Color::TRANSPARENT
                 })
-                .border(
-                    1.0,
-                    if is_selected {
-                        m.border
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
                 .hover(k.c.hover)
                 .hit()
                 .on_press(move |s: &mut MitsuroUiState| {
@@ -1430,7 +1418,8 @@ fn build_terminal_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
     let term_fg = m.foreground;
 
     let terminal_viewport = if let Some(tab) = active {
-        let mono_font = TextStyle::new(12.5, 420.0).mono();
+        let mono_font = TextStyle::new((k.ty.mono.size * 0.96).max(12.0), 420.0).mono();
+        let row_h = (mono_font.size * 1.42).round().max(17.0);
         let grid_col = memo(
             "terminal-grid-memo",
             (
@@ -1440,6 +1429,7 @@ fn build_terminal_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 &tab.error,
                 m.dark,
                 s.ui_scale,
+                s.zoom_steps,
             ),
             || {
                 let mut grid = col().w_full().grow(1.0).min_h(0.0).px(10.0).py(8.0);
@@ -1478,7 +1468,7 @@ fn build_terminal_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                         grid = grid.child(
                             el().key(format!("gt-row-{}-{ridx}", tab.id))
                                 .w_full()
-                                .h(17.5)
+                                .h(row_h)
                                 .child(
                                     rich(line.text.clone(), line.spans.clone())
                                         .font(mono_font)
@@ -1632,8 +1622,8 @@ fn build_terminal_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
             .gap(4.0)
             .fill(m.surface_elevated);
         procs = procs.child(
-            text(format!("BACKGROUND PROCESSES ({})", s.processes.len()))
-                .font(TextStyle::new(10.0, 600.0))
+            text(format!("Background processes ({})", s.processes.len()))
+                .font(k.ty.small_medium)
                 .color(m.muted_foreground),
         );
         for proc_item in s.processes.iter().take(4) {
@@ -1719,7 +1709,6 @@ fn build_preview_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 } else {
                     Color::TRANSPARENT
                 })
-                .border(1.0, if is_sel { m.border } else { Color::TRANSPARENT })
                 .hover(k.c.hover)
                 .hit()
                 .on_press(move |s: &mut MitsuroUiState| {
@@ -1786,17 +1775,16 @@ fn build_preview_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
         .child(spacer())
         .child(
             row()
-                .h(22.0)
-                .px(7.0)
+                .h(24.0)
+                .px(8.0)
                 .radius(6.0)
                 .gap(5.0)
                 .center_y()
                 .fill(m.surface_elevated)
-                .border(1.0, m.border)
                 .child(el().size(5.5, 5.5).radius(3.0).fill(status_dot))
                 .child(
                     text(s.browser_backend_label.clone())
-                        .font(TextStyle::new(10.5, 550.0).mono())
+                        .font(TextStyle::new(k.ty.small.size, 550.0).mono())
                         .color(m.muted_foreground),
                 ),
         )
@@ -1921,8 +1909,8 @@ fn build_preview_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
         .flex_wrap();
     if !s.preview_ports.is_empty() {
         ports_strip = ports_strip.child(
-            text("LOCAL")
-                .font(TextStyle::new(10.0, 650.0))
+            text("Local")
+                .font(k.ty.small_medium)
                 .color(m.muted_foreground),
         );
         for port in &s.preview_ports {
@@ -1931,13 +1919,12 @@ fn build_preview_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
             ports_strip = ports_strip.child(
                 row()
                     .key(format!("port-pill-{}", port.port))
-                    .h(23.0)
-                    .px(7.0)
+                    .h(25.0)
+                    .px(8.0)
                     .radius(6.0)
                     .gap(5.0)
                     .center_y()
                     .fill(m.surface_elevated)
-                    .border(1.0, m.border)
                     .hover(k.c.hover)
                     .hit()
                     .on_press(move |s: &mut MitsuroUiState| {
@@ -1951,7 +1938,7 @@ fn build_preview_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                     }))
                     .child(
                         text(format!(":{} {}", port.port, port.name))
-                            .font(TextStyle::new(11.0, 500.0).mono())
+                            .font(TextStyle::new(k.ty.small.size, 500.0).mono())
                             .color(m.foreground),
                     )
                     .child(
@@ -2303,10 +2290,10 @@ fn build_tasks_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                 col()
                     .key(format!("sched-{}", sched.id))
                     .w_full()
-                    .padding(10.0)
+                    .px(12.0)
+                    .py(10.0)
                     .radius(10.0)
-                    .fill(m.background)
-                    .border(1.0, m.border)
+                    .fill(m.surface_elevated)
                     .gap(8.0)
                     .child(
                         row()
@@ -2384,21 +2371,19 @@ fn section_card(
 ) -> El {
     col()
         .w_full()
-        .radius(12.0)
-        .fill(m.surface_elevated)
-        .border(1.0, m.border)
+        .gap(8.0)
         .child(
             row()
                 .w_full()
-                .px(12.0)
-                .py(10.0)
+                .px(4.0)
+                .py(4.0)
                 .gap(8.0)
                 .center_y()
                 .child(icon(glyph, 13.0).color(m.muted_foreground))
                 .child(text(title).font(k.ty.text_small_medium).color(m.foreground)),
         )
         .child(el().w_full().h(1.0).fill(m.border))
-        .child(col().w_full().padding(12.0).gap(8.0).child(body))
+        .child(col().w_full().px(2.0).py(4.0).gap(8.0).child(body))
 }
 
 #[allow(dead_code)]

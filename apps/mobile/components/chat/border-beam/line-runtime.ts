@@ -165,12 +165,98 @@ export function simpleBlob(
   return [rx, ry, cx, cy, r, g, b, a, 1 / 3, a * (2 / 3), 2 / 3, a / 3, 1, 0];
 }
 
+export function writeSimpleBlob(
+  out: number[],
+  offset: number,
+  rx: number,
+  ry: number,
+  cx: number,
+  cy: number,
+  r: number,
+  g: number,
+  b: number,
+  a: number,
+): number {
+  'worklet';
+  out[offset] = rx;
+  out[offset + 1] = ry;
+  out[offset + 2] = cx;
+  out[offset + 3] = cy;
+  out[offset + 4] = r;
+  out[offset + 5] = g;
+  out[offset + 6] = b;
+  out[offset + 7] = a;
+  out[offset + 8] = 1 / 3;
+  out[offset + 9] = a * (2 / 3);
+  out[offset + 10] = 2 / 3;
+  out[offset + 11] = a / 3;
+  out[offset + 12] = 1;
+  out[offset + 13] = 0;
+  return offset + BLOB_FLOATS;
+}
+
 export interface GradientStop {
   r: number;
   g: number;
   b: number;
   a: number;
   pos: number;
+}
+
+export function writeStopsBlob(
+  out: number[],
+  offset: number,
+  rx: number,
+  ry: number,
+  cx: number,
+  cy: number,
+  stops: GradientStop[],
+): number {
+  'worklet';
+  const first = stops[0];
+  const r = first.r / 255;
+  const g = first.g / 255;
+  const b = first.b / 255;
+  const a0 = first.a;
+  out[offset] = rx;
+  out[offset + 1] = ry;
+  out[offset + 2] = cx;
+  out[offset + 3] = cy;
+  out[offset + 4] = r;
+  out[offset + 5] = g;
+  out[offset + 6] = b;
+  out[offset + 7] = a0;
+  if (stops.length === 3) {
+    const s1 = stops[1];
+    const s2 = stops[2];
+    out[offset + 8] = s1.pos;
+    out[offset + 9] = s1.a;
+    out[offset + 10] = (s1.pos + s2.pos) / 2;
+    out[offset + 11] = s1.a / 2;
+    out[offset + 12] = s2.pos;
+    out[offset + 13] = 0;
+    return offset + BLOB_FLOATS;
+  }
+  if (stops.length === 4) {
+    const s1 = stops[1];
+    const s2 = stops[2];
+    const s3 = stops[3];
+    out[offset + 8] = s1.pos;
+    out[offset + 9] = s1.a;
+    out[offset + 10] = s2.pos;
+    out[offset + 11] = s2.a;
+    out[offset + 12] = s3.pos;
+    out[offset + 13] = 0;
+    return offset + BLOB_FLOATS;
+  }
+  const end = (stops[1] ?? { pos: 1 }).pos;
+  out[offset + 8] = end / 3;
+  out[offset + 9] = a0 * (2 / 3);
+  out[offset + 10] = (2 * end) / 3;
+  out[offset + 11] = a0 / 3;
+  out[offset + 12] = end;
+  out[offset + 13] = 0;
+  return offset + BLOB_FLOATS;
 }
 
 export function stopsBlob(

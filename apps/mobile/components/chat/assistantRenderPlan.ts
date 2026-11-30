@@ -109,6 +109,8 @@ function groupWorkPhases(
   const result: AssistantVisualSegment[] = [];
   let pending: WorkPhaseStep[] = [];
   let pendingFirstId = "";
+  let pendingHasHeading = false;
+  let pendingHasTools = false;
 
   const flushPending = () => {
     if (pending.length === 0) return;
@@ -119,21 +121,35 @@ function groupWorkPhases(
     });
     pending = [];
     pendingFirstId = "";
+    pendingHasHeading = false;
+    pendingHasTools = false;
   };
 
   for (const segment of segments) {
     if (segment.type === "thinking") {
+      const heading = extractThinkingHeading(segment.content);
+      // Start a fresh Amp-style phase row whenever the model announces a new
+      // headed milestone after prior tool activity or an earlier headed thought.
+      if (
+        pending.length > 0 &&
+        heading !== null &&
+        (pendingHasTools || pendingHasHeading)
+      ) {
+        flushPending();
+      }
       if (pending.length === 0) pendingFirstId = segment.id;
+      if (heading !== null) pendingHasHeading = true;
       pending.push({
         kind: "thought",
         id: segment.id,
-        heading: extractThinkingHeading(segment.content),
+        heading,
         content: segment.content,
       });
       continue;
     }
     if (segment.type === "tool" && isClusterableActivityTool(segment.toolCall)) {
       if (pending.length === 0) pendingFirstId = segment.toolCall.id || segment.id;
+      pendingHasTools = true;
       pending.push({
         kind: "tool",
         id: segment.id,

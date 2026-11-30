@@ -4,7 +4,9 @@
 //! secret redaction, and unified diff synthesis completely decoupled from Tokio/HTTP
 //! so both live SSE streams and persisted thread loads share one tested boundary.
 
-use mitsuro_ui::{ChatTurn, CitationView, ToolCallStatus, ToolCallView, ToolFamily, TurnRole};
+use mitsuro_ui::{
+    ChatTurn, CitationView, ToolCallStatus, ToolCallView, ToolFamily, TurnRole, WorkStep,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -37,9 +39,106 @@ pub struct UnwrappedToolResult {
     pub output: Option<String>,
     pub additions: Option<usize>,
     pub deletions: Option<usize>,
+    pub child_session_id: Option<String>,
 }
 
 const BACKGROUND_AGENT_COMPLETE_PREFIX: &str = "[BACKGROUND AGENT COMPLETE]";
+const BACKGROUND_PROCESS_COMPLETE_PREFIX: &str = "[BACKGROUND PROCESS COMPLETE]";
+
+/// Structured metadata parsed from an internal `[BACKGROUND PROCESS COMPLETE]`
+/// wake message persisted with `role = "user"` for the LLM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedProcessCompletion {
+    pub process_id: String,
+    pub status: String,
+    pub success: bool,
+    pub output_preview: String,
+}
+
+/// Parse an internal `[BACKGROUND PROCESS COMPLETE]` wake payload so Desktop
+/// never renders it as a human user bubble and settles the matching `bash` call.
+pub fn parse_process_completion_text(text: &str) -> Option<ParsedProcessCompletion> {
+    let trimmed = text.trim_start();
+    let rest = trimmed.strip_prefix(BACKGROUND_PROCESS_COMPLETE_PREFIX)?;
+    let mut process_id = String::new();
+    let mut status_line = String::new();
+    let mut preview_lines: Vec<&str> = Vec::new();
+    let mut in_preview = false;
+
+    for raw_line in rest.lines() {
+        if in_preview {
+            if raw_line.trim().starts_with("Continue from this result.") {
+                break;
+            }
+            preview_lines.push(raw_line);
+            continue;
+        }
+        let line = raw_line.trim();
+        if let Some(val) = line.strip_prefix("process_id:") {
+            process_id = val.trim().to_string();
+        } else if let Some(val) = line.strip_prefix("status:") {
+            status_line = val.trim().to_string();
+        } else if line == "output_preview:" {
+            in_preview = true;
+        }
+    }
+
+    if process_id.is_empty() {
+        return None;
+    }
+
+    let lower = status_line.to_ascii_lowercase();
+    let non_zero_exit = lower
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("exit_code="))
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| code != 0);
+    let success = lower.starts_with("completed") && !non_zero_exit;
+
+    Some(ParsedProcessCompletion {
+        process_id,
+        status: if status_line.is_empty() {
+            if success { "completed" } else { "failed" }.to_string()
+        } else {
+            status_line
+        },
+        success,
+        output_preview: preview_lines.join("\n").trim().to_string(),
+    })
+}
+
+pub fn settle_background_process_turn(turns: &mut [ChatTurn], completion: &ParsedProcessCompletion) {
+    for turn in turns.iter_mut().rev() {
+        if let Some(tool) = turn.tools.iter_mut().find(|t| {
+            t.name.eq_ignore_ascii_case("bash")
+                && (t
+                    .output
+                    .as_deref()
+                    .is_some_and(|o| o.contains(&completion.process_id))
+                    || t.meta
+                        .as_deref()
+                        .is_some_and(|m| m.contains(&completion.process_id)))
+        }) {
+            tool.status = if completion.success {
+                ToolCallStatus::Completed
+            } else {
+                ToolCallStatus::Failed
+            };
+            tool.meta = Some(if completion.success {
+                "done".to_string()
+            } else {
+                "failed".to_string()
+            });
+            if !completion.output_preview.is_empty() {
+                tool.output = Some(format!(
+                    "{}\n{}",
+                    completion.status, completion.output_preview
+                ));
+            }
+            return;
+        }
+    }
+}
 
 /// Structured metadata parsed from an internal `[BACKGROUND AGENT COMPLETE]`
 /// wake message persisted with `role = "user"` for the LLM.
@@ -131,29 +230,32 @@ pub fn parse_child_completion_text(text: &str) -> Option<ParsedChildCompletion> 
 }
 
 fn settle_background_agent_turn(turns: &mut [ChatTurn], completion: &ParsedChildCompletion) {
-    let meta = {
-        let mut parts = Vec::new();
-        parts.push(if completion.success {
-            "completed".to_string()
-        } else if completion.status.is_empty() {
-            "failed".to_string()
-        } else {
-            completion.status.clone()
-        });
-        if completion.tool_calls > 0 {
-            parts.push(format!("{} tools", completion.tool_calls));
-        }
-        parts.join(" · ")
+    let status_word = if completion.success {
+        "completed"
+    } else if completion.stop_reason.eq_ignore_ascii_case("cancelled")
+        || completion.status.eq_ignore_ascii_case("cancelled")
+    {
+        "cancelled"
+    } else {
+        "failed"
+    };
+    let meta = if completion.tool_calls > 0 {
+        format!("{status_word} · {} tools", completion.tool_calls)
+    } else {
+        status_word.to_string()
     };
 
+    // Pass 1: exact match by `child_session_id` (or output/id containing child_session_id).
     for turn in turns.iter_mut().rev() {
         if let Some(tool) = turn.tools.iter_mut().find(|t| {
-            t.id == completion.child_session_id
+            t.child_session_id.as_deref() == Some(completion.child_session_id.as_str())
+                || t.id == completion.child_session_id
                 || (t.name == "spawn_agent"
                     && t.output
                         .as_deref()
                         .is_some_and(|o| o.contains(&completion.child_session_id)))
         }) {
+            tool.child_session_id = Some(completion.child_session_id.clone());
             tool.status = if completion.success {
                 ToolCallStatus::Completed
             } else {
@@ -167,14 +269,14 @@ fn settle_background_agent_turn(turns: &mut [ChatTurn], completion: &ParsedChild
         }
     }
 
-    // Fallback for pre-v0.11.4 persisted runs where `child_session_id` was
-    // omitted from the summarized `spawn_agent` tool_result.
+    // Pass 2: fallback for pre-v0.11.4 persisted runs where `child_session_id` was omitted.
     for turn in turns.iter_mut() {
         if let Some(tool) = turn
             .tools
             .iter_mut()
-            .find(|t| t.name == "spawn_agent" && t.meta.as_deref() != Some("settled"))
+            .find(|t| t.name == "spawn_agent" && t.child_session_id.is_none())
         {
+            tool.child_session_id = Some(completion.child_session_id.clone());
             tool.status = if completion.success {
                 ToolCallStatus::Completed
             } else {
@@ -214,6 +316,10 @@ pub fn messages_to_turns(messages: &[WireMessage]) -> Vec<ChatTurn> {
                 }
                 if let Some(completion) = parse_child_completion_text(&user_text) {
                     settle_background_agent_turn(&mut turns, &completion);
+                    continue;
+                }
+                if let Some(process_completion) = parse_process_completion_text(&user_text) {
+                    settle_background_process_turn(&mut turns, &process_completion);
                     continue;
                 }
                 turns.push(ChatTurn::user(format!("hist-user-{idx}"), user_text));
@@ -280,13 +386,18 @@ fn project_assistant_message(turns: &mut Vec<ChatTurn>, content: &Value, idx: us
                     }
                     "thinking" => {
                         if let Some(thought) = block.get("thinking").and_then(Value::as_str) {
-                            if !thought.trim().is_empty() {
+                            let trimmed = thought.trim();
+                            if !trimmed.is_empty() {
                                 let turn = ensure_assistant_turn(turns, idx);
                                 let slot = turn.thinking.get_or_insert_with(String::new);
                                 if !slot.is_empty() {
                                     slot.push_str("\n\n");
                                 }
-                                slot.push_str(thought.trim());
+                                slot.push_str(trimmed);
+                                turn.work_steps.push(WorkStep::Thought {
+                                    id: format!("hist-thought-{idx}-{bidx}"),
+                                    content: trimmed.to_string(),
+                                });
                             }
                         }
                     }
@@ -327,7 +438,9 @@ fn project_assistant_message(turns: &mut Vec<ChatTurn>, content: &Value, idx: us
                         if let Some(existing) = turn.tools.iter_mut().find(|t| t.id == view.id) {
                             *existing = view;
                         } else {
+                            let tid = view.id.clone();
                             turn.tools.push(view);
+                            turn.work_steps.push(WorkStep::Tool { tool_id: tid });
                         }
                     }
                     "tool_result" => {
@@ -391,6 +504,9 @@ pub fn apply_unwrapped_result_to_tool(
     if tool.file_path.is_none() {
         tool.file_path = unwrapped.file_path;
     }
+    if tool.child_session_id.is_none() && unwrapped.child_session_id.is_some() {
+        tool.child_session_id = unwrapped.child_session_id;
+    }
     if unwrapped.diff.is_some() {
         tool.diff = unwrapped.diff;
     }
@@ -446,6 +562,10 @@ pub fn parse_tool_arguments(name: &str, args: &Value) -> ParsedToolArgs {
         "askuserquestion" | "planconfirm" | "plan_confirm"
     ) {
         String::new()
+    } else if matches!(lower.as_str(), "spawn_agent" | "agent") {
+        str_field(args, &["name", "title", "task", "description", "prompt"])
+            .map(|s| first_line_bounded(s, 72))
+            .unwrap_or_default()
     } else if let Some(ref cmd) = command {
         first_line_bounded(cmd, 72)
     } else if let Some(ref path) = file_path {
@@ -561,12 +681,15 @@ pub fn unwrap_tool_result(tool_name: &str, raw: &Value, is_error: bool) -> Unwra
         return res;
     }
 
-    let data = inner.get("data");
+    let data = inner.get("data").or_else(|| inner.get("result"));
     let family = ToolFamily::from_name(tool_name);
     let file_path = first_str(inner, data, &["file_path", "path"]).map(ToOwned::to_owned);
+    let child_session_id =
+        first_str(inner, data, &["child_session_id", "childSessionId"]).map(ToOwned::to_owned);
 
     let mut out = UnwrappedToolResult {
         file_path,
+        child_session_id,
         ..Default::default()
     };
 
@@ -597,8 +720,11 @@ pub fn unwrap_tool_result(tool_name: &str, raw: &Value, is_error: bool) -> Unwra
                 .and_then(|d| d.get("exit_code"))
                 .or_else(|| inner.get("exit_code"))
                 .and_then(Value::as_i64);
+            let process_id = first_str(inner, data, &["process_id", "processId"]);
             if let Some(code) = exit_code {
                 out.meta = Some(format!("exit {code}"));
+            } else if let Some(pid) = process_id {
+                out.meta = Some(format!("bg · {pid}"));
             }
             if let Some(body) = first_str(
                 inner,
@@ -1274,7 +1400,7 @@ mod tests {
     }
 
     #[test]
-    fn background_agent_completion_never_renders_as_user_bubble() {
+    fn background_agent_completion_never_renders_as_user_bubble_and_records_work_steps() {
         let messages = vec![
             WireMessage {
                 role: "user".into(),
@@ -1283,6 +1409,7 @@ mod tests {
             WireMessage {
                 role: "assistant".into(),
                 content: json!([
+                    {"type": "thinking", "thinking": "**Delegating art renderer**"},
                     {
                         "type": "tool_use",
                         "id": "call-spawn-1",
@@ -1338,16 +1465,102 @@ mod tests {
             .iter()
             .find(|t| t.role == TurnRole::Assistant)
             .expect("assistant turn");
+        assert_eq!(
+            asst.work_steps.len(),
+            2,
+            "thinking + tool recorded in chronological order"
+        );
         let spawn = asst
             .tools
             .iter()
             .find(|t| t.id == "call-spawn-1")
             .expect("spawn_agent tool");
+        assert_eq!(spawn.child_session_id.as_deref(), Some("child-art-1"));
         assert_eq!(spawn.status, ToolCallStatus::Completed);
         assert_eq!(spawn.meta.as_deref(), Some("completed · 5 tools"));
         assert_eq!(
             spawn.output.as_deref(),
             Some("Implemented draw(c, s) in art.js.")
         );
+    }
+
+    #[test]
+    fn background_process_complete_wake_never_renders_as_user_bubble_and_settles_bash() {
+        let messages = vec![
+            WireMessage {
+                role: "user".into(),
+                content: json!([{"type": "text", "text": "Audit SD Prototype"}]),
+            },
+            WireMessage {
+                role: "assistant".into(),
+                content: json!([
+                    {
+                        "type": "tool_use",
+                        "id": "call-spawn-named",
+                        "name": "spawn_agent",
+                        "input": {
+                            "name": "Villa Environment Auditor",
+                            "task": "Independently audit the Villa/Terrace environment",
+                            "mode": "read",
+                            "background": true
+                        }
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "call-bash-bg",
+                        "name": "bash",
+                        "input": {"command": "godot --headless --script probe.gd", "run_in_background": true}
+                    }
+                ]),
+            },
+            WireMessage {
+                role: "user".into(),
+                content: json!([
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call-bash-bg",
+                        "output": "{\"is_error\":false,\"result\":{\"process_id\":\"proc-42\",\"message\":\"Process started in background\"}}"
+                    }
+                ]),
+            },
+            WireMessage {
+                role: "user".into(),
+                content: json!([
+                    {
+                        "type": "text",
+                        "text": "[BACKGROUND PROCESS COMPLETE]\nprocess_id: proc-42\nstatus: completed exit_code=0 duration_ms=1141\ncommand: /usr/bin/bwrap --die-with-parent ...\noutput_preview:\nPROBE PASS\n\nContinue from this result."
+                    }
+                ]),
+            },
+            WireMessage {
+                role: "assistant".into(),
+                content: json!([{"type": "text", "text": "Audit finished."}]),
+            },
+        ];
+
+        let turns = messages_to_turns(&messages);
+        let user_turns: Vec<&ChatTurn> =
+            turns.iter().filter(|t| t.role == TurnRole::User).collect();
+        assert_eq!(user_turns.len(), 1);
+        assert_eq!(user_turns[0].markdown, "Audit SD Prototype");
+
+        let asst = turns
+            .iter()
+            .find(|t| t.role == TurnRole::Assistant)
+            .expect("assistant turn");
+        let spawn = asst
+            .tools
+            .iter()
+            .find(|t| t.id == "call-spawn-named")
+            .expect("spawn_agent tool");
+        assert_eq!(spawn.summary, "Villa Environment Auditor");
+
+        let bash = asst
+            .tools
+            .iter()
+            .find(|t| t.id == "call-bash-bg")
+            .expect("bash tool");
+        assert_eq!(bash.status, ToolCallStatus::Completed);
+        assert!(bash.output.as_deref().unwrap_or("").contains("PROBE PASS"));
     }
 }

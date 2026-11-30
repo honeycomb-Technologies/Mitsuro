@@ -244,11 +244,58 @@ Deno.test("coalesceAssistantTurnMessages merges multi-message SQLite work stretc
   const ids = new Set(coalesced.map((m) => m.id));
   assertEquals(ids.size, coalesced.length, "every coalesced message must have a unique React key id");
 
-  // Visual plan of the coalesced work cell produces ONE single work_phase segment
+  // Visual plan of the coalesced work cell splits cleanly on headed Amp milestones
+  // instead of over-merging distinct phases into one monolithic accordion.
   const segments = assistantVisualSegments(coalesced[2]!, false, false);
-  assertEquals(segments.length, 1, "coalesced work cell renders as ONE single WorkPhaseAccordion");
-  assertEquals(segments[0]?.type, "work_phase", "segment is work_phase");
+  assertEquals(
+    segments.length,
+    3,
+    "coalesced work cell should split into separate Amp rows at headed milestones",
+  );
+  assertEquals(segments[0]?.type, "work_phase", "leading tool setup forms its own phase");
+  assertEquals(segments[1]?.type, "work_phase", "headed milestone phase");
+  assertEquals(segments[2]?.type, "work_phase", "trailing headed milestone phase");
+  if (
+    segments[0]?.type === "work_phase" &&
+    segments[1]?.type === "work_phase" &&
+    segments[2]?.type === "work_phase"
+  ) {
+    assertEquals(segments[0].steps.length, 1, "setup phase holds pwd");
+    assertEquals(segments[1].steps.length, 4, "Writing game loop holds heading + 3 tools");
+    assertEquals(
+      summarizeWorkPhase(segments[1].steps, false).title,
+      "Writing game loop",
+      "milestone heading drives phase title",
+    );
+    assertEquals(segments[2].steps.length, 1, "Summarizing results holds its heading");
+    assertEquals(
+      summarizeWorkPhase(segments[2].steps, false).title,
+      "Summarizing results",
+      "trailing milestone title matches heading",
+    );
+  }
+});
+
+Deno.test("groupWorkPhases still condenses unheaded consecutive thinking and tools into one phase", () => {
+  const read1: ToolCall = { id: "u1", name: "read", arguments: { file_path: "/work/a.ts" }, status: "success" };
+  const read2: ToolCall = { id: "u2", name: "read", arguments: { file_path: "/work/b.ts" }, status: "success" };
+  const msg: ChatMessage = {
+    id: "m-unheaded",
+    role: "assistant",
+    content: "",
+    toolCalls: [read1, read2],
+    renderParts: [
+      { type: "thinking", id: "t1", content: "Checking the first file now." },
+      { type: "tool", id: "tool-u1", toolCallId: "u1" },
+      { type: "thinking", id: "t2", content: "Now checking the second file." },
+      { type: "tool", id: "tool-u2", toolCallId: "u2" },
+    ],
+  };
+
+  const segments = assistantVisualSegments(msg, false, false);
+  assertEquals(segments.length, 1, "unheaded thoughts + tools should remain one condensed phase");
+  assertEquals(segments[0]?.type, "work_phase", "condensed segment should be work_phase");
   if (segments[0]?.type === "work_phase") {
-    assertEquals(segments[0].steps.length, 6, "4 tools + 2 thinking steps inside the accordion");
+    assertEquals(segments[0].steps.length, 4, "both unheaded thoughts and both tools stay grouped");
   }
 });

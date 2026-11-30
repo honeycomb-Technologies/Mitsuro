@@ -9,7 +9,6 @@ import {
   useRef,
   useState,
 } from "react";
-import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   ActivityIndicator,
   FlatList,
@@ -40,16 +39,14 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Clock3,
   Folder,
   FolderOpen,
   FolderPlus,
-  FolderTree,
-  List,
+  ListFilter,
+  PanelLeftClose,
   Pin,
   PinOff,
   Plus,
-  Rows3,
   Search,
   Settings,
   SquarePlus,
@@ -66,6 +63,7 @@ import type {
 } from "@mitsuro/api";
 
 import { useThemeContext } from "../../hooks/useTheme";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { SessionListSkeleton } from "../ui/Skeleton";
 import { useConnection } from "../../hooks/useConnection";
 import * as Haptics from "../../platform/haptics";
@@ -81,18 +79,23 @@ import {
   codeProjectThreadGroups,
   type CodeThreadView,
   formatThreadMetric,
+  prioritySessions,
   type SessionListOverride,
   sessionModelLabel,
   sessionProjectDirectory,
   sessionStateLabel,
-  type ThreadDensity,
 } from "../navigation/threadSections";
 
-const THREAD_DENSITY_STORAGE_KEY = "mitsuro.thread-list-density.v1";
 const DRAWER_CLOSE_UNMOUNT_MS = 280;
 const PROJECT_ACTIVITY_TTL_MS = 45_000;
 const PROJECT_ACTIVITY_SETTLE_DELAY_MS = 260;
 const MAX_DIR_CACHE = 40;
+
+const SIDEBAR_VIEW_OPTIONS: ReadonlyArray<{ id: CodeThreadView; label: string }> = [
+  { id: "priority", label: "Priority" },
+  { id: "recent", label: "Recent" },
+  { id: "projects", label: "Projects" },
+];
 
 interface ProjectActivity {
   branch: string | null;
@@ -112,9 +115,7 @@ type ThemePalette = ReturnType<typeof useThemeContext>["theme"]["colors"];
 // never flashes empty or re-hammers git endpoints during the open spring.
 const projectActivityStore = new Map<string, CachedProjectActivity>();
 const sharedDirCache = new Map<string, DirCache>();
-let persistedCodeView: CodeThreadView = "projects";
-let persistedThreadDensity: ThreadDensity = "comfortable";
-let persistedThreadDensityLoaded = false;
+let persistedCodeView: CodeThreadView = "priority";
 let persistedExpandedDirs = new Set<string>();
 let persistedExpandedRecentDays = new Set<string>();
 
@@ -155,13 +156,88 @@ function renderSwipeActionButton(
   );
 }
 
+/**
+ * Tactile OpenCode-Android MotionPress icon button: springs down cleanly on
+ * touch with a circular ripple/wash while held, then releases back to neutral
+ * with no persistent highlight state.
+ */
+const MotionPressIconButton = memo(function MotionPressIconButton({
+  accessibilityLabel,
+  accessibilityValue,
+  onPress,
+  isDark,
+  children,
+}: {
+  accessibilityLabel: string;
+  accessibilityValue?: { text: string };
+  onPress: () => void;
+  isDark: boolean;
+  children: ReactNode;
+}) {
+  const pressScale = useSharedValue(1);
+  const pressWash = useSharedValue(0);
+
+  const animatedStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: pressScale.value }],
+  }));
+  const washStyle = useAnimatedStyle(() => ({
+    opacity: pressWash.value,
+    transform: [{ scale: interpolate(pressWash.value, [0, 1], [0.72, 1]) }],
+  }));
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityValue={accessibilityValue}
+      android_ripple={{
+        color: isDark ? "rgba(255, 255, 255, 0.16)" : "rgba(0, 0, 0, 0.10)",
+        borderless: false,
+        radius: 21,
+      }}
+      onPress={onPress}
+      onPressIn={() => {
+        pressScale.value = withSpring(0.86, {
+          damping: 20,
+          stiffness: 520,
+          mass: 0.55,
+        });
+        pressWash.value = withTiming(1, { duration: 65 });
+      }}
+      onPressOut={() => {
+        pressScale.value = withSpring(1, {
+          damping: 16,
+          stiffness: 380,
+          mass: 0.65,
+        });
+        pressWash.value = withTiming(0, { duration: 150 });
+      }}
+      style={styles.pillIconBtn}
+    >
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          styles.pillPressWash,
+          {
+            backgroundColor: isDark
+              ? "rgba(255, 255, 255, 0.12)"
+              : "rgba(0, 0, 0, 0.08)",
+          },
+          washStyle,
+        ]}
+      />
+      <Animated.View style={animatedStyle}>{children}</Animated.View>
+    </Pressable>
+  );
+});
+
 interface SessionDrawerRowProps {
   session: SessionResponse;
   active: boolean;
   directory: string;
   showProject: boolean;
+  indented?: boolean;
   activity: ProjectActivity | null | undefined;
-  compact: boolean;
   colors: ThemePalette;
   openSwipeableRef: MutableRefObject<SwipeableMethods | null>;
   lastSwipeOpenedAtRef: MutableRefObject<number>;
@@ -184,8 +260,8 @@ const SessionDrawerRow = memo(function SessionDrawerRow({
   active,
   directory,
   showProject,
+  indented = false,
   activity,
-  compact,
   colors: t,
   openSwipeableRef,
   lastSwipeOpenedAtRef,
@@ -195,26 +271,28 @@ const SessionDrawerRow = memo(function SessionDrawerRow({
   onRequestDelete,
 }: SessionDrawerRowProps) {
   const swipeableRef = useRef<SwipeableMethods | null>(null);
-  const branch = session.target_branch ?? activity?.branch ?? null;
   const modelLabel = sessionModelLabel(
     session.model_key?.model_id ?? session.model,
   );
   const stateLabel = sessionStateLabel(session.agent_state);
-  const projectLabel = showProject ? dirDisplayName(directory) : null;
-  const primaryMeta = [projectLabel, branch, modelLabel].filter(Boolean).join(" · ");
+  const isActionable =
+    stateLabel === "Needs input" ||
+    stateLabel === "Working" ||
+    stateLabel === "Error";
+  const projectLabel =
+    showProject && directory !== "Neutral" ? dirDisplayName(directory) : null;
   const hasActivity = activity !== undefined && activity !== null;
-  const activityLabel = hasActivity
-    ? activity.files === 0
-      ? "Clean workspace"
-      : `${activity.files} ${activity.files === 1 ? "file" : "files"}`
-    : null;
-  const statusColor = stateLabel === "Working"
-    ? t.success
-    : stateLabel === "Needs input"
-    ? t.warning
-    : stateLabel === "Error"
-    ? t.error
-    : t.mutedForeground;
+  const statusColor =
+    stateLabel === "Needs input"
+      ? t.warning
+      : stateLabel === "Working"
+      ? t.pulse
+      : stateLabel === "Error"
+      ? t.error
+      : "transparent";
+  const subtitleText = isActionable
+    ? [stateLabel, projectLabel].filter(Boolean).join(" · ")
+    : projectLabel ?? modelLabel ?? null;
   const archived = Boolean(session.archived_at);
   const pinned = Boolean(session.pinned_at);
 
@@ -229,8 +307,8 @@ const SessionDrawerRow = memo(function SessionDrawerRow({
       overshootLeft={false}
       overshootRight={false}
       enableTrackpadTwoFingerGesture
-      containerStyle={styles.swipeContainer}
-      childrenContainerStyle={{ backgroundColor: t.background }}
+      containerStyle={[styles.swipeContainer, indented && styles.indentedRow]}
+      childrenContainerStyle={{ backgroundColor: "transparent" }}
       onSwipeableWillOpen={() => {
         lastSwipeOpenedAtRef.current = Date.now();
         const next = swipeableRef.current;
@@ -329,63 +407,71 @@ const SessionDrawerRow = memo(function SessionDrawerRow({
         }}
         style={[
           styles.sessionItem,
-          compact && styles.sessionItemCompact,
           styles.swipeSessionItem,
-          { backgroundColor: t.background },
-          active && { backgroundColor: `${t.pulse}18` },
+          { backgroundColor: "transparent" },
+          active && {
+            backgroundColor: `${t.pulse}1E`,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: `${t.pulse}44`,
+          },
         ]}
       >
         <View style={styles.sessionRow}>
+          <View style={styles.statusDotSlot}>
+            <View
+              style={[
+                styles.statusDot,
+                { backgroundColor: statusColor },
+              ]}
+            />
+          </View>
           <View style={styles.sessionCopy}>
             <View style={styles.sessionTitleRow}>
               <Text
-                numberOfLines={compact ? 1 : 2}
+                numberOfLines={1}
                 style={[
                   styles.sessionTitle,
-                  compact && styles.sessionTitleCompact,
-                  { color: active ? t.pulse : t.foreground },
+                  {
+                    color: active ? t.foreground : t.foreground,
+                    fontWeight: active || isActionable ? "600" : "500",
+                    opacity: active || isActionable ? 1 : 0.88,
+                  },
                 ]}
               >
                 {session.title || "Untitled"}
               </Text>
               {pinned
-                ? <Pin size={13} color={t.warning} strokeWidth={2.2} />
+                ? <Pin size={14} color={t.warning} strokeWidth={2.2} />
                 : null}
-              {compact
-                ? (
-                  <Text
-                    style={[styles.sessionTime, { color: t.mutedForeground }]}
-                  >
-                    {formatTime(session.updated_at)}
-                  </Text>
-                )
-                : null}
+              <Text
+                style={[styles.sessionTime, { color: t.mutedForeground }]}
+              >
+                {formatTime(session.updated_at)}
+              </Text>
             </View>
-            {compact
+            {(subtitleText ||
+              (hasActivity &&
+                (activity.additions > 0 || activity.deletions > 0)))
               ? (
-                <View style={[styles.sessionMeta, styles.sessionMetaCompact]}>
-                  {stateLabel
-                    ? (
-                      <View
-                        style={[styles.statusDot, {
-                          backgroundColor: statusColor,
-                        }]}
-                      />
-                    )
-                    : null}
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.sessionModel, {
-                      color: t.mutedForeground,
-                    }]}
-                  >
-                    {[primaryMeta, activityLabel].filter(Boolean).join(
-                      " · ",
-                    ) ||
-                      (session.session_type === "chat"
-                        ? "Agent"
-                        : "Code task")}
-                  </Text>
+                <View style={styles.sessionMeta}>
+                  {subtitleText ? (
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.sessionModel,
+                        {
+                          color: isActionable
+                            ? statusColor
+                            : t.mutedForeground,
+                          fontWeight: stateLabel === "Needs input"
+                            ? "600"
+                            : "400",
+                        },
+                      ]}
+                    >
+                      {subtitleText}
+                    </Text>
+                  ) : <View style={styles.spacer} />}
                   {hasActivity && activity.additions > 0
                     ? (
                       <Text style={[styles.changeStat, { color: t.success }]}>
@@ -402,94 +488,7 @@ const SessionDrawerRow = memo(function SessionDrawerRow({
                     : null}
                 </View>
               )
-              : (
-                <>
-                  <View style={styles.sessionMeta}>
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.sessionModel, {
-                        color: t.mutedForeground,
-                      }]}
-                    >
-                      {primaryMeta ||
-                        (session.session_type === "chat"
-                          ? "Agent"
-                          : "Code task")}
-                    </Text>
-                    <Text
-                      style={[styles.sessionTime, {
-                        color: t.mutedForeground,
-                      }]}
-                    >
-                      {formatTime(session.updated_at)}
-                    </Text>
-                  </View>
-                  {(activityLabel ||
-                    (hasActivity &&
-                      (activity.additions > 0 || activity.deletions > 0)) ||
-                    stateLabel ||
-                    directory === "Neutral")
-                    ? (
-                      <View style={styles.activityMeta}>
-                        {activityLabel
-                          ? (
-                            <Text
-                              style={[styles.activityLabel, {
-                                color: t.mutedForeground,
-                              }]}
-                            >
-                              {activityLabel}
-                            </Text>
-                          )
-                          : directory === "Neutral"
-                            ? (
-                              <Text
-                                style={[styles.activityLabel, {
-                                  color: t.mutedForeground,
-                                }]}
-                              >
-                                No workspace
-                              </Text>
-                            )
-                            : null}
-                        {hasActivity && activity.additions > 0
-                          ? (
-                            <Text
-                              style={[styles.changeStat, { color: t.success }]}
-                            >
-                              +{activity.additions}
-                            </Text>
-                          )
-                          : null}
-                        {hasActivity && activity.deletions > 0
-                          ? (
-                            <Text style={[styles.changeStat, { color: t.error }]}>
-                              −{activity.deletions}
-                            </Text>
-                          )
-                          : null}
-                        <View style={styles.spacer} />
-                        {stateLabel
-                          ? (
-                            <View style={styles.stateLabel}>
-                              <View
-                                style={[styles.statusDot, {
-                                  backgroundColor: statusColor,
-                                }]}
-                              />
-                              <Text
-                                style={[styles.stateText, { color: statusColor }]}
-                              >
-                                {stateLabel}
-                              </Text>
-                            </View>
-                          )
-                          : null}
-                      </View>
-                    )
-                    : null}
-                </>
-              )}
+              : null}
           </View>
         </View>
       </Pressable>
@@ -500,7 +499,6 @@ const SessionDrawerRow = memo(function SessionDrawerRow({
 interface ProjectGroupRowProps {
   group: CodeProjectThreadGroup;
   expanded: boolean;
-  compact: boolean;
   colors: ThemePalette;
   openSwipeableRef: MutableRefObject<SwipeableMethods | null>;
   lastSwipeOpenedAtRef: MutableRefObject<number>;
@@ -522,7 +520,6 @@ interface ProjectGroupRowProps {
 const ProjectGroupRow = memo(function ProjectGroupRow({
   group,
   expanded,
-  compact,
   colors: t,
   openSwipeableRef,
   lastSwipeOpenedAtRef,
@@ -548,7 +545,7 @@ const ProjectGroupRow = memo(function ProjectGroupRow({
       overshootRight={false}
       enableTrackpadTwoFingerGesture
       containerStyle={styles.projectSwipeContainer}
-      childrenContainerStyle={{ backgroundColor: t.background }}
+      childrenContainerStyle={{ backgroundColor: "transparent" }}
       onSwipeableWillOpen={() => {
         lastSwipeOpenedAtRef.current = Date.now();
         const next = swipeableRef.current;
@@ -601,8 +598,7 @@ const ProjectGroupRow = memo(function ProjectGroupRow({
       <View
         style={[
           styles.dirHeader,
-          compact && styles.dirHeaderCompact,
-          { backgroundColor: t.background },
+          { backgroundColor: "transparent" },
         ]}
       >
         <Pressable
@@ -642,29 +638,29 @@ const ProjectGroupRow = memo(function ProjectGroupRow({
           style={styles.dirToggle}
         >
           {expanded
-            ? <ChevronDown size={16} color={t.mutedForeground} />
-            : <ChevronRight size={16} color={t.mutedForeground} />}
-          {expanded
-            ? <FolderOpen size={18} color={t.thinking} strokeWidth={1.7} />
+            ? <FolderOpen size={20} color={t.pulse} strokeWidth={1.85} />
             : (
               <Folder
-                size={18}
+                size={20}
                 color={t.mutedForeground}
-                strokeWidth={1.6}
+                strokeWidth={1.75}
               />
             )}
           <Text
             numberOfLines={1}
             style={[
               styles.dirName,
-              { color: expanded ? t.foreground : t.mutedForeground },
+              { color: expanded ? t.foreground : t.foreground, opacity: expanded ? 1 : 0.88 },
             ]}
           >
             {label}
           </Text>
           {pinned
-            ? <Pin size={13} color={t.userMessage} strokeWidth={2.2} />
+            ? <Pin size={14} color={t.warning} strokeWidth={2.2} />
             : null}
+          {expanded
+            ? <ChevronDown size={18} color={t.mutedForeground} strokeWidth={1.85} />
+            : <ChevronRight size={18} color={t.mutedForeground} strokeWidth={1.85} />}
         </Pressable>
         <Pressable
           accessibilityRole="button"
@@ -676,7 +672,7 @@ const ProjectGroupRow = memo(function ProjectGroupRow({
           }}
           style={styles.projectAddButton}
         >
-          <Plus size={17} color={t.mutedForeground} strokeWidth={1.8} />
+          <Plus size={20} color={t.mutedForeground} strokeWidth={1.9} />
         </Pressable>
       </View>
     </ReanimatedSwipeable>
@@ -727,6 +723,9 @@ interface SessionDrawerProps {
   ) => void;
   onOpenSettings?: () => void;
   activeMode: SessionType;
+  /** `sheet` is the compact mobile bottom drawer; `sidebar` is the unfolded Fold Liquid Glass left sidebar. */
+  presentation?: "sheet" | "sidebar";
+  sidebarWidth?: number;
 }
 
 interface DirEntry {
@@ -765,9 +764,14 @@ function modeTitle(_mode: SessionType): string {
 export const SessionDrawer = memo(function SessionDrawer(
   props: SessionDrawerProps,
 ) {
+  const isSidebar = props.presentation === "sidebar";
   const [mounted, setMounted] = useState(props.isOpen);
 
   useEffect(() => {
+    if (isSidebar) {
+      setMounted(props.isOpen);
+      return;
+    }
     if (props.isOpen) {
       setMounted(true);
       return;
@@ -777,9 +781,11 @@ export const SessionDrawer = memo(function SessionDrawer(
       setMounted(false);
     }, DRAWER_CLOSE_UNMOUNT_MS);
     return () => clearTimeout(timer);
-  }, [mounted, props.isOpen]);
+  }, [isSidebar, mounted, props.isOpen]);
 
-  if (!props.isOpen && !mounted) {
+  // When rendered as a docked Fold sidebar, the parent shell controls mount
+  // lifetime so the 165ms width-collapse animation completes before unmount.
+  if (!isSidebar && !props.isOpen && !mounted) {
     return null;
   }
 
@@ -802,10 +808,13 @@ function SessionDrawerContent({
   onDeleteProjectSessions,
   onOpenSettings,
   activeMode,
+  presentation = "sheet",
+  sidebarWidth = 268,
 }: SessionDrawerProps) {
   const { theme } = useThemeContext();
   const { client, status } = useConnection();
   const { height: windowHeight } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const t = theme.colors;
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(
     () => new Set(persistedExpandedDirs),
@@ -814,9 +823,9 @@ function SessionDrawerContent({
     () => new Set(persistedExpandedRecentDays),
   );
   const [codeView, setCodeView] = useState<CodeThreadView>(persistedCodeView);
-  const [threadDensity, setThreadDensity] = useState<ThreadDensity>(
-    persistedThreadDensity,
-  );
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [topBarWidth, setTopBarWidth] = useState(sidebarWidth);
+  const searchProgress = useSharedValue(0);
   const [archiveExpandedMode, setArchiveExpandedMode] = useState<
     SessionType | null
   >(null);
@@ -856,6 +865,7 @@ function SessionDrawerContent({
 
   useEffect(() => {
     if (!isOpen) {
+      setSearchOpen(false);
       setSearchQuery("");
       setSearchHits([]);
       setSearchLoading(false);
@@ -913,6 +923,10 @@ function SessionDrawerContent({
     () => codeProjectThreadGroups(displaySessions),
     [displaySessions],
   );
+  const priorityCodeSessions = useMemo(
+    () => prioritySessions(displaySessions, "code"),
+    [displaySessions],
+  );
   const recentCodeSessions = useMemo(
     () => chronologicalSessions(displaySessions, "code"),
     [displaySessions],
@@ -961,6 +975,14 @@ function SessionDrawerContent({
   );
 
   const codeListItems = useMemo<CodeListItem[]>(() => {
+    if (codeView === "priority") {
+      return priorityCodeSessions.map((session) => ({
+        kind: "session" as const,
+        session,
+        directory: sessionProjectDirectory(session),
+      }));
+    }
+
     if (codeView === "recent") {
       return recentCodeDayGroups.flatMap((group) => {
         const items: CodeListItem[] = [{ kind: "day", group }];
@@ -1005,6 +1027,7 @@ function SessionDrawerContent({
     codeView,
     expandedDirs,
     expandedRecentDays,
+    priorityCodeSessions,
     recentCodeDayGroups,
     recentCodeSessions,
   ]);
@@ -1029,21 +1052,6 @@ function SessionDrawerContent({
   useEffect(() => {
     persistedCodeView = codeView;
   }, [codeView]);
-
-  useEffect(() => {
-    if (persistedThreadDensityLoaded) return;
-    let active = true;
-    void AsyncStorage.getItem(THREAD_DENSITY_STORAGE_KEY).then((stored) => {
-      persistedThreadDensityLoaded = true;
-      if (active && (stored === "comfortable" || stored === "compact")) {
-        persistedThreadDensity = stored;
-        setThreadDensity(stored);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   useEffect(() => {
     if (!isOpen) {
@@ -1431,18 +1439,21 @@ function SessionDrawerContent({
     ],
   }), [pickerHeight]);
 
-  const toggleCodeView = () => {
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setCodeView((current) => current === "projects" ? "recent" : "projects");
-  };
+  useEffect(() => {
+    searchProgress.value = withTiming(searchOpen ? 1 : 0, {
+      duration: searchOpen ? 200 : 165,
+      easing: Easing.out(Easing.cubic),
+    });
+  }, [searchOpen, searchProgress]);
 
-  const toggleThreadDensity = () => {
+  const cycleCodeView = useCallback(() => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    const next = threadDensity === "comfortable" ? "compact" : "comfortable";
-    persistedThreadDensity = next;
-    setThreadDensity(next);
-    void AsyncStorage.setItem(THREAD_DENSITY_STORAGE_KEY, next);
-  };
+    setCodeView((current) => {
+      if (current === "priority") return "projects";
+      if (current === "projects") return "recent";
+      return "priority";
+    });
+  }, []);
 
   const toggleArchived = () => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -1659,14 +1670,13 @@ function SessionDrawerContent({
     [runProjectArchiveChange],
   );
 
-  const compactRows = threadDensity === "compact";
-
   const renderSession = useCallback(
     (
       session: SessionResponse,
       options?: {
         directory?: string;
         showProject?: boolean;
+        indented?: boolean;
       },
     ) => {
       const directory = options?.directory ?? sessionProjectDirectory(session);
@@ -1676,8 +1686,8 @@ function SessionDrawerContent({
           active={session.id === activeSessionId}
           directory={directory}
           showProject={Boolean(options?.showProject)}
+          indented={Boolean(options?.indented)}
           activity={projectActivity[directory]}
-          compact={compactRows}
           colors={t}
           openSwipeableRef={openSwipeableRef}
           lastSwipeOpenedAtRef={lastSwipeOpenedAtRef}
@@ -1690,7 +1700,6 @@ function SessionDrawerContent({
     },
     [
       activeSessionId,
-      compactRows,
       handleRequestSessionDelete,
       handleRunArchiveChange,
       handleRunPinChange,
@@ -1813,7 +1822,8 @@ function SessionDrawerContent({
       if (item.kind === "session") {
         return renderSession(item.session, {
           directory: item.directory,
-          showProject: codeView === "recent",
+          showProject: codeView !== "projects",
+          indented: codeView === "projects" && item.directory !== "Neutral",
         });
       }
       if (item.kind === "day") {
@@ -1866,7 +1876,6 @@ function SessionDrawerContent({
         <ProjectGroupRow
           group={item.group}
           expanded={expandedDirs.has(item.group.directory)}
-          compact={compactRows}
           colors={t}
           openSwipeableRef={openSwipeableRef}
           lastSwipeOpenedAtRef={lastSwipeOpenedAtRef}
@@ -1880,7 +1889,6 @@ function SessionDrawerContent({
     },
     [
       codeView,
-      compactRows,
       expandedDirs,
       expandedRecentDays,
       handleDeleteProject,
@@ -1918,9 +1926,20 @@ function SessionDrawerContent({
     return item.kind;
   }, []);
 
+  const isSidebar = presentation === "sidebar";
+  const isDark = theme.scheme === "dark";
+
   const footer = (
-    <View style={[styles.bottomBar, { borderTopColor: t.border }]}>
-      {onOpenSettings
+    <View
+      style={[
+        styles.bottomBar,
+        {
+          borderTopColor: t.hairline,
+          paddingBottom: isSidebar ? Math.max(insets.bottom + 12, 24) : 0,
+        },
+      ]}
+    >
+      {!isSidebar && onOpenSettings
         ? (
           <Pressable
             accessibilityRole="button"
@@ -1930,17 +1949,17 @@ function SessionDrawerContent({
             }}
             style={styles.iconButton}
           >
-            <Settings size={22} color={t.mutedForeground} strokeWidth={1.8} />
+            <Settings size={22} color={t.mutedForeground} strokeWidth={1.9} />
           </Pressable>
         )
         : null}
 
       <View style={styles.statusIcon}>
         {status === "connected"
-          ? <Wifi size={16} color={t.success} strokeWidth={2} />
+          ? <Wifi size={18} color={t.success} strokeWidth={2} />
           : (
             <WifiOff
-              size={16}
+              size={18}
               color={status === "connecting" ? t.warning : t.error}
               strokeWidth={2}
             />
@@ -1958,7 +1977,7 @@ function SessionDrawerContent({
         }}
         style={styles.iconButton}
       >
-        <SquarePlus size={22} color={t.mutedForeground} strokeWidth={1.8} />
+        <SquarePlus size={22} color={t.mutedForeground} strokeWidth={1.9} />
       </Pressable>
 
       <Pressable
@@ -1970,7 +1989,7 @@ function SessionDrawerContent({
         <FolderPlus
           size={22}
           color={t.mutedForeground}
-          strokeWidth={1.8}
+          strokeWidth={1.9}
         />
       </Pressable>
     </View>
@@ -1996,106 +2015,135 @@ function SessionDrawerContent({
     [client, displaySessions, onSelectSession],
   );
 
-  return (
-    <AppBottomSheet
-      visible={isOpen}
-      onClose={closeDrawer}
-      footer={footer}
-      accessibilityLabel={modeTitle(activeMode)}
-      testID="mobile-threads-sheet"
-      // Threads + directory picker should fully unmount when closed.
-      retainContent={false}
+  const hasSortButton = activeMode === "code";
+  const restPillWidth = hasSortButton ? 86 : 44;
+  const expandedPillWidth = Math.max(restPillWidth, topBarWidth - 20);
+  const searchPillAnimStyle = useAnimatedStyle(() => ({
+    width: interpolate(
+      searchProgress.value,
+      [0, 1],
+      [restPillWidth, expandedPillWidth],
+    ),
+  }), [expandedPillWidth, restPillWidth]);
+  const topLeftFadeStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(searchProgress.value, [0, 0.55], [1, 0]),
+  }));
+
+  const currentViewLabel =
+    SIDEBAR_VIEW_OPTIONS.find((opt) => opt.id === codeView)?.label ?? "Priority";
+
+  const topActionRow = (
+    <View
+      style={[
+        styles.sidebarTopBar,
+        {
+          backgroundColor: "transparent",
+        },
+      ]}
+      onLayout={(event) => {
+        const nextWidth = Math.round(event.nativeEvent.layout.width);
+        if (nextWidth > 0 && nextWidth !== topBarWidth) {
+          setTopBarWidth(nextWidth);
+        }
+      }}
     >
-      <View style={styles.content}>
-        <View
-          style={[
-            styles.threadControls,
-            { borderBottomColor: t.border },
-          ]}
-        >
-          <View
-            style={[
-              styles.searchInputWrap,
-              {
-                backgroundColor: `${t.mutedForeground}0C`,
-                borderColor: t.border,
-              },
-            ]}
+      <Animated.View
+        pointerEvents={searchOpen ? "none" : "auto"}
+        style={[styles.sidebarTopLeft, topLeftFadeStyle]}
+      >
+        {isSidebar ? (
+          <MotionPressIconButton
+            accessibilityLabel="Collapse sidebar"
+            isDark={isDark}
+            onPress={() => {
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              closeDrawer();
+            }}
           >
-            <Search size={15} color={t.mutedForeground} strokeWidth={1.8} />
+            <PanelLeftClose size={20} color={t.mutedForeground} strokeWidth={1.9} />
+          </MotionPressIconButton>
+        ) : (
+          <Text style={[styles.sheetModeLabel, { color: t.mutedForeground }]}>
+            {currentViewLabel}
+          </Text>
+        )}
+      </Animated.View>
+
+      {/* Right-anchored Liquid Glass capsule: [3-line sort | search] at rest,
+          unfolds smoothly TO THE LEFT in-place when Search is tapped. */}
+      <Animated.View
+        style={[
+          styles.searchPillCapsule,
+          {
+            backgroundColor: t.inputSurface,
+            borderColor: searchOpen ? t.pulse : "transparent",
+          },
+          searchPillAnimStyle,
+        ]}
+      >
+        {!searchOpen && hasSortButton ? (
+          <MotionPressIconButton
+            accessibilityLabel={`Sort threads (${currentViewLabel})`}
+            accessibilityValue={{ text: currentViewLabel }}
+            isDark={isDark}
+            onPress={cycleCodeView}
+          >
+            <ListFilter
+              size={20}
+              color={t.foreground}
+              strokeWidth={1.95}
+            />
+          </MotionPressIconButton>
+        ) : null}
+
+        {searchOpen ? (
+          <View style={styles.searchPillInputRow}>
+            <Search size={18} color={t.mutedForeground} strokeWidth={1.9} />
             <TextInput
               value={searchQuery}
               onChangeText={setSearchQuery}
               placeholder="Search threads…"
               placeholderTextColor={`${t.mutedForeground}80`}
               accessibilityLabel="Search threads"
+              autoFocus
               returnKeyType="search"
               autoCapitalize="none"
               autoCorrect={false}
               style={[styles.searchInput, { color: t.foreground }]}
             />
-            {searchQuery.length > 0 ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Clear thread search"
-                hitSlop={8}
-                onPress={() => setSearchQuery("")}
-              >
-                <X size={15} color={t.mutedForeground} strokeWidth={1.9} />
-              </Pressable>
-            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close thread search"
+              hitSlop={8}
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                setSearchQuery("");
+                setSearchOpen(false);
+              }}
+              style={styles.pillCloseBtn}
+            >
+              <X size={18} color={t.mutedForeground} strokeWidth={2} />
+            </Pressable>
           </View>
+        ) : (
+          <MotionPressIconButton
+            accessibilityLabel="Search threads"
+            isDark={isDark}
+            onPress={() => {
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              setSearchOpen(true);
+            }}
+          >
+            <Search size={19} color={t.foreground} strokeWidth={1.95} />
+          </MotionPressIconButton>
+        )}
+      </Animated.View>
+    </View>
+  );
 
-          {activeMode === "code" ? (
-            <>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={codeView === "projects"
-                  ? "Show recent Code tasks"
-                  : "Group Code tasks by project"}
-                accessibilityValue={{
-                  text: codeView === "projects" ? "Projects" : "Recent",
-                }}
-                onPress={toggleCodeView}
-                style={[
-                  styles.threadControlButton,
-                  { backgroundColor: `${t.mutedForeground}0C` },
-                ]}
-              >
-                {codeView === "projects"
-                  ? (
-                    <FolderTree
-                      size={19}
-                      color={t.foreground}
-                      strokeWidth={1.8}
-                    />
-                  )
-                  : <Clock3 size={19} color={t.foreground} strokeWidth={1.8} />}
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={threadDensity === "comfortable"
-                  ? "Use compact task list"
-                  : "Use detailed task list"}
-                accessibilityValue={{
-                  text: threadDensity === "comfortable"
-                    ? "Detailed"
-                    : "Compact",
-                }}
-                onPress={toggleThreadDensity}
-                style={[
-                  styles.threadControlButton,
-                  { backgroundColor: `${t.mutedForeground}0C` },
-                ]}
-              >
-                {threadDensity === "comfortable"
-                  ? <Rows3 size={19} color={t.foreground} strokeWidth={1.8} />
-                  : <List size={19} color={t.foreground} strokeWidth={1.8} />}
-              </Pressable>
-            </>
-          ) : null}
-        </View>
+  const drawerBody = (
+      <View style={styles.content}>
+        {topActionRow}
         {trimmedSearchQuery.length > 0 ? (
           <FlatList
             style={styles.list}
@@ -2295,43 +2343,152 @@ function SessionDrawerContent({
           )
           : null}
       </View>
+  );
+
+  if (isSidebar) {
+    return (
+      <View
+        testID="fold-threads-sidebar"
+        style={[
+          styles.sidebarContainer,
+          {
+            width: "100%",
+            minWidth: sidebarWidth,
+            backgroundColor: t.background,
+            borderRightColor: t.hairline,
+          },
+        ]}
+      >
+        {drawerBody}
+        {footer}
+      </View>
+    );
+  }
+
+  return (
+    <AppBottomSheet
+      visible={isOpen}
+      onClose={closeDrawer}
+      footer={footer}
+      accessibilityLabel={modeTitle(activeMode)}
+      testID="mobile-threads-sheet"
+      // Threads + directory picker should fully unmount when closed.
+      retainContent={false}
+    >
+      {drawerBody}
     </AppBottomSheet>
   );
 }
 
 const styles = StyleSheet.create({
+  sidebarContainer: {
+    flex: 1,
+    height: "100%",
+    borderRightWidth: StyleSheet.hairlineWidth,
+    overflow: "hidden",
+  },
+  sidebarTopBar: {
+    height: 56,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 10,
+    position: "relative",
+    zIndex: 30,
+  },
+  sidebarTopLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    zIndex: 1,
+  },
+  sheetModeLabel: {
+    fontSize: 15,
+    fontWeight: "600",
+    paddingLeft: 6,
+  },
+  searchPillCapsule: {
+    position: "absolute",
+    right: 10,
+    height: 42,
+    borderRadius: 21,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    overflow: "hidden",
+    zIndex: 2,
+  },
+  pillIconBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    overflow: "hidden",
+    alignItems: "center",
+    justifyContent: "center",
+    position: "relative",
+  },
+  pillPressWash: {
+    position: "absolute",
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+  },
+  searchPillInputRow: {
+    flex: 1,
+    height: "100%",
+    flexDirection: "row",
+    alignItems: "center",
+    paddingLeft: 14,
+    paddingRight: 4,
+    gap: 8,
+  },
+  pillCloseBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   content: {
     flex: 1,
     minHeight: 0,
+    position: "relative",
   },
   list: {
     flex: 1,
   },
   listContent: {
-    paddingHorizontal: 12,
-    paddingTop: 4,
+    paddingHorizontal: 10,
+    paddingTop: 6,
     paddingBottom: 20,
   },
   emptyText: {
-    fontSize: 14,
+    fontSize: 15,
     textAlign: "center",
     marginTop: 44,
   },
   sessionItem: {
+    minHeight: 54,
     paddingHorizontal: 12,
     paddingVertical: 11,
     borderRadius: 12,
-    marginBottom: 3,
+    marginBottom: 2,
+    justifyContent: "center",
   },
-  sessionItemCompact: {
-    paddingVertical: 7,
-    borderRadius: 9,
-    marginBottom: 0,
+  indentedRow: {
+    marginLeft: 14,
   },
   sessionRow: {
     flexDirection: "row",
     alignItems: "flex-start",
-    gap: 10,
+    gap: 9,
+  },
+  statusDotSlot: {
+    width: 8,
+    height: 21,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   sessionCopy: {
     flex: 1,
@@ -2350,12 +2507,12 @@ const styles = StyleSheet.create({
     marginBottom: 0,
   },
   swipeContainer: {
-    marginBottom: 3,
+    marginBottom: 2,
     borderRadius: 12,
     overflow: "hidden",
   },
   projectSwipeContainer: {
-    borderRadius: 10,
+    borderRadius: 12,
     overflow: "hidden",
   },
   swipeActionGroup: {
@@ -2363,7 +2520,7 @@ const styles = StyleSheet.create({
     height: "100%",
   },
   swipeAction: {
-    width: 76,
+    width: 78,
     height: "100%",
     alignItems: "center",
     justifyContent: "center",
@@ -2371,7 +2528,7 @@ const styles = StyleSheet.create({
   },
   swipeActionLabel: {
     color: colors.onAccent,
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: "700",
   },
   sessionTitleRow: {
@@ -2382,57 +2539,32 @@ const styles = StyleSheet.create({
   sessionTitle: {
     flex: 1,
     minWidth: 0,
-    fontSize: 14,
+    fontSize: 15.5,
     fontWeight: "600",
-    lineHeight: 19,
-  },
-  sessionTitleCompact: {
-    fontSize: 13,
-    lineHeight: 17,
+    lineHeight: 21,
   },
   sessionMeta: {
-    marginTop: 5,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  sessionMetaCompact: {
-    marginTop: 2,
-    gap: 5,
-  },
-  sessionTime: {
-    fontSize: 11,
-  },
-  sessionModel: {
-    flex: 1,
-    fontSize: 11,
-  },
-  activityMeta: {
-    minHeight: 16,
     marginTop: 3,
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 7,
   },
-  activityLabel: {
-    fontSize: 11,
+  sessionTime: {
+    fontSize: 12.5,
+    fontVariant: ["tabular-nums"],
+  },
+  sessionModel: {
+    flex: 1,
+    fontSize: 13,
+    lineHeight: 18,
   },
   changeStat: {
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: "700",
   },
-  stateLabel: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-  },
-  stateText: {
-    fontSize: 10,
-    fontWeight: "600",
-  },
   statusDot: {
-    width: 7,
-    height: 7,
+    width: 8,
+    height: 8,
     borderRadius: 4,
   },
   hiveSectionHeader: {
@@ -2460,69 +2592,46 @@ const styles = StyleSheet.create({
     minHeight: 50,
     flexDirection: "row",
     alignItems: "center",
-    paddingLeft: 1,
+    paddingLeft: 4,
     paddingRight: 4,
   },
-  dirHeaderCompact: {
-    minHeight: 42,
-  },
   dirToggle: {
-    minHeight: 42,
+    minHeight: 46,
     flex: 1,
     minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 5,
+    gap: 9,
+    paddingHorizontal: 8,
   },
   dirName: {
     flex: 1,
     minWidth: 0,
-    fontSize: 14,
+    fontSize: 15.5,
     fontWeight: "700",
   },
   dayHeader: {
     minHeight: 42,
-    marginTop: 4,
-    paddingHorizontal: 8,
+    marginTop: 6,
+    paddingHorizontal: 10,
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
   },
   dayLabel: {
-    fontSize: 13,
+    fontSize: 13.5,
     fontWeight: "700",
   },
   projectAddButton: {
-    width: 38,
-    height: 38,
+    width: 42,
+    height: 42,
     alignItems: "center",
     justifyContent: "center",
-  },
-  threadControls: {
-    minHeight: 52,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 12,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  searchInputWrap: {
-    flex: 1,
-    minWidth: 0,
-    height: 36,
-    borderRadius: 10,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 10,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 7,
   },
   searchInput: {
     flex: 1,
     minWidth: 0,
-    fontSize: 13,
+    fontSize: 15,
     paddingVertical: 0,
   },
   searchEmptyWrap: {
@@ -2531,7 +2640,7 @@ const styles = StyleSheet.create({
   },
   searchHitRow: {
     paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingVertical: 11,
     borderRadius: 12,
     borderWidth: StyleSheet.hairlineWidth,
     marginBottom: 6,
@@ -2544,37 +2653,30 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   searchHitSnippet: {
-    fontSize: 12,
-    lineHeight: 17,
-  },
-  threadControlButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
-    alignItems: "center",
-    justifyContent: "center",
+    fontSize: 13,
+    lineHeight: 18,
   },
   archiveToggle: {
-    minHeight: 48,
-    marginTop: 18,
-    paddingHorizontal: 8,
+    minHeight: 50,
+    marginTop: 14,
+    paddingHorizontal: 10,
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 10,
   },
   archiveIcon: {
-    width: 32,
-    height: 32,
+    width: 34,
+    height: 34,
     borderRadius: 10,
     alignItems: "center",
     justifyContent: "center",
   },
   archiveLabel: {
-    fontSize: 13,
+    fontSize: 14.5,
     fontWeight: "600",
   },
   archiveCount: {
-    fontSize: 11,
+    fontSize: 12.5,
     fontWeight: "600",
   },
   archiveMessage: {
@@ -2583,15 +2685,15 @@ const styles = StyleSheet.create({
   archiveEmptyText: {
     paddingVertical: 18,
     textAlign: "center",
-    fontSize: 12,
+    fontSize: 13.5,
   },
   bottomBar: {
     minHeight: 58,
     borderTopWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     flexDirection: "row",
     alignItems: "center",
-    gap: 2,
+    gap: 4,
   },
   iconButton: {
     width: 44,

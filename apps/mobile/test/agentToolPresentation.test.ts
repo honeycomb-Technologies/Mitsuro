@@ -263,6 +263,128 @@ Deno.test("buildSessionAgentsDockModel merges live children with counter and run
   assertEquals(dock?.completedCount, 1, "1 child should be completed");
   assertEquals(dock?.totalToolCalls, 14, "tool count should aggregate across children");
   assertEquals(dock?.agents[0]?.childSessionId, "child-live", "running agent should sort first");
-  assertEquals(dock?.headline, "1 agent running", "headline should show active count");
+  assertEquals(dock?.headline, "1 subagent running", "headline should show active subagent count");
   assertEquals(dock?.counterLabel, "1/2 · 14 tools", "counter should show active ratio + tools");
+});
+
+Deno.test("buildSessionAgentsDockModel excludes main session, clears on new task, and archives prior-turn subagents", () => {
+  const makeChild = (
+    id: string,
+    status: "running" | "completed" | "failed" | "cancelled",
+    updatedAt: string,
+    toolCalls = 4,
+  ) => ({
+    child_session_id: id,
+    parent_session_id: "parent-main",
+    title: `Task ${id}`,
+    task: `Task ${id}`,
+    mode: "write" as const,
+    model: "inherit",
+    background: true,
+    worktree: false,
+    status,
+    current_tool: status === "running" ? "edit" : null,
+    tool_calls: toolCalls,
+    tokens_used: 1000,
+    started_at_ms: 1000,
+    finished_at_ms: status === "running" ? null : 2000,
+    stop_reason: status === "running" ? null : status,
+    summary: status === "running" ? null : `Summary ${id}`,
+    updated_at: updatedAt,
+  });
+
+  // 1. Parent/main session ID must never leak into the subagent stack.
+  const onlyParent = buildSessionAgentsDockModel(
+    [makeChild("parent-main", "running", "2026-11-29T08:10:00Z")],
+    [],
+    "parent-main",
+  );
+  assertEquals(onlyParent, null, "main parent session must be excluded from subagent stack");
+
+  // 2. Starting a new user turn with no new subagents clears the bottom stack.
+  const priorTurnMessages = [
+    { id: "u1", role: "user" as const, content: "Build Lantern Leap" },
+    {
+      id: "a1",
+      role: "assistant" as const,
+      content: "",
+      toolCalls: [
+        {
+          id: "tc-1",
+          name: "spawn_agent",
+          arguments: { task: "Build index.html" },
+          status: "success" as const,
+          delegatedRunId: "child-old-1",
+        },
+        {
+          id: "tc-2",
+          name: "spawn_agent",
+          arguments: { task: "Create art.js" },
+          status: "success" as const,
+          delegatedRunId: "child-old-2",
+        },
+      ],
+    },
+    { id: "u2", role: "user" as const, content: "Now explain the score loop" },
+  ];
+  const clearedDock = buildSessionAgentsDockModel(
+    [
+      makeChild("child-old-1", "completed", "2026-11-29T08:05:00Z"),
+      makeChild("child-old-2", "completed", "2026-11-29T08:06:00Z"),
+    ],
+    priorTurnMessages,
+    "parent-main",
+  );
+  assertEquals(clearedDock, null, "new task without subagents should clear the active stack");
+
+  // 3. New task spawns 1 subagent: stack shows only 1/1 and puts earlier ones in archive.
+  const nextTurnMessages = [
+    ...priorTurnMessages,
+    {
+      id: "a2",
+      role: "assistant" as const,
+      content: "",
+      toolCalls: [
+        {
+          id: "tc-3",
+          name: "spawn_agent",
+          arguments: { task: "Add audio synth" },
+          status: "running" as const,
+          delegatedRunId: "child-new-1",
+        },
+      ],
+    },
+  ];
+  const scopedDock = buildSessionAgentsDockModel(
+    [
+      makeChild("parent-main", "running", "2026-11-29T08:09:00Z"),
+      makeChild("child-old-1", "completed", "2026-11-29T08:05:00Z"),
+      makeChild("child-old-2", "completed", "2026-11-29T08:06:00Z"),
+      makeChild("child-new-1", "running", "2026-11-29T08:08:00Z", 3),
+    ],
+    nextTurnMessages,
+    "parent-main",
+  );
+  assertEquals(scopedDock?.totalCount, 1, "active stack should contain only current-task subagent");
+  assertEquals(scopedDock?.agents[0]?.childSessionId, "child-new-1", "current-turn child should be lead");
+  assertEquals(scopedDock?.counterLabel, "1/1 · 3 tools", "counter should reflect only current-turn subagents");
+  assertEquals(scopedDock?.archivedCount, 2, "prior-turn subagents should move to archive");
+  assertEquals(
+    scopedDock?.archivedAgents.map((a) => a.childSessionId).join(","),
+    "child-old-2,child-old-1",
+    "archived subagents should sort newest first",
+  );
+
+  // 4. A still-running subagent from an earlier turn remains active until it settles.
+  const stillRunningDock = buildSessionAgentsDockModel(
+    [
+      makeChild("child-old-1", "running", "2026-11-29T08:05:00Z", 2),
+      makeChild("child-old-2", "completed", "2026-11-29T08:06:00Z", 5),
+    ],
+    priorTurnMessages,
+    "parent-main",
+  );
+  assertEquals(stillRunningDock?.totalCount, 1, "running subagent stays active across user follow-up");
+  assertEquals(stillRunningDock?.agents[0]?.childSessionId, "child-old-1", "still-running child remains in active list");
+  assertEquals(stillRunningDock?.archivedCount, 1, "settled sibling moves to archive");
 });

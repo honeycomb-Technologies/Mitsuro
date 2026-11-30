@@ -1179,6 +1179,26 @@ export class MitsuroClient {
 		return this.request(`/files?path=${encodeURIComponent(path)}`);
 	}
 
+	getFilePreviewUrl(path: string): string {
+		return `${this.baseUrl}/api/files/preview?path=${encodeURIComponent(path)}`;
+	}
+
+	getFilePreviewSource(path: string): {
+		uri: string;
+		headers?: Record<string, string>;
+	} {
+		const uri = this.getFilePreviewUrl(path);
+		if (!this.token) {
+			return { uri };
+		}
+		return {
+			uri,
+			headers: {
+				Authorization: `Bearer ${this.token}`,
+			},
+		};
+	}
+
 	async listPairedDevices(signal?: AbortSignal): Promise<PairingOverview> {
 		return this.request("/device-pairing", { signal });
 	}

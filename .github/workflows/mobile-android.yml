@@ -1,0 +1,66 @@
+name: Mobile → Android (EAS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "EAS Android build profile"
+        required: true
+        type: choice
+        default: preview
+        options:
+          - preview
+          - production
+      submit:
+        description: "Submit production AAB to Google Play internal track after build succeeds"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: mobile-android-build
+  cancel-in-progress: true
+
+jobs:
+  client-quality:
+    name: Client Quality Gates
+    uses: ./.github/workflows/client-quality.yml
+
+  build-and-submit:
+    name: Build Android (io.mitsuro.mobile)
+    needs: client-quality
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/mobile
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Setup EAS
+        uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Build exact Android candidate
+        id: eas-build
+        run: |
+          eas build --platform android --profile "${{ inputs.profile }}" --non-interactive --wait --json > eas-build.json
+          build_id=$(bun -e 'const value = JSON.parse(await Bun.file("eas-build.json").text()); const build = Array.isArray(value) ? value[0] : value; if (!build?.id) process.exit(1); process.stdout.write(build.id)')
+          if [[ -z "$build_id" ]]; then
+            echo "EAS did not return an exact build id" >&2
+            exit 1
+          fi
+          echo "build_id=$build_id" >> "$GITHUB_OUTPUT"
+
+      - name: Submit exact production AAB to Google Play internal track
+        if: ${{ inputs.profile == 'production' && inputs.submit == true }}
+        run: eas submit --platform android --profile production --id "${{ steps.eas-build.outputs.build_id }}" --non-interactive
