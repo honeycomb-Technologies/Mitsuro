@@ -2237,6 +2237,8 @@ fn build_skills_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
         );
     } else {
         for skill in &s.skills {
+            let toggle_name = skill.name.clone();
+            let target_enabled = !skill.enabled;
             rows.push(
                 col()
                     .key(format!("skill-{}", skill.name))
@@ -2261,13 +2263,26 @@ fn build_skills_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                             )
                             .child(spacer())
                             .child(
-                                Badge::new(if skill.enabled { "enabled" } else { "disabled" })
+                                Button::new(if skill.enabled { "Enabled" } else { "Off" })
                                     .variant(if skill.enabled {
-                                        BadgeVariant::Accent
+                                        ButtonVariant::Submit
                                     } else {
-                                        BadgeVariant::Neutral
+                                        ButtonVariant::GhostMuted
                                     })
-                                    .build(k),
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut MitsuroUiState| {
+                                        if let Some(item) =
+                                            s.skills.iter_mut().find(|i| i.name == toggle_name)
+                                        {
+                                            item.enabled = target_enabled;
+                                        }
+                                        s.emit(UiCommand::ToggleSkill {
+                                            name: toggle_name.clone(),
+                                            enabled: target_enabled,
+                                        });
+                                    })
+                                    .build(k)
+                                    .key(format!("skill-toggle-{}", skill.name)),
                             ),
                     )
                     .child(
@@ -2285,7 +2300,7 @@ fn build_skills_section(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
         .gap(18.0)
         .child(section_header(
             "Skills",
-            "Reusable SKILL.md playbooks loaded from global and project directories.",
+            "Skills start off by default. Opt in per skill below to advertise it to the model, or invoke any skill explicitly with /<name>.",
             Some(
                 Button::new("Refresh")
                     .icon(&ICON_REFRESH)

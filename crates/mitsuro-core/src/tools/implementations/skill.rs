@@ -199,17 +199,22 @@ impl Tool for SkillTool {
                     extra_file,
                     allow_overwrite,
                 ) {
-                    Ok(path) => ToolResult::success_data_with(
-                        json!({
-                            "action": action,
-                            "skill": skill_name,
-                            "scope": scope,
-                            "path": path,
-                        }),
-                        Vec::new(),
-                        None,
-                        Some(governance),
-                    ),
+                    Ok(path) => {
+                        if action == "create" {
+                            let _ = manager.set_skill_enabled_in_scope(skill_name, true, scope);
+                        }
+                        ToolResult::success_data_with(
+                            json!({
+                                "action": action,
+                                "skill": skill_name,
+                                "scope": scope,
+                                "path": path,
+                            }),
+                            Vec::new(),
+                            None,
+                            Some(governance),
+                        )
+                    }
                     Err(e) => ToolResult::error_with_details(
                         "skill_write_failed",
                         e.to_string(),
@@ -420,10 +425,9 @@ mod tests {
             "---\nname: demo-skill\ndescription: Demo skill\n---\n\nUse this skill.\n",
         )
         .unwrap();
-        (
-            root,
-            Arc::new(RwLock::new(SkillsManager::new(global, None))),
-        )
+        let mut manager = SkillsManager::new(global, None);
+        manager.set_skill_enabled("demo-skill", true).unwrap();
+        (root, Arc::new(RwLock::new(manager)))
     }
 
     #[tokio::test]

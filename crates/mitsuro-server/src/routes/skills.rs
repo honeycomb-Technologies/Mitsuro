@@ -7,7 +7,9 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use mitsuro_core::skills::{SkillDiagnostic, SkillInfo, SkillPermission};
+use mitsuro_core::skills::{
+    SkillDiagnostic, SkillInfo, SkillPermission, SkillSource, SkillWriteScope,
+};
 
 use crate::error::AppError;
 use crate::AppState;
@@ -119,8 +121,15 @@ async fn update_skill_policy(
     }
     let mut manager = state.skills_manager.write().await;
     if let Some(enabled) = update.enabled {
+        let scope = match manager.get_skill(&name).map(|skill| skill.source) {
+            Some(SkillSource::Global) => SkillWriteScope::Global,
+            Some(_) => SkillWriteScope::Project,
+            None => {
+                return Err(AppError::NotFound(format!("Skill '{name}' not found")));
+            }
+        };
         manager
-            .set_skill_enabled(&name, enabled)
+            .set_skill_enabled_in_scope(&name, enabled, scope)
             .map_err(|error| AppError::BadRequest(error.to_string()))?;
     }
     if let Some(permission) = update.permission {

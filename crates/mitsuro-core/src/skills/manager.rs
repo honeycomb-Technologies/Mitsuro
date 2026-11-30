@@ -404,9 +404,9 @@ impl SkillsManager {
                     break 'roots;
                 }
                 catalog_content_bytes = catalog_content_bytes.saturating_add(definition_bytes);
-                if root_policy.get(&skill.origin) == Some(&false) {
-                    skill.enabled = false;
-                }
+                // Opt-in by default: discovered skills stay off until the user explicitly
+                // enables a skill or enables its origin root in local policy.
+                skill.enabled = root_policy.get(&skill.origin).copied().unwrap_or(false);
                 if let Some(override_) = policy.get(&skill.name) {
                     if let Some(enabled) = override_.enabled {
                         skill.enabled = enabled;
@@ -534,7 +534,7 @@ impl SkillsManager {
             .into_iter()
             .map(
                 |(origin, (total_skills, enabled_skills))| SkillOriginSummary {
-                    root_enabled: root_policy.get(&origin).copied().unwrap_or(true),
+                    root_enabled: root_policy.get(&origin).copied().unwrap_or(false),
                     origin,
                     total_skills,
                     enabled_skills,
@@ -1302,6 +1302,18 @@ mod tests {
         let global = temp.path().join("global");
         write_skill(&global, "safe-skill", "safe");
         let mut manager = SkillsManager::new(global, None);
+
+        // Stock opt-in: newly discovered skills start off until explicitly enabled.
+        assert!(!manager.get_skill("safe-skill").unwrap().enabled);
+        assert!(manager.list_model_skills(true).is_empty());
+        assert!(manager.load_skill_content("safe-skill").is_err());
+        // Explicit user slash invocation still works on non-denied skills.
+        assert!(manager.load_skill_for_user("safe-skill").is_ok());
+
+        manager.set_skill_enabled("safe-skill", true).unwrap();
+        assert!(manager.get_skill("safe-skill").unwrap().enabled);
+        assert_eq!(manager.list_model_skills(true).len(), 1);
+        assert!(manager.load_skill_content("safe-skill").is_ok());
 
         manager
             .set_skill_permission("safe-skill", SkillPermission::Ask)

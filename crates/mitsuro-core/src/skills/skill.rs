@@ -226,7 +226,7 @@ impl Skill {
             origin,
             path,
             definition_path,
-            enabled: true,
+            enabled: false,
             permission: SkillPermission::Allow,
             content: body,
         })

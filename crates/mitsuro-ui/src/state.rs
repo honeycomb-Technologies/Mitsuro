@@ -143,6 +143,10 @@ pub enum UiCommand {
         code: String,
     },
     RefreshSkills,
+    ToggleSkill {
+        name: String,
+        enabled: bool,
+    },
     RefreshGit,
     SetGitScope {
         scope: GitDiffScopeUi,

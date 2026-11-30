@@ -127,7 +127,27 @@ mod tests {
     use tokio::sync::RwLock;
 
     use super::{build_skills_context, MAX_SKILLS_CONTEXT_BYTES};
-    use crate::skills::{SkillPermission, SkillsManager};
+    use crate::skills::{SkillPermission, SkillWriteScope, SkillsManager};
+
+    #[test]
+    fn stock_discovered_skills_stay_disabled_and_inject_zero_context() {
+        let temp = TempDir::new().expect("temp dir");
+        let global = temp.path().join("skills");
+        let dir = global.join("unopted-skill");
+        fs::create_dir_all(&dir).expect("skill dir");
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: unopted-skill\ndescription: Opt-in test\n---\nbody",
+        )
+        .expect("skill file");
+
+        let manager = RwLock::new(SkillsManager::new(global, None));
+        let context = build_skills_context(&manager, true);
+        assert!(
+            context.is_empty(),
+            "stock skills must not inject prompt context until opted in"
+        );
+    }
 
     #[test]
     fn skills_context_is_bounded_and_limits_catalog_entries() {
@@ -147,7 +167,10 @@ mod tests {
             .expect("skill file");
         }
 
-        let manager = RwLock::new(SkillsManager::new(global, None));
+        let mut raw = SkillsManager::new(global, None);
+        raw.set_origin_enabled("mitsuro", true, SkillWriteScope::Global)
+            .expect("enable mitsuro root");
+        let manager = RwLock::new(raw);
         let context = build_skills_context(&manager, false);
 
         assert!(context.len() <= MAX_SKILLS_CONTEXT_BYTES);
@@ -174,6 +197,9 @@ mod tests {
             .unwrap();
         }
         let mut manager = SkillsManager::new(global, None);
+        manager
+            .set_origin_enabled("mitsuro", true, SkillWriteScope::Global)
+            .unwrap();
         manager.set_skill_enabled("disabled-skill", false).unwrap();
         manager
             .set_skill_permission("denied-skill", SkillPermission::Deny)
@@ -206,6 +232,9 @@ mod tests {
             .unwrap();
         }
         let mut manager = SkillsManager::new(global, Some(project));
+        manager
+            .set_origin_enabled("mitsuro", true, SkillWriteScope::Global)
+            .unwrap();
         manager
             .set_skill_permission("project-ask-skill", SkillPermission::Ask)
             .unwrap();

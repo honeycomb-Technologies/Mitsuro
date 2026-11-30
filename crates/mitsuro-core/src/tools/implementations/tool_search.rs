@@ -673,10 +673,12 @@ mod tests {
         )
         .unwrap();
 
-        let manager = Arc::new(RwLock::new(SkillsManager::new(
+        let mut raw_manager = SkillsManager::new(
             global.path().to_path_buf(),
             Some(project.path().to_path_buf()),
-        )));
+        );
+        raw_manager.set_skill_enabled("demo-skill", true).unwrap();
+        let manager = Arc::new(RwLock::new(raw_manager));
         let registry = Arc::new(ToolRegistry::new());
         registry.register(Arc::new(ToolSearchTool)).await;
         registry.register(Arc::new(SkillTool)).await;

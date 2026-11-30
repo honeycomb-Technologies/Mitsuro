@@ -2963,6 +2963,48 @@ pub fn spawn_worker(
                                 .await;
                             refresh_settings_data(&client, url, &handle).await;
                         }
+                        UiCommand::ToggleSkill { name, enabled } => {
+                            let target_url = url::Url::parse(&format!("{url}/api/skills"))
+                                .ok()
+                                .and_then(|mut parsed| {
+                                    parsed
+                                        .path_segments_mut()
+                                        .ok()?
+                                        .push(&name)
+                                        .push("policy");
+                                    Some(parsed.to_string())
+                                })
+                                .unwrap_or_else(|| format!("{url}/api/skills/{name}/policy"));
+                            match client
+                                .post(target_url)
+                                .json(&json!({ "enabled": enabled }))
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    refresh_settings_data(&client, url, &handle).await;
+                                }
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let detail = extract_error_body(resp).await;
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Failed to update skill {name} ({status}): {detail}"
+                                        ));
+                                    });
+                                    refresh_settings_data(&client, url, &handle).await;
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    handle.update(move |s, _| {
+                                        s.settings_notice = Some(format!(
+                                            "Failed to update skill {name}: {msg}"
+                                        ));
+                                    });
+                                    refresh_settings_data(&client, url, &handle).await;
+                                }
+                            }
+                        }
                         UiCommand::RefreshGit => {
                             let c = client.clone();
                             let u = url.clone();
