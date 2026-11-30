@@ -40,8 +40,8 @@ pub fn build_skills_context(
     });
 
     let total_skills = skills.len();
-    let header = "[AVAILABLE SKILLS]\n\nSkills follow the Agent Skills standard and are loaded on demand. For `allow` skills, call `read` directly on the listed `SKILL.md` path (or use `tool_search` -> `skill`). For `ask` skills, invoke through `tool_search(action: \"execute\", tool: \"skill\", arguments: {\"skill\": \"name\"})`. Loading instructions never relaxes the parent tool permission policy.\n\n";
-    let footer = "\nPolicies: allow loads directly via `read` or `skill`; ask requires mediated `skill` execution in a supervised parent session. Denied, disabled, and user-only skills are not advertised.\n";
+    let header = "[AVAILABLE SKILLS]\n\nSkills follow the Agent Skills standard and are loaded on demand. Load any skill by name via `tool_search(action: \"execute\", tool: \"skill\", arguments: {\"skill\": \"<name>\"})`. Project-local `allow` skills that list a workspace file path may also be opened directly with `read`; never call `read` on global skills outside the workspace. Loading instructions never relaxes the parent tool permission policy.\n\n";
+    let footer = "\nPolicies: load global skills via `tool_search` -> `skill`; project-local allow skills also list a workspace file path; ask requires mediated `skill` execution in a supervised parent session. Denied, disabled, and user-only skills are not advertised.\n";
     // Reserve space for the omitted-skills notice and footer so budget bounding
     // trims tail entries cleanly without truncating the omitted count itself.
     let omitted_reserve = 96;
@@ -52,7 +52,9 @@ pub fn build_skills_context(
     let mut context = String::from(header);
     let mut shown_skills = 0usize;
     for info in skills.into_iter().take(MAX_SKILL_ITEMS) {
-        let mut entry = if info.permission == SkillPermission::Allow {
+        let expose_direct_read_path = info.permission == SkillPermission::Allow
+            && info.source == crate::skills::SkillSource::Project;
+        let mut entry = if expose_direct_read_path {
             format!(
                 "- **{}** ({}; {}; path: {}): {}\n",
                 info.name,
@@ -179,18 +181,23 @@ mod tests {
         let context = build_skills_context(&RwLock::new(manager), true);
 
         assert!(context.contains("visible-skill"));
-        assert!(context.contains("SKILL.md"));
+        assert!(!context.contains("path:"));
         assert!(!context.contains("disabled-skill"));
         assert!(!context.contains("denied-skill"));
         assert!(!context.contains("user-only-skill"));
     }
 
     #[test]
-    fn allow_skills_expose_direct_read_path_while_ask_skills_stay_mediated() {
+    fn project_allow_skills_expose_direct_read_path_while_global_and_ask_stay_mediated() {
         let temp = TempDir::new().expect("temp dir");
-        let global = temp.path().join("skills");
-        for name in ["allow-skill", "ask-skill"] {
-            let dir = global.join(name);
+        let global = temp.path().join("global-skills");
+        let project = temp.path().join("project-skills");
+        for (root, name) in [
+            (&global, "global-allow-skill"),
+            (&project, "project-allow-skill"),
+            (&project, "project-ask-skill"),
+        ] {
+            let dir = root.join(name);
             fs::create_dir_all(&dir).unwrap();
             fs::write(
                 dir.join("SKILL.md"),
@@ -198,23 +205,31 @@ mod tests {
             )
             .unwrap();
         }
-        let mut manager = SkillsManager::new(global, None);
+        let mut manager = SkillsManager::new(global, Some(project));
         manager
-            .set_skill_permission("ask-skill", SkillPermission::Ask)
+            .set_skill_permission("project-ask-skill", SkillPermission::Ask)
             .unwrap();
         let context = build_skills_context(&RwLock::new(manager), true);
 
-        let allow_line = context
+        let global_line = context
             .lines()
-            .find(|line| line.contains("**allow-skill**"))
-            .expect("allow skill line");
-        let ask_line = context
+            .find(|line| line.contains("**global-allow-skill**"))
+            .expect("global allow skill line");
+        let project_allow_line = context
             .lines()
-            .find(|line| line.contains("**ask-skill**"))
-            .expect("ask skill line");
+            .find(|line| line.contains("**project-allow-skill**"))
+            .expect("project allow skill line");
+        let project_ask_line = context
+            .lines()
+            .find(|line| line.contains("**project-ask-skill**"))
+            .expect("project ask skill line");
 
-        assert!(allow_line.contains("path:"));
-        assert!(allow_line.contains("SKILL.md"));
-        assert!(!ask_line.contains("path:"));
+        assert!(
+            !global_line.contains("path:"),
+            "global skills outside workspace must load via `skill` tool, not `read`"
+        );
+        assert!(project_allow_line.contains("path:"));
+        assert!(project_allow_line.contains("SKILL.md"));
+        assert!(!project_ask_line.contains("path:"));
     }
 }

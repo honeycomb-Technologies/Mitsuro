@@ -180,8 +180,11 @@ impl SkillsManager {
         }
     }
 
-    /// Create a manager with Mitsuro, Agent Skills, OpenCode, Claude, Codex, and
-    /// Pi-compatible roots from the current directory through the worktree root.
+    /// Create a manager with Mitsuro-only global (`~/.mitsuro/skills`) and
+    /// project (`<ancestor>/.mitsuro/skills`) roots from the current directory
+    /// through the worktree root. Third-party agent directories (`~/.codex`,
+    /// `~/.agents`, `~/.claude`, `~/.config/opencode`, `~/.pi`) stay isolated
+    /// to those tools and are never roped into Mitsuro automatically.
     pub fn with_defaults(working_dir: &Path) -> Self {
         Self::with_discovered_roots(working_dir, None)
     }
@@ -189,92 +192,25 @@ impl SkillsManager {
     fn with_discovered_roots(working_dir: &Path, native_global: Option<PathBuf>) -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let global_dir = native_global.unwrap_or_else(|| home.join(".mitsuro/skills"));
-        let mut roots = vec![
-            SkillRoot::new(
-                home.join(".config/opencode/skills"),
-                SkillSource::Global,
-                "opencode",
-                GLOBAL_PRIORITY_BASE + 10,
-            ),
-            SkillRoot::new(
-                home.join(".claude/skills"),
-                SkillSource::Global,
-                "claude",
-                GLOBAL_PRIORITY_BASE + 20,
-            ),
-            SkillRoot::new(
-                home.join(".codex/skills"),
-                SkillSource::Global,
-                "codex",
-                GLOBAL_PRIORITY_BASE + 30,
-            ),
-            SkillRoot::new(
-                home.join(".agents/skills"),
-                SkillSource::Global,
-                "agents",
-                GLOBAL_PRIORITY_BASE + 40,
-            ),
-            SkillRoot::new(
-                home.join(".pi/agent/skills"),
-                SkillSource::Global,
-                "pi",
-                GLOBAL_PRIORITY_BASE + 50,
-            )
-            .with_direct_markdown(true),
-            SkillRoot::new(
-                global_dir.clone(),
-                SkillSource::Global,
-                "mitsuro",
-                GLOBAL_PRIORITY_BASE + 60,
-            ),
-        ];
+        let mut roots = vec![SkillRoot::new(
+            global_dir.clone(),
+            SkillSource::Global,
+            "mitsuro",
+            GLOBAL_PRIORITY_BASE + 60,
+        )];
 
         let ancestors = discovery_ancestors(working_dir);
         for (depth, directory) in ancestors.iter().enumerate() {
             let base = PROJECT_PRIORITY_BASE + (depth as i32 * 100);
-            roots.extend([
-                SkillRoot::new(
-                    directory.join(".opencode/skills"),
-                    SkillSource::Project,
-                    "opencode",
-                    base + 10,
-                ),
-                SkillRoot::new(
-                    directory.join(".claude/skills"),
-                    SkillSource::Project,
-                    "claude",
-                    base + 20,
-                ),
-                SkillRoot::new(
-                    directory.join(".codex/skills"),
-                    SkillSource::Project,
-                    "codex",
-                    base + 30,
-                ),
-                SkillRoot::new(
-                    directory.join(".agents/skills"),
-                    SkillSource::Project,
-                    "agents",
-                    base + 40,
-                ),
-                SkillRoot::new(
-                    directory.join(".pi/skills"),
-                    SkillSource::Project,
-                    "pi",
-                    base + 50,
-                )
-                .with_direct_markdown(true),
-                SkillRoot::new(
-                    crate::paths::project_state_dir(directory).join("skills"),
-                    SkillSource::Project,
-                    "mitsuro",
-                    base + 60,
-                ),
-            ]);
+            roots.push(SkillRoot::new(
+                crate::paths::project_state_dir(directory).join("skills"),
+                SkillSource::Project,
+                "mitsuro",
+                base + 60,
+            ));
         }
-        // Outside a git worktree, upward traversal can encounter a user-level
-        // root again (for example ~/.agents/skills). Keep its original global
-        // scope rather than loading the same definition twice as a project root.
+        // Outside a git worktree, upward traversal can encounter ~/.mitsuro/skills
+        // again. Keep its original global scope rather than loading it twice.
         let mut seen_paths = HashSet::new();
         roots.retain(|root| seen_paths.insert(root.path.clone()));
         if roots.len() > MAX_DISCOVERY_ROOTS {
@@ -1314,25 +1250,32 @@ mod tests {
     }
 
     #[test]
-    fn discovers_compatible_roots_upward_with_nearest_precedence() {
+    fn discovers_mitsuro_only_roots_upward_and_ignores_third_party_dirs() {
         let temp = tempdir().unwrap();
         fs::create_dir(temp.path().join(".git")).unwrap();
         let nested = temp.path().join("a/b");
         fs::create_dir_all(&nested).unwrap();
-        write_skill(&temp.path().join(".agents/skills"), "shared-skill", "root");
+        write_skill(&temp.path().join(".mitsuro/skills"), "shared-skill", "root");
         write_skill(
-            &temp.path().join("a/.claude/skills"),
+            &temp.path().join("a/.mitsuro/skills"),
             "shared-skill",
             "nearest",
         );
-        write_skill(&temp.path().join(".pi/skills"), "pi-skill", "pi compatible");
+        // Third-party agent skill directories must stay isolated and not bleed into Mitsuro.
+        write_skill(&temp.path().join(".agents/skills"), "codex-canvas", "codex");
+        write_skill(&temp.path().join(".codex/skills"), "codex-only", "codex");
+        write_skill(&temp.path().join(".claude/skills"), "claude-only", "claude");
+        write_skill(&temp.path().join(".pi/skills"), "pi-skill", "pi");
 
         let mut manager = SkillsManager::with_defaults(&nested);
         assert_eq!(
             manager.get_skill("shared-skill").unwrap().description,
             "nearest"
         );
-        assert!(manager.skill_exists("pi-skill"));
+        assert!(!manager.skill_exists("codex-canvas"));
+        assert!(!manager.skill_exists("codex-only"));
+        assert!(!manager.skill_exists("claude-only"));
+        assert!(!manager.skill_exists("pi-skill"));
     }
 
     #[test]

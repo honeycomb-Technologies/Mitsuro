@@ -22,7 +22,10 @@ pub async fn deliver_session_wait_wake(state: &AppState, wait: &SessionWait) -> 
     let content = wait_wake_content(wait);
     let content_json = serde_json::to_string(&content)?;
 
-    if let Some(sender) = state.session_inputs.read().await.get(session_id).cloned() {
+    // Drop the read guard before awaiting steering delivery to avoid
+    // self-deadlocking behind a concurrent `session_inputs.write()` caller.
+    let active_sender = state.session_inputs.read().await.get(session_id).cloned();
+    if let Some(sender) = active_sender {
         let manager = SessionManager::new(Database::new(&state.db_path)?);
         let inserted =
             manager.queue_pending_steering_once(session_id, &pending_id, &content_json)?;
@@ -46,7 +49,8 @@ pub async fn deliver_session_wait_wake(state: &AppState, wait: &SessionWait) -> 
 
     for attempt in 1..=IDLE_WAKE_MAX_ATTEMPTS {
         let Some(guard) = state.try_lock_session(session_id).await else {
-            if let Some(sender) = state.session_inputs.read().await.get(session_id).cloned() {
+            let retry_sender = state.session_inputs.read().await.get(session_id).cloned();
+            if let Some(sender) = retry_sender {
                 let manager = SessionManager::new(Database::new(&state.db_path)?);
                 let _ =
                     manager.queue_pending_steering_once(session_id, &pending_id, &content_json)?;

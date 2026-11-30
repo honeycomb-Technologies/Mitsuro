@@ -54,6 +54,18 @@ impl AiClient {
         if let Some(cache_control) = cache_control {
             body["cache_control"] = cache_control;
         }
+        // Only enable minimal thinking on simple calls when the resolved model requires it.
+        if self.resolved_model().capabilities.reasoning_is_mandatory {
+            if let Some(effort) = options.anthropic_adaptive_effort {
+                body["thinking"] = serde_json::json!({ "type": "adaptive" });
+                body["output_config"] = serde_json::json!({ "effort": effort.as_str() });
+            } else if let Some(thinking) = &options.thinking {
+                body["thinking"] = serde_json::json!({
+                    "type": "enabled",
+                    "budget_tokens": thinking.budget_tokens.min(1024),
+                });
+            }
+        }
 
         let body =
             apply_request_body_transform(body, self.provider_id(), self.config().api_format, model);

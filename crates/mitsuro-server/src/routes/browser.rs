@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{
     io::AsyncWriteExt,
+    net::TcpStream,
     process::Command,
     sync::{Mutex, Notify, RwLock},
     time::timeout,
@@ -692,7 +693,8 @@ async fn create_browser_session_with_id_and_runtime(
             "Browser resource id must be a UUID",
         ));
     }
-    if let Some(existing) = runtime.sessions.read().await.get(&id).cloned() {
+    let existing = runtime.sessions.read().await.get(&id).cloned();
+    if let Some(existing) = existing {
         return wait_and_reconcile_browser_create(&existing, &owner, &title, &project_dir).await;
     }
 
@@ -1042,14 +1044,39 @@ async fn run_actions(
     .await
     .map_err(runtime_error)?;
 
-    let mut state = record.state.write().await;
-    state.public.status = BrowserSessionStatus::Ready;
-    state.public.updated_at = chrono::Utc::now().to_rfc3339();
-    if let Some(url) = latest_url(&output) {
-        state.public.url = Some(url);
+    {
+        let mut state = record.state.write().await;
+        state.public.status = BrowserSessionStatus::Ready;
+        state.public.updated_at = chrono::Utc::now().to_rfc3339();
+        if let Some(url) = latest_url(&output) {
+            state.public.url = Some(url);
+        }
+        if let Some(mode) = latest_viewport_mode(&request.actions) {
+            state.public.viewport_mode = mode;
+        }
     }
-    if let Some(mode) = latest_viewport_mode(&request.actions) {
-        state.public.viewport_mode = mode;
+    // If agent-browser restarted transparently after idle-timeout during this
+    // batch, refresh the cached stream port so subsequent stream viewers connect.
+    let cached_port = record.state.read().await.stream_port;
+    let port_live = match cached_port {
+        Some(port) => stream_port_reachable(port).await,
+        None => false,
+    };
+    if !port_live {
+        if let Ok(stream) = run_cli(
+            &record,
+            vec!["stream".into(), "status".into()],
+            None,
+            COMMAND_TIMEOUT,
+        )
+        .await
+        {
+            if let Some(port) = find_stream_port(&stream) {
+                let mut state = record.state.write().await;
+                state.stream_port = Some(port);
+                state.public.stream_url = Some(format!("/api/browser/{}/stream", state.public.id));
+            }
+        }
     }
     Ok(Json(json!({ "ok": true, "results": output })))
 }
@@ -1096,14 +1123,164 @@ async fn stream_session(
             Some(lease_token.to_string())
         }
     };
-    let stream_port =
-        record.state.read().await.stream_port.ok_or_else(|| {
-            api_error(StatusCode::CONFLICT, "Browser live stream is not available")
-        })?;
+    ensure_runnable(&record).await?;
+    let stream_port = ensure_live_stream_port(&record).await.map_err(|error| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("Browser live stream is not available: {error}"),
+        )
+    })?;
     let guard = crate::device_access::DeviceConnectionGuard::new(&state, identity.map(|i| i.0));
     Ok(upgrade.on_upgrade(move |socket| {
         guard.run(proxy_stream(socket, stream_port, record, control_token))
     }))
+}
+
+async fn stream_port_reachable(port: u16) -> bool {
+    timeout(
+        Duration::from_millis(400),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok())
+}
+
+fn stream_status_needs_browser_relaunch(value: &Value) -> bool {
+    let connected = value
+        .pointer("/data/connected")
+        .or_else(|| value.get("connected"))
+        .and_then(Value::as_bool);
+    let browser_launched = value
+        .pointer("/data/lifecycle/effectiveLaunch/browserLaunched")
+        .and_then(Value::as_bool);
+    connected == Some(false) || browser_launched == Some(false)
+}
+
+fn viewport_setup_commands(mode: ViewportMode) -> Vec<Vec<String>> {
+    match mode {
+        ViewportMode::Mobile => vec![
+            vec!["set".into(), "device".into(), "iPhone 12".into()],
+            vec![
+                "set".into(),
+                "viewport".into(),
+                "390".into(),
+                "700".into(),
+                "3".into(),
+            ],
+        ],
+        ViewportMode::Desktop => vec![vec![
+            "set".into(),
+            "viewport".into(),
+            "1440".into(),
+            "900".into(),
+        ]],
+    }
+}
+
+async fn relaunch_idle_browser(
+    record: &Arc<SessionRecord>,
+    url: &str,
+    mode: ViewportMode,
+) -> Result<Option<String>, String> {
+    let mut commands = vec![vec!["open".into(), url.to_string()]];
+    commands.extend(viewport_setup_commands(mode));
+    let encoded = serde_json::to_vec(&commands)
+        .map_err(|error| format!("Could not encode Browser relaunch batch: {error}"))?;
+    match run_cli(
+        record,
+        vec!["batch".into(), "--bail".into()],
+        Some(encoded),
+        COMMAND_TIMEOUT,
+    )
+    .await
+    {
+        Ok(_) => Ok(None),
+        Err(error) if url != "about:blank" => {
+            let mut fallback = vec![vec!["open".into(), "about:blank".into()]];
+            fallback.extend(viewport_setup_commands(mode));
+            let fallback_encoded = serde_json::to_vec(&fallback)
+                .map_err(|enc_err| format!("Could not encode fallback batch: {enc_err}"))?;
+            run_cli(
+                record,
+                vec!["batch".into(), "--bail".into()],
+                Some(fallback_encoded),
+                COMMAND_TIMEOUT,
+            )
+            .await?;
+            Ok(Some(error))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Return a reachable loopback stream port for this session.
+///
+/// Fast-paths when the cached `stream_port` accepts TCP connections. When
+/// `agent-browser` exits on idle timeout (`--idle-timeout 30m`) or restarts on
+/// a new ephemeral port, transparently refreshes `stream status`, relaunches
+/// the page if Chrome is not running, and persists the new port.
+async fn ensure_live_stream_port(record: &Arc<SessionRecord>) -> Result<u16, String> {
+    if let Some(port) = record.state.read().await.stream_port {
+        if stream_port_reachable(port).await {
+            return Ok(port);
+        }
+    }
+
+    let mut status = run_cli(
+        record,
+        vec!["stream".into(), "status".into()],
+        None,
+        COMMAND_TIMEOUT,
+    )
+    .await?;
+
+    let mut navigation_warning: Option<String> = None;
+    if stream_status_needs_browser_relaunch(&status) {
+        let (last_url, viewport_mode) = {
+            let state = record.state.read().await;
+            (
+                state
+                    .public
+                    .url
+                    .clone()
+                    .filter(|u| !u.trim().is_empty())
+                    .unwrap_or_else(|| "about:blank".to_string()),
+                state.public.viewport_mode,
+            )
+        };
+        tracing::info!(
+            session = %record.session_name,
+            url = %last_url,
+            "Refreshing idle-expired Browser session before stream attach"
+        );
+        navigation_warning = relaunch_idle_browser(record, &last_url, viewport_mode).await?;
+        status = run_cli(
+            record,
+            vec!["stream".into(), "status".into()],
+            None,
+            COMMAND_TIMEOUT,
+        )
+        .await?;
+    }
+
+    let port = find_stream_port(&status)
+        .ok_or_else(|| "stream port missing from runtime response".to_string())?;
+    if !stream_port_reachable(port).await {
+        return Err(format!("stream port {port} is not reachable"));
+    }
+
+    let mut state = record.state.write().await;
+    state.stream_port = Some(port);
+    state.public.status = BrowserSessionStatus::Ready;
+    state.public.stream_url = Some(format!("/api/browser/{}/stream", state.public.id));
+    state.public.updated_at = chrono::Utc::now().to_rfc3339();
+    if let Some(warning) = navigation_warning {
+        state.public.url = Some("about:blank".to_string());
+        state.public.last_error = Some(warning);
+    } else {
+        state.public.last_error = None;
+    }
+    Ok(port)
 }
 
 async fn proxy_stream(
@@ -2251,6 +2428,132 @@ mod tests {
         assert_eq!(
             find_stream_port(&json!({"data":{"port":43123}})),
             Some(43123)
+        );
+    }
+
+    #[test]
+    fn detects_when_idle_restarted_stream_needs_browser_relaunch() {
+        assert!(stream_status_needs_browser_relaunch(&json!({
+            "success": true,
+            "data": {
+                "connected": false,
+                "port": 44601,
+                "lifecycle": {
+                    "effectiveLaunch": { "browserLaunched": false },
+                    "restartedBackground": true
+                }
+            }
+        })));
+        assert!(!stream_status_needs_browser_relaunch(&json!({
+            "success": true,
+            "data": {
+                "connected": true,
+                "port": 44601,
+                "lifecycle": {
+                    "effectiveLaunch": { "browserLaunched": true }
+                }
+            }
+        })));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_live_stream_port_fast_paths_when_cached_port_is_live() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind live stream listener");
+        let live_port = listener.local_addr().unwrap().port();
+
+        let failing_cli = dir.path().join("failing-agent-browser");
+        std::fs::write(&failing_cli, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&failing_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut record = Arc::try_unwrap(test_browser_record(
+            "fast-path-id",
+            OwnerKey::from_user_id(None),
+            dir.path(),
+        ))
+        .ok()
+        .expect("unique record");
+        record.runtime_executable_override = Some(failing_cli);
+        record.state.get_mut().stream_port = Some(live_port);
+        let record = Arc::new(record);
+
+        let port = ensure_live_stream_port(&record)
+            .await
+            .expect("live cached port should bypass CLI");
+        assert_eq!(port, live_port);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_live_stream_port_recovers_after_idle_timeout_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Allocate and immediately drop a listener to guarantee a closed stale port.
+        let dead_port = {
+            let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("bind dead");
+            dead.local_addr().unwrap().port()
+        };
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind live stream");
+        let live_port = live_listener.local_addr().unwrap().port();
+
+        let state_file = dir.path().join("relaunched");
+        let fake_cli = dir.path().join("fake-agent-browser");
+        let script = format!(
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$arg\" = \"batch\" ]; then\n\
+                 cat > /dev/null\n\
+                 touch \"{}\"\n\
+                 printf '{{\"success\":true,\"data\":[]}}\\n'\n\
+                 exit 0\n\
+               fi\n\
+             done\n\
+             if [ -f \"{}\" ]; then\n\
+               printf '{{\"success\":true,\"data\":{{\"connected\":true,\"port\":{},\"lifecycle\":{{\"effectiveLaunch\":{{\"browserLaunched\":true}}}}}}}}\\n'\n\
+             else\n\
+               printf '{{\"success\":true,\"data\":{{\"connected\":false,\"port\":{},\"lifecycle\":{{\"effectiveLaunch\":{{\"browserLaunched\":false}},\"restartedBackground\":true}}}}}}\\n'\n\
+             fi\n",
+            state_file.display(),
+            state_file.display(),
+            live_port,
+            live_port,
+        );
+        std::fs::write(&fake_cli, script).unwrap();
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut record = Arc::try_unwrap(test_browser_record(
+            "idle-recovery-id",
+            OwnerKey::from_user_id(None),
+            dir.path(),
+        ))
+        .ok()
+        .expect("unique record");
+        record.runtime_executable_override = Some(fake_cli);
+        {
+            let st = record.state.get_mut();
+            st.stream_port = Some(dead_port);
+            st.public.url = Some("https://example.com".to_string());
+            st.public.viewport_mode = ViewportMode::Mobile;
+        }
+        let record = Arc::new(record);
+
+        let recovered_port = ensure_live_stream_port(&record)
+            .await
+            .expect("should recover stale stream_port and relaunch browser");
+        assert_eq!(recovered_port, live_port);
+        assert!(state_file.exists(), "should have relaunched idle browser");
+        assert_eq!(record.state.read().await.stream_port, Some(live_port));
+        assert_eq!(
+            record.state.read().await.public.stream_url.as_deref(),
+            Some("/api/browser/idle-recovery-id/stream")
         );
     }
 

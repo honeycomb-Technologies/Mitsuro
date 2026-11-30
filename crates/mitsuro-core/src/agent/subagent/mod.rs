@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub use runner::{prepare_child_session, run_child_agent, ChildRunParams};
+pub use runner::{prepare_child_session, resolve_child_title, run_child_agent, ChildRunParams};
 pub use worktree::{WorktreeDiffSummary, WorktreeHandle};
 
 /// Canonical header prefix for parent steering messages emitted when a
@@ -73,6 +73,8 @@ impl SpawnAgentModel {
 /// Request parameters for spawning one child agent.
 #[derive(Debug, Clone)]
 pub struct SpawnAgentRequest {
+    /// Short, stable role/job name displayed in the UI (e.g. "Villa Environment Auditor").
+    pub name: Option<String>,
     pub task: String,
     pub mode: SpawnAgentMode,
     pub model: SpawnAgentModel,
@@ -84,6 +86,8 @@ pub struct SpawnAgentRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnAgentOutput {
     pub child_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub mode: SpawnAgentMode,
     pub model: SpawnAgentModel,
     pub success: bool,
@@ -248,6 +252,9 @@ impl ChildAgentStatus {
 pub struct ChildAgentSnapshot {
     pub child_session_id: String,
     pub parent_session_id: Option<String>,
+    /// Stable named job/role for this subagent (never mutated by live tool steps).
+    #[serde(default)]
+    pub title: String,
     pub task: String,
     pub mode: SpawnAgentMode,
     pub model: SpawnAgentModel,
@@ -344,6 +351,7 @@ impl ChildAgentRegistry {
         &self,
         child_session_id: impl Into<String>,
         parent_session_id: Option<String>,
+        title: String,
         task: String,
         mode: SpawnAgentMode,
         model: SpawnAgentModel,
@@ -355,6 +363,7 @@ impl ChildAgentRegistry {
         let snapshot = ChildAgentSnapshot {
             child_session_id: child_id.clone(),
             parent_session_id: parent_session_id.clone(),
+            title,
             task,
             mode,
             model,
@@ -672,6 +681,7 @@ mod tests {
         registry.register_with_meta(
             "child-live",
             Some("parent-1".into()),
+            "Auth Store Auditor".into(),
             "Audit auth store".into(),
             SpawnAgentMode::Read,
             SpawnAgentModel::Fast,
@@ -681,6 +691,7 @@ mod tests {
         );
         let first = rx.try_recv().expect("initial snapshot");
         assert_eq!(first.status, ChildAgentStatus::Running);
+        assert_eq!(first.title, "Auth Store Auditor");
         assert_eq!(first.task, "Audit auth store");
 
         registry.record_activity(

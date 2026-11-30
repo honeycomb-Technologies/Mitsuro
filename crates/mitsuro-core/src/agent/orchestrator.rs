@@ -78,7 +78,7 @@ use self::recovery::{
     continuation_recovery_message,
 };
 pub use self::recovery::{plan_interrupted_tool_recovery, InterruptedToolRecoveryPlan};
-use self::title::maybe_generate_title;
+use self::title::spawn_async_title_generation;
 use self::tool_surface::{advertised_names, ModeAwareToolSurface};
 use self::workflow_runtime::{
     active_goal_for_run, awaiting_background_delegation, block_active_goal_for_stop,
@@ -803,7 +803,15 @@ impl AgenticOrchestrator {
         let mut latest_keepalive_snapshot = None::<CacheKeepaliveSnapshot>;
         let mut loop_guard = LoopGuard::new();
         let mut delegation_nudge_tracker = DelegationNudgeTracker::new();
-        let mut title_generated = !generate_title;
+        if generate_title {
+            spawn_async_title_generation(
+                Arc::clone(&ai_client),
+                &conversation,
+                event_tx.clone(),
+                session_id.clone(),
+                db_path.clone(),
+            );
+        }
         let mut iteration = 0usize;
         let mut goal_tool_call_count = 0usize;
         let mut goal_research_action_count = 0usize;
@@ -1942,12 +1950,6 @@ impl AgenticOrchestrator {
                 continue;
             }
 
-            // Title generation on first response
-            if !title_generated && !result.text.is_empty() {
-                title_generated = true;
-                maybe_generate_title(&conversation, &event_tx, &session_id, &db_path);
-            }
-
             if loop_guard_landing.is_some() {
                 let injected_steering = inject_pending_steering(
                     &mut input_inbox,
@@ -2001,9 +2003,6 @@ impl AgenticOrchestrator {
                     conversation.push(fallback_msg);
                     context_ledger.update_from_conversation(&conversation);
                     persist_context_state(&db_path, &session_id, &context_ledger);
-                    if !title_generated {
-                        maybe_generate_title(&conversation, &event_tx, &session_id, &db_path);
-                    }
                 }
                 if last_token_count > 0 {
                     update_token_count(&db_path, &session_id, last_token_count);
@@ -2769,10 +2768,6 @@ impl AgenticOrchestrator {
                 conversation.push(assistant_msg);
                 context_ledger.update_from_conversation(&conversation);
                 persist_context_state(&db_path, &session_id, &context_ledger);
-
-                if !title_generated {
-                    maybe_generate_title(&conversation, &event_tx, &session_id, &db_path);
-                }
 
                 if last_token_count > 0 {
                     update_token_count(&db_path, &session_id, last_token_count);

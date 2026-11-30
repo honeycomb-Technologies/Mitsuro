@@ -2,12 +2,14 @@ use anyhow::Result;
 use serde_json::Value;
 use tracing::debug;
 
+use super::super::config::CallOptions;
 use super::super::core::AiClient;
 use super::shared::trim_or_empty;
 use super::SimpleCallResult;
 use crate::ai::format::openai::OpenAIFormat;
 use crate::ai::format::FormatHandler;
 use crate::ai::models::ApiFormat;
+use crate::ai::providers::ReasoningEffort;
 use crate::ai::transform::apply_request_body_transform;
 use crate::ai::types::ModelMessage;
 use crate::ai::usage::{parse_openai_chat_usage, parse_openai_responses_usage};
@@ -20,6 +22,7 @@ impl AiClient {
         system_prompt: &str,
         user_message: &str,
         max_tokens: usize,
+        options: &CallOptions,
     ) -> Result<SimpleCallResult> {
         let mut body = openai_simple_body(
             self.config().api_format,
@@ -32,6 +35,20 @@ impl AiClient {
         );
         if self.provider_id() == crate::ai::providers::ProviderId::ZAi {
             body["thinking"] = serde_json::json!({"type": "disabled"});
+        }
+        if matches!(self.config().api_format, ApiFormat::OpenAIResponses) {
+            if let Some(effort) = options.codex_reasoning_effort {
+                body["reasoning"] = serde_json::json!({ "effort": effort.as_str() });
+            }
+            if options.fast_mode {
+                body["service_tier"] = serde_json::json!("priority");
+            }
+        } else if let Some(effort) = options.codex_reasoning_effort {
+            body["reasoning_effort"] = serde_json::json!(effort.as_str());
+        } else if let Some(effort) = options.reasoning_effort {
+            if effort != ReasoningEffort::None {
+                body["reasoning_effort"] = serde_json::json!(effort);
+            }
         }
 
         let body =

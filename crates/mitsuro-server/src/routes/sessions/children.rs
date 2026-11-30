@@ -131,11 +131,15 @@ pub(super) async fn list_session_children(
             .as_ref()
             .map(|s| s.updated_at.to_rfc3339())
             .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-        let title = persisted
-            .as_ref()
-            .map(|s| clean_child_title(&s.title))
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| clean_child_title(&snap.task));
+        let title = if !snap.title.trim().is_empty() {
+            clean_child_title(&snap.title)
+        } else {
+            persisted
+                .as_ref()
+                .map(|s| clean_child_title(&s.title))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| clean_child_title(&snap.task))
+        };
 
         by_id.insert(
             snap.child_session_id.clone(),
@@ -229,7 +233,15 @@ pub(super) async fn list_session_children(
         let right_active = right.status == "running";
         right_active
             .cmp(&left_active)
-            .then_with(|| right.updated_at.cmp(&left.updated_at))
+            .then_with(|| {
+                if left_active {
+                    left.started_at_ms
+                        .unwrap_or(u64::MAX)
+                        .cmp(&right.started_at_ms.unwrap_or(u64::MAX))
+                } else {
+                    right.updated_at.cmp(&left.updated_at)
+                }
+            })
             .then_with(|| left.child_session_id.cmp(&right.child_session_id))
     });
 

@@ -202,12 +202,41 @@ pub(super) fn clear_recovery_state(db_path: &Path, session_id: &str) {
     update_recovery_state(db_path, session_id, None);
 }
 
-pub(super) fn save_title(db_path: &Path, session_id: &str, title: &str) {
-    if let Err(e) = with_pooled_session_manager(db_path, |session_manager| {
-        session_manager.update_session_title(session_id, title)
+pub(super) fn save_title_if_auto_replaceable(
+    db_path: &Path,
+    session_id: &str,
+    initial_title: &str,
+    new_title: &str,
+) -> bool {
+    match with_pooled_session_manager(db_path, |session_manager| {
+        let Some(session) = session_manager.get_session(session_id)? else {
+            return Ok(false);
+        };
+        if !crate::ai::is_auto_replaceable_title(&session.title, initial_title) {
+            return Ok(false);
+        }
+        if session.title.trim() == new_title.trim() {
+            return Ok(false);
+        }
+        session_manager.update_session_title(session_id, new_title)?;
+        Ok(true)
     }) {
-        tracing::warn!(session_id = %session_id, "Failed to save title: {}", e);
+        Ok(updated) => updated,
+        Err(e) => {
+            tracing::warn!(session_id = %session_id, "Failed to save title: {}", e);
+            false
+        }
     }
+}
+
+pub(super) fn current_session_title(db_path: &Path, session_id: &str) -> String {
+    with_pooled_session_manager(db_path, |session_manager| {
+        Ok(session_manager
+            .get_session(session_id)?
+            .map(|s| s.title)
+            .unwrap_or_default())
+    })
+    .unwrap_or_default()
 }
 
 pub(super) fn set_agent_state(db_path: &Path, session_id: &str, state: &str) {

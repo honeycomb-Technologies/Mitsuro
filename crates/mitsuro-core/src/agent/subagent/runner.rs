@@ -76,6 +76,7 @@ pub struct ChildRunParams {
 
 /// Create the linked child session row in SQLite before execution starts so
 /// foreground and background calls immediately have a durable `child_session_id`.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_child_session(
     db_path: &Path,
     parent_session_id: Option<&str>,
@@ -84,11 +85,12 @@ pub fn prepare_child_session(
     working_dir: &Path,
     project_dir: Option<&Path>,
     permission_mode: PermissionMode,
+    title: &str,
     task: &str,
 ) -> Result<String> {
     let db = Database::new(db_path).context("open database for child session")?;
     let manager = SessionManager::new(db);
-    let title = concise_child_title(task);
+    let clean_title = resolve_child_title(Some(title), title, SpawnAgentMode::Read);
     let working_dir_str = working_dir.to_string_lossy();
     let project_dir_str = project_dir.map(|p| p.to_string_lossy().into_owned());
     let workspace_mode = if project_dir.is_some() {
@@ -98,7 +100,7 @@ pub fn prepare_child_session(
     };
     let child_id = manager.create_child_session(
         parent_session_id,
-        &title,
+        &clean_title,
         Some(model_id),
         Some(working_dir_str.as_ref()),
         project_dir_str.as_deref(),
@@ -125,6 +127,11 @@ pub async fn run_child_agent(params: ChildRunParams) -> SpawnAgentOutput {
     let child_session_id = params.child_session_id.clone();
     let mode = params.request.mode;
     let model = params.request.model;
+    let resolved_name = Some(resolve_child_title(
+        params.request.name.as_deref(),
+        &params.request.task,
+        mode,
+    ));
 
     let worktree = if params.request.worktree && mode == SpawnAgentMode::Write {
         match WorktreeHandle::create(params.working_dir.clone(), child_session_id.clone()).await {
@@ -143,6 +150,7 @@ pub async fn run_child_agent(params: ChildRunParams) -> SpawnAgentOutput {
                 }
                 return SpawnAgentOutput {
                     child_session_id,
+                    name: resolved_name,
                     mode,
                     model,
                     success: false,
@@ -239,6 +247,7 @@ pub async fn run_child_agent(params: ChildRunParams) -> SpawnAgentOutput {
             }
             return SpawnAgentOutput {
                 child_session_id,
+                name: resolved_name,
                 mode,
                 model,
                 success: false,
@@ -485,6 +494,7 @@ pub async fn run_child_agent(params: ChildRunParams) -> SpawnAgentOutput {
 
     SpawnAgentOutput {
         child_session_id,
+        name: resolved_name,
         mode,
         model,
         success,
@@ -589,16 +599,151 @@ fn child_system_instruction(
     )
 }
 
-fn concise_child_title(task: &str) -> String {
+/// Derive a short, stable job/role name for a child subagent.
+///
+/// Prefers an explicit `name` passed to `spawn_agent` (e.g. `"Villa Environment Auditor"`).
+/// When omitted, derives a concise role-like phrase from `task` rather than chopping
+/// raw prompt prose with an `"Agent: "` prefix.
+pub fn resolve_child_title(name: Option<&str>, task: &str, mode: SpawnAgentMode) -> String {
+    if let Some(explicit) = name {
+        let cleaned = sanitize_agent_name(explicit, 48);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+
     let first_line = task.lines().next().unwrap_or(task).trim();
-    let mut title = String::from("Agent: ");
-    for ch in first_line.chars().take(56) {
-        title.push(ch);
+    let stripped = strip_task_filler_prefix(first_line);
+    let clause = stripped
+        .split([':', ';', '\n'])
+        .next()
+        .unwrap_or(stripped)
+        .split(". ")
+        .next()
+        .unwrap_or(stripped)
+        .trim();
+
+    let mut title = String::new();
+    for (idx, word) in clause.split_whitespace().enumerate() {
+        if idx >= 5 {
+            break;
+        }
+        let sep = usize::from(!title.is_empty());
+        if title.chars().count() + sep + word.chars().count() > 42 {
+            if title.is_empty() {
+                title.extend(word.chars().take(42));
+            }
+            break;
+        }
+        if sep == 1 {
+            title.push(' ');
+        }
+        title.push_str(word);
     }
-    if first_line.chars().count() > 56 {
-        title.push('…');
+
+    let cleaned = trim_trailing_stopwords(
+        title
+            .trim_end_matches(|c: char| matches!(c, ',' | '.' | ':' | ';' | '-' | '—' | '–'))
+            .trim(),
+    );
+    if !cleaned.is_empty() {
+        return capitalize_first(cleaned);
     }
-    title
+
+    match mode {
+        SpawnAgentMode::Read => "Research Agent".to_string(),
+        SpawnAgentMode::Write => "Build Agent".to_string(),
+    }
+}
+
+fn sanitize_agent_name(raw: &str, max_chars: usize) -> String {
+    let first_line = raw.lines().next().unwrap_or(raw).trim();
+    let stripped = first_line
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '_'))
+        .trim();
+    let without_prefix = strip_ascii_prefix_ci(stripped, "agent:")
+        .or_else(|| strip_ascii_prefix_ci(stripped, "subagent:"))
+        .unwrap_or(stripped)
+        .trim();
+    let collapsed = without_prefix
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in collapsed.chars().take(max_chars) {
+        out.push(ch);
+    }
+    out.trim_end_matches(|c: char| matches!(c, ',' | '.' | ':' | ';'))
+        .trim()
+        .to_string()
+}
+
+fn strip_ascii_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = value.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then_some(&value[prefix.len()..])
+}
+
+fn strip_task_filler_prefix(input: &str) -> &str {
+    const FILLERS: &[&str] = &[
+        "agent:",
+        "subagent:",
+        "independently ",
+        "read-only ",
+        "readonly ",
+        "please ",
+        "carefully ",
+        "thoroughly ",
+        "perform a ",
+        "conduct a ",
+        "do a ",
+        "run a ",
+    ];
+    let mut current = input.trim();
+    loop {
+        let mut matched = false;
+        for prefix in FILLERS {
+            if let Some(rest) = strip_ascii_prefix_ci(current, prefix) {
+                current = rest.trim_start();
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return current;
+        }
+    }
+}
+
+fn trim_trailing_stopwords(text: &str) -> &str {
+    const STOPWORDS: &[&str] = &[
+        "from", "of", "for", "with", "and", "or", "in", "on", "to", "the", "a", "an", "by", "at",
+    ];
+    let mut current = text.trim();
+    while let Some((head, tail)) = current.rsplit_once(' ') {
+        if STOPWORDS.iter().any(|w| tail.eq_ignore_ascii_case(w)) && !head.trim().is_empty() {
+            current = head.trim_end();
+        } else {
+            break;
+        }
+    }
+    current
+}
+
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = String::with_capacity(text.len());
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
 }
 
 fn format_tool_step(name: &str, arguments: &serde_json::Value) -> String {
@@ -691,5 +836,45 @@ mod tests {
         assert!(!write_allowed.contains("apply_patch"));
         assert!(!write_allowed.contains("browser_check"));
         assert!(!write_allowed.contains("AskUserQuestion"));
+    }
+
+    #[test]
+    fn resolve_child_title_prefers_explicit_role_name_and_cleans_fallback() {
+        assert_eq!(
+            resolve_child_title(
+                Some("Villa Environment Auditor"),
+                "Independently audit the Villa/Terrace environment from source and design intent.",
+                SpawnAgentMode::Read,
+            ),
+            "Villa Environment Auditor"
+        );
+        assert_eq!(
+            resolve_child_title(
+                Some("Agent: Quality Gates Auditor"),
+                "Audit quality gates",
+                SpawnAgentMode::Read,
+            ),
+            "Quality Gates Auditor"
+        );
+        assert_eq!(
+            resolve_child_title(
+                None,
+                "Independently audit the Villa/Terrace environment from source and design intent.",
+                SpawnAgentMode::Read,
+            ),
+            "Audit the Villa/Terrace environment"
+        );
+        assert_eq!(
+            resolve_child_title(
+                None,
+                "Read-only audit of quality gates: releases, evidence and performance",
+                SpawnAgentMode::Read,
+            ),
+            "Audit of quality gates"
+        );
+        assert_eq!(
+            resolve_child_title(None, "   ", SpawnAgentMode::Write),
+            "Build Agent"
+        );
     }
 }

@@ -7059,6 +7059,7 @@ mod tests {
         app.handle_child_progress(ChildAgentSnapshot {
             child_session_id: "child-abc".to_owned(),
             parent_session_id: Some("parent-1".to_owned()),
+            title: "Audit auth store".to_owned(),
             task: "Audit auth store and session tokens".to_owned(),
             mode: SpawnAgentMode::Read,
             model: SpawnAgentModel::Fast,

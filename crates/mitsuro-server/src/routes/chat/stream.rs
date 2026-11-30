@@ -37,6 +37,7 @@ fn loop_event_requires_delivery(event: &LoopEvent) -> bool {
             | LoopEvent::ProviderRequestPrepared { .. }
             | LoopEvent::MicrocompactionApplied { .. }
             | LoopEvent::ProgressGuard { .. }
+            | LoopEvent::TitleGenerated { .. }
             | LoopEvent::Usage { .. }
             | LoopEvent::Finished { .. }
             | LoopEvent::Error { .. }
@@ -68,9 +69,47 @@ pub(super) async fn start_orchestrator_sse(
     permission_mode: PermissionMode,
     generate_title: bool,
 ) -> Result<Sse<ReceiverStream<Result<Event, Infallible>>>, AppError> {
+    let title_seed = if generate_title {
+        extract_first_user_text(&ctx.conversation).map(|first_message| {
+            let initial_title = ctx
+                .session_manager
+                .get_session(&ctx.session_id)
+                .ok()
+                .flatten()
+                .map(|s| s.title)
+                .unwrap_or_default();
+            (
+                ctx.session_id.clone(),
+                ctx.user_id.clone(),
+                Arc::clone(&ctx.ai_client),
+                first_message,
+                initial_title,
+            )
+        })
+    } else {
+        None
+    };
+
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_BUFFER);
-    let run = start_chat_run(state, ctx, work_mode, permission_mode, generate_title)?;
-    launch_chat_run_bridge(state, run, sse_tx, None).await;
+    let live_sse_slot = Arc::new(tokio::sync::Mutex::new(Some(sse_tx.clone())));
+    // Server runs fast-model async titling out-of-band via the provider's
+    // fastest lowest-thinking model so the main agent never blocks or collides.
+    let run = start_chat_run(state, ctx, work_mode, permission_mode, false)?;
+    let generation =
+        launch_chat_run_bridge(state, run, sse_tx, None, Some(Arc::clone(&live_sse_slot))).await;
+
+    if let Some((session_id, user_id, fallback_client, first_message, initial_title)) = title_seed {
+        spawn_fast_server_session_title(
+            state.clone(),
+            session_id,
+            user_id,
+            fallback_client,
+            first_message,
+            initial_title,
+            generation,
+            live_sse_slot,
+        );
+    }
 
     Ok(crate::routes::sse::sse_response(sse_rx))
 }
@@ -87,7 +126,7 @@ pub(super) async fn start_orchestrator_detached(
     let run = start_chat_run(state, ctx, work_mode, permission_mode, false)?;
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(1);
     drop(sse_rx);
-    launch_chat_run_bridge(state, run, sse_tx, None).await;
+    let _ = launch_chat_run_bridge(state, run, sse_tx, None, None).await;
     Ok(())
 }
 
@@ -101,7 +140,7 @@ pub(super) async fn start_follow_up(
     let run = start_chat_run(state, ctx, work_mode, permission_mode, false)?;
     let (tx, rx) = mpsc::channel(1);
     drop(rx);
-    launch_chat_run_bridge(state, run, tx, Some(input_id)).await;
+    let _ = launch_chat_run_bridge(state, run, tx, Some(input_id), None).await;
     Ok(())
 }
 
@@ -165,7 +204,8 @@ async fn launch_chat_run_bridge(
     run: StartedChatRun,
     sse_tx: mpsc::Sender<Result<Event, Infallible>>,
     input_id: Option<String>,
-) {
+    live_sse_slot: Option<Arc<tokio::sync::Mutex<Option<mpsc::Sender<Result<Event, Infallible>>>>>>,
+) -> u64 {
     let StartedChatRun {
         event_rx,
         input_tx,
@@ -210,6 +250,11 @@ async fn launch_chat_run_bridge(
             Some((sync_hub.clone(), db_pool.clone())),
         )
         .await;
+        // Release the optional live SSE sender immediately once the run finishes
+        // so an in-flight async title request never delays closing the HTTP stream.
+        if let Some(slot) = live_sse_slot {
+            *slot.lock().await = None;
+        }
         if let (Some(input_id), true) = (input_id, completed) {
             let result = Database::new(db_path.as_path()).and_then(|db| {
                 mitsuro_core::storage::QueuedInputStore::new(&db).finish_dispatch(
@@ -241,6 +286,140 @@ async fn launch_chat_run_bridge(
             }
         }
         active_agent_streams.fetch_sub(1, Ordering::Relaxed);
+    });
+
+    agent_stream_generation
+}
+
+fn extract_first_user_text(conversation: &[mitsuro_core::ai::types::ModelMessage]) -> Option<String> {
+    conversation
+        .iter()
+        .find(|m| m.role == mitsuro_core::ai::types::Role::User)
+        .and_then(|m| {
+            m.content.iter().find_map(|c| match c {
+                mitsuro_core::ai::types::Content::Text { text, .. } if !text.trim().is_empty() => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+        })
+}
+
+/// Asynchronously generate a concise session title using the fastest,
+/// lowest-thinking model available from the selected provider, then update
+/// SQLite + live subscribers smoothly without blocking or interrupting the main run.
+#[allow(clippy::too_many_arguments)]
+fn spawn_fast_server_session_title(
+    state: AppState,
+    session_id: String,
+    user_id: Option<String>,
+    fallback_client: Arc<mitsuro_core::ai::client::AiClient>,
+    first_message: String,
+    initial_title: String,
+    generation: u64,
+    live_sse_slot: Arc<tokio::sync::Mutex<Option<mpsc::Sender<Result<Event, Infallible>>>>>,
+) {
+    let fallback_derived = mitsuro_core::ai::derive_title(&first_message);
+    if !initial_title.trim().is_empty()
+        && !mitsuro_core::ai::is_auto_replaceable_title(&initial_title, &fallback_derived)
+    {
+        // Respect a custom title the user explicitly chose before sending message 1.
+        return;
+    }
+
+    tokio::spawn(async move {
+        let provider = fallback_client.provider_id();
+        let (_, by_provider) = state.model_registry.get_organized_models(&[provider]).await;
+        let provider_models = by_provider
+            .into_iter()
+            .find(|(p, _)| *p == provider)
+            .map(|(_, models)| models)
+            .unwrap_or_default();
+
+        let title_client = match mitsuro_core::ai::select_fast_title_model(
+            fallback_client.resolved_model(),
+            &provider_models,
+        ) {
+            Some(fast_meta) if fast_meta.key() != fallback_client.resolved_model().key => state
+                .resolve_ai_client_for_key_for_user(&fast_meta.key(), user_id.as_deref())
+                .await
+                .unwrap_or_else(|| Arc::clone(&fallback_client)),
+            _ => Arc::clone(&fallback_client),
+        };
+
+        let Some(new_title) =
+            mitsuro_core::ai::generate_concise_title(&title_client, &first_message).await
+        else {
+            return;
+        };
+
+        let updated_session = {
+            let Ok(db) = state.db_pool.get() else {
+                return;
+            };
+            let mgr = SessionManager::new(db.into_inner());
+            let Ok(Some(session)) = mgr.get_session(&session_id) else {
+                return;
+            };
+            if !mitsuro_core::ai::is_auto_replaceable_title(&session.title, &initial_title)
+                || session.title.trim() == new_title.trim()
+            {
+                return;
+            }
+            if mgr.update_session_title(&session_id, &new_title).is_err() {
+                return;
+            }
+            mgr.get_session(&session_id).ok().flatten()
+        };
+
+        let event = AgenticEvent::TitleUpdate {
+            title: new_title.clone(),
+        };
+
+        // Deliver over the active SSE stream if the main run is still open.
+        if let Some(tx) = live_sse_slot.lock().await.clone() {
+            let mut skipped = 0usize;
+            let _ = crate::routes::sse::forward_sse_event(
+                &tx,
+                &session_id,
+                event.clone(),
+                true,
+                &mut skipped,
+                "Dropping async title_update SSE event",
+            )
+            .await;
+        }
+
+        // Publish into AgentStreamHub + SyncHub so reconnecting clients and sidebars update live.
+        let seq = state
+            .agent_streams
+            .write()
+            .await
+            .publish(&session_id, generation, event.clone());
+        if let Some(sequence) = seq {
+            if let Ok(event_json) = serde_json::to_value(&event) {
+                state
+                    .sync_hub
+                    .emit_agent_event(
+                        &session_id,
+                        user_id.clone(),
+                        generation,
+                        sequence,
+                        event_json,
+                    )
+                    .await;
+            }
+        }
+        if let Some(session) = updated_session {
+            let has_draft = state
+                .sync_hub
+                .has_non_empty_draft(&state.db_pool, &session_id, user_id.as_deref())
+                .await;
+            state.sync_hub.emit_session_updated(
+                user_id,
+                crate::sync_hub::session_info_to_sync_summary(&session, has_draft),
+            );
+        }
     });
 }
 

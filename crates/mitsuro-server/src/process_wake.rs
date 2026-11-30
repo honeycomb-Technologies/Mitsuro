@@ -78,8 +78,8 @@ async fn handle_process_completion(
 
     let sender = state.session_inputs.read().await.get(session_id).cloned();
     if let Some(sender) = sender {
-        let input = LoopInput::Steer {
-            pending_id: Some(pending_id.clone()),
+        let input = LoopInput::ProcessWake {
+            pending_id: pending_id.clone(),
             content,
         };
         let delivered = deliver_steering_with_rollover(state, session_id, sender, input).await;

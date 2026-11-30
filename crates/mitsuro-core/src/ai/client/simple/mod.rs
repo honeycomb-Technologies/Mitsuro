@@ -71,19 +71,35 @@ impl AiClient {
         max_tokens: usize,
         attempt_policy: RemoteAttemptPolicy,
     ) -> Result<SimpleCallResult> {
-        self.ensure_run_model(model)?;
-        let options = self.canonical_call_options(
+        self.call_simple_with_options(
             model,
-            &CallOptions {
+            user_message,
+            CallOptions {
                 max_tokens: Some(max_tokens),
                 system_prompt: Some(system_prompt.to_string()),
                 ..Default::default()
             },
-        );
+            attempt_policy,
+        )
+        .await
+    }
+
+    /// Make a simple non-streaming call with explicit `CallOptions` (for example,
+    /// lowest-thinking fast-model session titling).
+    pub async fn call_simple_with_options(
+        &self,
+        model: &str,
+        user_message: &str,
+        requested_options: CallOptions,
+        attempt_policy: RemoteAttemptPolicy,
+    ) -> Result<SimpleCallResult> {
+        self.ensure_run_model(model)?;
+        let requested_max_tokens = requested_options.max_tokens.unwrap_or(256);
+        let options = self.canonical_call_options(model, &requested_options);
         let prompt_sections =
             self.system_prompt_sections(model, &[], options.system_prompt.as_deref(), None);
         let system_prompt = prompt_sections.combined();
-        let max_tokens = options.max_tokens.unwrap_or(max_tokens);
+        let max_tokens = options.max_tokens.unwrap_or(requested_max_tokens);
 
         if self.config().uses_chatgpt_codex_format() {
             return self
@@ -100,7 +116,7 @@ impl AiClient {
 
         if self.config().uses_openai_format() {
             return self
-                .call_simple_openai(model, &system_prompt, user_message, max_tokens)
+                .call_simple_openai(model, &system_prompt, user_message, max_tokens, &options)
                 .await;
         }
 

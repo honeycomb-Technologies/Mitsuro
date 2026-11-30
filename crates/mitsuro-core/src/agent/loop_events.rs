@@ -396,6 +396,14 @@ pub enum LoopInput {
         content: Vec<Content>,
     },
 
+    /// A durable background process completion wake. Like `ChildWake`, it is
+    /// delivered at the next model boundary without preempting sibling tool
+    /// calls in an active tool batch.
+    ProcessWake {
+        pending_id: String,
+        content: Vec<Content>,
+    },
+
     /// A canonical user message that was committed by an external durable
     /// controller before delivery to the live loop. It follows the same safe
     /// model-boundary injection path as steering, but must never be written to
@@ -426,19 +434,27 @@ pub(crate) struct LoopInputInbox {
     workflow_updates: VecDeque<(String, u64, String)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SteeringOrigin {
+    User,
+    ChildWake,
+    ProcessWake,
+}
+
 #[derive(Debug)]
 pub(crate) struct PendingSteering {
     pub(crate) pending_id: Option<String>,
     pub(crate) launch_workspace: Option<std::path::PathBuf>,
     pub(crate) content: Vec<Content>,
     pub(crate) already_persisted: bool,
+    pub(crate) origin: SteeringOrigin,
 }
 
 impl PendingSteering {
     /// Returns true for direct user steering (`Steer` / `PersistedUserMessage`),
-    /// and false for asynchronous background child completion wakes (`ChildWake`).
-    pub(crate) fn is_user_steering(&self) -> bool {
-        self.launch_workspace.is_none()
+    /// and false for asynchronous internal wakes (`ChildWake` / `ProcessWake`).
+    pub(crate) const fn is_user_steering(&self) -> bool {
+        matches!(self.origin, SteeringOrigin::User)
     }
 }
 
@@ -477,6 +493,7 @@ impl LoopInputInbox {
                     launch_workspace: None,
                     content,
                     already_persisted: false,
+                    origin: SteeringOrigin::User,
                 }),
                 Some(LoopInput::ChildWake {
                     pending_id,
@@ -487,6 +504,17 @@ impl LoopInputInbox {
                     launch_workspace: Some(launch_workspace),
                     content,
                     already_persisted: false,
+                    origin: SteeringOrigin::ChildWake,
+                }),
+                Some(LoopInput::ProcessWake {
+                    pending_id,
+                    content,
+                }) => self.steering.push_back(PendingSteering {
+                    pending_id: Some(pending_id),
+                    launch_workspace: None,
+                    content,
+                    already_persisted: false,
+                    origin: SteeringOrigin::ProcessWake,
                 }),
                 Some(LoopInput::PersistedUserMessage { content }) => {
                     self.steering.push_back(PendingSteering {
@@ -494,6 +522,7 @@ impl LoopInputInbox {
                         launch_workspace: None,
                         content,
                         already_persisted: true,
+                        origin: SteeringOrigin::User,
                     })
                 }
                 Some(LoopInput::WorkflowUpdated {
@@ -527,6 +556,7 @@ impl LoopInputInbox {
                     launch_workspace: None,
                     content,
                     already_persisted: false,
+                    origin: SteeringOrigin::User,
                 }),
                 Some(LoopInput::ChildWake {
                     pending_id,
@@ -537,6 +567,17 @@ impl LoopInputInbox {
                     launch_workspace: Some(launch_workspace),
                     content,
                     already_persisted: false,
+                    origin: SteeringOrigin::ChildWake,
+                }),
+                Some(LoopInput::ProcessWake {
+                    pending_id,
+                    content,
+                }) => self.steering.push_back(PendingSteering {
+                    pending_id: Some(pending_id),
+                    launch_workspace: None,
+                    content,
+                    already_persisted: false,
+                    origin: SteeringOrigin::ProcessWake,
                 }),
                 Some(LoopInput::PersistedUserMessage { content }) => {
                     self.steering.push_back(PendingSteering {
@@ -544,6 +585,7 @@ impl LoopInputInbox {
                         launch_workspace: None,
                         content,
                         already_persisted: true,
+                        origin: SteeringOrigin::User,
                     })
                 }
                 Some(LoopInput::WorkflowUpdated {
@@ -599,6 +641,7 @@ impl LoopInputInbox {
                     launch_workspace: None,
                     content,
                     already_persisted: false,
+                    origin: SteeringOrigin::User,
                 }),
                 Some(LoopInput::ChildWake {
                     pending_id,
@@ -609,6 +652,17 @@ impl LoopInputInbox {
                     launch_workspace: Some(launch_workspace),
                     content,
                     already_persisted: false,
+                    origin: SteeringOrigin::ChildWake,
+                }),
+                Some(LoopInput::ProcessWake {
+                    pending_id,
+                    content,
+                }) => self.steering.push_back(PendingSteering {
+                    pending_id: Some(pending_id),
+                    launch_workspace: None,
+                    content,
+                    already_persisted: false,
+                    origin: SteeringOrigin::ProcessWake,
                 }),
                 Some(LoopInput::PersistedUserMessage { content }) => {
                     self.steering.push_back(PendingSteering {
@@ -616,6 +670,7 @@ impl LoopInputInbox {
                         launch_workspace: None,
                         content,
                         already_persisted: true,
+                        origin: SteeringOrigin::User,
                     })
                 }
                 Some(LoopInput::WorkflowUpdated {
@@ -644,6 +699,7 @@ impl LoopInputInbox {
                     launch_workspace: None,
                     content,
                     already_persisted: false,
+                    origin: SteeringOrigin::User,
                 }),
                 Ok(LoopInput::ChildWake {
                     pending_id,
@@ -654,6 +710,17 @@ impl LoopInputInbox {
                     launch_workspace: Some(launch_workspace),
                     content,
                     already_persisted: false,
+                    origin: SteeringOrigin::ChildWake,
+                }),
+                Ok(LoopInput::ProcessWake {
+                    pending_id,
+                    content,
+                }) => self.steering.push_back(PendingSteering {
+                    pending_id: Some(pending_id),
+                    launch_workspace: None,
+                    content,
+                    already_persisted: false,
+                    origin: SteeringOrigin::ProcessWake,
                 }),
                 Ok(LoopInput::PersistedUserMessage { content }) => {
                     self.steering.push_back(PendingSteering {
@@ -661,6 +728,7 @@ impl LoopInputInbox {
                         launch_workspace: None,
                         content,
                         already_persisted: true,
+                        origin: SteeringOrigin::User,
                     })
                 }
                 Ok(LoopInput::WorkflowUpdated {
@@ -857,5 +925,38 @@ mod input_tests {
                 response,
             }) if tool_call_id == "question-1" && response == "answer"
         ));
+    }
+
+    #[test]
+    fn process_and_child_wakes_do_not_trigger_user_steering_preemption() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(LoopInput::ProcessWake {
+            pending_id: "proc-wake-1".into(),
+            content: text("[BACKGROUND PROCESS COMPLETE]"),
+        })
+        .expect("process wake should enqueue");
+        tx.send(LoopInput::ChildWake {
+            pending_id: "child-wake-1".into(),
+            launch_workspace: std::path::PathBuf::from("/tmp/project"),
+            content: text("[BACKGROUND AGENT COMPLETE]"),
+        })
+        .expect("child wake should enqueue");
+
+        let mut inbox = LoopInputInbox::new(rx);
+        assert!(
+            !inbox.has_pending_user_steering(),
+            "internal process/child wakes must not preempt sibling tool calls"
+        );
+        assert_eq!(inbox.take_steering().len(), 2);
+
+        tx.send(LoopInput::Steer {
+            pending_id: Some("user-steer-1".into()),
+            content: text("stop and pivot"),
+        })
+        .expect("user steering should enqueue");
+        assert!(
+            inbox.has_pending_user_steering(),
+            "human user steering must still preempt remaining tool calls"
+        );
     }
 }

@@ -2540,6 +2540,7 @@ async fn list_sessions_hides_children_and_children_endpoint_merges_live_and_pers
         .register_with_meta(
             live_child_id.clone(),
             Some(parent_id.clone()),
+            "Art Builder".to_string(),
             "Build art.js".to_string(),
             mitsuro_core::agent::SpawnAgentMode::Write,
             mitsuro_core::agent::SpawnAgentModel::Inherit,
@@ -2581,6 +2582,7 @@ async fn list_sessions_hides_children_and_children_endpoint_merges_live_and_pers
     .expect("list_session_children");
     assert_eq!(children.len(), 2);
     assert_eq!(children[0].child_session_id, live_child_id);
+    assert_eq!(children[0].title, "Art Builder");
     assert_eq!(children[0].status, "running");
     assert_eq!(children[0].current_tool.as_deref(), Some("write"));
     assert_eq!(children[0].tool_calls, 3);

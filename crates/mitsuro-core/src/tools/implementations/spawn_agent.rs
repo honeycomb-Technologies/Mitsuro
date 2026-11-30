@@ -10,8 +10,8 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::subagent::{
-    prepare_child_session, run_child_agent, ChildAgentRegistry, ChildCompletionEvent,
-    ChildRunParams, SpawnAgentMode, SpawnAgentModel, SpawnAgentRequest,
+    prepare_child_session, resolve_child_title, run_child_agent, ChildAgentRegistry,
+    ChildCompletionEvent, ChildRunParams, SpawnAgentMode, SpawnAgentModel, SpawnAgentRequest,
 };
 use crate::agent::AgentCancellation;
 use crate::ai::client::AiClient;
@@ -22,6 +22,9 @@ use crate::tools::{parse_params, ToolContext, ToolResult};
 
 #[derive(Debug, Deserialize)]
 struct SpawnAgentParams {
+    /// Short, stable role/job name shown in the UI (e.g. "Villa Environment Auditor").
+    #[serde(default)]
+    name: Option<String>,
     /// Clear objective, relevant files/context, and expected output.
     task: String,
     /// `"read"` (default) for read-only inspection; `"write"` for edits/commands.
@@ -66,13 +69,17 @@ impl Tool for SpawnAgentTool {
     }
 
     fn description(&self) -> &str {
-        "Spawn a focused child agent with its own fresh context window. Supports read-only research, write/edit tasks, optional isolated git worktree, model tiers (inherit, fast, oracle), and background execution."
+        "Spawn a focused child agent with its own fresh context window. Always give it a concise, stable job `name` (2-4 words, e.g. 'Auth Auditor', 'Test Runner') that identifies its role in the UI. Supports read-only research, write/edit tasks, optional isolated git worktree, model tiers (inherit, fast, oracle), and background execution."
     }
 
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Short, stable role/job name for this subagent shown in the UI (2-4 words, e.g. 'Villa Environment Auditor', 'Quality Gates Auditor'). Never changes while the agent runs."
+                },
                 "task": {
                     "type": "string",
                     "description": "Clear objective, relevant files/context, and expected output."
@@ -170,6 +177,8 @@ impl Tool for SpawnAgentTool {
             }
         };
 
+        let resolved_title = resolve_child_title(params.name.as_deref(), &task, params.mode);
+
         let child_session_id = match prepare_child_session(
             &db_path,
             ctx.session_id.as_deref(),
@@ -178,6 +187,7 @@ impl Tool for SpawnAgentTool {
             &ctx.working_dir,
             ctx.project_dir.as_deref(),
             ctx.permission_mode,
+            &resolved_title,
             &task,
         ) {
             Ok(id) => id,
@@ -190,6 +200,7 @@ impl Tool for SpawnAgentTool {
         };
 
         let request = SpawnAgentRequest {
+            name: Some(resolved_title.clone()),
             task,
             mode: params.mode,
             model: params.model,
@@ -201,6 +212,7 @@ impl Tool for SpawnAgentTool {
         self.registry.register_with_meta(
             child_session_id.clone(),
             ctx.session_id.clone(),
+            resolved_title.clone(),
             request.task.clone(),
             request.mode,
             request.model,
@@ -301,6 +313,7 @@ impl Tool for SpawnAgentTool {
 
             return ToolResult::success_data(json!({
                 "child_session_id": child_session_id,
+                "name": resolved_title,
                 "status": "running",
                 "background": true,
                 "mode": params.mode.as_str(),
@@ -367,7 +380,7 @@ mod tests {
     use crate::tools::registry::ToolRegistry;
 
     #[test]
-    fn schema_has_exact_five_fields() {
+    fn schema_has_expected_fields() {
         let tool = SpawnAgentTool::new(
             Arc::new(AiClient::new(AiClientConfig::default(), String::new())),
             AgentCancellation::new(),
@@ -378,7 +391,7 @@ mod tests {
         let props = schema["properties"].as_object().expect("properties object");
         let keys: std::collections::BTreeSet<&str> = props.keys().map(String::as_str).collect();
         let expected: std::collections::BTreeSet<&str> =
-            ["task", "mode", "model", "worktree", "background"]
+            ["name", "task", "mode", "model", "worktree", "background"]
                 .into_iter()
                 .collect();
         assert_eq!(keys, expected);

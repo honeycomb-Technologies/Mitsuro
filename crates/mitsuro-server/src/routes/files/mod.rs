@@ -296,4 +296,53 @@ mod tests {
         .await;
         assert!(matches!(rejected, Err(AppError::BadRequest(_))));
     }
+
+    #[tokio::test]
+    async fn preview_file_serves_images_with_image_content_type() {
+        let (state, temp_dir) = create_test_state();
+        let user_root = temp_dir.join("user");
+        std::fs::create_dir_all(&user_root).expect("user root should exist");
+        std::fs::write(
+            user_root.join("gameplay-preview.gif"),
+            b"GIF89a\x01\x00\x01\x00",
+        )
+        .expect("gif file should exist");
+        std::fs::write(user_root.join("shot.png"), b"\x89PNG\r\n\x1a\n")
+            .expect("png file should exist");
+
+        let gif_resp = preview_file(
+            State(state.clone()),
+            Some(current_user("alice", &user_root)),
+            Query(FileQuery {
+                path: "gameplay-preview.gif".to_string(),
+            }),
+        )
+        .await
+        .expect("gif preview should succeed");
+        assert_eq!(gif_resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            gif_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/gif")
+        );
+
+        let png_resp = preview_file(
+            State(state),
+            Some(current_user("alice", &user_root)),
+            Query(FileQuery {
+                path: "shot.png".to_string(),
+            }),
+        )
+        .await
+        .expect("png preview should succeed");
+        assert_eq!(
+            png_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+    }
 }

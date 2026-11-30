@@ -534,11 +534,15 @@ fn session_dock_rows(
             } else {
                 format!("{}/{}", snap.mode.as_str(), snap.model.as_str())
             };
-            let task_first_line = snap.task.lines().next().unwrap_or(&snap.task).trim();
+            let display_title = if !snap.title.trim().is_empty() {
+                snap.title.trim()
+            } else {
+                snap.task.lines().next().unwrap_or(&snap.task).trim()
+            };
             let prefix_len =
                 2 + UnicodeWidthStr::width(glyph) + 1 + UnicodeWidthStr::width(tag.as_str()) + 2;
             let task_room = content_width.saturating_sub(prefix_len).max(4);
-            let title = truncate_to_width(task_first_line, task_room, "…");
+            let title = truncate_to_width(display_title, task_room, "…");
             rows.push(SessionDockRow {
                 line: Line::from(vec![
                     Span::raw("  "),
@@ -832,8 +836,17 @@ pub fn render_subagent_inspector(
             ));
         }
         lines.push(Line::default());
-        for chunk in wrap_text(&snap.task, width) {
-            lines.push(Line::styled(chunk, body_style.add_modifier(Modifier::BOLD)));
+        if !snap.title.trim().is_empty() && snap.title.trim() != snap.task.trim() {
+            for chunk in wrap_text(snap.title.trim(), width) {
+                lines.push(Line::styled(chunk, body_style.add_modifier(Modifier::BOLD)));
+            }
+            for chunk in wrap_text(&snap.task, width) {
+                lines.push(Line::styled(chunk, muted));
+            }
+        } else {
+            for chunk in wrap_text(&snap.task, width) {
+                lines.push(Line::styled(chunk, body_style.add_modifier(Modifier::BOLD)));
+            }
         }
         lines.push(Line::styled(
             section_rule(symbols.divider, area.width.saturating_sub(1).max(1)),
