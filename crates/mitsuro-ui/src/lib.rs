@@ -18,8 +18,9 @@ pub use liquid_glass::{mitsuro_lens_params, LiquidGlassKind, MitsuroCompositor};
 pub use state::{
     draft_key_for_context, friendly_surface_label, ActiveSurface, ArtifactDetailView,
     ArtifactSummaryView, BrowseDirEntry, BrowserTabView, ChatTurn, CitationView, CommandSink,
-    ConnectionStatus, DevicePairingView, FolderGroup, FollowUpMode, GitChangedFileView,
-    GitFileDiffView, GitStatusView, InspectorTab, LightboxImageView, McpServerView,
+    ConnectionStatus, DevicePairingView, FolderGroup, FollowUpMode, GitBranchView,
+    GitChangedFileView, GitDiffScopeUi, GitFileDiffView, GitStatusView, GitWorktreeView,
+    InspectorTab, LightboxImageView, McpServerView,
     MemorySummaryView, MitsuroUiState, ModelOption, NoticeTone, PendingApprovalView,
     PendingInteractionUi, PermissionModeUi, PlanTaskPreviewUi, PreviewPortView, ProcessSummaryView,
     ProviderStatusView, QuestionItemUi, QuestionOptionUi, RecoveryNoticeView, ScheduleSummary,

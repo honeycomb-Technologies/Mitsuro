@@ -14,12 +14,13 @@ use mitsuro_protocol::{
 };
 use mitsuro_ui::{
     draft_key_for_context, ArtifactDetailView, ArtifactSummaryView, BrowseDirEntry, BrowserTabView,
-    ChatTurn, ChildAgentStatus, ChildAgentView, CitationView, ConnectionStatus, GitChangedFileView,
-    GitFileDiffView, GitStatusView, McpServerView, MemorySummaryView, MitsuroUiState, ModelOption,
-    NoticeTone, PendingApprovalView, PendingInteractionUi, PermissionModeUi, PlanTaskPreviewUi,
-    PreviewPortView, ProcessSummaryView, ProviderStatusView, QuestionItemUi, QuestionOptionUi,
-    RecoveryNoticeView, ScheduleSummary, ServerAccessView, SkillSummaryView, ThinkingLevelUi,
-    ThreadSummary, ToolCallStatus, ToolCallView, ToolFamily, UiCommand, WorkModeUi,
+    ChatTurn, ChildAgentStatus, ChildAgentView, CitationView, ConnectionStatus, GitBranchView,
+    GitChangedFileView, GitDiffScopeUi, GitFileDiffView, GitStatusView, GitWorktreeView,
+    McpServerView, MemorySummaryView, MitsuroUiState, ModelOption, NoticeTone, PendingApprovalView,
+    PendingInteractionUi, PermissionModeUi, PlanTaskPreviewUi, PreviewPortView, ProcessSummaryView,
+    ProviderStatusView, QuestionItemUi, QuestionOptionUi, RecoveryNoticeView, ScheduleSummary,
+    ServerAccessView, SkillSummaryView, ThinkingLevelUi, ThreadSummary, ToolCallStatus,
+    ToolCallView, ToolFamily, UiCommand, WorkModeUi,
 };
 use rune::{AppHandle, TextEdit};
 use serde::Deserialize;
@@ -254,6 +255,10 @@ enum WorkerEvent {
     SessionBound {
         session_id: String,
     },
+    WorkspaceDirChanged {
+        path: String,
+    },
+    RefreshGitNow,
 }
 
 /// Abort-safe tracker for whichever session currently owns a local HTTP SSE stream,
@@ -525,7 +530,37 @@ struct WireGitStatus {
     #[serde(default)]
     in_repo: bool,
     #[serde(default)]
+    repo_root: Option<String>,
+    #[serde(default)]
+    main_repo_root: Option<String>,
+    #[serde(default)]
     branch: Option<String>,
+    #[serde(default)]
+    default_branch: Option<String>,
+    #[serde(default)]
+    upstream: Option<String>,
+    #[serde(default)]
+    has_remote: bool,
+    #[serde(default)]
+    is_unborn_head: bool,
+    #[serde(default)]
+    is_linked_worktree: bool,
+    #[serde(default)]
+    pr_number: Option<u64>,
+    #[serde(default)]
+    ahead: usize,
+    #[serde(default)]
+    behind: usize,
+    #[serde(default)]
+    staged: usize,
+    #[serde(default)]
+    modified: usize,
+    #[serde(default)]
+    untracked: usize,
+    #[serde(default)]
+    conflicted: usize,
+    #[serde(default)]
+    total_changes: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -544,7 +579,86 @@ struct WireGitChanges {
     #[serde(default)]
     in_repo: bool,
     #[serde(default)]
+    base_ref: Option<String>,
+    #[serde(default)]
     files: Vec<WireGitChangedFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireGitBranch {
+    name: String,
+    #[serde(default)]
+    is_current: bool,
+    #[serde(default)]
+    upstream: Option<String>,
+    #[serde(default)]
+    is_remote: bool,
+    #[serde(default)]
+    checked_out_worktree: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireGitBranchesResponse {
+    #[serde(default)]
+    branches: Vec<WireGitBranch>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireGitWorktree {
+    path: String,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    head: Option<String>,
+    #[serde(default)]
+    is_current: bool,
+    #[serde(default)]
+    is_main: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireGitWorktreesResponse {
+    #[serde(default)]
+    worktrees: Vec<WireGitWorktree>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireGitInitResponse {
+    branch: String,
+    #[serde(default)]
+    already_initialized: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireGitFetchResponse {
+    #[serde(default)]
+    fetched: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireGitShipMessageResponse {
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireGitShipResponse {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    pr_url: Option<String>,
+    #[serde(default)]
+    new_working_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireGitCreateWorktreeResponse {
+    worktree_path: String,
+    branch: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireGitRemoveWorktreeResponse {
+    removed_path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -799,6 +913,7 @@ pub fn spawn_worker(
                 let mut base_url: Option<String> = None;
                 let mut current_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
                 let mut current_working_dir: Option<String> = None;
+                let mut current_git_scope = GitDiffScopeUi::WorkingTree;
                 let mut current_model: Option<String> = None;
                 let mut current_model_key: Option<Value> = None;
                 let mut current_thinking = ThinkingLevelUi::Medium;
@@ -939,6 +1054,36 @@ pub fn spawn_worker(
                                         focus: true,
                                     });
                                 }
+                                WorkerEvent::WorkspaceDirChanged { path } => {
+                                    current_working_dir = Some(path.clone());
+                                    let path_ui = path.clone();
+                                    handle.update(move |s, _| {
+                                        s.active_directory = Some(path_ui.clone());
+                                        s.expanded_folders.insert(path_ui);
+                                        s.git_file_diffs.clear();
+                                    });
+                                    if let Some(ref url) = base_url {
+                                        let c = client.clone();
+                                        let u = url.clone();
+                                        let h = handle.clone();
+                                        let scope = current_git_scope;
+                                        tokio::spawn(async move {
+                                            refresh_git(&c, &u, Some(path.as_str()), scope, &h).await;
+                                        });
+                                    }
+                                }
+                                WorkerEvent::RefreshGitNow => {
+                                    if let Some(ref url) = base_url {
+                                        let c = client.clone();
+                                        let u = url.clone();
+                                        let wd = current_working_dir.clone();
+                                        let scope = current_git_scope;
+                                        let h = handle.clone();
+                                        tokio::spawn(async move {
+                                            refresh_git(&c, &u, wd.as_deref(), scope, &h).await;
+                                        });
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -951,6 +1096,7 @@ pub fn spawn_worker(
                                 &handle,
                                 &current_session_id,
                                 &current_working_dir,
+                                current_git_scope,
                                 &thread_cache,
                                 &sync_tx,
                                 &local_sse,
@@ -1371,9 +1517,10 @@ pub fn spawn_worker(
                             if let Some(wd) = current_working_dir.clone() {
                                 let c = client.clone();
                                 let u = url.clone();
+                                let scope = current_git_scope;
                                 let h = handle.clone();
                                 tokio::spawn(async move {
-                                    refresh_git(&c, &u, Some(wd.as_str()), &h).await;
+                                    refresh_git(&c, &u, Some(wd.as_str()), scope, &h).await;
                                 });
                             }
                             let sync_client = client.clone();
@@ -1948,9 +2095,10 @@ pub fn spawn_worker(
                             if let Some(wd) = current_working_dir.clone() {
                                 let c = client.clone();
                                 let u = url.clone();
+                                let scope = current_git_scope;
                                 let h = handle.clone();
                                 tokio::spawn(async move {
-                                    refresh_git(&c, &u, Some(wd.as_str()), &h).await;
+                                    refresh_git(&c, &u, Some(wd.as_str()), scope, &h).await;
                                 });
                             }
                             let sync_client = client.clone();
@@ -2021,6 +2169,7 @@ pub fn spawn_worker(
                                         &client,
                                         url,
                                         current_working_dir.as_deref(),
+                                        current_git_scope,
                                         &handle,
                                     )
                                     .await;
@@ -2057,9 +2206,10 @@ pub fn spawn_worker(
                             let c = client.clone();
                             let u = url.clone();
                             let wd = current_working_dir.clone();
+                            let scope = current_git_scope;
                             let h = handle.clone();
                             tokio::spawn(async move {
-                                refresh_git(&c, &u, wd.as_deref(), &h).await;
+                                refresh_git(&c, &u, wd.as_deref(), scope, &h).await;
                             });
                         }
                         UiCommand::SelectProject { project_id } => {
@@ -2070,8 +2220,14 @@ pub fn spawn_worker(
                                 s.active_directory = wd_ui;
                             });
                             refresh_sessions(&client, url, &handle).await;
-                            refresh_git(&client, url, current_working_dir.as_deref(), &handle)
-                                .await;
+                            refresh_git(
+                                &client,
+                                url,
+                                current_working_dir.as_deref(),
+                                current_git_scope,
+                                &handle,
+                            )
+                            .await;
                         }
                         UiCommand::CreateProject { name, root_path } => {
                             let req = CreateProjectRequest {
@@ -2102,6 +2258,7 @@ pub fn spawn_worker(
                                         &client,
                                         url,
                                         current_working_dir.as_deref(),
+                                        current_git_scope,
                                         &handle,
                                     )
                                     .await;
@@ -2193,6 +2350,7 @@ pub fn spawn_worker(
                             let sid = session_id.clone();
                             let tc = Arc::clone(&thread_cache);
                             let ev_tx = worker_ev_tx.clone();
+                            let scope = current_git_scope;
                             select_thread_task = Some(tokio::spawn(async move {
                                 let hydrated = hydrate_thread(
                                     &c,
@@ -2208,7 +2366,7 @@ pub fn spawn_worker(
                                     epoch,
                                     hydrated,
                                 });
-                                refresh_git(&c, &u, wd_for_git.as_deref(), &h).await;
+                                refresh_git(&c, &u, wd_for_git.as_deref(), scope, &h).await;
                             }));
                         }
                         UiCommand::DeleteThread { session_id } => {
@@ -2267,9 +2425,10 @@ pub fn spawn_worker(
                             let c = client.clone();
                             let u = url.clone();
                             let wd = current_working_dir.clone();
+                            let scope = current_git_scope;
                             let h = handle.clone();
                             tokio::spawn(async move {
-                                refresh_git(&c, &u, wd.as_deref(), &h).await;
+                                refresh_git(&c, &u, wd.as_deref(), scope, &h).await;
                             });
                         }
                         UiCommand::SelectModel {
@@ -2775,18 +2934,401 @@ pub fn spawn_worker(
                             let c = client.clone();
                             let u = url.clone();
                             let wd = current_working_dir.clone();
+                            let scope = current_git_scope;
                             let h = handle.clone();
                             tokio::spawn(async move {
-                                refresh_git(&c, &u, wd.as_deref(), &h).await;
+                                refresh_git(&c, &u, wd.as_deref(), scope, &h).await;
+                            });
+                        }
+                        UiCommand::SetGitScope { scope } => {
+                            current_git_scope = scope;
+                            let c = client.clone();
+                            let u = url.clone();
+                            let wd = current_working_dir.clone();
+                            let h = handle.clone();
+                            tokio::spawn(async move {
+                                refresh_git(&c, &u, wd.as_deref(), scope, &h).await;
+                            });
+                        }
+                        UiCommand::SwitchWorkspaceDir { path } => {
+                            let cleaned = path.trim().to_string();
+                            if cleaned.is_empty() {
+                                continue;
+                            }
+                            current_working_dir = Some(cleaned.clone());
+                            let c = client.clone();
+                            let u = url.clone();
+                            let scope = current_git_scope;
+                            let h = handle.clone();
+                            tokio::spawn(async move {
+                                refresh_git(&c, &u, Some(cleaned.as_str()), scope, &h).await;
+                            });
+                        }
+                        UiCommand::InitGitRepo => {
+                            let c = client.clone();
+                            let u = url.clone();
+                            let wd = current_working_dir.clone();
+                            let scope = current_git_scope;
+                            let h = handle.clone();
+                            tokio::spawn(async move {
+                                let res = c
+                                    .post(format!("{u}/api/git/init"))
+                                    .json(&json!({
+                                        "path": wd,
+                                        "default_branch": "main",
+                                        "seed_gitignore": true,
+                                    }))
+                                    .send()
+                                    .await;
+                                match res {
+                                    Ok(resp) if resp.status().is_success() => {
+                                        let notice = resp
+                                            .json::<WireGitInitResponse>()
+                                            .await
+                                            .map(|r| {
+                                                if r.already_initialized {
+                                                    format!("Repository ready on {}", r.branch)
+                                                } else {
+                                                    format!("Initialized Git repository on {}", r.branch)
+                                                }
+                                            })
+                                            .unwrap_or_else(|_| "Initialized Git repository".to_string());
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = None;
+                                            s.git_notice = Some(notice);
+                                        });
+                                        refresh_git(&c, &u, wd.as_deref(), scope, &h).await;
+                                    }
+                                    Ok(resp) => {
+                                        let err = extract_error_body(resp).await;
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = Some(err);
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = Some(msg);
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        UiCommand::FetchGitRepo => {
+                            let c = client.clone();
+                            let u = url.clone();
+                            let wd = current_working_dir.clone();
+                            let scope = current_git_scope;
+                            let h = handle.clone();
+                            tokio::spawn(async move {
+                                let res = c
+                                    .post(format!("{u}/api/git/fetch"))
+                                    .json(&json!({ "path": wd }))
+                                    .send()
+                                    .await;
+                                match res {
+                                    Ok(resp) if resp.status().is_success() => {
+                                        let fetched = resp
+                                            .json::<WireGitFetchResponse>()
+                                            .await
+                                            .map(|r| r.fetched)
+                                            .unwrap_or(true);
+                                        let notice = if fetched {
+                                            "Synced remote refs.".to_string()
+                                        } else {
+                                            "No remote configured.".to_string()
+                                        };
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = None;
+                                            s.git_notice = Some(notice);
+                                        });
+                                        refresh_git(&c, &u, wd.as_deref(), scope, &h).await;
+                                    }
+                                    Ok(resp) => {
+                                        let err = extract_error_body(resp).await;
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = Some(err);
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = Some(msg);
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        UiCommand::DraftGitShipMessage => {
+                            let c = client.clone();
+                            let u = url.clone();
+                            let wd = current_working_dir.clone();
+                            let model = current_model.clone();
+                            let h = handle.clone();
+                            tokio::spawn(async move {
+                                let res = c
+                                    .post(format!("{u}/api/git/ship/message"))
+                                    .json(&json!({
+                                        "path": wd,
+                                        "model": model,
+                                    }))
+                                    .send()
+                                    .await;
+                                match res {
+                                    Ok(resp) if resp.status().is_success() => {
+                                        if let Ok(body) = resp.json::<WireGitShipMessageResponse>().await {
+                                            h.update(move |s, _| {
+                                                s.git_ship_drafting = false;
+                                                if s.git_ship_message.text.trim().is_empty()
+                                                    || !s.git_ship_busy
+                                                {
+                                                    s.git_ship_message = TextEdit::new(body.message);
+                                                }
+                                            });
+                                            return;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                h.update(|s, _| {
+                                    s.git_ship_drafting = false;
+                                });
+                            });
+                        }
+                        UiCommand::ShipGitChanges {
+                            message,
+                            mode_pr,
+                            cleanup_worktree,
+                        } => {
+                            let c = client.clone();
+                            let u = url.clone();
+                            let wd = current_working_dir.clone();
+                            let model = current_model.clone();
+                            let scope = current_git_scope;
+                            let h = handle.clone();
+                            let ev_tx = worker_ev_tx.clone();
+                            tokio::spawn(async move {
+                                let res = c
+                                    .post(format!("{u}/api/git/ship"))
+                                    .json(&json!({
+                                        "path": wd,
+                                        "message": message,
+                                        "mode": if mode_pr { "pull_request" } else { "direct_main" },
+                                        "cleanup_worktree": cleanup_worktree,
+                                        "model": model,
+                                    }))
+                                    .send()
+                                    .await;
+                                match res {
+                                    Ok(resp) if resp.status().is_success() => {
+                                        if let Ok(body) = resp.json::<WireGitShipResponse>().await {
+                                            let notice = match body.pr_url {
+                                                Some(ref pr) => format!("{} ({pr})", body.summary),
+                                                None => body.summary,
+                                            };
+                                            let next_dir = body.new_working_dir;
+                                            h.update(move |s, _| {
+                                                s.git_ship_busy = false;
+                                                s.git_ship_open = false;
+                                                s.git_ship_message = TextEdit::new("");
+                                                s.git_error = None;
+                                                s.git_notice = Some(notice);
+                                            });
+                                            if let Some(dir) = next_dir {
+                                                let _ = ev_tx.send(WorkerEvent::WorkspaceDirChanged {
+                                                    path: dir,
+                                                });
+                                            } else {
+                                                refresh_git(&c, &u, wd.as_deref(), scope, &h).await;
+                                            }
+                                        } else {
+                                            h.update(|s, _| {
+                                                s.git_ship_busy = false;
+                                                s.git_ship_open = false;
+                                                s.git_notice = Some("Shipped changes.".to_string());
+                                            });
+                                            refresh_git(&c, &u, wd.as_deref(), scope, &h).await;
+                                        }
+                                    }
+                                    Ok(resp) => {
+                                        let err = extract_error_body(resp).await;
+                                        h.update(move |s, _| {
+                                            s.git_ship_busy = false;
+                                            s.git_error = Some(err);
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        h.update(move |s, _| {
+                                            s.git_ship_busy = false;
+                                            s.git_error = Some(msg);
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        UiCommand::CheckoutGitBranch { branch } => {
+                            let c = client.clone();
+                            let u = url.clone();
+                            let wd = current_working_dir.clone();
+                            let scope = current_git_scope;
+                            let h = handle.clone();
+                            tokio::spawn(async move {
+                                let res = c
+                                    .post(format!("{u}/api/git/checkout"))
+                                    .json(&json!({
+                                        "branch": branch,
+                                        "path": wd,
+                                    }))
+                                    .send()
+                                    .await;
+                                match res {
+                                    Ok(resp) if resp.status().is_success() => {
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = None;
+                                            s.git_notice = Some(format!("Switched to {branch}"));
+                                        });
+                                        refresh_git(&c, &u, wd.as_deref(), scope, &h).await;
+                                    }
+                                    Ok(resp) => {
+                                        let err = extract_error_body(resp).await;
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = Some(err);
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = Some(msg);
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        UiCommand::CreateGitWorktree { name } => {
+                            let c = client.clone();
+                            let u = url.clone();
+                            let wd = current_working_dir.clone();
+                            let h = handle.clone();
+                            let ev_tx = worker_ev_tx.clone();
+                            tokio::spawn(async move {
+                                let res = c
+                                    .post(format!("{u}/api/git/worktrees"))
+                                    .json(&json!({
+                                        "name": name,
+                                        "path": wd,
+                                    }))
+                                    .send()
+                                    .await;
+                                match res {
+                                    Ok(resp) if resp.status().is_success() => {
+                                        if let Ok(body) =
+                                            resp.json::<WireGitCreateWorktreeResponse>().await
+                                        {
+                                            let notice =
+                                                format!("Created worktree {}", body.branch);
+                                            h.update(move |s, _| {
+                                                s.git_busy = false;
+                                                s.git_switcher_open = false;
+                                                s.git_new_worktree_input = TextEdit::new("");
+                                                s.git_error = None;
+                                                s.git_notice = Some(notice);
+                                            });
+                                            let _ = ev_tx.send(WorkerEvent::WorkspaceDirChanged {
+                                                path: body.worktree_path,
+                                            });
+                                        } else {
+                                            h.update(|s, _| s.git_busy = false);
+                                        }
+                                    }
+                                    Ok(resp) => {
+                                        let err = extract_error_body(resp).await;
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = Some(err);
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = Some(msg);
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        UiCommand::RemoveGitWorktree { worktree_path } => {
+                            let c = client.clone();
+                            let u = url.clone();
+                            let wd = current_working_dir.clone();
+                            let scope = current_git_scope;
+                            let h = handle.clone();
+                            tokio::spawn(async move {
+                                let res = c
+                                    .delete(format!("{u}/api/git/worktrees"))
+                                    .json(&json!({
+                                        "worktree_path": worktree_path,
+                                        "path": wd,
+                                        "delete_branch": true,
+                                        "force": false,
+                                    }))
+                                    .send()
+                                    .await;
+                                match res {
+                                    Ok(resp) if resp.status().is_success() => {
+                                        let removed = resp
+                                            .json::<WireGitRemoveWorktreeResponse>()
+                                            .await
+                                            .map(|r| r.removed_path)
+                                            .unwrap_or(worktree_path);
+                                        let name = removed
+                                            .trim_end_matches('/')
+                                            .rsplit('/')
+                                            .next()
+                                            .unwrap_or(&removed)
+                                            .to_string();
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = None;
+                                            s.git_notice = Some(format!("Removed worktree {name}"));
+                                        });
+                                        refresh_git(&c, &u, wd.as_deref(), scope, &h).await;
+                                    }
+                                    Ok(resp) => {
+                                        let err = extract_error_body(resp).await;
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = Some(err);
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        h.update(move |s, _| {
+                                            s.git_busy = false;
+                                            s.git_error = Some(msg);
+                                        });
+                                    }
+                                }
                             });
                         }
                         UiCommand::LoadGitDiff { file_path } => {
                             let c = client.clone();
                             let u = url.clone();
                             let wd = current_working_dir.clone();
+                            let scope = current_git_scope;
                             let h = handle.clone();
                             tokio::spawn(async move {
-                                load_git_diff(&c, &u, wd.as_deref(), &file_path, &h).await;
+                                load_git_diff(&c, &u, wd.as_deref(), &file_path, scope, &h).await;
                             });
                         }
                         UiCommand::RefreshArtifacts => {
@@ -3549,23 +4091,44 @@ async fn refresh_git(
     client: &reqwest::Client,
     base_url: &str,
     path: Option<&str>,
+    scope: GitDiffScopeUi,
     handle: &AppHandle<MitsuroUiState>,
 ) {
     let mut status_req = client.get(format!("{base_url}/api/git/status"));
-    let mut changes_req = client.get(format!("{base_url}/api/git/changes"));
+    let mut changes_req = client
+        .get(format!("{base_url}/api/git/changes"))
+        .query(&[("scope", scope.as_wire_str())]);
     if let Some(p) = path {
         status_req = status_req.query(&[("path", p)]);
         changes_req = changes_req.query(&[("path", p)]);
     }
 
     let (status_res, changes_res) = tokio::join!(status_req.send(), changes_req.send());
-    let mut view = GitStatusView::default();
+    let mut view = GitStatusView {
+        scope,
+        ..GitStatusView::default()
+    };
 
     if let Ok(resp) = status_res {
         if resp.status().is_success() {
             if let Ok(st) = resp.json::<WireGitStatus>().await {
                 view.in_repo = st.in_repo;
+                view.repo_root = st.repo_root;
+                view.main_repo_root = st.main_repo_root;
                 view.branch = st.branch;
+                view.default_branch = st.default_branch;
+                view.upstream = st.upstream;
+                view.has_remote = st.has_remote;
+                view.is_unborn_head = st.is_unborn_head;
+                view.is_linked_worktree = st.is_linked_worktree;
+                view.pr_number = st.pr_number;
+                view.ahead = st.ahead;
+                view.behind = st.behind;
+                view.staged = st.staged;
+                view.modified = st.modified;
+                view.untracked = st.untracked;
+                view.conflicted = st.conflicted;
+                view.total_changes = st.total_changes;
             }
         }
     }
@@ -3574,6 +4137,7 @@ async fn refresh_git(
         if resp.status().is_success() {
             if let Ok(ch) = resp.json::<WireGitChanges>().await {
                 view.in_repo |= ch.in_repo;
+                view.base_ref = ch.base_ref;
                 view.files = ch
                     .files
                     .into_iter()
@@ -3588,8 +4152,53 @@ async fn refresh_git(
         }
     }
 
+    if view.in_repo {
+        let mut br_req = client.get(format!("{base_url}/api/git/branches"));
+        let mut wt_req = client.get(format!("{base_url}/api/git/worktrees"));
+        if let Some(p) = path {
+            br_req = br_req.query(&[("path", p)]);
+            wt_req = wt_req.query(&[("path", p)]);
+        }
+        let (br_res, wt_res) = tokio::join!(br_req.send(), wt_req.send());
+        if let Ok(resp) = br_res {
+            if resp.status().is_success() {
+                if let Ok(brs) = resp.json::<WireGitBranchesResponse>().await {
+                    view.branches = brs
+                        .branches
+                        .into_iter()
+                        .map(|b| GitBranchView {
+                            name: b.name,
+                            is_current: b.is_current,
+                            upstream: b.upstream,
+                            is_remote: b.is_remote,
+                            checked_out_worktree: b.checked_out_worktree,
+                        })
+                        .collect();
+                }
+            }
+        }
+        if let Ok(resp) = wt_res {
+            if resp.status().is_success() {
+                if let Ok(wts) = resp.json::<WireGitWorktreesResponse>().await {
+                    view.worktrees = wts
+                        .worktrees
+                        .into_iter()
+                        .map(|w| GitWorktreeView {
+                            path: w.path,
+                            branch: w.branch,
+                            head: w.head,
+                            is_current: w.is_current,
+                            is_main: w.is_main,
+                        })
+                        .collect();
+                }
+            }
+        }
+    }
+
     let first_file = view.files.first().map(|f| f.path.clone());
     handle.update(move |s, _| {
+        s.git_file_diffs.clear();
         let keep_sel = s
             .selected_diff_file
             .as_deref()
@@ -3597,6 +4206,7 @@ async fn refresh_git(
         if !keep_sel {
             s.selected_diff_file = first_file;
         }
+        s.git_scope = view.scope;
         s.git = view;
     });
 }
@@ -3606,11 +4216,12 @@ async fn load_git_diff(
     base_url: &str,
     path: Option<&str>,
     file_path: &str,
+    scope: GitDiffScopeUi,
     handle: &AppHandle<MitsuroUiState>,
 ) {
     let mut req = client
         .get(format!("{base_url}/api/git/diff"))
-        .query(&[("file", file_path)]);
+        .query(&[("file", file_path), ("scope", scope.as_wire_str())]);
     if let Some(p) = path {
         req = req.query(&[("path", p)]);
     }
@@ -5067,6 +5678,7 @@ async fn consume_chat_sse_stream(
     if let Some(ref sid) = active_sid {
         refresh_queue(client, base_url, sid, selected.app()).await;
     }
+    let _ = worker_ev_tx.send(WorkerEvent::RefreshGitNow);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5078,6 +5690,7 @@ async fn handle_sync_server_message(
     handle: &AppHandle<MitsuroUiState>,
     current_session_id: &Arc<Mutex<Option<String>>>,
     current_working_dir: &Option<String>,
+    current_git_scope: GitDiffScopeUi,
     thread_cache: &Arc<Mutex<ThreadCache>>,
     sync_tx: &mpsc::UnboundedSender<SyncCommand>,
     local_sse: &LocalSseTracker,
@@ -5315,6 +5928,17 @@ async fn handle_sync_server_message(
                     s.finish_stream();
                 }
             });
+            if is_idle {
+                if let Some(url) = base_url {
+                    let c = client.clone();
+                    let u = url.to_string();
+                    let wd = current_working_dir.clone();
+                    let h = handle.clone();
+                    tokio::spawn(async move {
+                        refresh_git(&c, &u, wd.as_deref(), current_git_scope, &h).await;
+                    });
+                }
+            }
         }
         SyncServerMessage::QueueUpdated { session_id, items } => {
             Selected::session(handle, &session_id).update(move |s, _| {
@@ -5346,6 +5970,17 @@ async fn handle_sync_server_message(
             handle.update(move |s, _| {
                 s.remove_thread_summary(&session_id);
             });
+        }
+        SyncServerMessage::GitChanged { .. } => {
+            if let Some(url) = base_url {
+                let c = client.clone();
+                let u = url.to_string();
+                let wd = current_working_dir.clone();
+                let h = handle.clone();
+                tokio::spawn(async move {
+                    refresh_git(&c, &u, wd.as_deref(), current_git_scope, &h).await;
+                });
+            }
         }
         SyncServerMessage::DraftAck { .. }
         | SyncServerMessage::ActiveContextChanged { .. }

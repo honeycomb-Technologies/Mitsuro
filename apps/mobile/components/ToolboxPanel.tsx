@@ -190,6 +190,7 @@ interface ToolboxPanelProps {
   onTabChange: (tab: number) => void;
   sessionType: SessionType;
   projectDirectory?: string | null;
+  activeModel?: string | null;
   onOpenSettings?: () => void;
   onOpenHiveRun?: (sessionId: string) => void;
   onOpenProject?: (projectDir: string, targetBranch?: string | null) => void;
@@ -210,8 +211,10 @@ export const ToolboxPanel = memo(function ToolboxPanel({
   onTabChange,
   sessionType,
   projectDirectory,
+  activeModel,
   onOpenSettings,
   onOpenHiveRun,
+  onOpenProject,
   variant,
   dockWidth,
   hideTabRail = false,
@@ -378,6 +381,8 @@ export const ToolboxPanel = memo(function ToolboxPanel({
             <ToolboxChanges
               visible
               projectDirectory={projectDirectory}
+              activeModel={activeModel}
+              onChangeProjectDirectory={onOpenProject}
               hideTitle={isDock && hideTabRail}
             />
           </View>

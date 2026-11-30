@@ -231,6 +231,33 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     useWorkspaceStore((state) => state.directory, activeMode) ?? null;
   const workspaceTargetBranch =
     useWorkspaceStore((state) => state.targetBranch, activeMode) ?? null;
+  const [liveGitBranch, setLiveGitBranch] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!client || !isConnected || !workspaceDirectory || activeMode !== "code") {
+      setLiveGitBranch(null);
+      return;
+    }
+    let cancelled = false;
+    const fetchLiveBranch = async () => {
+      try {
+        const st = await client.getGitStatus(workspaceDirectory);
+        if (!cancelled) {
+          setLiveGitBranch(st.in_repo ? (st.branch ?? "detached") : null);
+        }
+      } catch {
+        // Keep last known branch on transient error.
+      }
+    };
+    void fetchLiveBranch();
+    const unsub = stores.liveSync.subscribeGitChanged(() => {
+      void fetchLiveBranch();
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [activeMode, client, isConnected, stores.liveSync, workspaceDirectory]);
   const [activeToolCallId, setActiveToolCallId] = useState<string | null>(null);
   const [activeSheet, setActiveSheet] = useState<MobileSheet>(null);
   const [desktopToolboxOpen, setDesktopToolboxOpen] = useState(false);
@@ -985,6 +1012,13 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
     },
     [handleOpenSessionById],
   );
+  const handleOpenChangesPanel = useCallback(() => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    if (activeMode !== "code") return;
+    setToolboxTab(2);
+    handleToolboxOpen();
+  }, [activeMode, handleToolboxOpen, setToolboxTab]);
+
   const handleOpenProject = useCallback(
     (path: string, branch?: string | null) => {
       void openProjectInCode(path, branch);
@@ -1142,7 +1176,8 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
         models={models}
         sessionType={sessionTypeForTab(activeTab)}
         workspaceDirectory={workspaceDirectory}
-        targetBranch={workspaceTargetBranch}
+        targetBranch={liveGitBranch ?? workspaceTargetBranch}
+        onWorkspacePress={activeMode === "code" ? handleOpenChangesPanel : undefined}
         tokenCount={tokenCount}
         onOverlayOpenChange={setBottomControlsOpen}
         screenActive={screenActive}
@@ -1249,6 +1284,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
                   onTabChange={setToolboxTab}
                   sessionType={activeMode}
                   projectDirectory={workspaceDirectory}
+                  activeModel={model}
                   onOpenSettings={() => router.navigate("/(tabs)/settings")}
                   onOpenHiveRun={(id) => void handleOpenSessionById(id)}
                   onOpenProject={(path, branch) =>
@@ -1269,6 +1305,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
               onTabChange={setToolboxTab}
               sessionType={activeMode}
               projectDirectory={workspaceDirectory}
+              activeModel={model}
               onOpenSettings={() => {
                 setActiveSheet(null);
                 router.navigate("/(tabs)/settings");
@@ -1396,6 +1433,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
                 onTabChange={setToolboxTab}
                 sessionType={activeMode}
                 projectDirectory={workspaceDirectory}
+                activeModel={model}
                 onOpenSettings={handleOpenSettingsSheet}
                 onOpenHiveRun={handleOpenHiveRun}
                 onOpenProject={handleOpenProject}
@@ -1423,6 +1461,7 @@ function ChatScreenContent({ stores }: { stores: LoadedStores }) {
             onTabChange={setToolboxTab}
             sessionType={activeMode}
             projectDirectory={workspaceDirectory}
+            activeModel={model}
             onOpenSettings={handleOpenSettingsSheet}
             onOpenHiveRun={handleOpenHiveRun}
             onOpenProject={handleOpenProject}

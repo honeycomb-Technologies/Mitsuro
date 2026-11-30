@@ -24,11 +24,13 @@ use rune_kit::{
 
 use crate::artifacts::{ArtifactKind, ArtifactOrigin, ArtifactRecord, ArtifactViewMode};
 use crate::brand::{
-    ICON_ARTIFACT, ICON_BACK, ICON_CLOCK, ICON_CLOSE, ICON_CODE, ICON_COPY, ICON_DIFF, ICON_EXPAND,
-    ICON_EXTERNAL, ICON_EYE, ICON_FILE, ICON_FORWARD, ICON_GIT, ICON_GLOBE, ICON_MEMORY,
-    ICON_MONITOR, ICON_PLAY, ICON_PLUS, ICON_REFRESH, ICON_SMARTPHONE, ICON_TASKS, ICON_TERMINAL,
+    ICON_ARTIFACT, ICON_BACK, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CLOCK,
+    ICON_CLOSE, ICON_CODE, ICON_COPY, ICON_DIFF, ICON_EXPAND, ICON_EXTERNAL, ICON_EYE, ICON_FILE,
+    ICON_FOLDER, ICON_FORWARD, ICON_GIT, ICON_GLOBE, ICON_MEMORY, ICON_MONITOR, ICON_PLAY,
+    ICON_PLUS, ICON_REFRESH, ICON_SEND, ICON_SKILLS, ICON_SMARTPHONE, ICON_TASKS, ICON_TERMINAL,
+    ICON_TRASH,
 };
-use crate::state::{InspectorTab, MitsuroUiState, UiCommand};
+use crate::state::{GitDiffScopeUi, InspectorTab, MitsuroUiState, UiCommand};
 use crate::terminal::{key_event_to_pty_bytes, paste_to_pty_bytes};
 use crate::tokens::{LayoutMetrics, MitsuroTokens};
 use crate::view::mitsuro_markdown_style;
@@ -184,29 +186,103 @@ fn workbench_tab(
 // 1. Changes (Git Diff Viewer)
 // ---------------------------------------------------------------------------
 
+fn basename(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+}
+
+fn short_status_badge(status: &str) -> &str {
+    match status.to_ascii_lowercase().as_str() {
+        "added" | "a" => "A",
+        "untracked" | "??" => "?",
+        "deleted" | "d" => "D",
+        "renamed" | "r" => "R",
+        "copied" | "c" => "C",
+        "modified" | "m" => "M",
+        _ => status,
+    }
+}
+
 fn build_changes_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
     let total_adds: usize = s.git.files.iter().map(|f| f.additions).sum();
     let total_dels: usize = s.git.files.iter().map(|f| f.deletions).sum();
+    let default_branch = s
+        .git
+        .default_branch
+        .clone()
+        .unwrap_or_else(|| "main".to_string());
+    let branch_label = if s.git.in_repo {
+        s.git
+            .branch
+            .clone()
+            .unwrap_or_else(|| "Detached HEAD".to_string())
+    } else {
+        "No git repository".to_string()
+    };
+
+    let mut branch_selector = row()
+        .key("git-branch-switcher-toggle")
+        .role("button")
+        .label("Toggle branch and worktree switcher")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .px(6.0)
+        .py(4.0)
+        .radius(8.0)
+        .center_y()
+        .hover(if s.git.in_repo {
+            k.c.hover
+        } else {
+            Color::TRANSPARENT
+        });
+    if s.git.in_repo {
+        branch_selector = branch_selector.hit().on_press(|s: &mut MitsuroUiState| {
+            s.git_switcher_open = !s.git_switcher_open;
+            if s.git_switcher_open {
+                s.emit(UiCommand::RefreshGit);
+            }
+        });
+    }
+    branch_selector = branch_selector
+        .child(icon(&ICON_GIT, 13.0).color(if s.git.is_linked_worktree {
+            m.pulse
+        } else {
+            m.brass
+        }))
+        .child(
+            text(branch_label)
+                .font(k.ty.text_small_medium)
+                .color(m.foreground)
+                .truncate(),
+        );
+    if s.git.is_linked_worktree {
+        branch_selector = branch_selector.child(
+            Badge::new("Worktree")
+                .variant(BadgeVariant::Accent)
+                .build(k),
+        );
+    }
+    if s.git.in_repo {
+        branch_selector = branch_selector.child(
+            icon(
+                if s.git_switcher_open {
+                    &ICON_CHEVRON_DOWN
+                } else {
+                    &ICON_CHEVRON_RIGHT
+                },
+                12.0,
+            )
+            .color(m.muted_foreground),
+        );
+    }
 
     let mut summary = row()
         .w_full()
-        .px(12.0)
-        .py(9.0)
-        .gap(8.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(6.0)
         .center_y()
-        .child(icon(&ICON_GIT, 13.0).color(m.brass))
-        .child(
-            text(
-                s.git
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| "No git repository".to_string()),
-            )
-            .font(k.ty.text_small_medium)
-            .color(m.foreground)
-            .truncate()
-            .grow(1.0),
-        );
+        .child(branch_selector);
 
     if total_adds > 0 || total_dels > 0 {
         summary = summary
@@ -222,6 +298,21 @@ fn build_changes_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
             );
     }
 
+    if s.git.in_repo && s.git.has_remote {
+        summary = summary.child(
+            Button::new("Fetch")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut MitsuroUiState| {
+                    s.git_busy = true;
+                    s.git_error = None;
+                    s.emit(UiCommand::FetchGitRepo);
+                })
+                .build(k)
+                .key("git-fetch-btn"),
+        );
+    }
+
     summary = summary.child(
         IconButton::new(&ICON_REFRESH)
             .label("Refresh git diff")
@@ -229,6 +320,7 @@ fn build_changes_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
             .control_size(ControlSize::Small)
             .on_press(|s: &mut MitsuroUiState| {
                 s.git_file_diffs.clear();
+                s.git_error = None;
                 s.emit(UiCommand::RefreshGit);
                 if let Some(sel) = s.selected_diff_file.clone() {
                     s.loading_diff_file = Some(sel.clone());
@@ -239,31 +331,547 @@ fn build_changes_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
             .key("diff-refresh-btn"),
     );
 
+    let mut top_stack = col()
+        .w_full()
+        .child(summary);
+
+    if s.git.in_repo {
+        let mut meta_parts: Vec<String> = vec![format!(
+            "{} file{}",
+            s.git.files.len(),
+            if s.git.files.len() == 1 { "" } else { "s" }
+        )];
+        if s.git.is_unborn_head {
+            meta_parts.push("initial commit pending".to_string());
+        } else {
+            if s.git.ahead > 0 {
+                meta_parts.push(format!("↑{} ahead", s.git.ahead));
+            }
+            if s.git.behind > 0 {
+                meta_parts.push(format!("↓{} behind", s.git.behind));
+            }
+            if !s.git.has_remote {
+                meta_parts.push("local only".to_string());
+            } else if s.git.ahead == 0 && s.git.behind == 0 && s.git.total_changes == 0 {
+                meta_parts.push("synced".to_string());
+            }
+        }
+        if s.git_scope == GitDiffScopeUi::Branch {
+            if let Some(ref base) = s.git.base_ref {
+                meta_parts.push(format!("vs {base}"));
+            }
+        }
+        top_stack = top_stack.child(
+            text(meta_parts.join(" · "))
+                .font(k.ty.small)
+                .color(m.muted_foreground)
+                .px(16.0)
+                .pb(6.0)
+                .truncate(),
+        );
+    }
+
+    if let Some(ref err) = s.git_error {
+        top_stack = top_stack.child(
+            row()
+                .key("git-error-banner")
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .gap(6.0)
+                .fill(m.error.alpha(0.14))
+                .child(
+                    text(err.clone())
+                        .font(k.ty.small)
+                        .color(m.error)
+                        .wrap()
+                        .grow(1.0),
+                ),
+        );
+    }
+
+    if let Some(ref notice) = s.git_notice {
+        top_stack = top_stack.child(
+            row()
+                .key("git-notice-banner")
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .gap(6.0)
+                .center_y()
+                .fill(m.success.alpha(0.14))
+                .child(icon(&ICON_CHECK, 12.0).color(m.success))
+                .child(
+                    text(notice.clone())
+                        .font(k.ty.small)
+                        .color(m.foreground)
+                        .wrap()
+                        .grow(1.0),
+                ),
+        );
+    }
+
     if !s.git.in_repo {
+        let mut empty_card = col()
+            .w_full()
+            .padding(16.0)
+            .gap(10.0)
+            .items_start()
+            .child(
+                text("This folder isn't a Git repository yet.")
+                    .font(k.ty.ui_medium)
+                    .color(m.foreground),
+            )
+            .child(
+                text("Initialize Git on main to track diffs, spin up isolated worktrees, and ship directly to main.")
+                    .font(k.ty.text_small)
+                    .color(m.muted_foreground)
+                    .wrap(),
+            );
+        if s.active_directory.is_some() {
+            empty_card = empty_card.child(
+                Button::new(if s.git_busy {
+                    "Initializing…"
+                } else {
+                    "Initialize Git (main)"
+                })
+                .icon(&ICON_GIT)
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut MitsuroUiState| {
+                    if !s.git_busy {
+                        s.git_busy = true;
+                        s.git_error = None;
+                        s.git_notice = None;
+                        s.emit(UiCommand::InitGitRepo);
+                    }
+                })
+                .build(k)
+                .key("git-init-repo-btn"),
+            );
+        }
         return col()
             .w_full()
             .h_full()
-            .child(summary)
+            .child(top_stack)
             .child(el().w_full().h(1.0).fill(m.border))
-            .child(
-                col().w_full().padding(16.0).child(
-                    text("Open a git repository folder to inspect working tree diffs.")
-                        .font(k.ty.text_small)
+            .child(empty_card);
+    }
+
+    // Expandable Branches & Worktrees switcher
+    if s.git_switcher_open {
+        let mut switcher = col()
+            .key("git-switcher-drawer")
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
+            .fill(m.surface_elevated);
+
+        switcher = switcher.child(
+            text("WORKTREES")
+                .font(TextStyle::new(k.ty.small.size - 1.0, 700.0))
+                .color(m.muted_foreground),
+        );
+
+        for wt in &s.git.worktrees {
+            let label = wt
+                .branch
+                .clone()
+                .unwrap_or_else(|| basename(&wt.path).to_string());
+            let wt_path = wt.path.clone();
+            let rm_path = wt.path.clone();
+            let sub = if wt.is_main {
+                "main workspace".to_string()
+            } else {
+                basename(&wt.path).to_string()
+            };
+            let mut wt_row = row()
+                .key(format!("git-wt-{}", wt.path))
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(7.0)
+                .gap(7.0)
+                .center_y()
+                .fill(if wt.is_current {
+                    m.pulse.alpha(0.16)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(k.c.hover);
+
+            let mut wt_btn = row()
+                .role("button")
+                .label(format!("Switch to worktree {label}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon(&ICON_FOLDER, 12.0).color(if wt.is_current {
+                    m.pulse
+                } else {
+                    m.muted_foreground
+                }))
+                .child(
+                    text(label)
+                        .font(k.ty.text_small_medium)
+                        .color(m.foreground)
+                        .truncate(),
+                )
+                .child(
+                    text(sub)
+                        .font(k.ty.small)
                         .color(m.muted_foreground)
-                        .wrap(),
+                        .truncate(),
+                );
+            if !wt.is_current {
+                wt_btn = wt_btn.hit().on_press(move |s: &mut MitsuroUiState| {
+                    s.git_switcher_open = false;
+                    s.active_directory = Some(wt_path.clone());
+                    s.git_file_diffs.clear();
+                    s.emit(UiCommand::SwitchWorkspaceDir {
+                        path: wt_path.clone(),
+                    });
+                });
+            }
+            wt_row = wt_row.child(wt_btn);
+            if wt.is_current {
+                wt_row = wt_row.child(icon(&ICON_CHECK, 12.0).color(m.pulse));
+            } else if !wt.is_main {
+                wt_row = wt_row.child(
+                    IconButton::new(&ICON_TRASH)
+                        .label("Remove worktree")
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut MitsuroUiState| {
+                            if !s.git_busy {
+                                s.git_busy = true;
+                                s.git_error = None;
+                                s.emit(UiCommand::RemoveGitWorktree {
+                                    worktree_path: rm_path.clone(),
+                                });
+                            }
+                        })
+                        .build(k)
+                        .key(format!("git-wt-rm-{}", wt.path)),
+                );
+            }
+            switcher = switcher.child(wt_row);
+        }
+
+        switcher = switcher.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .pt(2.0)
+                .child(
+                    el().grow(1.0).min_w(0.0).child(
+                        TextInput::new(&s.git_new_worktree_input)
+                            .placeholder("New worktree name…")
+                            .width(None)
+                            .on_edit(|s: &mut MitsuroUiState| &mut s.git_new_worktree_input)
+                            .on_submit(|s: &mut MitsuroUiState, _| s.submit_new_worktree())
+                            .build(k)
+                            .key("git-new-worktree-input"),
+                    ),
+                )
+                .child(
+                    Button::new("Worktree")
+                        .icon(&ICON_PLUS)
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut MitsuroUiState| s.submit_new_worktree())
+                        .build(k)
+                        .key("git-create-worktree-btn"),
                 ),
+        );
+
+        let local_branches: Vec<_> = s.git.branches.iter().filter(|b| !b.is_remote).take(10).collect();
+        if !local_branches.is_empty() {
+            switcher = switcher.child(
+                text("BRANCHES")
+                    .font(TextStyle::new(k.ty.small.size - 1.0, 700.0))
+                    .color(m.muted_foreground)
+                    .pt(4.0),
             );
+            for br in local_branches {
+                let br_name = br.name.clone();
+                let checked_wt = br.checked_out_worktree.clone();
+                let is_cur = br.is_current;
+                let mut br_row = row()
+                    .key(format!("git-br-{}", br.name))
+                    .role("button")
+                    .label(format!("Switch to branch {}", br.name))
+                    .w_full()
+                    .px(8.0)
+                    .py(4.5)
+                    .radius(7.0)
+                    .gap(6.0)
+                    .center_y()
+                    .fill(if is_cur {
+                        m.pulse.alpha(0.16)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(k.c.hover)
+                    .hit()
+                    .on_press(move |s: &mut MitsuroUiState| {
+                        s.git_switcher_open = false;
+                        if is_cur {
+                            return;
+                        }
+                        if let Some(ref wt_path) = checked_wt {
+                            s.active_directory = Some(wt_path.clone());
+                            s.git_file_diffs.clear();
+                            s.emit(UiCommand::SwitchWorkspaceDir {
+                                path: wt_path.clone(),
+                            });
+                        } else if !s.git_busy {
+                            s.git_busy = true;
+                            s.git_error = None;
+                            s.emit(UiCommand::CheckoutGitBranch {
+                                branch: br_name.clone(),
+                            });
+                        }
+                    })
+                    .child(icon(&ICON_GIT, 12.0).color(if is_cur {
+                        m.pulse
+                    } else {
+                        m.muted_foreground
+                    }))
+                    .child(
+                        text(br.name.clone())
+                            .font(k.ty.text_small)
+                            .color(m.foreground)
+                            .truncate()
+                            .grow(1.0),
+                    );
+                if br.checked_out_worktree.is_some() && !is_cur {
+                    br_row = br_row.child(
+                        text("open worktree →")
+                            .font(k.ty.small)
+                            .color(m.pulse),
+                    );
+                } else if is_cur {
+                    br_row = br_row.child(icon(&ICON_CHECK, 12.0).color(m.pulse));
+                }
+                switcher = switcher.child(br_row);
+            }
+        }
+
+        top_stack = top_stack
+            .child(el().w_full().h(1.0).fill(m.border))
+            .child(switcher);
+    }
+
+    // Scope toggle (Uncommitted | Branch) + Amp-style Ship button
+    let has_uncommitted = s.git.total_changes > 0;
+    let can_ship = has_uncommitted
+        || s.git.ahead > 0
+        || s.git.is_linked_worktree
+        || (!s.git.files.is_empty()
+            && s.git.branch.as_deref().is_some_and(|b| b != default_branch));
+
+    let mut controls = row()
+        .key("git-controls-bar")
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            Button::new("Uncommitted")
+                .variant(if s.git_scope == GitDiffScopeUi::WorkingTree {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::GhostMuted
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut MitsuroUiState| {
+                    s.set_git_scope(GitDiffScopeUi::WorkingTree);
+                })
+                .build(k)
+                .key("git-scope-working-tree"),
+        )
+        .child(
+            Button::new("Branch")
+                .variant(if s.git_scope == GitDiffScopeUi::Branch {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::GhostMuted
+                })
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut MitsuroUiState| {
+                    s.set_git_scope(GitDiffScopeUi::Branch);
+                })
+                .build(k)
+                .key("git-scope-branch"),
+        )
+        .child(spacer());
+
+    if can_ship {
+        controls = controls.child(
+            Button::new(if s.git_ship_open {
+                "Close Ship".to_string()
+            } else {
+                format!("Ship → {default_branch}")
+            })
+            .icon(&ICON_SEND)
+            .variant(if s.git_ship_open {
+                ButtonVariant::Neutral
+            } else {
+                ButtonVariant::Submit
+            })
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut MitsuroUiState| s.toggle_git_ship())
+            .build(k)
+            .key("git-ship-toggle-btn"),
+        );
+    }
+
+    top_stack = top_stack
+        .child(el().w_full().h(1.0).fill(m.border))
+        .child(controls);
+
+    // Inline Amp-style Ship composer
+    if s.git_ship_open && can_ship {
+        let mut ship_card = col()
+            .key("git-ship-panel")
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(8.0)
+            .fill(m.surface_elevated)
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        Button::new(format!("Direct to {default_branch}"))
+                            .variant(if !s.git_ship_mode_pr {
+                                ButtonVariant::Neutral
+                            } else {
+                                ButtonVariant::GhostMuted
+                            })
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut MitsuroUiState| {
+                                s.git_ship_mode_pr = false;
+                            })
+                            .build(k)
+                            .key("git-ship-mode-main"),
+                    )
+                    .child(
+                        Button::new("Open PR")
+                            .variant(if s.git_ship_mode_pr {
+                                ButtonVariant::Neutral
+                            } else {
+                                ButtonVariant::GhostMuted
+                            })
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut MitsuroUiState| {
+                                s.git_ship_mode_pr = true;
+                            })
+                            .build(k)
+                            .key("git-ship-mode-pr"),
+                    ),
+            );
+
+        if has_uncommitted {
+            ship_card = ship_card.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        el().grow(1.0).min_w(0.0).child(
+                            TextInput::new(&s.git_ship_message)
+                                .placeholder(if s.git_ship_drafting {
+                                    "Drafting commit message…"
+                                } else {
+                                    "Commit message (auto-generated if blank)"
+                                })
+                                .width(None)
+                                .on_edit(|s: &mut MitsuroUiState| &mut s.git_ship_message)
+                                .on_submit(|s: &mut MitsuroUiState, _| s.submit_git_ship())
+                                .build(k)
+                                .key("git-ship-message-input"),
+                        ),
+                    )
+                    .child(
+                        IconButton::new(&ICON_SKILLS)
+                            .label("Draft commit message with fast model")
+                            .variant(IconButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut MitsuroUiState| {
+                                if !s.git_ship_drafting && !s.git_ship_busy {
+                                    s.git_ship_drafting = true;
+                                    s.emit(UiCommand::DraftGitShipMessage);
+                                }
+                            })
+                            .build(k)
+                            .key("git-ship-draft-btn"),
+                    ),
+            );
+        }
+
+        if s.git.is_linked_worktree && !s.git_ship_mode_pr {
+            ship_card = ship_card.child(
+                text(format!(
+                    "Commits, fast-forwards onto {default_branch}, pushes, and removes this worktree."
+                ))
+                .font(k.ty.small)
+                .color(m.muted_foreground)
+                .wrap(),
+            );
+        }
+
+        let ship_cta = if s.git_ship_busy {
+            "Shipping…".to_string()
+        } else if s.git_ship_mode_pr {
+            "Commit, Push & Open PR".to_string()
+        } else if has_uncommitted {
+            format!("Commit & Ship to {default_branch}")
+        } else {
+            format!("Ship to {default_branch}")
+        };
+
+        ship_card = ship_card.child(
+            row().w_full().child(
+                Button::new(ship_cta)
+                    .icon(&ICON_SEND)
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut MitsuroUiState| s.submit_git_ship())
+                    .build(k)
+                    .key("git-ship-confirm-btn"),
+            ),
+        );
+
+        top_stack = top_stack
+            .child(el().w_full().h(1.0).fill(m.border))
+            .child(ship_card);
     }
 
     if s.git.files.is_empty() {
+        let empty_msg = if s.git_scope == GitDiffScopeUi::WorkingTree {
+            "Working tree is clean — all changes are committed.".to_string()
+        } else {
+            format!(
+                "No branch changes ahead of {}.",
+                s.git.base_ref.as_deref().unwrap_or(&default_branch)
+            )
+        };
         return col()
             .w_full()
             .h_full()
-            .child(summary)
+            .child(top_stack)
             .child(el().w_full().h(1.0).fill(m.border))
             .child(
                 col().w_full().padding(16.0).child(
-                    text("Working tree is clean — no uncommitted changes.")
+                    text(empty_msg)
                         .font(k.ty.text_small)
                         .color(m.muted_foreground)
                         .wrap(),
@@ -286,9 +894,9 @@ fn build_changes_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
             .rsplit_once('/')
             .map(|(dir, _)| dir.to_string())
             .unwrap_or_default();
-        let status_color = match f.status.as_str() {
-            "A" | "??" => m.success,
-            "D" => m.error,
+        let status_color = match f.status.to_ascii_lowercase().as_str() {
+            "added" | "untracked" | "a" | "??" => m.success,
+            "deleted" | "d" => m.error,
             _ => m.brass,
         };
         file_rows = file_rows.child(
@@ -313,7 +921,7 @@ fn build_changes_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
                     s.select_diff_file(&path_click);
                 })
                 .child(
-                    text(f.status.clone())
+                    text(short_status_badge(&f.status).to_string())
                         .font(TextStyle::new(k.ty.small.size, 650.0).mono())
                         .color(status_color),
                 )
@@ -519,7 +1127,7 @@ fn build_changes_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
     col()
         .w_full()
         .h_full()
-        .child(summary)
+        .child(top_stack)
         .child(el().w_full().h(1.0).fill(m.border))
         .child(
             col()

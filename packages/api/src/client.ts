@@ -30,7 +30,15 @@ import type {
 	EnqueueInputRequest,
 	GitBranchesResponse,
 	GitChangesResponse,
+	GitCreateWorktreeResponse,
+	GitDiffScope,
+	GitFetchResponse,
 	GitFileDiffResponse,
+	GitInitResponse,
+	GitRemoveWorktreeResponse,
+	GitShipMessageResponse,
+	GitShipRequest,
+	GitShipResponse,
 	GitStatusResponse,
 	GitWorktreesResponse,
 	McpServerResponse,
@@ -1064,17 +1072,25 @@ export class MitsuroClient {
 		return this.request(`/git/status${q}`);
 	}
 
-	async getGitChanges(path?: string): Promise<GitChangesResponse> {
-		const q = path ? `?path=${encodeURIComponent(path)}` : "";
-		return this.request(`/git/changes${q}`);
+	async getGitChanges(
+		path?: string,
+		scope: GitDiffScope = "working_tree",
+	): Promise<GitChangesResponse> {
+		const params = new URLSearchParams();
+		if (path) params.set("path", path);
+		if (scope) params.set("scope", scope);
+		const q = params.toString();
+		return this.request(`/git/changes${q ? `?${q}` : ""}`);
 	}
 
 	async getGitFileDiff(
 		file: string,
 		path?: string,
+		scope: GitDiffScope = "working_tree",
 	): Promise<GitFileDiffResponse> {
 		const params = new URLSearchParams({ file });
 		if (path) params.set("path", path);
+		if (scope) params.set("scope", scope);
 		return this.request(`/git/diff?${params}`);
 	}
 
@@ -1101,6 +1117,80 @@ export class MitsuroClient {
 				path: path ?? undefined,
 				create: create ?? undefined,
 				start_point: startPoint ?? undefined,
+			}),
+		});
+	}
+
+	async initGitRepo(
+		path?: string,
+		defaultBranch = "main",
+		seedGitignore = true,
+	): Promise<GitInitResponse> {
+		return this.request("/git/init", {
+			method: "POST",
+			body: JSON.stringify({
+				path: path ?? undefined,
+				default_branch: defaultBranch,
+				seed_gitignore: seedGitignore,
+			}),
+		});
+	}
+
+	async fetchGitRepo(path?: string): Promise<GitFetchResponse> {
+		return this.request("/git/fetch", {
+			method: "POST",
+			body: JSON.stringify({ path: path ?? undefined }),
+		});
+	}
+
+	async draftGitShipMessage(
+		path?: string,
+		model?: string,
+	): Promise<GitShipMessageResponse> {
+		return this.request("/git/ship/message", {
+			method: "POST",
+			body: JSON.stringify({
+				path: path ?? undefined,
+				model: model ?? undefined,
+			}),
+		});
+	}
+
+	async shipGitChanges(req: GitShipRequest): Promise<GitShipResponse> {
+		return this.request("/git/ship", {
+			method: "POST",
+			body: JSON.stringify(req),
+		});
+	}
+
+	async createGitWorktree(
+		name: string,
+		path?: string,
+		baseRef?: string,
+	): Promise<GitCreateWorktreeResponse> {
+		return this.request("/git/worktrees", {
+			method: "POST",
+			body: JSON.stringify({
+				name,
+				path: path ?? undefined,
+				base_ref: baseRef ?? undefined,
+			}),
+		});
+	}
+
+	async removeGitWorktree(
+		worktreePath: string,
+		path?: string,
+		deleteBranch = true,
+		force = false,
+	): Promise<GitRemoveWorktreeResponse> {
+		return this.request("/git/worktrees", {
+			method: "DELETE",
+			body: JSON.stringify({
+				worktree_path: worktreePath,
+				path: path ?? undefined,
+				delete_branch: deleteBranch,
+				force,
 			}),
 		});
 	}

@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Folder, GitBranch } from 'lucide-react-native';
 import Svg, { Circle } from 'react-native-svg';
 
@@ -19,6 +19,7 @@ export interface ChatBarMetaRowProps {
   thinkingColor?: string;
   mutedForeground: string;
   workspaceContext: { hasBranch: boolean; label: string } | null;
+  onWorkspacePress?: () => void;
   currentModelLabel: string;
   thinkingLabel: string;
   remoteTypist?: string | null;
@@ -38,6 +39,7 @@ function ChatBarMetaRowComponent({
   thinkingColor,
   mutedForeground,
   workspaceContext,
+  onWorkspacePress,
   currentModelLabel,
   thinkingLabel,
   remoteTypist,
@@ -55,11 +57,14 @@ function ChatBarMetaRowComponent({
     : null;
   return (
     <View
-      pointerEvents="none"
+      pointerEvents={onWorkspacePress && workspaceContext && !remoteTypist ? 'box-none' : 'none'}
       style={[styles.metaRow, !isDesktop && styles.metaRowMobile]}
     >
       {isDesktop || workspaceContext || remoteTypist ? (
-        <View style={styles.metaLeft}>
+        <View
+          pointerEvents={onWorkspacePress && workspaceContext && !remoteTypist ? 'box-none' : 'none'}
+          style={styles.metaLeft}
+        >
           {isDesktop ? (
             <View style={styles.gaugeRing}>
               <Svg width={GAUGE_SIZE} height={GAUGE_SIZE}>
@@ -110,23 +115,50 @@ function ChatBarMetaRowComponent({
               </Text>
             </View>
           ) : workspaceContext ? (
-            <View style={[styles.metaWorkspace, chipStyle && styles.metaChip, chipStyle]}>
-              {workspaceContext.hasBranch ? (
-                <GitBranch size={12} color={accentColor} strokeWidth={1.9} />
-              ) : (
-                <Folder size={12} color={accentColor} strokeWidth={1.9} />
-              )}
-              <Text
-                style={[styles.metaWorkspaceText, { color: mutedForeground }]}
-                numberOfLines={1}
+            onWorkspacePress ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Git and changes for ${workspaceContext.label}`}
+                hitSlop={6}
+                onPress={onWorkspacePress}
+                style={({ pressed }) => [
+                  styles.metaWorkspace,
+                  chipStyle && styles.metaChip,
+                  chipStyle,
+                  pressed && { opacity: 0.72 },
+                ]}
               >
-                {workspaceContext.label}
-              </Text>
-            </View>
+                {workspaceContext.hasBranch ? (
+                  <GitBranch size={12} color={accentColor} strokeWidth={1.9} />
+                ) : (
+                  <Folder size={12} color={accentColor} strokeWidth={1.9} />
+                )}
+                <Text
+                  style={[styles.metaWorkspaceText, { color: mutedForeground }]}
+                  numberOfLines={1}
+                >
+                  {workspaceContext.label}
+                </Text>
+              </Pressable>
+            ) : (
+              <View style={[styles.metaWorkspace, chipStyle && styles.metaChip, chipStyle]}>
+                {workspaceContext.hasBranch ? (
+                  <GitBranch size={12} color={accentColor} strokeWidth={1.9} />
+                ) : (
+                  <Folder size={12} color={accentColor} strokeWidth={1.9} />
+                )}
+                <Text
+                  style={[styles.metaWorkspaceText, { color: mutedForeground }]}
+                  numberOfLines={1}
+                >
+                  {workspaceContext.label}
+                </Text>
+              </View>
+            )
           ) : null}
         </View>
       ) : null}
-      <View style={styles.metaRight}>
+      <View pointerEvents="none" style={styles.metaRight}>
         <View style={[styles.metaRightChip, chipStyle && styles.metaChip, chipStyle]}>
           <Text
             style={[styles.metaModel, { color: modelColor }]}

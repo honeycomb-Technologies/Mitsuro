@@ -63,6 +63,7 @@ import type {
 } from "@mitsuro/api";
 
 import { useThemeContext } from "../../hooks/useTheme";
+import { useLiveSync } from "../../hooks/useStores";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { SessionListSkeleton } from "../ui/Skeleton";
 import { useConnection } from "../../hooks/useConnection";
@@ -499,6 +500,7 @@ const SessionDrawerRow = memo(function SessionDrawerRow({
 interface ProjectGroupRowProps {
   group: CodeProjectThreadGroup;
   expanded: boolean;
+  activity: ProjectActivity | null | undefined;
   colors: ThemePalette;
   openSwipeableRef: MutableRefObject<SwipeableMethods | null>;
   lastSwipeOpenedAtRef: MutableRefObject<number>;
@@ -520,6 +522,7 @@ interface ProjectGroupRowProps {
 const ProjectGroupRow = memo(function ProjectGroupRow({
   group,
   expanded,
+  activity,
   colors: t,
   openSwipeableRef,
   lastSwipeOpenedAtRef,
@@ -655,6 +658,14 @@ const ProjectGroupRow = memo(function ProjectGroupRow({
           >
             {label}
           </Text>
+          {activity?.branch ? (
+            <Text
+              numberOfLines={1}
+              style={[styles.dirBranchBadge, { color: t.mutedForeground, borderColor: t.border }]}
+            >
+              {activity.branch}
+            </Text>
+          ) : null}
           {pinned
             ? <Pin size={14} color={t.warning} strokeWidth={2.2} />
             : null}
@@ -813,6 +824,7 @@ function SessionDrawerContent({
 }: SessionDrawerProps) {
   const { theme } = useThemeContext();
   const { client, status } = useConnection();
+  const liveSync = useLiveSync();
   const { height: windowHeight } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const t = theme.colors;
@@ -842,7 +854,25 @@ function SessionDrawerContent({
   const [projectActivity, setProjectActivity] = useState<
     Record<string, ProjectActivity | null>
   >(readSnapshotProjectActivity);
+  const [gitRefreshVersion, setGitRefreshVersion] = useState(0);
   const projectActivityInFlightRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!liveSync) return;
+    return liveSync.subscribeGitChanged((event) => {
+      const targetRoot = event.repo_root?.trim();
+      if (targetRoot) {
+        for (const key of Array.from(projectActivityStore.keys())) {
+          if (key === targetRoot || key.startsWith(`${targetRoot}/`) || targetRoot.startsWith(`${key}/`)) {
+            projectActivityStore.delete(key);
+          }
+        }
+      } else {
+        projectActivityStore.clear();
+      }
+      setGitRefreshVersion((v) => v + 1);
+    });
+  }, [liveSync]);
   const openSwipeableRef = useRef<SwipeableMethods | null>(null);
   const lastSwipeOpenedAtRef = useRef(0);
   const lastAutoExpandedCodeSessionRef = useRef<string | null>(null);
@@ -1233,6 +1263,7 @@ function SessionDrawerContent({
     codeGroups,
     codeView,
     expandedDirs,
+    gitRefreshVersion,
     isOpen,
     recentCodeSessions,
   ]);
@@ -1876,6 +1907,7 @@ function SessionDrawerContent({
         <ProjectGroupRow
           group={item.group}
           expanded={expandedDirs.has(item.group.directory)}
+          activity={projectActivity[item.group.directory]}
           colors={t}
           openSwipeableRef={openSwipeableRef}
           lastSwipeOpenedAtRef={lastSwipeOpenedAtRef}
@@ -1896,6 +1928,7 @@ function SessionDrawerContent({
       handleRunProjectPinChange,
       handleToggleDir,
       onNewSessionWithDir,
+      projectActivity,
       renderArchiveListItem,
       renderSession,
       t,
@@ -2609,6 +2642,15 @@ const styles = StyleSheet.create({
     minWidth: 0,
     fontSize: 15.5,
     fontWeight: "700",
+  },
+  dirBranchBadge: {
+    maxWidth: 88,
+    fontSize: 11,
+    fontWeight: "600",
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   dayHeader: {
     minHeight: 42,

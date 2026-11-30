@@ -1276,15 +1276,26 @@ export interface StreamCallbacks {
 // Git Types
 // ============================================================================
 
+export type GitDiffScope = "working_tree" | "branch";
+
+export type GitShipMode = "direct_main" | "pull_request";
+
 export interface GitStatusResponse {
   in_repo: boolean;
   repo_root: string | null;
+  main_repo_root?: string | null;
   branch: string | null;
+  default_branch?: string | null;
   head: string | null;
   upstream: string | null;
+  has_remote?: boolean;
+  is_unborn_head?: boolean;
+  is_linked_worktree?: boolean;
   branch_files: number;
   branch_additions: number;
   branch_deletions: number;
+  worktree_additions?: number;
+  worktree_deletions?: number;
   pr_number: number | null;
   ahead: number;
   behind: number;
@@ -1305,6 +1316,8 @@ export interface GitChangedFile {
 export interface GitChangesResponse {
   in_repo: boolean;
   repo_root: string | null;
+  scope?: GitDiffScope;
+  base_ref?: string | null;
   files: GitChangedFile[];
   truncated?: boolean;
 }
@@ -1321,6 +1334,7 @@ export interface GitBranch {
   is_current: boolean;
   upstream: string | null;
   is_remote: boolean;
+  checked_out_worktree?: string | null;
 }
 
 export interface GitBranchesResponse {
@@ -1333,11 +1347,68 @@ export interface GitWorktree {
   branch: string | null;
   head: string | null;
   is_current: boolean;
+  is_main?: boolean;
 }
 
 export interface GitWorktreesResponse {
   repo_root: string;
   worktrees: GitWorktree[];
+}
+
+export interface GitInitResponse {
+  repo_root: string;
+  branch: string;
+  already_initialized: boolean;
+  created_gitignore: boolean;
+  status: GitStatusResponse;
+}
+
+export interface GitFetchResponse {
+  fetched: boolean;
+  status: GitStatusResponse;
+}
+
+export interface GitShipMessageResponse {
+  message: string;
+  generated_by_model: boolean;
+}
+
+export interface GitShipRequest {
+  path?: string;
+  message?: string;
+  mode?: GitShipMode;
+  cleanup_worktree?: boolean;
+  files?: string[];
+  model?: string;
+}
+
+export interface GitShipResponse {
+  commit_sha: string | null;
+  commit_message: string | null;
+  branch: string;
+  mode: GitShipMode;
+  pushed: boolean;
+  remote_ref: string | null;
+  integrated_into_main: boolean;
+  removed_worktree: string | null;
+  new_working_dir: string | null;
+  pr_url: string | null;
+  pr_number: number | null;
+  summary: string;
+  status: GitStatusResponse;
+}
+
+export interface GitCreateWorktreeResponse {
+  repo_root: string;
+  worktree_path: string;
+  branch: string;
+  base_ref: string;
+}
+
+export interface GitRemoveWorktreeResponse {
+  main_repo_root: string;
+  removed_path: string;
+  deleted_branch: string | null;
 }
 
 // ============================================================================
@@ -2131,6 +2202,12 @@ export type SyncServerMessage =
       session_id: string;
       working_dir?: string | null;
       surface?: string | null;
+    }
+  | {
+      type: "git_changed";
+      repo_root: string;
+      branch?: string | null;
+      reason?: string | null;
     }
   | {
       type: "pong";

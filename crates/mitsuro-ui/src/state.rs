@@ -144,6 +144,29 @@ pub enum UiCommand {
     },
     RefreshSkills,
     RefreshGit,
+    SetGitScope {
+        scope: GitDiffScopeUi,
+    },
+    InitGitRepo,
+    FetchGitRepo,
+    DraftGitShipMessage,
+    ShipGitChanges {
+        message: Option<String>,
+        mode_pr: bool,
+        cleanup_worktree: bool,
+    },
+    CheckoutGitBranch {
+        branch: String,
+    },
+    CreateGitWorktree {
+        name: String,
+    },
+    RemoveGitWorktree {
+        worktree_path: String,
+    },
+    SwitchWorkspaceDir {
+        path: String,
+    },
     LoadGitDiff {
         file_path: String,
     },
@@ -608,6 +631,40 @@ pub struct McpServerView {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitDiffScopeUi {
+    #[default]
+    WorkingTree,
+    Branch,
+}
+
+impl GitDiffScopeUi {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::WorkingTree => "working_tree",
+            Self::Branch => "branch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitBranchView {
+    pub name: String,
+    pub is_current: bool,
+    pub upstream: Option<String>,
+    pub is_remote: bool,
+    pub checked_out_worktree: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitWorktreeView {
+    pub path: String,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    pub is_current: bool,
+    pub is_main: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitChangedFileView {
     pub path: String,
@@ -619,8 +676,27 @@ pub struct GitChangedFileView {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitStatusView {
     pub in_repo: bool,
+    pub repo_root: Option<String>,
+    pub main_repo_root: Option<String>,
     pub branch: Option<String>,
+    pub default_branch: Option<String>,
+    pub upstream: Option<String>,
+    pub has_remote: bool,
+    pub is_unborn_head: bool,
+    pub is_linked_worktree: bool,
+    pub pr_number: Option<u64>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub staged: usize,
+    pub modified: usize,
+    pub untracked: usize,
+    pub conflicted: usize,
+    pub total_changes: usize,
+    pub scope: GitDiffScopeUi,
+    pub base_ref: Option<String>,
     pub files: Vec<GitChangedFileView>,
+    pub branches: Vec<GitBranchView>,
+    pub worktrees: Vec<GitWorktreeView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1070,6 +1146,17 @@ pub struct MitsuroUiState {
     pub ask_user_custom_inputs: BTreeMap<usize, TextEdit>,
     pub recovery_notice: Option<RecoveryNoticeView>,
     pub git: GitStatusView,
+    pub git_scope: GitDiffScopeUi,
+    pub git_ship_open: bool,
+    pub git_ship_message: TextEdit,
+    pub git_ship_mode_pr: bool,
+    pub git_ship_drafting: bool,
+    pub git_ship_busy: bool,
+    pub git_switcher_open: bool,
+    pub git_new_worktree_input: TextEdit,
+    pub git_busy: bool,
+    pub git_notice: Option<String>,
+    pub git_error: Option<String>,
     pub selected_diff_file: Option<String>,
     pub git_file_diffs: BTreeMap<String, GitFileDiffView>,
     pub loading_diff_file: Option<String>,
@@ -1233,6 +1320,17 @@ impl MitsuroUiState {
             ask_user_custom_inputs: BTreeMap::new(),
             recovery_notice: None,
             git: GitStatusView::default(),
+            git_scope: GitDiffScopeUi::WorkingTree,
+            git_ship_open: false,
+            git_ship_message: TextEdit::new(""),
+            git_ship_mode_pr: false,
+            git_ship_drafting: false,
+            git_ship_busy: false,
+            git_switcher_open: false,
+            git_new_worktree_input: TextEdit::new(""),
+            git_busy: false,
+            git_notice: None,
+            git_error: None,
             selected_diff_file: None,
             git_file_diffs: BTreeMap::new(),
             loading_diff_file: None,
@@ -1552,7 +1650,10 @@ impl MitsuroUiState {
         self.inspector_tab = tab;
         self.inspector.set_open(true);
         match tab {
-            InspectorTab::Changes => self.emit(UiCommand::RefreshGit),
+            InspectorTab::Changes => {
+                self.git_file_diffs.clear();
+                self.emit(UiCommand::RefreshGit);
+            }
             InspectorTab::Artifacts => self.emit(UiCommand::RefreshArtifacts),
             InspectorTab::Terminal => {
                 if self.terminal_tabs.is_empty() {
@@ -1834,6 +1935,66 @@ impl MitsuroUiState {
                 file_path: file_path.to_string(),
             });
         }
+    }
+
+    /// Switch git diff scope (`WorkingTree` vs `Branch`) and reload changes & diffs.
+    pub fn set_git_scope(&mut self, scope: GitDiffScopeUi) {
+        if self.git_scope == scope {
+            return;
+        }
+        self.git_scope = scope;
+        self.git.scope = scope;
+        self.git_file_diffs.clear();
+        self.selected_diff_file = None;
+        self.loading_diff_file = None;
+        self.emit(UiCommand::SetGitScope { scope });
+    }
+
+    /// Open or close the inline Amp-style Ship composer, auto-drafting a commit message on open.
+    pub fn toggle_git_ship(&mut self) {
+        self.git_error = None;
+        self.git_ship_open = !self.git_ship_open;
+        if self.git_ship_open
+            && self.git_ship_message.text.trim().is_empty()
+            && self.git.total_changes > 0
+            && !self.git_ship_drafting
+        {
+            self.git_ship_drafting = true;
+            self.emit(UiCommand::DraftGitShipMessage);
+        }
+    }
+
+    /// Submit a Ship request using the current commit message & mode.
+    pub fn submit_git_ship(&mut self) {
+        if self.git_ship_busy {
+            return;
+        }
+        let message = self.git_ship_message.text.trim().to_string();
+        let mode_pr = self.git_ship_mode_pr;
+        let cleanup_worktree = !mode_pr && self.git.is_linked_worktree;
+        self.git_ship_busy = true;
+        self.git_error = None;
+        self.git_notice = None;
+        self.emit(UiCommand::ShipGitChanges {
+            message: (!message.is_empty()).then_some(message),
+            mode_pr,
+            cleanup_worktree,
+        });
+    }
+
+    /// Create a new isolated linked worktree from `git_new_worktree_input`.
+    pub fn submit_new_worktree(&mut self) {
+        if self.git_busy {
+            return;
+        }
+        let name = self.git_new_worktree_input.text.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.git_busy = true;
+        self.git_error = None;
+        self.git_notice = None;
+        self.emit(UiCommand::CreateGitWorktree { name });
     }
 
     /// Execute the current workspace terminal command input.
@@ -3251,27 +3412,31 @@ impl MitsuroUiState {
         }];
         state.git = GitStatusView {
             in_repo: true,
-            branch: Some("rework".to_string()),
+            branch: Some("main".to_string()),
+            default_branch: Some("main".to_string()),
+            has_remote: true,
+            total_changes: 3,
             files: vec![
                 GitChangedFileView {
                     path: "crates/mitsuro-ui/src/view/composer.rs".to_string(),
-                    status: "M".to_string(),
+                    status: "modified".to_string(),
                     additions: 142,
                     deletions: 18,
                 },
                 GitChangedFileView {
                     path: "crates/mitsuro-ui/src/line_beam.rs".to_string(),
-                    status: "A".to_string(),
+                    status: "added".to_string(),
                     additions: 512,
                     deletions: 0,
                 },
                 GitChangedFileView {
                     path: "crates/mitsuro-ui/src/view/inspector.rs".to_string(),
-                    status: "M".to_string(),
+                    status: "modified".to_string(),
                     additions: 248,
                     deletions: 64,
                 },
             ],
+            ..GitStatusView::default()
         };
         state.selected_diff_file = Some("crates/mitsuro-ui/src/view/composer.rs".to_string());
         state.git_file_diffs.insert(

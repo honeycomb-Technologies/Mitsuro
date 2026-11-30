@@ -106,6 +106,7 @@ interface ChatBarProps {
   sessionType?: SessionType;
   workspaceDirectory?: string | null;
   targetBranch?: string | null;
+  onWorkspacePress?: () => void;
   tokenCount?: number;
   onOverlayOpenChange?: (open: boolean) => void;
   /** False when covered by Threads, Toolbox, or an unfocused tab. */
@@ -493,7 +494,7 @@ function ChatBarComponent(props: ChatBarProps) {
     permissionMode, onPermissionModeToggle,
     fastModeEnabled, fastModeSupported, onFastModeToggle,
     mode, onModeToggle, onModelSelect, model, modelKey, models,
-    sessionType, workspaceDirectory, targetBranch, tokenCount, onOverlayOpenChange,
+    sessionType, workspaceDirectory, targetBranch, onWorkspacePress, tokenCount, onOverlayOpenChange,
     screenActive = true, contentMaxWidth, minimalControls = false,
   } = props;
 
@@ -1738,6 +1739,7 @@ function ChatBarComponent(props: ChatBarProps) {
         thinkingColor={t.thinking}
         mutedForeground={t.mutedForeground}
         workspaceContext={workspaceContext}
+        onWorkspacePress={onWorkspacePress}
         currentModelLabel={currentModelLabel}
         thinkingLabel={thinkingLabel}
         remoteTypist={remoteTypist}

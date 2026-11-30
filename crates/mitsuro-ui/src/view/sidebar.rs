@@ -517,7 +517,10 @@ fn build_folder_group(
             s.toggle_folder(&toggle_key);
             if let Some(ref root) = toggle_root {
                 s.active_directory = Some(root.clone());
-                s.emit(UiCommand::RefreshGit);
+                s.git_file_diffs.clear();
+                s.git_notice = None;
+                s.git_error = None;
+                s.emit(UiCommand::SwitchWorkspaceDir { path: root.clone() });
             }
         })
         .child(icon(&ICON_FOLDER, 14.0).color(if is_active_folder {

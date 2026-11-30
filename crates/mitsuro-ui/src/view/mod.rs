@@ -365,12 +365,13 @@ fn build_top_strip(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, metrics: Layou
         );
     }
 
-    if let Some(ref branch) = s.git.branch {
-        let dirty_count = s.git.files.len();
+    if s.git.in_repo {
+        let branch_label = s.git.branch.as_deref().unwrap_or("Detached HEAD");
+        let dirty_count = s.git.total_changes.max(s.git.files.len());
         let mut branch_pill = row()
             .key("toolbar-branch-pill")
             .role("button")
-            .label(format!("Git branch: {branch}"))
+            .label(format!("Git branch: {branch_label}"))
             .h(28.0)
             .px(11.0)
             .radius(999.0)
@@ -382,9 +383,13 @@ fn build_top_strip(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, metrics: Layou
             .on_press(|s: &mut MitsuroUiState| {
                 s.open_workbench_tab(InspectorTab::Changes);
             })
-            .child(icon(&ICON_GIT, 13.0).color(m.brass))
+            .child(icon(&ICON_GIT, 13.0).color(if s.git.is_linked_worktree {
+                m.pulse
+            } else {
+                m.brass
+            }))
             .child(
-                text(branch.clone())
+                text(branch_label.to_string())
                     .font(k.ty.text_small_medium)
                     .color(m.foreground)
                     .max_w(200.0)
@@ -394,7 +399,14 @@ fn build_top_strip(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens, metrics: Layou
             branch_pill = branch_pill.child(
                 text(format!("· {dirty_count}"))
                     .font(TextStyle::new(k.ty.small.size, 600.0).mono())
-                    .color(m.muted_foreground),
+                    .color(m.brass),
+            );
+        }
+        if s.git.ahead > 0 {
+            branch_pill = branch_pill.child(
+                text(format!("↑{}", s.git.ahead))
+                    .font(TextStyle::new(k.ty.small.size, 600.0).mono())
+                    .color(m.pulse),
             );
         }
         strip = strip.child(branch_pill);
@@ -2787,5 +2799,74 @@ mod tests {
         rt.frame(0.064);
         assert!(rt.state.active_subagent.is_none());
         assert!(rt.find("main-workspace").is_some());
+    }
+
+    #[test]
+    fn git_changes_ship_scope_toggle_and_init_repo_work_end_to_end() {
+        // 1. Non-repo folder shows 1-click Initialize Git (main) button.
+        let mut init_state = MitsuroUiState::new();
+        init_state.active_directory = Some("/tmp/new-project".to_string());
+        init_state.inspector_tab = InspectorTab::Changes;
+        init_state.inspector.set_open(true);
+        let mut init_rt = Runtime::new(init_state, view, (1360.0, 960.0), Env::new(true, 2.0));
+        init_rt.frame(0.0);
+        let (ix, iy) = init_rt
+            .find("git-init-repo-btn")
+            .expect("Initialize Git button should render when not in a repo");
+        init_rt.pointer_down(ix, iy);
+        init_rt.pointer_up(ix, iy);
+        init_rt.frame(0.016);
+        assert!(init_rt.state.pending_commands.contains(&UiCommand::InitGitRepo));
+
+        // 2. Repo with uncommitted changes renders scope toggle, Ship panel, and submits direct-to-main ship.
+        let mut state = MitsuroUiState::demo(false);
+        state.inspector_tab = InspectorTab::Changes;
+        state.inspector.set_open(true);
+        state.pending_commands.clear();
+        let mut rt = Runtime::new(state, view, (1360.0, 960.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        let (bx, by) = rt
+            .find("git-scope-branch")
+            .expect("Branch scope toggle button");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.016);
+        assert!(rt.state.pending_commands.contains(&UiCommand::SetGitScope {
+            scope: crate::state::GitDiffScopeUi::Branch,
+        }));
+
+        let (sx, sy) = rt
+            .find("git-ship-toggle-btn")
+            .expect("Ship toggle button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.032);
+        rt.frame(0.6);
+        assert!(rt.state.git_ship_open);
+        assert!(rt
+            .state
+            .pending_commands
+            .contains(&UiCommand::DraftGitShipMessage));
+
+        let (cx, cy) = rt
+            .find("git-ship-confirm-btn")
+            .expect("Ship confirm button");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.62);
+        assert!(
+            rt.state.pending_commands.iter().any(|c| matches!(
+                c,
+                UiCommand::ShipGitChanges {
+                    mode_pr: false,
+                    ..
+                }
+            )),
+            "expected ShipGitChanges after clicking ({cx}, {cy}); got commands: {:?}, git_ship_open={}, git_ship_busy={}",
+            rt.state.pending_commands,
+            rt.state.git_ship_open,
+            rt.state.git_ship_busy
+        );
     }
 }

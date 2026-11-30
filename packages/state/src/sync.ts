@@ -14,6 +14,12 @@ type DraftsStore = ReturnType<typeof createDraftsStore>;
 type SessionsStore = ReturnType<typeof createSessionsStore>;
 type SessionStore = ReturnType<typeof createSessionStore>;
 
+export interface GitChangedEvent {
+  repo_root: string;
+  branch?: string | null;
+  reason?: string | null;
+}
+
 export interface LiveSyncController {
   connect: () => void;
   disconnect: () => void;
@@ -34,6 +40,7 @@ export interface LiveSyncController {
     listener: (continuity: WorkspaceContinuityResponse) => void,
   ) => () => void;
   subscribeConnection: (listener: (connected: boolean) => void) => () => void;
+  subscribeGitChanged: (listener: (event: GitChangedEvent) => void) => () => void;
 }
 
 function mapSyncSummaryToListItem(
@@ -75,6 +82,7 @@ export function createLiveSyncController(deps: {
     (continuity: WorkspaceContinuityResponse) => void
   >();
   const connectionListeners = new Set<(connected: boolean) => void>();
+  const gitChangedListeners = new Set<(event: GitChangedEvent) => void>();
   let lastContinuity: WorkspaceContinuityResponse | null = null;
   let lastTargetKey: string | null = null;
 
@@ -186,6 +194,21 @@ export function createLiveSyncController(deps: {
         sessions.getState().removeSession(msg.session_id);
         break;
       }
+      case "git_changed": {
+        const payload: GitChangedEvent = {
+          repo_root: msg.repo_root,
+          branch: msg.branch,
+          reason: msg.reason,
+        };
+        for (const listener of gitChangedListeners) {
+          try {
+            listener(payload);
+          } catch {
+            // Isolate consumer callback failures.
+          }
+        }
+        break;
+      }
       default:
         break;
     }
@@ -249,6 +272,12 @@ export function createLiveSyncController(deps: {
       connectionListeners.add(listener);
       return () => {
         connectionListeners.delete(listener);
+      };
+    },
+    subscribeGitChanged(listener) {
+      gitChangedListeners.add(listener);
+      return () => {
+        gitChangedListeners.delete(listener);
       };
     },
   };
