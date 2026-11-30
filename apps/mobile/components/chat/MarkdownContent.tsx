@@ -23,6 +23,7 @@ import {
   artifactKindLabel,
   buildWorkspaceFileArtifact,
   classifyArtifactContent,
+  isWorkspaceApkPath,
   isWorkspaceBinaryPath,
   isWorkspaceHtmlPath,
   isWorkspaceImagePath,
@@ -245,18 +246,38 @@ export const MarkdownContent = memo(function MarkdownContent({ content, isUser }
         return false;
       }
 
-      if (isWorkspaceBinaryPath(workspacePath)) {
+      if (isWorkspaceApkPath(workspacePath) || isWorkspaceBinaryPath(workspacePath)) {
+        const isApk = isWorkspaceApkPath(workspacePath);
+        const title = workspacePath.split('/').pop() || workspacePath;
+        const ext = title.includes('.') ? title.split('.').pop()?.toLowerCase() ?? 'bin' : 'bin';
         void client
           .createFilePreviewGrant(workspacePath, workingDir)
           .then((grant) => {
-            void Linking.openURL(grant.downloadUrl).catch(() => {});
+            setActiveArtifact({
+              id: `${isApk ? 'apk' : 'binary'}:${workspacePath}`,
+              title: grant.fileName || title,
+              summary: grant.fileName || title,
+              kind: isApk ? 'apk' : 'binary',
+              language: isApk ? 'apk' : ext,
+              content: '',
+              tags: [isApk ? 'apk' : 'binary', ext, grant.fileName || title],
+              sources: [workspacePath],
+              source: 'session',
+              workspacePath,
+              previewUrl: grant.url,
+              downloadUrl: grant.downloadUrl,
+              allowedUrlPrefix: grant.allowedUrlPrefix,
+              sizeBytes: grant.size,
+              createdAt: new Date().toISOString(),
+              lineCount: 0,
+            });
           })
           .catch((cause) => {
             Alert.alert(
-              'Could not download file',
+              isApk ? 'Could not open Android APK' : 'Could not open file',
               cause instanceof Error
                 ? cause.message
-                : 'Unable to download workspace file.',
+                : 'Unable to prepare file download.',
             );
           });
         return false;

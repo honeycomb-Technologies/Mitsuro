@@ -19,7 +19,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
-  Download,
   ExternalLink,
   FileArchive,
   FileCode2,
@@ -31,6 +30,7 @@ import {
   Image as ImageIcon,
   Maximize2,
   Share2,
+  Smartphone,
   Sparkles,
   X,
 } from "lucide-react-native";
@@ -47,8 +47,8 @@ import {
   artifactSupportsPreview,
   buildArtifactPreviewHtml,
   buildArtifactViewerUrl,
-  formatArtifactByteSize,
 } from "./artifactModel";
+import { LargeFileTransferCard } from "./LargeFileTransferCard";
 
 interface ArtifactViewerProps {
   artifact: ArtifactItem;
@@ -71,6 +71,8 @@ export function artifactKindAccent(
     case "svg":
     case "diagram":
       return colors.pulse;
+    case "apk":
+      return colors.success;
     case "binary":
       return colors.mutedForeground;
     case "code":
@@ -98,6 +100,8 @@ export function ArtifactKindIcon({
       return <Globe2 {...props} />;
     case "video":
       return <Film {...props} />;
+    case "apk":
+      return <Smartphone {...props} />;
     case "image":
       return <ImageIcon {...props} />;
     case "binary":
@@ -265,7 +269,6 @@ function ArtifactViewerComponent({
   const kindLabel = artifactKindLabel(artifact.kind, artifact.language);
   const projectLabel = formatProjectLabel(artifact.projectDir);
   const timestamp = formatTimestamp(artifact.createdAt);
-  const sizeLabel = formatArtifactByteSize(artifact.sizeBytes);
 
   const useRemoteWebView = Boolean(
     artifact.previewUrl &&
@@ -323,13 +326,6 @@ function ArtifactViewerComponent({
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     void Linking.openURL(target).catch(() => {});
   }, [artifact.downloadUrl, artifact.previewUrl, currentWebUrl]);
-
-  const handleDownload = useCallback(() => {
-    const target = artifact.downloadUrl || artifact.previewUrl;
-    if (!target) return;
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    void Linking.openURL(target).catch(() => {});
-  }, [artifact.downloadUrl, artifact.previewUrl]);
 
   const handleShare = useCallback(() => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -617,71 +613,14 @@ function ArtifactViewerComponent({
           />
         </View>
       ) : viewMode === "preview" &&
-        (artifact.kind === "pdf" || artifact.kind === "binary") ? (
-        <View style={[styles.binaryCanvas, { backgroundColor: t.background }]}>
-          <View
-            style={[
-              styles.binaryCard,
-              {
-                backgroundColor: t.surface,
-                borderColor: t.border,
-              },
-            ]}
-          >
-            <ArtifactKindIcon kind={artifact.kind} size={32} color={accent} />
-            <Text style={[styles.binaryTitle, { color: t.foreground }]}>
-              {artifact.title}
-            </Text>
-            <Text style={[styles.binaryMeta, { color: t.mutedForeground }]}>
-              {[kindLabel, sizeLabel, artifact.summary]
-                .filter(Boolean)
-                .join(" · ")}
-            </Text>
-            <View style={styles.binaryActions}>
-              {artifact.previewUrl ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={
-                    artifact.kind === "pdf" ? "Open PDF" : "Open file"
-                  }
-                  onPress={handleOpenExternal}
-                  style={({ pressed }) => [
-                    styles.binaryPrimaryBtn,
-                    {
-                      backgroundColor: accent,
-                      opacity: pressed ? 0.84 : 1,
-                    },
-                  ]}
-                >
-                  <ExternalLink size={15} color="#ffffff" strokeWidth={2} />
-                  <Text style={styles.binaryPrimaryLabel}>
-                    {artifact.kind === "pdf" ? "Open PDF" : "Open File"}
-                  </Text>
-                </Pressable>
-              ) : null}
-              {artifact.downloadUrl ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Download file"
-                  onPress={handleDownload}
-                  style={({ pressed }) => [
-                    styles.binarySecondaryBtn,
-                    {
-                      backgroundColor: t.surfaceElevated,
-                      borderColor: t.border,
-                      opacity: pressed ? 0.8 : 1,
-                    },
-                  ]}
-                >
-                  <Download size={15} color={t.foreground} strokeWidth={2} />
-                  <Text style={[styles.binarySecondaryLabel, { color: t.foreground }]}>
-                    Download
-                  </Text>
-                </Pressable>
-              ) : null}
-            </View>
-          </View>
-        </View>
+        (artifact.kind === "apk" ||
+          artifact.kind === "binary" ||
+          artifact.kind === "pdf") ? (
+        <LargeFileTransferCard
+          artifact={artifact}
+          accent={accent}
+          icon={<ArtifactKindIcon kind={artifact.kind} size={30} color={accent} />}
+        />
       ) : viewMode === "preview" && previewHtml ? (
         <View
           style={[
@@ -1005,64 +944,6 @@ const styles = StyleSheet.create({
   artifactImage: {
     width: "100%",
     height: "100%",
-  },
-  binaryCanvas: {
-    flex: 1,
-    minHeight: 280,
-    padding: 20,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  binaryCard: {
-    width: "100%",
-    maxWidth: 420,
-    borderRadius: 16,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: 24,
-    alignItems: "center",
-    gap: 10,
-  },
-  binaryTitle: {
-    fontSize: 16,
-    fontWeight: "600",
-    textAlign: "center",
-  },
-  binaryMeta: {
-    fontSize: 13,
-    textAlign: "center",
-  },
-  binaryActions: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    justifyContent: "center",
-    gap: 10,
-    marginTop: 8,
-  },
-  binaryPrimaryBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 7,
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 11,
-  },
-  binaryPrimaryLabel: {
-    color: "#ffffff",
-    fontSize: 14,
-    fontWeight: "600",
-  },
-  binarySecondaryBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 7,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: 11,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  binarySecondaryLabel: {
-    fontSize: 14,
-    fontWeight: "600",
   },
   webCanvasFullscreen: {
     minHeight: 0,

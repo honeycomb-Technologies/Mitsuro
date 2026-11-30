@@ -690,6 +690,67 @@ mod tests {
         assert!(video_html.contains("<video"));
         assert!(video_html.contains("<source src=\""));
 
+        // APK streaming download + resumable ?download=1 Range support
+        let apk_bytes = vec![0x50u8, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef];
+        std::fs::write(reviews.join("app-release.apk"), &apk_bytes).expect("apk");
+        let Json(apk_grant) = super::preview_grants::create_preview_grant(
+            State(state.clone()),
+            Some(current_user("alice", &user_root)),
+            Json(super::preview_grants::PreviewGrantRequest {
+                path: "reviews/app-release.apk".to_string(),
+                root_dir: Some(user_root.to_string_lossy().into_owned()),
+            }),
+        )
+        .await
+        .expect("apk grant should succeed");
+        assert_eq!(
+            apk_grant.content_type,
+            "application/vnd.android.package-archive"
+        );
+
+        let mut resume_headers = axum::http::HeaderMap::new();
+        resume_headers.insert(
+            axum::http::header::RANGE,
+            axum::http::HeaderValue::from_static("bytes=4-"),
+        );
+        let apk_resume = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((apk_grant.token, "reviews/app-release.apk".to_string())),
+            Query(super::preview_grants::ViewFileQuery {
+                download: Some("1".to_string()),
+                ..Default::default()
+            }),
+            resume_headers,
+        )
+        .await
+        .expect("resumable apk download");
+        assert_eq!(apk_resume.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            apk_resume
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/vnd.android.package-archive")
+        );
+        assert_eq!(
+            apk_resume
+                .headers()
+                .get(axum::http::header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("attachment; filename=\"app-release.apk\"")
+        );
+        assert_eq!(
+            apk_resume
+                .headers()
+                .get(axum::http::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 4-11/12")
+        );
+        let resumed_bytes = axum::body::to_bytes(apk_resume.into_body(), 64)
+            .await
+            .expect("apk resumed bytes");
+        assert_eq!(&resumed_bytes[..], &apk_bytes[4..]);
+
         // PDF viewer HTML shell (falls back cleanly on minimal dummy PDF)
         let pdf_viewer = super::preview_grants::serve_granted_file(
             State(state),

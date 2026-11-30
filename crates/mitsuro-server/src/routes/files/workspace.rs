@@ -85,8 +85,14 @@ pub(super) fn preview_content_type(path: &Path) -> &'static str {
     {
         Some("html" | "htm") => "text/html; charset=utf-8",
         Some("pdf") => "application/pdf",
+        Some("apk") => "application/vnd.android.package-archive",
+        Some("aab" | "ipa" | "appimage" | "deb" | "rpm" | "exe" | "msi" | "bin" | "iso" | "img"
+            | "pck" | "wasm" | "so" | "dylib" | "dll") => "application/octet-stream",
+        Some("dmg") => "application/x-apple-diskimage",
         Some("zip") => "application/zip",
-        Some("gz" | "gzip") => "application/gzip",
+        Some("7z") => "application/x-7z-compressed",
+        Some("rar") => "application/vnd.rar",
+        Some("gz" | "gzip" | "tgz") => "application/gzip",
         Some("tar") => "application/x-tar",
         Some("svg") => "image/svg+xml; charset=utf-8",
         Some("gif") => "image/gif",
@@ -107,12 +113,17 @@ pub(super) fn preview_content_type(path: &Path) -> &'static str {
         Some("woff") => "font/woff",
         Some("ttf") => "font/ttf",
         Some("css") => "text/css; charset=utf-8",
-        Some("js" | "mjs") => "text/javascript; charset=utf-8",
-        Some("json") => "application/json; charset=utf-8",
+        Some("js" | "mjs" | "cjs") => "text/javascript; charset=utf-8",
+        Some("json" | "jsonc") => "application/json; charset=utf-8",
         Some("xml") => "application/xml; charset=utf-8",
         Some("csv") => "text/csv; charset=utf-8",
-        Some("md" | "markdown") => "text/markdown; charset=utf-8",
-        _ => "text/plain; charset=utf-8",
+        Some("md" | "markdown" | "mdx") => "text/markdown; charset=utf-8",
+        Some("txt" | "log" | "rs" | "ts" | "tsx" | "jsx" | "py" | "gd" | "gdshader" | "tscn"
+            | "tres" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "sh" | "bash" | "zsh" | "sql"
+            | "c" | "h" | "cpp" | "cc" | "hpp" | "kt" | "java" | "swift" | "go") => {
+            "text/plain; charset=utf-8"
+        }
+        _ => "application/octet-stream",
     }
 }
 

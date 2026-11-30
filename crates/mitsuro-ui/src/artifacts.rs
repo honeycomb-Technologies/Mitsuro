@@ -75,7 +75,8 @@ impl ArtifactKind {
             "pdf" => Some(Self::Pdf),
             "mp4" | "webm" | "mov" | "m4v" | "mkv" => Some(Self::Video),
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico" => Some(Self::Image),
-            "zip" | "tar" | "gz" | "gzip" | "tgz" | "7z" => Some(Self::Binary),
+            "zip" | "tar" | "gz" | "gzip" | "tgz" | "7z" | "apk" | "aab" | "ipa" | "dmg"
+            | "appimage" | "deb" | "exe" | "pck" | "iso" => Some(Self::Binary),
             "svg" => Some(Self::Svg),
             "jsx" | "tsx" => Some(Self::React),
             "mmd" | "mermaid" => Some(Self::Mermaid),

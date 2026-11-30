@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Alert,
   FlatList,
-  Linking,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -148,6 +147,7 @@ function ArtifactsContentActive({ hideTitle }: { hideTitle: boolean }) {
           item.kind === "html" ||
           item.kind === "pdf" ||
           item.kind === "video" ||
+          item.kind === "apk" ||
           item.kind === "binary" ||
           item.kind === "image"
         ) {
@@ -175,9 +175,6 @@ function ArtifactsContentActive({ hideTitle }: { hideTitle: boolean }) {
               sizeBytes: grant.size,
               lineCount: sourceContent ? sourceContent.split("\n").length : 0,
             };
-            if (item.kind === "binary") {
-              void Linking.openURL(grant.downloadUrl).catch(() => {});
-            }
             setSelectedArtifact(enriched);
             return;
           } catch (cause) {

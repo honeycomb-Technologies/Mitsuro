@@ -31,10 +31,11 @@ use crate::utils::paths::validate_path_within;
 use crate::utils::workspace::resolve_scoped_workspace_path;
 use crate::AppState;
 
-const GRANT_TTL: Duration = Duration::from_secs(30 * 60);
+const GRANT_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 const MAX_GRANTS: usize = 512;
-const MAX_PREVIEW_FILE_BYTES: u64 = 250 * 1024 * 1024;
-const MAX_OPEN_RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PREVIEW_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_MEDIA_OPEN_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PDF_VIEWER_PAGES: u32 = 300;
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -320,28 +321,33 @@ pub(super) async fn serve_granted_file(
     let wants_download = query.wants_download();
     let is_html = content_type.starts_with("text/html");
 
-    // Support HTTP byte Range requests (`206 Partial Content`) so in-app `<video>`
-    // playback and scrubbing work smoothly on Android WebView, iOS WKWebView, and Desktop.
+    // Support HTTP byte Range requests (`206 Partial Content`) for both media
+    // scrubbing (`<video>`) and resumable multi-GB file/APK downloads (`?download=1`).
     if let Some(range_header) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        if !wants_download && total_size > 0 {
+        if total_size > 0 {
+            let cap_open_range =
+                !wants_download && (content_type.starts_with("video/") || content_type.starts_with("audio/"));
             return serve_byte_range(
                 &canonical_target,
                 total_size,
                 content_type,
+                file_name,
+                wants_download,
+                cap_open_range,
                 range_header,
             )
             .await;
         }
     }
 
-    let bytes = fs::read(&canonical_target)
+    let file = fs::File::open(&canonical_target)
         .await
-        .map_err(|e| AppError::Internal(format!("Failed to read file: {}", e)))?;
+        .map_err(|e| AppError::Internal(format!("Failed to open file: {}", e)))?;
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
-        .header(header::CONTENT_LENGTH, bytes.len())
+        .header(header::CONTENT_LENGTH, total_size)
         .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
         .header(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -375,8 +381,25 @@ pub(super) async fn serve_granted_file(
     }
 
     builder
-        .body(axum::body::Body::from(bytes))
+        .body(stream_file_slice(file, total_size))
         .map_err(|e| AppError::Internal(format!("Failed to build preview response: {}", e)))
+}
+
+fn stream_file_slice(file: fs::File, total_bytes: u64) -> axum::body::Body {
+    let stream = futures::stream::try_unfold((file, total_bytes), |(mut file, remaining)| async move {
+        if remaining == 0 {
+            return Ok::<_, std::io::Error>(None);
+        }
+        let to_read = (remaining as usize).min(STREAM_CHUNK_BYTES);
+        let mut buf = vec![0u8; to_read];
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.truncate(n);
+        Ok(Some((buf, (file, remaining.saturating_sub(n as u64)))))
+    });
+    axum::body::Body::from_stream(stream)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,7 +408,11 @@ enum ParsedRange {
     Unsatisfiable,
 }
 
-fn parse_single_byte_range(raw: &str, total_size: u64) -> Option<ParsedRange> {
+fn parse_single_byte_range(
+    raw: &str,
+    total_size: u64,
+    cap_open_range: bool,
+) -> Option<ParsedRange> {
     if total_size == 0 {
         return Some(ParsedRange::Unsatisfiable);
     }
@@ -415,10 +442,14 @@ fn parse_single_byte_range(raw: &str, total_size: u64) -> Option<ParsedRange> {
     }
 
     let end = if end_str.is_empty() {
-        let open_end = start
-            .saturating_add(MAX_OPEN_RANGE_CHUNK_BYTES)
-            .saturating_sub(1);
-        open_end.min(total_size - 1)
+        if cap_open_range {
+            start
+                .saturating_add(MAX_MEDIA_OPEN_RANGE_CHUNK_BYTES)
+                .saturating_sub(1)
+                .min(total_size - 1)
+        } else {
+            total_size - 1
+        }
     } else {
         let requested_end: u64 = end_str.parse().ok()?;
         if requested_end < start {
@@ -434,27 +465,26 @@ async fn serve_byte_range(
     path: &Path,
     total_size: u64,
     content_type: &'static str,
+    file_name: &str,
+    wants_download: bool,
+    cap_open_range: bool,
     range_header: &str,
 ) -> Result<Response<axum::body::Body>, AppError> {
-    match parse_single_byte_range(range_header, total_size) {
+    match parse_single_byte_range(range_header, total_size, cap_open_range) {
         Some(ParsedRange::Satisfiable { start, end }) => {
-            let chunk_len = (end - start + 1) as usize;
+            let slice_len = end - start + 1;
             let mut file = fs::File::open(path)
                 .await
                 .map_err(|e| AppError::Internal(format!("Failed to open file for range: {}", e)))?;
             file.seek(std::io::SeekFrom::Start(start))
                 .await
                 .map_err(|e| AppError::Internal(format!("Failed to seek file: {}", e)))?;
-            let mut buf = vec![0u8; chunk_len];
-            file.read_exact(&mut buf)
-                .await
-                .map_err(|e| AppError::Internal(format!("Failed to read byte range: {}", e)))?;
 
-            Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
                 .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
-                .header(header::CONTENT_LENGTH, chunk_len)
+                .header(header::CONTENT_LENGTH, slice_len)
                 .header(
                     header::CONTENT_RANGE,
                     HeaderValue::from_str(&format!("bytes {start}-{end}/{total_size}"))
@@ -467,8 +497,19 @@ async fn serve_byte_range(
                 .header(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("private, no-store"),
-                )
-                .body(axum::body::Body::from(buf))
+                );
+
+            if wants_download {
+                let safe_name = sanitize_content_disposition_filename(file_name);
+                if let Ok(header_value) =
+                    HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
+                {
+                    builder = builder.header(header::CONTENT_DISPOSITION, header_value);
+                }
+            }
+
+            builder
+                .body(stream_file_slice(file, slice_len))
                 .map_err(|e| AppError::Internal(format!("Failed to build range response: {}", e)))
         }
         Some(ParsedRange::Unsatisfiable) => Response::builder()

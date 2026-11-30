@@ -4548,6 +4548,155 @@ async fn resolve_hosted_artifact_url(
     srv.register(artifact_id, html).await
 }
 
+fn sanitize_download_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("download.bin")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' | ' ' => c,
+            _ => '_',
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches(['.', ' ']);
+    if cleaned.is_empty() {
+        "download.bin".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn format_download_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+async fn stream_download_to_downloads(
+    client: &reqwest::Client,
+    download_url: &str,
+    file_name: &str,
+    handle: &AppHandle<MitsuroUiState>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let safe_name = sanitize_download_filename(file_name);
+    let downloads_dir = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .unwrap_or_else(std::env::temp_dir);
+    if let Err(err) = tokio::fs::create_dir_all(&downloads_dir).await {
+        let msg = format!("Could not prepare Downloads folder for {safe_name}: {err}");
+        handle.update(move |s, _| s.status_banner = Some(msg));
+        return;
+    }
+
+    let dest_path = downloads_dir.join(&safe_name);
+    let part_path = downloads_dir.join(format!("{safe_name}.part"));
+    let start_msg = format!("Downloading {safe_name}…");
+    handle.update(move |s, _| s.status_banner = Some(start_msg));
+
+    let resp = match client.get(download_url).send().await {
+        Ok(resp) if resp.status().is_success() => resp,
+        Ok(resp) => {
+            let msg = format!(
+                "Download failed for {safe_name} (HTTP {}).",
+                resp.status().as_u16()
+            );
+            handle.update(move |s, _| s.status_banner = Some(msg));
+            return;
+        }
+        Err(err) => {
+            let msg = format!("Download failed for {safe_name}: {err}");
+            handle.update(move |s, _| s.status_banner = Some(msg));
+            return;
+        }
+    };
+
+    let total_bytes = resp.content_length();
+    let mut file = match tokio::fs::File::create(&part_path).await {
+        Ok(file) => file,
+        Err(err) => {
+            let msg = format!("Could not create download file for {safe_name}: {err}");
+            handle.update(move |s, _| s.status_banner = Some(msg));
+            return;
+        }
+    };
+
+    let mut written: u64 = 0;
+    let mut last_report = std::time::Instant::now();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(bytes) => {
+                if let Err(err) = file.write_all(&bytes).await {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    let msg = format!("Write error while saving {safe_name}: {err}");
+                    handle.update(move |s, _| s.status_banner = Some(msg));
+                    return;
+                }
+                written = written.saturating_add(bytes.len() as u64);
+                if last_report.elapsed() >= Duration::from_millis(250) {
+                    last_report = std::time::Instant::now();
+                    let progress = match total_bytes {
+                        Some(total) if total > 0 => format!(
+                            "Downloading {safe_name}… {} / {} ({}%)",
+                            format_download_bytes(written),
+                            format_download_bytes(total),
+                            (written.saturating_mul(100) / total).min(100)
+                        ),
+                        _ => format!("Downloading {safe_name}… {}", format_download_bytes(written)),
+                    };
+                    handle.update(move |s, _| s.status_banner = Some(progress));
+                }
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                let msg = format!("Stream interrupted while downloading {safe_name}: {err}");
+                handle.update(move |s, _| s.status_banner = Some(msg));
+                return;
+            }
+        }
+    }
+
+    if let Err(err) = file.flush().await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        let msg = format!("Could not flush {safe_name}: {err}");
+        handle.update(move |s, _| s.status_banner = Some(msg));
+        return;
+    }
+    drop(file);
+
+    if let Err(err) = tokio::fs::rename(&part_path, &dest_path).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        let msg = format!("Could not finalize {safe_name}: {err}");
+        handle.update(move |s, _| s.status_banner = Some(msg));
+        return;
+    }
+
+    let _ = std::process::Command::new("xdg-open")
+        .arg(&downloads_dir)
+        .spawn();
+    let done_msg = format!(
+        "Downloaded {safe_name} ({}) to {}",
+        format_download_bytes(written),
+        dest_path.display()
+    );
+    handle.update(move |s, _| s.status_banner = Some(done_msg));
+}
+
 async fn handle_open_markdown_link(
     client: &reqwest::Client,
     base_url: &str,
@@ -4625,18 +4774,50 @@ async fn handle_open_markdown_link(
         }
     }
 
-    // 2. Downloadable archives (`.zip`, `.tar`, `.gz`, `.7z`) -> open/save with OS handler.
+    // 2. Downloadable binaries, installers, and archives -> reveal locally or stream straight to ~/Downloads.
     // PDFs and videos fall through to step 3 and open in-app inside the Artifact Inspector.
-    if matches!(ext.as_str(), "zip" | "tar" | "gz" | "gzip" | "tgz" | "7z") {
+    if matches!(
+        ext.as_str(),
+        "apk"
+            | "aab"
+            | "ipa"
+            | "dmg"
+            | "appimage"
+            | "deb"
+            | "rpm"
+            | "exe"
+            | "msi"
+            | "pck"
+            | "iso"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "gzip"
+            | "tgz"
+            | "7z"
+            | "rar"
+    ) {
         let local_path = std::path::Path::new(&resolved);
         if local_path.is_file() {
-            let _ = std::process::Command::new("xdg-open").arg(local_path).spawn();
+            let reveal_target = if matches!(
+                ext.as_str(),
+                "apk" | "aab" | "ipa" | "dmg" | "appimage" | "deb" | "rpm" | "exe" | "msi" | "pck" | "iso"
+            ) {
+                local_path.parent().unwrap_or(local_path)
+            } else {
+                local_path
+            };
+            let _ = std::process::Command::new("xdg-open").arg(reveal_target).spawn();
+            let banner = format!("Located {file_name} at {resolved}");
+            handle.update(move |s, _| {
+                s.status_banner = Some(banner);
+            });
             return;
         }
         if let Some((_, download_url)) =
             mint_server_preview_grant(client, base_url, &resolved, working_dir).await
         {
-            let _ = std::process::Command::new("xdg-open").arg(download_url).spawn();
+            stream_download_to_downloads(client, &download_url, &file_name, handle).await;
             return;
         }
         handle.update(move |s, _| {

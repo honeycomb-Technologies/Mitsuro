@@ -5,6 +5,7 @@ export type ArtifactKind =
   | "html"
   | "pdf"
   | "video"
+  | "apk"
   | "image"
   | "binary"
   | "svg"
@@ -120,8 +121,15 @@ const WORKSPACE_BINARY_EXTENSIONS = new Set([
   "mp3",
   "wav",
   "ogg",
-  "apk",
+  "aab",
+  "ipa",
   "dmg",
+  "appimage",
+  "deb",
+  "exe",
+  "msi",
+  "iso",
+  "pck",
   "bin",
 ]);
 
@@ -138,6 +146,10 @@ export function isWorkspaceImagePath(filePath: string): boolean {
 
 export function isWorkspaceVideoPath(filePath: string): boolean {
   return WORKSPACE_VIDEO_EXTENSIONS.has(filePathExtension(filePath));
+}
+
+export function isWorkspaceApkPath(filePath: string): boolean {
+  return filePathExtension(filePath) === "apk";
 }
 
 export function isWorkspacePdfPath(filePath: string): boolean {
@@ -177,7 +189,10 @@ export function formatArtifactByteSize(bytes?: number | null): string {
   if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return "";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, "")} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2).replace(/\.?0+$/, "")} GB`;
 }
 
 export function parseWorkspaceFileLink(
@@ -306,6 +321,8 @@ export function artifactKindLabel(kind: ArtifactKind, language?: string | null):
       return "PDF";
     case "video":
       return "Video";
+    case "apk":
+      return "Android App";
     case "image":
       return "Image";
     case "binary":
@@ -329,6 +346,7 @@ export function artifactSupportsPreview(kind: ArtifactKind): boolean {
     kind === "html" ||
     kind === "pdf" ||
     kind === "video" ||
+    kind === "apk" ||
     kind === "image" ||
     kind === "binary" ||
     kind === "svg" ||
@@ -601,6 +619,9 @@ function extractLinkedWorkspaceArtifacts(
     } else if (isWorkspaceVideoPath(workspacePath)) {
       kind = "video";
       language = ext || "mp4";
+    } else if (isWorkspaceApkPath(workspacePath)) {
+      kind = "apk";
+      language = "apk";
     } else if (isWorkspaceHtmlPath(workspacePath)) {
       kind = "html";
       language = "html";

@@ -7,6 +7,8 @@ import {
   classifyArtifactContent,
   extractInlineArtifacts,
   extractSessionArtifacts,
+  formatArtifactByteSize,
+  isWorkspaceApkPath,
   isWorkspaceCsvPath,
   isWorkspaceImagePath,
   isWorkspaceVideoPath,
@@ -265,4 +267,22 @@ Deno.test("classifies workspace videos, PDFs, CSV tables, and Godot code files f
     linked[1]!.kind === "document" && linked[1]!.language === "csv",
     "csv markdown link extracts as csv document artifact",
   );
+
+  assert(isWorkspaceApkPath("apps/mobile/android/app/build/outputs/apk/release/app-release.apk"), "apk path recognized");
+  assert(artifactKindLabel("apk") === "Android App", "apk label is Android App");
+  assert(artifactSupportsPreview("apk"), "apk supports in-app transfer/install preview");
+  assert(formatArtifactByteSize(173 * 1024 * 1024) === "173 MB", "formats MB cleanly");
+  assert(formatArtifactByteSize(1.5 * 1024 * 1024 * 1024) === "1.5 GB", "formats GB cleanly");
+
+  const apkLinked = extractSessionArtifacts(
+    [
+      {
+        id: "m-apk",
+        role: "assistant",
+        content: "[Install Mitsuro Mobile Release](apps/mobile/android/app/build/outputs/apk/release/app-release.apk)",
+      },
+    ],
+    "/home/burgess/Work/Mitsuro",
+  );
+  assert(apkLinked.length === 1 && apkLinked[0]!.kind === "apk", "extracts markdown apk link as apk artifact");
 });
