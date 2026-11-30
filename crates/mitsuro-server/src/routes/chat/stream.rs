@@ -279,8 +279,16 @@ async fn launch_chat_run_bridge(
                         .has_non_empty_draft(&db_pool, &session_id, user_id.as_deref())
                         .await;
                     sync_hub.emit_session_updated(
-                        user_id,
+                        user_id.clone(),
                         crate::sync_hub::session_info_to_sync_summary(&session, has_draft),
+                    );
+                }
+                if let Some(dir) = session.working_dir.clone().or(session.project_dir.clone()) {
+                    sync_hub.emit_git_changed(
+                        user_id,
+                        dir,
+                        None,
+                        Some("agent_turn_finished".to_string()),
                     );
                 }
             }

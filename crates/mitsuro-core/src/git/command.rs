@@ -181,6 +181,78 @@ pub(super) fn ref_exists(repo_root: &Path, reference: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub(super) fn has_head(repo_root: &Path) -> bool {
+    ref_exists(repo_root, "HEAD")
+}
+
+pub(super) fn has_remote(repo_root: &Path, remote_name: &str) -> bool {
+    Command::new("git")
+        .args(["remote", "get-url", remote_name])
+        .current_dir(repo_root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub(super) fn has_any_remote(repo_root: &Path) -> bool {
+    Command::new("git")
+        .args(["remote"])
+        .current_dir(repo_root)
+        .output()
+        .ok()
+        .is_some_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+}
+
+/// Resolve the repository's primary trunk branch name (`main`, `master`, or `origin/HEAD`).
+pub(super) fn resolve_default_branch(repo_root: &Path) -> Option<String> {
+    if let Ok(output) = run_git(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], repo_root) {
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if let Some(stripped) = raw.strip_prefix("origin/") {
+            if !stripped.is_empty() {
+                return Some(stripped.to_string());
+            }
+        }
+    }
+    for candidate in ["main", "master"] {
+        if ref_exists(repo_root, &format!("refs/heads/{candidate}"))
+            || ref_exists(repo_root, &format!("refs/remotes/origin/{candidate}"))
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// Returns `(is_linked_worktree, main_repo_root)` using `git rev-parse --git-dir` and `--git-common-dir`.
+pub(super) fn detect_worktree_topology(repo_root: &Path) -> (bool, Option<PathBuf>) {
+    let git_dir = run_git(&["rev-parse", "--path-format=absolute", "--git-dir"], repo_root)
+        .ok()
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+    let common_dir = run_git(
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        repo_root,
+    )
+    .ok()
+    .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+
+    match (git_dir, common_dir) {
+        (Some(gd), Some(cd)) => {
+            let gd_canon = gd.canonicalize().unwrap_or(gd);
+            let cd_canon = cd.canonicalize().unwrap_or(cd);
+            let is_linked = gd_canon != cd_canon;
+            let main_root = if is_linked && cd_canon.file_name().is_some_and(|n| n == ".git") {
+                cd_canon.parent().map(Path::to_path_buf)
+            } else {
+                None
+            };
+            (is_linked, main_root)
+        }
+        _ => (false, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;

@@ -5617,6 +5617,7 @@ impl PreviewApp {
             | SyncServerMessage::QueueUpdated { .. }
             | SyncServerMessage::TasksUpdated { .. }
             | SyncServerMessage::ActiveContextChanged { .. }
+            | SyncServerMessage::GitChanged { .. }
             | SyncServerMessage::Error { .. }
             | SyncServerMessage::Pong => Redraw::None,
         }

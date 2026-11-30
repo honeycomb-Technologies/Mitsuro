@@ -31,6 +31,7 @@ pub struct WorktreeHandle {
     repo_root: PathBuf,
     worktree_path: PathBuf,
     working_dir: PathBuf,
+    base_sha: String,
 }
 
 impl WorktreeHandle {
@@ -51,8 +52,10 @@ impl WorktreeHandle {
             .canonicalize()
             .context("canonicalize git repository root")?;
 
-        run_git(&repo_root, &["rev-parse", "--verify", "HEAD"])
-            .context("worktree=true requires a repository with at least one commit (HEAD)")?;
+        let base_sha = run_git(&repo_root, &["rev-parse", "--verify", "HEAD"])
+            .context("worktree=true requires a repository with at least one commit (HEAD)")?
+            .trim()
+            .to_string();
 
         let relative_subdir = canonical_working_dir
             .strip_prefix(&repo_root)
@@ -82,7 +85,7 @@ impl WorktreeHandle {
         let worktree_str = worktree_path.to_string_lossy().into_owned();
         run_git(
             &repo_root,
-            &["worktree", "add", "--detach", &worktree_str, "HEAD"],
+            &["worktree", "add", "--detach", &worktree_str, &base_sha],
         )
         .with_context(|| format!("git worktree add {}", worktree_path.display()))?;
 
@@ -95,6 +98,7 @@ impl WorktreeHandle {
             repo_root,
             worktree_path,
             working_dir: child_working_dir,
+            base_sha,
         })
     }
 
@@ -106,9 +110,9 @@ impl WorktreeHandle {
         &self.working_dir
     }
 
-    /// Inspect changes made in the worktree. Clean worktrees are removed
-    /// automatically; dirty worktrees are retained so the parent can inspect
-    /// or merge the edits.
+    /// Inspect changes made in the worktree (both uncommitted files AND commits made
+    /// past `base_sha`). Clean worktrees are removed automatically; dirty or committed
+    /// worktrees are retained so the parent can inspect or merge the edits without data loss.
     pub async fn inspect_and_finalize(self) -> Result<WorktreeDiffSummary> {
         tokio::task::spawn_blocking(move || self.inspect_and_finalize_blocking())
             .await
@@ -119,7 +123,7 @@ impl WorktreeHandle {
         // An unreadable worktree is not a clean worktree. Preserve it when
         // git cannot establish that cleanup would be safe.
         let status = run_git(&self.worktree_path, &["status", "--porcelain"])?;
-        let changed_files: Vec<String> = status
+        let mut changed_files: Vec<String> = status
             .lines()
             .filter_map(|line| {
                 let trimmed = line.trim();
@@ -131,7 +135,29 @@ impl WorktreeHandle {
             })
             .collect();
 
-        if changed_files.is_empty() {
+        // Also check whether the child agent committed work onto the detached HEAD!
+        // Only checking `git status --porcelain` would falsely treat committed work
+        // as clean and discard the child's commits.
+        let commit_range = format!("{}..HEAD", self.base_sha);
+        let committed_count: usize =
+            run_git(&self.worktree_path, &["rev-list", "--count", &commit_range])
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+        if committed_count > 0 {
+            if let Ok(committed_names) = run_git(
+                &self.worktree_path,
+                &["diff", "--name-only", &self.base_sha, "HEAD"],
+            ) {
+                for line in committed_names.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    if !changed_files.iter().any(|existing| existing == line) {
+                        changed_files.push(line.to_string());
+                    }
+                }
+            }
+        }
+
+        if changed_files.is_empty() && committed_count == 0 {
             if let Err(error) = remove_worktree_blocking(&self.repo_root, &self.worktree_path) {
                 tracing::warn!(
                     worktree = %self.worktree_path.display(),
@@ -148,11 +174,11 @@ impl WorktreeHandle {
             });
         }
 
-        let diff_stat = run_git(&self.worktree_path, &["diff", "--stat", "HEAD"])
+        let diff_stat = run_git(&self.worktree_path, &["diff", "--stat", &self.base_sha])
             .unwrap_or_default()
             .trim()
             .to_string();
-        let raw_diff = run_git(&self.worktree_path, &["diff", "HEAD"]).unwrap_or_default();
+        let raw_diff = run_git(&self.worktree_path, &["diff", &self.base_sha]).unwrap_or_default();
         let diff = truncate_utf8_bytes(&raw_diff, MAX_DIFF_BYTES);
 
         Ok(WorktreeDiffSummary {
@@ -176,10 +202,9 @@ impl WorktreeHandle {
 }
 
 fn worktree_base_dir() -> PathBuf {
-    if let Some(cache_dir) = dirs::cache_dir() {
-        return cache_dir.join("mitsuro").join("worktrees");
-    }
-    std::env::temp_dir().join("mitsuro-worktrees")
+    crate::paths::config_dir()
+        .join("worktrees")
+        .join("subagents")
 }
 
 fn remove_worktree_blocking(repo_root: &Path, worktree_path: &Path) -> Result<()> {
@@ -269,6 +294,29 @@ mod tests {
         assert!(summary.diff.contains("+world"));
 
         // Clean up retained test worktree
+        let _ = remove_worktree_blocking(repo.path(), &wt_path);
+    }
+
+    #[tokio::test]
+    async fn committed_worktree_is_retained_and_never_discarded() {
+        let repo = init_temp_git_repo();
+        let handle = WorktreeHandle::create(repo.path().to_path_buf(), "committed-test".into())
+            .await
+            .expect("create worktree");
+        let wt_path = handle.worktree_path().to_path_buf();
+        std::fs::write(wt_path.join("hello.txt"), "hello\ncommitted\n").expect("modify file");
+        run_git(&wt_path, &["add", "."]).expect("git add");
+        run_git(&wt_path, &["commit", "-m", "subagent commit"]).expect("git commit");
+
+        let summary = handle.inspect_and_finalize().await.expect("finalize");
+        assert!(
+            summary.retained,
+            "committed subagent worktree must never be deleted as clean"
+        );
+        assert!(wt_path.exists());
+        assert_eq!(summary.changed_files, vec!["hello.txt".to_string()]);
+        assert!(summary.diff.contains("+committed"));
+
         let _ = remove_worktree_blocking(repo.path(), &wt_path);
     }
 }

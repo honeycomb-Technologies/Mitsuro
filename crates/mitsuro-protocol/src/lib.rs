@@ -439,6 +439,15 @@ pub enum SyncServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         surface: Option<String>,
     },
+    /// Broadcast whenever a repository's working tree, branch, worktrees, or remote
+    /// sync state changes (via `/api/git/*` mutations or agent turn completion).
+    GitChanged {
+        repo_root: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     Pong,
     Error {
         message: String,

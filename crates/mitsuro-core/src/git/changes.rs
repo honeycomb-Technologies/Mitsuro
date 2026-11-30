@@ -6,8 +6,10 @@ use anyhow::{anyhow, bail, Result};
 use cap_fs_ext::{ambient_authority, FollowSymlinks, OpenOptionsFollowExt as _};
 use cap_std::fs::{Dir, OpenOptions};
 
-use super::command::{resolve_repo_root, run_git, run_git_bounded, should_suppress_display};
-use super::model::{GitChangedFileSummary, GitChangesSummary, GitFileDiff};
+use super::command::{
+    has_head, resolve_repo_root, run_git, run_git_bounded, should_suppress_display,
+};
+use super::model::{GitChangedFileSummary, GitChangesSummary, GitDiffScope, GitFileDiff};
 use super::status::diff::resolve_base_ref;
 
 const MAX_PATCH_BYTES: usize = 240_000;
@@ -16,17 +18,37 @@ const UNTRACKED_INSPECTION_BYTES: usize = MAX_PATCH_BYTES + UTF8_BOUNDARY_LOOKAH
 const MAX_CHANGE_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CHANGED_FILES: usize = 2_000;
 
-/// List files changed from the current branch base through the working tree.
+/// List uncommitted files changed vs `HEAD` (plus untracked files).
 pub fn changes(path: &Path) -> Result<Option<GitChangesSummary>> {
-    changes_scoped(path, false)
+    changes_scoped(path, false, GitDiffScope::WorkingTree)
+}
+
+/// List files changed for an explicit diff scope (`working_tree` or `branch`).
+pub fn changes_with_scope(
+    path: &Path,
+    scope: GitDiffScope,
+) -> Result<Option<GitChangesSummary>> {
+    changes_scoped(path, false, scope)
 }
 
 /// List changes only inside the supplied project, with project-relative paths.
 pub fn project_changes(path: &Path) -> Result<Option<GitChangesSummary>> {
-    changes_scoped(path, true)
+    changes_scoped(path, true, GitDiffScope::WorkingTree)
 }
 
-fn changes_scoped(path: &Path, project_scoped: bool) -> Result<Option<GitChangesSummary>> {
+/// List project-scoped changes for an explicit diff scope.
+pub fn project_changes_with_scope(
+    path: &Path,
+    scope: GitDiffScope,
+) -> Result<Option<GitChangesSummary>> {
+    changes_scoped(path, true, scope)
+}
+
+fn changes_scoped(
+    path: &Path,
+    project_scoped: bool,
+    scope: GitDiffScope,
+) -> Result<Option<GitChangesSummary>> {
     let repo_root = match resolve_repo_root(path)? {
         Some(root) => root,
         None => return Ok(None),
@@ -40,38 +62,84 @@ fn changes_scoped(path: &Path, project_scoped: bool) -> Result<Option<GitChanges
         repo_root
     };
 
-    let base = diff_base(&repo_root)?;
-    let base_arg = base.as_deref().unwrap_or("HEAD");
-    let name_output = run_git_bounded(
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-renames",
-            "--relative",
-            "--name-status",
-            "-z",
-            base_arg,
-            "--",
-            ".",
-        ],
-        &repo_root,
-        MAX_CHANGE_METADATA_BYTES,
-    )?;
-    let numstat_output = run_git_bounded(
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-renames",
-            "--relative",
-            "--numstat",
-            "-z",
-            base_arg,
-            "--",
-            ".",
-        ],
-        &repo_root,
-        MAX_CHANGE_METADATA_BYTES,
-    )?;
+    let head_exists = has_head(&repo_root);
+    let (base_ref, name_output, numstat_output) = if !head_exists {
+        // Fresh `git init` with unborn HEAD: list staged changes (`--cached`) cleanly
+        // instead of failing `git diff HEAD`.
+        let name_out = run_git_bounded(
+            &[
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-renames",
+                "--relative",
+                "--name-status",
+                "-z",
+                "--",
+                ".",
+            ],
+            &repo_root,
+            MAX_CHANGE_METADATA_BYTES,
+        )?;
+        let num_out = run_git_bounded(
+            &[
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-renames",
+                "--relative",
+                "--numstat",
+                "-z",
+                "--",
+                ".",
+            ],
+            &repo_root,
+            MAX_CHANGE_METADATA_BYTES,
+        )?;
+        (None, name_out, num_out)
+    } else {
+        let (base_label, base_arg) = match scope {
+            GitDiffScope::WorkingTree => (Some("HEAD".to_string()), "HEAD".to_string()),
+            GitDiffScope::Branch => {
+                if let Some((label, merge_base)) = diff_base(&repo_root)? {
+                    (Some(label), merge_base)
+                } else {
+                    (Some("HEAD".to_string()), "HEAD".to_string())
+                }
+            }
+        };
+        let name_out = run_git_bounded(
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-renames",
+                "--relative",
+                "--name-status",
+                "-z",
+                base_arg.as_str(),
+                "--",
+                ".",
+            ],
+            &repo_root,
+            MAX_CHANGE_METADATA_BYTES,
+        )?;
+        let num_out = run_git_bounded(
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-renames",
+                "--relative",
+                "--numstat",
+                "-z",
+                base_arg.as_str(),
+                "--",
+                ".",
+            ],
+            &repo_root,
+            MAX_CHANGE_METADATA_BYTES,
+        )?;
+        (base_label, name_out, num_out)
+    };
 
     let counts = parse_numstat(
         &numstat_output.stdout,
@@ -129,22 +197,47 @@ fn changes_scoped(path: &Path, project_scoped: bool) -> Result<Option<GitChanges
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(Some(GitChangesSummary {
         repo_root,
+        scope,
+        base_ref,
         files,
         truncated,
     }))
 }
 
-/// Load a bounded unified patch for one changed file.
+/// Load a bounded unified patch for one changed file (`WorkingTree` scope).
 pub fn file_diff(path: &Path, file: &str) -> Result<Option<GitFileDiff>> {
-    file_diff_scoped(path, file, false)
+    file_diff_scoped(path, file, false, GitDiffScope::WorkingTree)
+}
+
+/// Load a bounded unified patch for one changed file in an explicit diff scope.
+pub fn file_diff_with_scope(
+    path: &Path,
+    file: &str,
+    scope: GitDiffScope,
+) -> Result<Option<GitFileDiff>> {
+    file_diff_scoped(path, file, false, scope)
 }
 
 /// Load a patch confined to the supplied project, with project-relative paths.
 pub fn project_file_diff(path: &Path, file: &str) -> Result<Option<GitFileDiff>> {
-    file_diff_scoped(path, file, true)
+    file_diff_scoped(path, file, true, GitDiffScope::WorkingTree)
 }
 
-fn file_diff_scoped(path: &Path, file: &str, project_scoped: bool) -> Result<Option<GitFileDiff>> {
+/// Load a project-scoped patch for an explicit diff scope.
+pub fn project_file_diff_with_scope(
+    path: &Path,
+    file: &str,
+    scope: GitDiffScope,
+) -> Result<Option<GitFileDiff>> {
+    file_diff_scoped(path, file, true, scope)
+}
+
+fn file_diff_scoped(
+    path: &Path,
+    file: &str,
+    project_scoped: bool,
+    scope: GitDiffScope,
+) -> Result<Option<GitFileDiff>> {
     validate_relative_file(file)?;
     let repo_root = match resolve_repo_root(path)? {
         Some(root) => root,
@@ -159,34 +252,60 @@ fn file_diff_scoped(path: &Path, file: &str, project_scoped: bool) -> Result<Opt
         repo_root
     };
 
-    let changed = changes_scoped(&repo_root, project_scoped)?
-        .ok_or_else(|| anyhow!("Path is not inside a displayable git repository"))?;
-    let entry = changed
-        .files
-        .iter()
-        .find(|entry| entry.path == file)
-        .ok_or_else(|| anyhow!("File is not part of the current repository changes"))?;
-
-    if entry.status == "untracked" {
+    // Fast single-path untracked check instead of scanning the entire repository.
+    let untracked_check = run_git_bounded(
+        &["ls-files", "--others", "--exclude-standard", "--", file],
+        &repo_root,
+        4096,
+    )?;
+    if !String::from_utf8_lossy(&untracked_check.stdout)
+        .trim()
+        .is_empty()
+    {
         return Ok(Some(untracked_diff(&repo_root, file)?));
     }
 
-    let base = diff_base(&repo_root)?;
-    let base_arg = base.as_deref().unwrap_or("HEAD");
-    let output = run_git_bounded(
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-renames",
-            "--relative",
-            "--unified=3",
-            base_arg,
-            "--",
-            file,
-        ],
-        &repo_root,
-        UNTRACKED_INSPECTION_BYTES,
-    )?;
+    let head_exists = has_head(&repo_root);
+    let output = if !head_exists {
+        run_git_bounded(
+            &[
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-renames",
+                "--relative",
+                "--unified=3",
+                "--",
+                file,
+            ],
+            &repo_root,
+            UNTRACKED_INSPECTION_BYTES,
+        )?
+    } else {
+        let base_arg = match scope {
+            GitDiffScope::WorkingTree => "HEAD".to_string(),
+            GitDiffScope::Branch => diff_base(&repo_root)?
+                .map(|(_, merge_base)| merge_base)
+                .unwrap_or_else(|| "HEAD".to_string()),
+        };
+        run_git_bounded(
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-renames",
+                "--relative",
+                "--unified=3",
+                base_arg.as_str(),
+                "--",
+                file,
+            ],
+            &repo_root,
+            UNTRACKED_INSPECTION_BYTES,
+        )?
+    };
+    if output.stdout.is_empty() {
+        return Err(anyhow!("File is not part of the current repository changes"));
+    }
     let binary = output
         .stdout
         .windows(b"Binary files".len())
@@ -200,7 +319,7 @@ fn file_diff_scoped(path: &Path, file: &str, project_scoped: bool) -> Result<Opt
     }))
 }
 
-fn diff_base(repo_root: &Path) -> Result<Option<String>> {
+fn diff_base(repo_root: &Path) -> Result<Option<(String, String)>> {
     let upstream = run_git(
         &[
             "rev-parse",
@@ -220,7 +339,7 @@ fn diff_base(repo_root: &Path) -> Result<Option<String>> {
     };
     let output = run_git(&["merge-base", "HEAD", base_ref.as_str()], repo_root)?;
     let merge_base = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((!merge_base.is_empty()).then_some(merge_base))
+    Ok((!merge_base.is_empty()).then_some((base_ref, merge_base)))
 }
 
 fn validate_relative_file(file: &str) -> Result<()> {

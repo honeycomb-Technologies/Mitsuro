@@ -44,7 +44,8 @@ pub use client::{
 };
 
 pub use title::{
-    derive_pinch_title, derive_title, generate_concise_title, generate_pinch_title, generate_title,
-    is_auto_replaceable_title, lowest_thinking_title_options, sanitize_generated_title,
+    derive_commit_message, derive_pinch_title, derive_title, generate_commit_message,
+    generate_concise_title, generate_pinch_title, generate_title, is_auto_replaceable_title,
+    lowest_thinking_title_options, sanitize_commit_message, sanitize_generated_title,
     select_fast_title_model,
 };

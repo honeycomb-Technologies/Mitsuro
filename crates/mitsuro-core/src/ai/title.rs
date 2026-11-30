@@ -315,6 +315,100 @@ pub async fn generate_title(client: &AiClient, first_message: &str) -> String {
     derive_title(first_message)
 }
 
+const COMMIT_MESSAGE_SYSTEM_PROMPT: &str = "\
+Generate a concise single-line git commit subject (max 72 characters) summarizing the provided repository changes.\n\
+Rules:\n\
+- Output ONLY the single-line commit subject.\n\
+- Prefer conventional commit style when obvious (e.g. 'feat(ui): add ship button', 'fix(git): handle unborn HEAD', 'chore: update dependencies').\n\
+- Imperative mood, specific to the real files/diff.\n\
+- No quotes, no markdown fences, no trailing period, no extra explanation.";
+
+/// Deterministic fallback commit message derived from git status/diff context.
+pub fn derive_commit_message(diff_context: &str) -> String {
+    let mut files = Vec::new();
+    let mut in_files = false;
+    for line in diff_context.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Changed files:" {
+            in_files = true;
+            continue;
+        }
+        if in_files {
+            if trimmed.is_empty() || trimmed.ends_with(':') {
+                break;
+            }
+            if let Some(path) = trimmed.split_whitespace().last() {
+                let name = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(path);
+                files.push(name.to_string());
+            }
+        }
+    }
+    match files.len() {
+        0 => "chore: ship workspace changes".to_string(),
+        1 => format!("chore: update {}", files[0]),
+        2 => format!("chore: update {} and {}", files[0], files[1]),
+        n => format!("chore: update {}, {} and {} more files", files[0], files[1], n - 2),
+    }
+}
+
+/// Sanitize an LLM-generated single-line commit subject.
+pub fn sanitize_commit_message(raw: &str) -> String {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("```"))
+        .unwrap_or("");
+    let cleaned = first_line
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+        .trim_end_matches('.')
+        .trim();
+    let bounded: String = cleaned.chars().take(72).collect();
+    bounded.trim().to_string()
+}
+
+/// Draft a crisp commit message using the provider's fastest lowest-thinking model.
+pub async fn generate_commit_message(client: &AiClient, diff_context: &str) -> Option<String> {
+    let trimmed = diff_context.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let snippet: String = trimmed.chars().take(3_600).collect();
+    let user_prompt = format!("Repository changes:\n{snippet}\n\nCommit subject:");
+    let model = client.resolved_model().wire_model_id.clone();
+    let mut options = lowest_thinking_title_options(client.resolved_model());
+    options.system_prompt = Some(COMMIT_MESSAGE_SYSTEM_PROMPT.to_string());
+    options.max_tokens = Some(options.max_tokens.unwrap_or(0).max(64));
+
+    let result = tokio::time::timeout(
+        TITLE_REQUEST_TIMEOUT,
+        client.call_simple_with_options(
+            &model,
+            &user_prompt,
+            options,
+            RemoteAttemptPolicy::GovernedSingleAttempt,
+        ),
+    )
+    .await;
+
+    match result {
+        Ok(Ok(response)) => {
+            let msg = sanitize_commit_message(&response.text);
+            (!msg.is_empty()).then_some(msg)
+        }
+        Ok(Err(error)) => {
+            tracing::debug!(model = %model, %error, "Fast commit message call failed; using fallback");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(model = %model, "Fast commit message call timed out; using fallback");
+            None
+        }
+    }
+}
+
 /// Derive the next session's title from explicit direction first, then the
 /// compacted summary, and finally the parent title.
 pub fn derive_pinch_title(parent_title: &str, summary: &str, direction: Option<&str>) -> String {

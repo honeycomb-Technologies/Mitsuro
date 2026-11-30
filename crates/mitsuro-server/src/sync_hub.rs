@@ -839,6 +839,24 @@ impl SyncHub {
             },
         );
     }
+
+    pub fn emit_git_changed(
+        &self,
+        owner_user_id: Option<String>,
+        repo_root: String,
+        branch: Option<String>,
+        reason: Option<String>,
+    ) {
+        self.publish_workspace(
+            owner_user_id,
+            None,
+            SyncServerMessage::GitChanged {
+                repo_root,
+                branch,
+                reason,
+            },
+        );
+    }
 }
 
 pub fn draft_to_dto(draft: &SessionDraft) -> SessionDraftDto {

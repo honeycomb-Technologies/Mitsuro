@@ -130,10 +130,23 @@ Do not switch to neutral unless the user explicitly wants to leave project conte
             return ToolResult::error(format!("failed to update workspace context: {err}"));
         }
 
+        // Automatically establish git (`main`) when a brand-new project directory is created.
+        let mut git_initialized = false;
+        if params.mode == WorkspaceMode::Created {
+            if let Some(ref dir) = validated_project_dir {
+                if let Some(outcome) =
+                    crate::git::ensure_project_git_repo(Path::new(dir), Some("main"))
+                {
+                    git_initialized = !outcome.already_initialized;
+                }
+            }
+        }
+
         ToolResult::success_data(json!({
             "session_id": session_id,
             "workspace_mode": params.mode,
             "project_dir": validated_project_dir,
+            "git_initialized": git_initialized,
             "reason": params.reason,
         }))
     }

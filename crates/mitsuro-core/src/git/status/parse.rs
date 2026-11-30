@@ -23,15 +23,21 @@ pub(crate) fn parse_branch_summary_line(line: &str) -> GitBranchSummary {
         is_current,
         upstream,
         is_remote: false,
+        checked_out_worktree: None,
     }
 }
 
 pub(crate) fn parse_status_output(repo_root: PathBuf, output: &str) -> GitStatusSummary {
     let mut status = GitStatusSummary {
         repo_root,
+        main_repo_root: None,
         branch: None,
+        default_branch: None,
         head: None,
         upstream: None,
+        has_remote: false,
+        is_unborn_head: false,
+        is_linked_worktree: false,
         branch_files: 0,
         branch_additions: 0,
         branch_deletions: 0,
@@ -44,6 +50,7 @@ pub(crate) fn parse_status_output(repo_root: PathBuf, output: &str) -> GitStatus
         modified: 0,
         untracked: 0,
         conflicted: 0,
+        dirty_files: 0,
     };
 
     for line in output.lines() {
@@ -58,7 +65,9 @@ pub(crate) fn parse_status_output(repo_root: PathBuf, output: &str) -> GitStatus
 
             if let Some(oid) = rest.strip_prefix("branch.oid ") {
                 let oid = oid.trim();
-                if oid != "(initial)" && !oid.is_empty() {
+                if oid == "(initial)" {
+                    status.is_unborn_head = true;
+                } else if !oid.is_empty() {
                     status.head = Some(short_sha(oid));
                 }
                 continue;
@@ -96,16 +105,21 @@ pub(crate) fn parse_status_output(repo_root: PathBuf, output: &str) -> GitStatus
             if y != '.' {
                 status.modified += 1;
             }
+            if x != '.' || y != '.' {
+                status.dirty_files += 1;
+            }
             continue;
         }
 
         if line.starts_with("u ") {
             status.conflicted += 1;
+            status.dirty_files += 1;
             continue;
         }
 
         if line.starts_with("? ") {
             status.untracked += 1;
+            status.dirty_files += 1;
         }
     }
 
@@ -121,11 +135,13 @@ pub(crate) fn parse_worktree_output(output: &str) -> Vec<GitWorktreeSummary> {
             if let Some(prev) = current.take() {
                 result.push(prev);
             }
+            let is_main = result.is_empty();
             current = Some(GitWorktreeSummary {
                 path: PathBuf::from(path.trim()),
                 branch: None,
                 head: None,
                 is_current: false,
+                is_main,
             });
             continue;
         }

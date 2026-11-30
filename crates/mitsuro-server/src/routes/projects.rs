@@ -80,6 +80,28 @@ async fn create_project(
     Json(req): Json<CreateProjectRequest>,
 ) -> Result<(StatusCode, Json<ProjectDto>), AppError> {
     let root_path = resolve_project_root_path(&state, user.as_ref(), req.root_path)?;
+    let mut resolved_default_branch = req.default_branch.clone();
+    if let Some(ref dir) = root_path {
+        let dir_path = std::path::PathBuf::from(dir);
+        let default_branch_hint = resolved_default_branch.clone();
+        if let Ok(Some(outcome)) = tokio::task::spawn_blocking(move || {
+            mitsuro_core::git::ensure_project_git_repo(&dir_path, default_branch_hint.as_deref())
+        })
+        .await
+        {
+            if resolved_default_branch.is_none() {
+                resolved_default_branch = Some(outcome.branch.clone());
+            }
+            if !outcome.already_initialized {
+                state.sync_hub.emit_git_changed(
+                    current_user_id(user.as_ref()).map(ToOwned::to_owned),
+                    outcome.repo_root.display().to_string(),
+                    Some(outcome.branch),
+                    Some("project_init".to_string()),
+                );
+            }
+        }
+    }
     let db = state.db_pool.get()?;
     let project = ProjectStore::new(&db)
         .create(
@@ -87,7 +109,7 @@ async fn create_project(
             CreateProjectInput {
                 name: req.name,
                 root_path,
-                default_branch: req.default_branch,
+                default_branch: resolved_default_branch,
                 settings: req.settings,
             },
         )

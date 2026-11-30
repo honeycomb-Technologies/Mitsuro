@@ -12,6 +12,7 @@ fn parses_porcelain_v2_status_counts() {
 # branch.ab +2 -1\n\
 1 M. N... 100644 100644 100644 abcdef0 abcdef0 src/main.rs\n\
 1 .M N... 100644 100644 100644 abcdef0 abcdef0 README.md\n\
+1 MM N... 100644 100644 100644 abcdef0 abcdef0 src/both.rs\n\
 2 R. N... 100644 100644 100644 abcdef0 abcdef0 R100 old new\n\
 u UU N... 100644 100644 100644 100644 abcdef0 abcdef0 abcdef0 conflicted.txt\n\
 ? new_file.rs\n";
@@ -28,11 +29,13 @@ u UU N... 100644 100644 100644 100644 abcdef0 abcdef0 abcdef0 conflicted.txt\n\
     assert_eq!(status.pr_number, None);
     assert_eq!(status.ahead, 2);
     assert_eq!(status.behind, 1);
-    assert_eq!(status.staged, 2);
-    assert_eq!(status.modified, 1);
+    assert_eq!(status.staged, 3);
+    assert_eq!(status.modified, 2);
     assert_eq!(status.untracked, 1);
     assert_eq!(status.conflicted, 1);
-    assert_eq!(status.total_changes(), 5);
+    // MM file counts once in dirty_files / total_changes (6 unique paths, not 7).
+    assert_eq!(status.dirty_files, 6);
+    assert_eq!(status.total_changes(), 6);
 }
 
 #[test]

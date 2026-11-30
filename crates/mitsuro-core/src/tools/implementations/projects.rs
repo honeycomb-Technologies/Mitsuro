@@ -126,6 +126,15 @@ impl Tool for ProjectsTool {
                     Ok(path) => path,
                     Err(err) => return ToolResult::error_with_code("invalid_path", err),
                 };
+                if let Some(ref root) = resolved_root {
+                    let root_path = std::path::Path::new(root);
+                    if root_path.is_dir() {
+                        let _ = crate::git::ensure_project_git_repo(
+                            root_path,
+                            params.default_branch.as_deref(),
+                        );
+                    }
+                }
                 match store.create(
                     owner,
                     CreateProjectInput {
