@@ -41,8 +41,18 @@ export function isPlanConfirmTool(toolCall: ToolCall): boolean {
   return toolCall.name === "PlanConfirm";
 }
 
+const MAX_STANDALONE_WORK_PHASES = 4;
+
+function isDockOwnedSubagentTool(toolCall: ToolCall): boolean {
+  return toolCall.name.trim().toLowerCase() === "spawn_agent";
+}
+
 function isInternalTool(toolCall: ToolCall): boolean {
-  return INTERNAL_TOOL_NAMES.has(toolCall.name) || isHiddenToolCall(toolCall);
+  return (
+    INTERNAL_TOOL_NAMES.has(toolCall.name) ||
+    isHiddenToolCall(toolCall) ||
+    isDockOwnedSubagentTool(toolCall)
+  );
 }
 
 function legacyRenderParts(
@@ -103,8 +113,74 @@ function isClusterableActivityTool(toolCall: ToolCall): boolean {
   return !isInteractiveOrStandaloneTool(toolCall);
 }
 
+function hasNonEmptyThoughtBody(content: string): boolean {
+  const stripped = content
+    .trim()
+    .replace(/^\*\*[^*\n]{2,140}\*\*\s*/m, "")
+    .trim();
+  return stripped.length > 0;
+}
+
+function collapseExcessWorkPhases(
+  segments: AssistantVisualSegment[],
+  isLiveStreaming: boolean,
+): AssistantVisualSegment[] {
+  const out: AssistantVisualSegment[] = [];
+  let run: Array<Extract<AssistantVisualSegment, { type: "work_phase" }>> = [];
+
+  const flushRun = () => {
+    if (run.length === 0) return;
+    // Drop finished orphan heading-only phases with zero tool calls and no body.
+    const cleaned = run.filter((phase, idx) => {
+      const isTrailingLive = isLiveStreaming && idx === run.length - 1;
+      if (isTrailingLive) return true;
+      const hasTools = phase.steps.some((step) => step.kind === "tool");
+      if (hasTools) return true;
+      return phase.steps.some(
+        (step) => step.kind === "thought" && hasNonEmptyThoughtBody(step.content),
+      );
+    });
+    if (cleaned.length <= MAX_STANDALONE_WORK_PHASES) {
+      out.push(...cleaned);
+    } else if (isLiveStreaming) {
+      // Collapse earlier completed milestones into one summary phase while
+      // keeping the active live phase visible at the tail.
+      const tail = cleaned[cleaned.length - 1]!;
+      const mergedSteps = cleaned.slice(0, -1).flatMap((phase) => phase.steps);
+      if (mergedSteps.length > 0) {
+        out.push({
+          type: "work_phase",
+          id: cleaned[0]!.id,
+          steps: mergedSteps,
+        });
+      }
+      out.push(tail);
+    } else {
+      // Collapse long multi-milestone stretches into one calm collapsible phase.
+      out.push({
+        type: "work_phase",
+        id: cleaned[0]!.id,
+        steps: cleaned.flatMap((phase) => phase.steps),
+      });
+    }
+    run = [];
+  };
+
+  for (const segment of segments) {
+    if (segment.type === "work_phase") {
+      run.push(segment);
+    } else {
+      flushRun();
+      out.push(segment);
+    }
+  }
+  flushRun();
+  return out;
+}
+
 function groupWorkPhases(
   segments: AssistantVisualSegment[],
+  isLiveStreaming: boolean,
 ): AssistantVisualSegment[] {
   const result: AssistantVisualSegment[] = [];
   let pending: WorkPhaseStep[] = [];
@@ -161,13 +237,14 @@ function groupWorkPhases(
     result.push(segment);
   }
   flushPending();
-  return result;
+  return collapseExcessWorkPhases(result, isLiveStreaming);
 }
 
 export function assistantVisualSegments(
   message: ChatMessage,
   isLast: boolean,
   isThinking?: boolean,
+  isStreaming?: boolean,
 ): AssistantVisualSegment[] {
   const toolById = new Map(
     (message.toolCalls ?? []).map((toolCall) => [toolCall.id, toolCall]),
@@ -237,5 +314,8 @@ export function assistantVisualSegments(
   // after the completed sentence instead of splitting words across it, then
   // fold contiguous thinking + non-interactive tool work into Amp-style
   // collapsible work phases.
-  return groupWorkPhases(smoothInterruptedText(segments));
+  return groupWorkPhases(
+    smoothInterruptedText(segments),
+    Boolean(isLast && (isThinking || isStreaming)),
+  );
 }

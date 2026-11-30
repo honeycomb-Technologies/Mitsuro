@@ -31,9 +31,10 @@ use crate::artifact_server::ArtifactHttpServer;
 use crate::browser_stream::{ActiveInputChannels, BrowserInputMsg, BrowserStreamManager};
 use crate::projection::{
     apply_unwrapped_result_to_tool, extract_citations_from_value, extract_message_markdown,
-    messages_to_turns, parse_child_completion_text, parse_process_completion_text,
-    parse_tool_arguments, sanitize_terminal_text, settle_background_process_turn,
-    unwrap_tool_result, WireMessage, MAX_TOOL_OUTPUT_BYTES,
+    messages_to_turns, parse_child_completion_text, parse_compaction_boundary_text,
+    parse_process_completion_text, parse_tool_arguments, sanitize_terminal_text,
+    settle_background_agent_turn, settle_background_process_turn, unwrap_tool_result, WireMessage,
+    MAX_TOOL_OUTPUT_BYTES,
 };
 use crate::server::{
     is_local_url, is_server_version_older, resolve_or_autostart_server, restart_local_server,
@@ -1154,8 +1155,29 @@ pub fn spawn_worker(
                             html,
                             dark: _,
                         } => {
-                            let res = if let Some(u) = url {
-                                webview_ctrl.send(WebViewIpcCommand::OpenUrl { title, url: u })
+                            let res = if let Some(raw_u) = url {
+                                if let Some(ws_path) = raw_u.strip_prefix("workspace-file://") {
+                                    let hosted_url = if let Some(ref srv) = artifact_http {
+                                        resolve_hosted_artifact_url(
+                                            srv,
+                                            &client,
+                                            base_url.as_deref(),
+                                            "webview-active",
+                                            html.unwrap_or_default(),
+                                            Some(ws_path),
+                                            current_working_dir.as_deref(),
+                                        )
+                                        .await
+                                    } else {
+                                        raw_u
+                                    };
+                                    webview_ctrl.send(WebViewIpcCommand::OpenUrl {
+                                        title,
+                                        url: hosted_url,
+                                    })
+                                } else {
+                                    webview_ctrl.send(WebViewIpcCommand::OpenUrl { title, url: raw_u })
+                                }
                             } else if let Some(h) = html {
                                 let hosted = if let Some(ref srv) = artifact_http {
                                     Some(srv.register("webview-active", h.clone()).await)
@@ -1267,6 +1289,7 @@ pub fn spawn_worker(
                             artifact_id,
                             title,
                             html,
+                            workspace_path,
                         } => {
                             if let Some(ref srv) = artifact_http {
                                 let srv = Arc::clone(srv);
@@ -1274,8 +1297,18 @@ pub fn spawn_worker(
                                 let b = base_url.clone();
                                 let h = handle.clone();
                                 let bm = Arc::clone(&browser_stream);
+                                let wd = current_working_dir.clone();
                                 tokio::spawn(async move {
-                                    let hosted_url = srv.register(&artifact_id, html).await;
+                                    let hosted_url = resolve_hosted_artifact_url(
+                                        &srv,
+                                        &c,
+                                        b.as_deref(),
+                                        &artifact_id,
+                                        html,
+                                        workspace_path.as_deref(),
+                                        wd.as_deref(),
+                                    )
+                                    .await;
                                     bm.lock()
                                         .await
                                         .preview_artifact_url(
@@ -3352,8 +3385,21 @@ pub fn spawn_worker(
                             let c = client.clone();
                             let u = url.clone();
                             let h = handle.clone();
+                            let wd = current_working_dir.clone();
                             tokio::spawn(async move {
-                                load_artifact_file(&c, &u, &artifact_id, &path, &h).await;
+                                let resolved =
+                                    resolve_desktop_workspace_path(&path, wd.as_deref());
+                                load_artifact_file(&c, &u, &artifact_id, &resolved, &h).await;
+                            });
+                        }
+                        UiCommand::OpenMarkdownLink { url: link_url } => {
+                            let c = client.clone();
+                            let u = url.clone();
+                            let h = handle.clone();
+                            let wd = current_working_dir.clone();
+                            tokio::spawn(async move {
+                                handle_open_markdown_link(&c, &u, &link_url, wd.as_deref(), &h)
+                                    .await;
                             });
                         }
                         UiCommand::PromoteArtifactToMemory { report_id } => {
@@ -4342,6 +4388,230 @@ async fn load_artifact(
     });
 }
 
+fn resolve_desktop_workspace_path(raw: &str, working_dir: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("file://localhost/")
+        .map(|rest| format!("/{rest}"))
+        .or_else(|| trimmed.strip_prefix("file://").map(ToOwned::to_owned))
+        .or_else(|| {
+            trimmed
+                .strip_prefix("sandbox:///")
+                .map(|rest| format!("/{}", rest.trim_start_matches('/')))
+        })
+        .or_else(|| {
+            trimmed
+                .strip_prefix("sandbox://")
+                .map(|rest| format!("/{}", rest.trim_start_matches('/')))
+        })
+        .unwrap_or_else(|| trimmed.to_string());
+    let clean = stripped.split(['?', '#']).next().unwrap_or(&stripped).trim();
+    if clean.starts_with('/') {
+        return clean.to_string();
+    }
+    if let Some(dir) = working_dir.map(str::trim).filter(|d| !d.is_empty()) {
+        let rel = clean.trim_start_matches("./");
+        return format!("{}/{}", dir.trim_end_matches('/'), rel);
+    }
+    clean.to_string()
+}
+
+async fn mint_server_preview_grant(
+    client: &reqwest::Client,
+    base_url: &str,
+    path: &str,
+    working_dir: Option<&str>,
+) -> Option<(String, String)> {
+    let mut payload = json!({ "path": path });
+    if let Some(wd) = working_dir.filter(|d| !d.is_empty()) {
+        payload["root_dir"] = json!(wd);
+    }
+    let resp = client
+        .post(format!("{base_url}/api/files/preview-grant"))
+        .json(&payload)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<Value>().await.ok()?;
+    let rel_url = body.get("url").and_then(Value::as_str)?;
+    let rel_download = body.get("download_url").and_then(Value::as_str).unwrap_or(rel_url);
+    let base = base_url.trim_end_matches('/');
+    let to_abs = |u: &str| {
+        if u.starts_with("http://") || u.starts_with("https://") {
+            u.to_string()
+        } else {
+            format!("{base}{}", if u.starts_with('/') { u.to_string() } else { format!("/{u}") })
+        }
+    };
+    Some((to_abs(rel_url), to_abs(rel_download)))
+}
+
+async fn resolve_hosted_artifact_url(
+    srv: &ArtifactHttpServer,
+    client: &reqwest::Client,
+    base_url: Option<&str>,
+    artifact_id: &str,
+    html: String,
+    workspace_path: Option<&str>,
+    working_dir: Option<&str>,
+) -> String {
+    if let Some(raw_path) = workspace_path {
+        let resolved = resolve_desktop_workspace_path(raw_path, working_dir);
+        let file_path = std::path::PathBuf::from(&resolved);
+        if file_path.is_file() {
+            if let Ok(canon_file) = std::fs::canonicalize(&file_path) {
+                let mount_root = working_dir
+                    .and_then(|wd| std::fs::canonicalize(wd).ok())
+                    .filter(|wd| canon_file.starts_with(wd))
+                    .or_else(|| canon_file.parent().map(std::path::Path::to_path_buf));
+                if let Some(root) = mount_root {
+                    if let Ok(rel) = canon_file.strip_prefix(&root) {
+                        if let Some(hosted) =
+                            srv.register_workspace_dir(artifact_id, root, rel).await
+                        {
+                            return hosted;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(base) = base_url {
+            if let Some((grant_url, _)) =
+                mint_server_preview_grant(client, base, &resolved, working_dir).await
+            {
+                return grant_url;
+            }
+        }
+    }
+    srv.register(artifact_id, html).await
+}
+
+async fn handle_open_markdown_link(
+    client: &reqwest::Client,
+    base_url: &str,
+    raw_url: &str,
+    working_dir: Option<&str>,
+    handle: &AppHandle<MitsuroUiState>,
+) {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("mailto:")
+    {
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+        return;
+    }
+
+    let resolved = resolve_desktop_workspace_path(trimmed, working_dir);
+    let ext = resolved
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let file_name = resolved
+        .rsplit('/')
+        .next()
+        .unwrap_or(&resolved)
+        .to_string();
+
+    // 1. Images -> open natively inside Desktop's full-screen lightbox.
+    if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico"
+    ) {
+        let local_path = std::path::Path::new(&resolved);
+        let loaded = if local_path.is_file() {
+            std::fs::read(local_path).ok().map(|bytes| {
+                let mime = match ext.as_str() {
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "gif" => "image/gif",
+                    "webp" => "image/webp",
+                    "bmp" => "image/bmp",
+                    _ => "image/png",
+                };
+                (bytes, mime.to_string())
+            })
+        } else if let Ok(mut preview_url) = url::Url::parse(&format!("{base_url}/api/files/preview"))
+        {
+            preview_url.query_pairs_mut().append_pair("path", &resolved);
+            match client.get(preview_url).timeout(Duration::from_secs(15)).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let mime = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("image/png")
+                        .to_string();
+                    resp.bytes().await.ok().map(|b| (b.to_vec(), mime))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some((bytes, mime)) = loaded {
+            let src = resolved.clone();
+            let alt = file_name.clone();
+            handle.update(move |s, _| {
+                s.open_image_lightbox_bytes(src, alt, bytes, &mime);
+            });
+            return;
+        }
+    }
+
+    // 2. PDFs and binary archives (`.pdf`, `.zip`, media) -> open with OS native viewer/handler
+    // directly when local, or via Honey's scoped capability URL when connected remotely.
+    if matches!(
+        ext.as_str(),
+        "pdf" | "zip" | "tar" | "gz" | "gzip" | "tgz" | "7z" | "mp4" | "webm"
+    ) {
+        let local_path = std::path::Path::new(&resolved);
+        if local_path.is_file() {
+            let _ = std::process::Command::new("xdg-open").arg(local_path).spawn();
+            return;
+        }
+        if let Some((view_url, download_url)) =
+            mint_server_preview_grant(client, base_url, &resolved, working_dir).await
+        {
+            let target = if ext == "pdf" { view_url } else { download_url };
+            let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+            return;
+        }
+        handle.update(move |s, _| {
+            s.status_banner = Some(format!("Could not open {file_name}: file unavailable."));
+        });
+        return;
+    }
+
+    // 3. HTML galleries, SVG, Markdown, and source files -> open in Desktop's Artifact Inspector.
+    let kind = mitsuro_ui::ArtifactKind::from_extension(&resolved)
+        .unwrap_or(mitsuro_ui::ArtifactKind::Code);
+    let record = mitsuro_ui::ArtifactRecord {
+        id: format!("link-open-{resolved}"),
+        title: file_name,
+        summary: resolved.clone(),
+        kind,
+        language: ext,
+        content: None,
+        tags: vec!["workspace".to_string()],
+        sources: vec![resolved.clone()],
+        created_at: "Workspace file".to_string(),
+        file_path: Some(resolved.clone()),
+        origin: mitsuro_ui::ArtifactOrigin::WorkspaceFile { path: resolved },
+        loading: false,
+    };
+    handle.update(move |s, _| {
+        s.open_artifact(record);
+    });
+}
+
 async fn load_artifact_file(
     client: &reqwest::Client,
     base_url: &str,
@@ -4370,6 +4640,7 @@ async fn load_artifact_file(
         loaded_text = std::fs::read_to_string(path).ok();
     }
     let aid = artifact_id.to_string();
+    let path_owned = path.to_string();
     handle.update(move |s, _| {
         if let Some(ref content) = loaded_text {
             s.artifact_cache.insert(aid.clone(), content.clone());
@@ -4388,18 +4659,24 @@ async fn load_artifact_file(
                             | mitsuro_ui::ArtifactKind::React
                     ) {
                         let html = mitsuro_ui::build_artifact_html_document(rec, dark);
-                        preview_cmd = Some((rec.id.clone(), rec.title.clone(), html));
+                        preview_cmd = Some((
+                            rec.id.clone(),
+                            rec.title.clone(),
+                            html,
+                            rec.file_path.clone().or_else(|| Some(path_owned.clone())),
+                        ));
                     }
                 }
             }
         }
-        if let Some((id, title, html)) = preview_cmd {
+        if let Some((id, title, html, workspace_path)) = preview_cmd {
             s.artifact_preview_loading = true;
             s.artifact_preview_has_frame = false;
             s.emit(UiCommand::PreviewArtifactInBrowser {
                 artifact_id: id,
                 title,
                 html,
+                workspace_path,
             });
         }
     });
@@ -5823,6 +6100,52 @@ async fn handle_sync_server_message(
                 return;
             }
             let markdown = extract_message_markdown(&content);
+            if markdown.trim().is_empty() {
+                return;
+            }
+            // Suppress internal compaction markers and background wakes over `/ws/sync`
+            // so Desktop never projects them live as human user bubbles.
+            if let Some(label) = parse_compaction_boundary_text(&markdown) {
+                Selected::session(handle, &session_id).update(move |s, _| {
+                    s.push_notice(label, NoticeTone::Compaction);
+                });
+                return;
+            }
+            if let Some(completion) = parse_child_completion_text(&markdown) {
+                let id = completion.child_session_id.clone();
+                let success = completion.success;
+                let summary = completion.result.clone();
+                let tool_calls = completion.tool_calls;
+                let tokens_used = completion.tokens_used;
+                Selected::session(handle, &session_id).update(move |s, _| {
+                    if let Some(existing) =
+                        s.child_agents.iter_mut().find(|c| c.child_session_id == id)
+                    {
+                        existing.status = if success {
+                            ChildAgentStatus::Completed
+                        } else {
+                            ChildAgentStatus::Failed
+                        };
+                        existing.current_tool = None;
+                        existing.tool_calls = existing.tool_calls.max(tool_calls);
+                        existing.tokens_used = existing.tokens_used.max(tokens_used);
+                        if !summary.is_empty() {
+                            existing.summary = Some(summary.clone());
+                        }
+                    }
+                    settle_background_agent_turn(&mut s.turns, &completion);
+                    if let Some(pid) = s.active_thread_id.clone() {
+                        s.emit(UiCommand::RefreshSubagents { session_id: pid });
+                    }
+                });
+                return;
+            }
+            if let Some(proc_completion) = parse_process_completion_text(&markdown) {
+                Selected::session(handle, &session_id).update(move |s, _| {
+                    settle_background_process_turn(&mut s.turns, &proc_completion);
+                });
+                return;
+            }
             Selected::session(handle, &session_id).update(move |s, _| {
                 s.push_remote_user_message(markdown);
             });

@@ -184,6 +184,8 @@ pub struct AppState {
     pub(crate) terminal_manager: Arc<routes::terminals::TerminalManager>,
     /// Server-owned Atlas Chromium browser runtime (consolidated off process globals).
     pub(crate) browser_runtime: Arc<routes::browser::AtlasRuntime>,
+    /// Scoped, expiring capability grants for multi-file HTML previews and binary downloads.
+    pub(crate) file_preview_grants: Arc<routes::files::FilePreviewGrantStore>,
 }
 
 impl AppState {
@@ -446,6 +448,7 @@ pub(crate) async fn build_app_state(
         scheduler,
         terminal_manager,
         browser_runtime,
+        file_preview_grants: Arc::new(routes::files::FilePreviewGrantStore::default()),
     };
 
     if mode != ServerRuntimeMode::LocalOneShot {
@@ -509,6 +512,7 @@ async fn build_router_with_runtime_mode(
         public_routes
             .merge(routes::oauth::callback_router())
             .merge(routes::device_pairing::public_router())
+            .merge(routes::files::public_view_router())
     };
 
     let app = public_routes

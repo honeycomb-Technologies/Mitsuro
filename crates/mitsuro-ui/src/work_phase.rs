@@ -252,11 +252,18 @@ pub fn strip_leading_thinking_heading(content: &str) -> String {
     content.trim().to_string()
 }
 
+const MAX_STANDALONE_WORK_PHASES: usize = 4;
+
+fn is_dock_owned_subagent_tool(tool: &ToolCallView) -> bool {
+    tool.name.trim().eq_ignore_ascii_case("spawn_agent")
+}
+
 /// Group an assistant turn's thinking + tool steps into Amp-style milestone work phases.
 ///
 /// Starts a fresh phase whenever a `Thought` carries a new milestone heading after prior tool
 /// activity or an earlier headed thought — preventing over-merging while still condensing
-/// consecutive unheaded thoughts and tool calls cleanly.
+/// consecutive unheaded thoughts and tool calls cleanly, and keeping `spawn_agent` children
+/// dedicated to the Subagent Dock instead of duplicating them inline.
 pub fn build_work_phases(turn: &ChatTurn, zen: bool) -> Vec<WorkPhase> {
     let tool_map: HashMap<&str, &ToolCallView> =
         turn.tools.iter().map(|t| (t.id.as_str(), t)).collect();
@@ -280,6 +287,7 @@ pub fn build_work_phases(turn: &ChatTurn, zen: bool) -> Vec<WorkPhase> {
                 WorkStep::Tool { tool_id } => {
                     if let Some(tool) = tool_map.get(tool_id.as_str()) {
                         if is_hidden_internal_tool(tool)
+                            || is_dock_owned_subagent_tool(tool)
                             || (zen && tool.status == ToolCallStatus::Completed)
                         {
                             continue;
@@ -295,6 +303,7 @@ pub fn build_work_phases(turn: &ChatTurn, zen: bool) -> Vec<WorkPhase> {
         for tool in &turn.tools {
             if seen_tools.contains(tool.id.as_str())
                 || is_hidden_internal_tool(tool)
+                || is_dock_owned_subagent_tool(tool)
                 || (zen && tool.status == ToolCallStatus::Completed)
             {
                 continue;
@@ -317,7 +326,10 @@ pub fn build_work_phases(turn: &ChatTurn, zen: bool) -> Vec<WorkPhase> {
             }
         }
         for tool in &turn.tools {
-            if is_hidden_internal_tool(tool) || (zen && tool.status == ToolCallStatus::Completed) {
+            if is_hidden_internal_tool(tool)
+                || is_dock_owned_subagent_tool(tool)
+                || (zen && tool.status == ToolCallStatus::Completed)
+            {
                 continue;
             }
             raw_steps.push(WorkPhaseStep::Tool(tool.clone()));
@@ -385,7 +397,72 @@ pub fn build_work_phases(turn: &ChatTurn, zen: bool) -> Vec<WorkPhase> {
         &mut pending_has_heading,
         &mut pending_has_tools,
     );
-    phases
+
+    // Drop finished empty heading-only thought phases that have zero tool calls
+    // and no body prose.
+    let total_phases = phases.len();
+    let cleaned: Vec<WorkPhase> = phases
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, phase)| {
+            if turn.is_streaming && *idx + 1 == total_phases {
+                return true;
+            }
+            if phase.steps.iter().any(|s| matches!(s, WorkPhaseStep::Tool(_))) {
+                return true;
+            }
+            phase.steps.iter().any(|s| match s {
+                WorkPhaseStep::Thought { content, .. } => {
+                    !strip_leading_thinking_heading(content).is_empty()
+                }
+                WorkPhaseStep::Tool(_) => true,
+            })
+        })
+        .map(|(_, phase)| phase)
+        .collect();
+
+    if cleaned.len() <= MAX_STANDALONE_WORK_PHASES {
+        return cleaned;
+    }
+
+    if turn.is_streaming {
+        let mut iter = cleaned.into_iter();
+        let mut head_steps = Vec::new();
+        let mut first_id = turn.id.clone();
+        let mut tail = None;
+        let len = iter.len();
+        for (i, phase) in iter.by_ref().enumerate() {
+            if i == 0 {
+                first_id = phase.id.clone();
+            }
+            if i + 1 == len {
+                tail = Some(phase);
+            } else {
+                head_steps.extend(phase.steps);
+            }
+        }
+        let mut out = Vec::with_capacity(2);
+        if !head_steps.is_empty() {
+            out.push(WorkPhase {
+                id: first_id,
+                steps: head_steps,
+            });
+        }
+        if let Some(t) = tail {
+            out.push(t);
+        }
+        out
+    } else {
+        let first_id = cleaned
+            .first()
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| turn.id.clone());
+        let all_steps = cleaned.into_iter().flat_map(|p| p.steps).collect();
+        vec![WorkPhase {
+            id: first_id,
+            steps: all_steps,
+        }]
+    }
 }
 
 fn compact_filename(path: &str) -> String {
@@ -1300,7 +1377,7 @@ mod tests {
             },
             WorkStep::Thought {
                 id: "th2".into(),
-                content: "**Summarizing results**".into(),
+                content: "**Summarizing results**\nVerified physics and rendering passes.".into(),
             },
         ];
 
@@ -1313,6 +1390,17 @@ mod tests {
         assert_eq!(
             summarize_work_phase(&phases[2], false).title,
             "Summarizing results"
+        );
+
+        // Finished empty heading-only thought phases without tools or body are pruned.
+        turn.work_steps.push(WorkStep::Thought {
+            id: "th3".into(),
+            content: "**Preparing secondary pipeline**".into(),
+        });
+        assert_eq!(
+            build_work_phases(&turn, false).len(),
+            3,
+            "empty heading-only trailing phase should be dropped"
         );
 
         // Unheaded consecutive thoughts + tools stay condensed into 1 phase.

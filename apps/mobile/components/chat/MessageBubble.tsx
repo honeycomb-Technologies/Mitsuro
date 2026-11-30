@@ -81,12 +81,12 @@ export const MessageBubble = memo(function MessageBubble({
         "transcript.visual_plan",
       );
       try {
-        return assistantVisualSegments(message, isLast, isThinking);
+        return assistantVisualSegments(message, isLast, isThinking, isStreaming);
       } finally {
         finishVisualPlanSpan();
       }
     },
-    [isLast, isThinking, isUser, message],
+    [isLast, isStreaming, isThinking, isUser, message],
   );
   const handleCopy = async () => {
     const value = getMessageCopyText(message).trim();
@@ -219,6 +219,21 @@ export const MessageBubble = memo(function MessageBubble({
         );
     }
   };
+
+  if (message.kind === "compaction_boundary") {
+    return (
+      <View style={styles.compactionDividerWrap}>
+        <View style={[styles.compactionLine, { backgroundColor: t.border }]} />
+        <Text
+          numberOfLines={1}
+          style={[styles.compactionLabel, { color: t.mutedForeground }]}
+        >
+          {message.content || "Conversation compacted"}
+        </Text>
+        <View style={[styles.compactionLine, { backgroundColor: t.border }]} />
+      </View>
+    );
+  }
 
   return (
     <View
@@ -584,5 +599,21 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 19,
     fontFamily: "Courier",
+  },
+  compactionDividerWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+  },
+  compactionLine: {
+    flex: 1,
+    height: StyleSheet.hairlineWidth,
+  },
+  compactionLabel: {
+    fontSize: 11,
+    fontWeight: "600",
+    letterSpacing: 0.2,
   },
 });

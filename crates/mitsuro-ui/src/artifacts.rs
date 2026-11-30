@@ -14,6 +14,9 @@ use crate::state::{ChatTurn, TurnRole};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArtifactKind {
     Html,
+    Pdf,
+    Image,
+    Binary,
     Svg,
     React,
     Mermaid,
@@ -25,6 +28,9 @@ impl ArtifactKind {
     pub fn badge(self) -> &'static str {
         match self {
             Self::Html => "HTML App",
+            Self::Pdf => "PDF",
+            Self::Image => "Image",
+            Self::Binary => "File",
             Self::Svg => "SVG",
             Self::React => "React",
             Self::Mermaid => "Diagram",
@@ -48,9 +54,13 @@ impl ArtifactKind {
     }
 
     pub fn from_extension(path: &str) -> Option<Self> {
-        let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+        let clean = path.split(['?', '#']).next().unwrap_or(path);
+        let ext = clean.rsplit('.').next()?.to_ascii_lowercase();
         match ext.as_str() {
             "html" | "htm" => Some(Self::Html),
+            "pdf" => Some(Self::Pdf),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico" => Some(Self::Image),
+            "zip" | "tar" | "gz" | "gzip" | "tgz" | "7z" | "mp4" | "webm" => Some(Self::Binary),
             "svg" => Some(Self::Svg),
             "jsx" | "tsx" => Some(Self::React),
             "mmd" | "mermaid" => Some(Self::Mermaid),
@@ -151,6 +161,9 @@ pub fn extract_turn_artifacts(turn: &ChatTurn) -> Vec<ArtifactRecord> {
     // 2. Fenced interactive blocks (`html`, `svg`, `mermaid`, `jsx`/`tsx`, or titled code blocks).
     extract_fenced_artifacts(&turn.id, &turn.markdown, &mut artifacts);
 
+    // 2b. Markdown-linked workspace deliverables (`.pdf`, `.html`, images, `.svg`, `.zip`).
+    extract_linked_workspace_artifacts(&turn.id, &turn.markdown, &mut artifacts);
+
     // 3. Files created/written by `Write` tool calls in this turn.
     for (ti, tool) in turn.tools.iter().enumerate() {
         let lower = tool.name.to_ascii_lowercase();
@@ -210,6 +223,113 @@ pub fn collect_transcript_artifacts(turns: &[ChatTurn]) -> Vec<ArtifactRecord> {
         }
     }
     all
+}
+
+fn extract_linked_workspace_artifacts(
+    turn_id: &str,
+    markdown: &str,
+    out: &mut Vec<ArtifactRecord>,
+) {
+    if !markdown.contains("](") {
+        return;
+    }
+    let bytes = markdown.as_bytes();
+    let mut i = 0usize;
+    let mut idx = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let Some(close_bracket) = markdown[i + 1..].find(']') else {
+                break;
+            };
+            let label_start = i + 1;
+            let label_end = label_start + close_bracket;
+            if label_end + 1 < bytes.len() && bytes[label_end + 1] == b'(' {
+                if let Some(close_paren) = markdown[label_end + 2..].find(')') {
+                    let href_start = label_end + 2;
+                    let href_end = href_start + close_paren;
+                    let raw_label = markdown[label_start..label_end]
+                        .replace(['*', '`', '_'], "")
+                        .trim()
+                        .to_string();
+                    let raw_href = markdown[href_start..href_end]
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    let is_external = raw_href.starts_with("http://")
+                        || raw_href.starts_with("https://")
+                        || raw_href.starts_with("mailto:")
+                        || raw_href.starts_with('#')
+                        || raw_href.starts_with("//");
+                    if !raw_href.is_empty() && !is_external && !raw_href.contains("..") {
+                        let clean_path = raw_href
+                            .strip_prefix("file://")
+                            .or_else(|| raw_href.strip_prefix("sandbox://"))
+                            .unwrap_or(raw_href)
+                            .split(['?', '#'])
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        if let Some(kind) = ArtifactKind::from_extension(clean_path) {
+                            let is_deliverable = matches!(
+                                kind,
+                                ArtifactKind::Html
+                                    | ArtifactKind::Pdf
+                                    | ArtifactKind::Image
+                                    | ArtifactKind::Binary
+                                    | ArtifactKind::Svg
+                            );
+                            if is_deliverable
+                                && !out
+                                    .iter()
+                                    .any(|a| a.file_path.as_deref() == Some(clean_path))
+                            {
+                                let file_name = clean_path
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or(clean_path)
+                                    .to_string();
+                                let ext = clean_path
+                                    .rsplit('.')
+                                    .next()
+                                    .unwrap_or("file")
+                                    .to_ascii_lowercase();
+                                let title = if raw_label.chars().count() >= 3 {
+                                    raw_label
+                                } else {
+                                    file_name.clone()
+                                };
+                                out.push(ArtifactRecord {
+                                    id: format!("link-{turn_id}-{idx}"),
+                                    title,
+                                    summary: clean_path.to_string(),
+                                    kind,
+                                    language: ext,
+                                    content: None,
+                                    tags: vec![
+                                        "deliverable".to_string(),
+                                        kind.badge().to_lowercase(),
+                                    ],
+                                    sources: vec![clean_path.to_string()],
+                                    created_at: "Turn deliverable".to_string(),
+                                    file_path: Some(clean_path.to_string()),
+                                    origin: ArtifactOrigin::WorkspaceFile {
+                                        path: clean_path.to_string(),
+                                    },
+                                    loading: false,
+                                });
+                                idx += 1;
+                            }
+                        }
+                    }
+                    i = href_end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 fn extract_xml_artifacts(turn_id: &str, markdown: &str, out: &mut Vec<ArtifactRecord>) {
@@ -435,6 +555,9 @@ fn infer_artifact_title(body: &str, kind: ArtifactKind, idx: usize) -> String {
             }
             format!("Document {}", idx + 1)
         }
+        ArtifactKind::Pdf => format!("PDF Document {}", idx + 1),
+        ArtifactKind::Image => format!("Image {}", idx + 1),
+        ArtifactKind::Binary => format!("File {}", idx + 1),
         ArtifactKind::Code => format!("Code Artifact {}", idx + 1),
     }
 }
@@ -443,6 +566,9 @@ fn summarize_artifact(body: &str, kind: ArtifactKind) -> String {
     let lines = body.lines().count();
     match kind {
         ArtifactKind::Html => format!("Interactive HTML/CSS/JS document · {lines} lines"),
+        ArtifactKind::Pdf => "PDF document".to_string(),
+        ArtifactKind::Image => "Workspace image".to_string(),
+        ArtifactKind::Binary => "Downloadable file".to_string(),
         ArtifactKind::Svg => format!("Scalable vector graphic · {lines} lines"),
         ArtifactKind::React => format!("Interactive React/JSX component · {lines} lines"),
         ArtifactKind::Mermaid => format!("Live Mermaid diagram · {lines} lines"),
@@ -533,7 +659,12 @@ pub fn build_artifact_html_document(artifact: &ArtifactRecord, dark: bool) -> St
                 scheme = if dark { "dark" } else { "light" },
             )
         }
-        ArtifactKind::Mermaid | ArtifactKind::Markdown | ArtifactKind::Code => {
+        ArtifactKind::Mermaid
+        | ArtifactKind::Markdown
+        | ArtifactKind::Code
+        | ArtifactKind::Pdf
+        | ArtifactKind::Image
+        | ArtifactKind::Binary => {
             let escaped = html_escape(content);
             format!(
                 r#"<!doctype html>

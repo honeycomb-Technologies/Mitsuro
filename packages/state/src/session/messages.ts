@@ -6,8 +6,10 @@ import {
 } from './constants';
 import {
   formatToolOutputForDisplay,
+  isCompactionSummaryText,
   parseBackgroundProcessCompletionText,
   parseChildCompletionText,
+  parseCompactionBoundaryText,
   parseDelegatedArtifactState,
   settleBackgroundAgentInMessages,
   settleBackgroundProcessInMessages,
@@ -341,10 +343,23 @@ function appendParsedStoredMessage(
   const hasCitations = parsed.renderParts?.some((part) => part.type === 'text' && part.citations?.length);
   if (!hasContent && !hasThinking && !hasToolCalls && !hasAttachments && !hasCitations) return;
 
-  // Internal `[BACKGROUND AGENT COMPLETE]` and `[BACKGROUND PROCESS COMPLETE]`
-  // wakes are persisted as `role = "user"` for the LLM. Never project them as
-  // human chat bubbles; settle the matching tool call instead.
+  // Internal `[COMPACTION_BOUNDARY]` markers and `# Conversation Compacted`
+  // continuation summaries are persisted for LLM continuity. Project them as a
+  // single compact system divider instead of raw JSON user / prompt bubbles.
   if (parsed.role === 'user' && !hasAttachments && !hasToolCalls && hasContent) {
+    const compactionBoundary = parseCompactionBoundaryText(parsed.content);
+    if (compactionBoundary) {
+      const divider: ChatMessage = {
+        id: compactionBoundary.checkpointId
+          ? `compaction-${compactionBoundary.checkpointId}`
+          : `compaction-${result.length}`,
+        role: 'assistant',
+        kind: 'compaction_boundary',
+        content: compactionBoundary.label,
+      };
+      result.push(divider);
+      return;
+    }
     const completion = parseChildCompletionText(parsed.content);
     if (completion) {
       const settled = settleBackgroundAgentInMessages(result, completion);
@@ -361,6 +376,24 @@ function appendParsedStoredMessage(
       }
       return;
     }
+  }
+
+  if (
+    parsed.role === 'assistant'
+    && !hasToolCalls
+    && !hasAttachments
+    && hasContent
+    && isCompactionSummaryText(parsed.content)
+  ) {
+    if (result[result.length - 1]?.kind !== 'compaction_boundary') {
+      result.push({
+        id: `compaction-${result.length}`,
+        role: 'assistant',
+        kind: 'compaction_boundary',
+        content: 'Conversation compacted',
+      });
+    }
+    return;
   }
 
   if (previousByFingerprint.size > 0) {

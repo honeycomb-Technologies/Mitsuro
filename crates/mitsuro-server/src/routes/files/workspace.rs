@@ -55,23 +55,28 @@ pub(super) async fn preview_file(
         .map_err(|e| AppError::Internal(format!("Failed to read file: {}", e)))?;
 
     let content_type = preview_content_type(&path);
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
-        .header(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(FILE_PREVIEW_SANDBOX_CSP),
-        )
         .header(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         )
-        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    if content_type.starts_with("text/html") || content_type.starts_with("image/svg+xml") {
+        builder = builder.header(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(FILE_PREVIEW_SANDBOX_CSP),
+        );
+    }
+
+    builder
         .body(axum::body::Body::from(bytes))
         .map_err(|e| AppError::Internal(format!("Failed to build preview response: {}", e)))
 }
 
-fn preview_content_type(path: &Path) -> &'static str {
+pub(super) fn preview_content_type(path: &Path) -> &'static str {
     match path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -79,6 +84,10 @@ fn preview_content_type(path: &Path) -> &'static str {
         .as_deref()
     {
         Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("gz" | "gzip") => "application/gzip",
+        Some("tar") => "application/x-tar",
         Some("svg") => "image/svg+xml; charset=utf-8",
         Some("gif") => "image/gif",
         Some("png") => "image/png",
@@ -89,9 +98,17 @@ fn preview_content_type(path: &Path) -> &'static str {
         Some("ico") => "image/x-icon",
         Some("mp4") => "video/mp4",
         Some("webm") => "video/webm",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") => "audio/ogg",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
         Some("css") => "text/css; charset=utf-8",
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
+        Some("xml") => "application/xml; charset=utf-8",
+        Some("csv") => "text/csv; charset=utf-8",
         Some("md" | "markdown") => "text/markdown; charset=utf-8",
         _ => "text/plain; charset=utf-8",
     }

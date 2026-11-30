@@ -94,6 +94,55 @@ fn clean_child_title(title: &str) -> String {
         .to_string()
 }
 
+/// Recover persisted `tool_calls` and final assistant summary directly from a
+/// child session's own messages when the parent's `[BACKGROUND AGENT COMPLETE]`
+/// wake has been pruned by compaction.
+fn summarize_persisted_child_messages(
+    raw_messages: &[(String, String)],
+) -> (usize, Option<String>) {
+    let mut tool_calls = 0usize;
+    let mut last_summary: Option<String> = None;
+
+    for (role, content_json) in raw_messages {
+        if role != "assistant" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(content_json) else {
+            continue;
+        };
+        if let Some(text) = value.as_str() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                last_summary = Some(trimmed.to_string());
+            }
+            continue;
+        }
+        let Some(blocks) = value.as_array() else {
+            continue;
+        };
+        let mut message_texts = Vec::new();
+        for block in blocks {
+            match block.get("type").and_then(|v| v.as_str()) {
+                Some("tool_use") => tool_calls += 1,
+                Some("text") => {
+                    if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            message_texts.push(trimmed);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !message_texts.is_empty() {
+            last_summary = Some(message_texts.join("\n\n"));
+        }
+    }
+
+    (tool_calls, last_summary)
+}
+
 /// List contained delegated child agent sessions belonging to `:id`, merging
 /// live in-process registry telemetry with persisted child sessions so clients
 /// can render a stacked bottom agent dock and inspect any child transcript.
@@ -192,6 +241,16 @@ pub(super) async fn list_session_children(
         } else {
             "completed".to_string()
         };
+        let (fallback_tool_calls, fallback_summary) = if completion.is_none()
+            || completion.is_some_and(|c| c.tool_calls == 0 || c.summary.is_none())
+        {
+            session_manager
+                .load_session_messages(&child_id)
+                .map(|rows| summarize_persisted_child_messages(&rows))
+                .unwrap_or((0, None))
+        } else {
+            (0, None)
+        };
         let title = clean_child_title(&child.title);
         by_id.insert(
             child_id.clone(),
@@ -211,14 +270,18 @@ pub(super) async fn list_session_children(
                 worktree: false,
                 status,
                 current_tool: None,
-                tool_calls: completion.map_or(0, |c| c.tool_calls),
+                tool_calls: completion
+                    .map_or(0, |c| c.tool_calls)
+                    .max(fallback_tool_calls),
                 tokens_used: completion
                     .map(|c| c.tokens_used)
                     .unwrap_or_else(|| child.token_count.unwrap_or(0)),
                 started_at_ms: None,
                 finished_at_ms: None,
                 stop_reason: completion.and_then(|c| c.stop_reason.clone()),
-                summary: completion.and_then(|c| c.summary.clone()),
+                summary: completion
+                    .and_then(|c| c.summary.clone())
+                    .or(fallback_summary),
                 recent_activity: Vec::new(),
                 updated_at: child.updated_at.to_rfc3339(),
             },

@@ -11,6 +11,10 @@ const MAX_CODEX_WS_SESSIONS: usize = 32;
 const CODEX_WS_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 const CODEX_WS_REAPER_INTERVAL: Duration = Duration::from_secs(30);
 const CODEX_WS_MAX_REUSE_AGE: Duration = Duration::from_secs(55 * 60);
+/// Edge proxies commonly close idle WebSockets after ~100-120s of silence
+/// (for example during long local tool/build runs). Proactively reconnecting
+/// avoids writing a delta onto a silently dead socket and paying a retry cycle.
+const CODEX_WS_MAX_SOCKET_IDLE_GAP: Duration = Duration::from_secs(90);
 
 pub(crate) type CodexWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -27,20 +31,30 @@ pub(crate) struct CodexContinuation {
 pub(crate) struct CodexSessionState {
     pub connection: Option<CodexWebSocket>,
     pub connected_at: Option<Instant>,
+    pub last_activity_at: Option<Instant>,
     pub continuation: Option<CodexContinuation>,
 }
 
 impl CodexSessionState {
     pub fn can_reuse_connection(&self) -> bool {
+        let now = Instant::now();
         self.connection.is_some()
             && self
                 .connected_at
-                .is_some_and(|started| connection_age_is_reusable(started, Instant::now()))
+                .is_some_and(|started| connection_age_is_reusable(started, now))
+            && self
+                .last_activity_at
+                .is_none_or(|last| now.saturating_duration_since(last) < CODEX_WS_MAX_SOCKET_IDLE_GAP)
+    }
+
+    pub fn touch_activity(&mut self) {
+        self.last_activity_at = Some(Instant::now());
     }
 
     pub fn reset(&mut self) {
         self.connection = None;
         self.connected_at = None;
+        self.last_activity_at = None;
         self.continuation = None;
     }
 }

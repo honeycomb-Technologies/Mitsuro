@@ -12,6 +12,8 @@ export interface ChatBarActionButtonProps {
   isStreaming: boolean;
   isRecording: boolean;
   canSend: boolean;
+  /** True when the composer currently has text or attachments ready to send/steer. */
+  hasInput?: boolean;
   foreground: string;
   mutedForeground: string;
   onPress: () => void;
@@ -30,20 +32,23 @@ function ChatBarActionButtonComponent({
   isStreaming,
   isRecording,
   canSend,
+  hasInput,
   foreground,
   mutedForeground,
   onPress,
   onLongPress,
 }: ChatBarActionButtonProps) {
-  const stopProgress = useSharedValue(isStreaming || isRecording ? 1 : 0);
+  const readyToSend = Boolean(hasInput ?? (canSend && !isStreaming));
+  const showStop = isRecording || (isStreaming && !readyToSend);
+  const stopProgress = useSharedValue(showStop ? 1 : 0);
 
   useEffect(() => {
-    stopProgress.value = withSpring(isStreaming || isRecording ? 1 : 0, {
+    stopProgress.value = withSpring(showStop ? 1 : 0, {
       damping: 18,
       stiffness: 240,
       mass: 0.7,
     });
-  }, [isRecording, isStreaming, stopProgress]);
+  }, [showStop, stopProgress]);
 
   const arrowStyle = useAnimatedStyle(() => ({
     opacity: 1 - stopProgress.value,
@@ -60,19 +65,21 @@ function ChatBarActionButtonComponent({
       { rotate: `${interpolate(stopProgress.value, [0, 1], [-18, 0])}deg` },
     ],
   }));
-  const showVoiceAction = !canSend && !isStreaming && !isRecording;
+  const showVoiceAction = !readyToSend && !isStreaming && !isRecording;
 
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={
-        isStreaming
-          ? 'Stop response'
-          : isRecording
-            ? 'Stop recording'
-            : canSend
-              ? 'Send message'
-              : 'Start voice input'
+        isRecording
+          ? 'Stop recording'
+          : readyToSend && isStreaming
+            ? 'Steer response'
+            : isStreaming
+              ? 'Stop response'
+              : readyToSend
+                ? 'Send message'
+                : 'Start voice input'
       }
       onPress={onPress}
       onLongPress={canSend ? onLongPress : undefined}

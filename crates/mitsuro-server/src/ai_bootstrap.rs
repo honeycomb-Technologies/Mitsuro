@@ -839,7 +839,15 @@ pub(crate) async fn refresh_model_catalogs(
             Ok((_, Ok(CatalogRefreshOutcome::SkippedFresh)))
             | Ok((_, Ok(CatalogRefreshOutcome::SkippedNoCredentials))) => {}
             Ok((provider, Err(error))) => {
-                tracing::warn!(?provider, %error, "Failed to refresh stale model catalog");
+                if provider.is_local() {
+                    tracing::debug!(
+                        ?provider,
+                        %error,
+                        "Skipping stale model catalog refresh for unreachable local provider"
+                    );
+                } else {
+                    tracing::warn!(?provider, %error, "Failed to refresh stale model catalog");
+                }
             }
             Err(error) => tracing::warn!(%error, "Model catalog refresh task failed to join"),
         }

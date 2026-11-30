@@ -1,5 +1,7 @@
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Image,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -14,12 +16,18 @@ import { WebView } from "react-native-webview";
 import {
   BookmarkPlus,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
+  Download,
+  ExternalLink,
+  FileArchive,
   FileCode2,
   FileJson,
   FileText,
   GitFork,
   Globe2,
+  Image as ImageIcon,
   Maximize2,
   Share2,
   Sparkles,
@@ -37,6 +45,7 @@ import {
   artifactKindLabel,
   artifactSupportsPreview,
   buildArtifactPreviewHtml,
+  formatArtifactByteSize,
 } from "./artifactModel";
 
 interface ArtifactViewerProps {
@@ -53,9 +62,14 @@ export function artifactKindAccent(
   switch (kind) {
     case "html":
       return colors.warning;
+    case "pdf":
+      return colors.error;
+    case "image":
     case "svg":
     case "diagram":
       return colors.pulse;
+    case "binary":
+      return colors.mutedForeground;
     case "code":
       return colors.success;
     case "json":
@@ -79,6 +93,10 @@ export function ArtifactKindIcon({
   switch (kind) {
     case "html":
       return <Globe2 {...props} />;
+    case "image":
+      return <ImageIcon {...props} />;
+    case "binary":
+      return <FileArchive {...props} />;
     case "svg":
       return <Sparkles {...props} />;
     case "diagram":
@@ -87,6 +105,7 @@ export function ArtifactKindIcon({
       return <FileJson {...props} />;
     case "code":
       return <FileCode2 {...props} />;
+    case "pdf":
     case "document":
     default:
       return <FileText {...props} />;
@@ -111,6 +130,32 @@ function formatTimestamp(value?: string | null): string {
   });
 }
 
+function isAllowedRemotePreviewUrl(
+  requestUrl: string,
+  allowedPrefix?: string,
+  previewUrl?: string,
+): boolean {
+  if (!requestUrl) return false;
+  if (
+    requestUrl === "about:blank" ||
+    requestUrl === "about:blank#" ||
+    requestUrl.startsWith("data:") ||
+    requestUrl.startsWith("blob:")
+  ) {
+    return true;
+  }
+  if (allowedPrefix && requestUrl.startsWith(allowedPrefix)) {
+    return true;
+  }
+  if (previewUrl) {
+    const baseWithoutHash = previewUrl.split("#", 1)[0] ?? previewUrl;
+    if (requestUrl === previewUrl || requestUrl.startsWith(`${baseWithoutHash}#`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function ArtifactViewerComponent({
   artifact,
   isFullscreen = false,
@@ -119,20 +164,42 @@ function ArtifactViewerComponent({
   const { theme } = useThemeContext();
   const { client } = useConnection();
   const t = theme.colors;
+  const webViewRef = useRef<WebView | null>(null);
+  const hasSourceText = artifact.content.trim().length > 0;
   const canPreview = artifactSupportsPreview(artifact.kind);
   const [viewMode, setViewMode] = useState<"preview" | "source">(
     canPreview ? "preview" : "source",
+  );
+  const [canGoBack, setCanGoBack] = useState(false);
+  const [canGoForward, setCanGoForward] = useState(false);
+  const [currentWebUrl, setCurrentWebUrl] = useState<string | null>(
+    artifact.previewUrl ?? null,
   );
   const [copied, setCopied] = useState(false);
   const [promoting, setPromoting] = useState(false);
   const [promoted, setPromoted] = useState(false);
 
+  useEffect(() => {
+    setViewMode(artifactSupportsPreview(artifact.kind) ? "preview" : "source");
+    setCanGoBack(false);
+    setCanGoForward(false);
+    setCurrentWebUrl(artifact.previewUrl ?? null);
+  }, [artifact.id, artifact.kind, artifact.previewUrl]);
+
   const accent = artifactKindAccent(artifact.kind, t);
   const kindLabel = artifactKindLabel(artifact.kind, artifact.language);
   const projectLabel = formatProjectLabel(artifact.projectDir);
   const timestamp = formatTimestamp(artifact.createdAt);
+  const sizeLabel = formatArtifactByteSize(artifact.sizeBytes);
+
+  const useRemoteWebView = Boolean(
+    artifact.previewUrl &&
+      (artifact.kind === "html" ||
+        (artifact.kind === "pdf" && Platform.OS === "ios")),
+  );
 
   const previewHtml = useMemo(() => {
+    if (useRemoteWebView) return null;
     if (
       artifact.kind !== "html" &&
       artifact.kind !== "svg" &&
@@ -140,25 +207,53 @@ function ArtifactViewerComponent({
     ) {
       return null;
     }
+    if (!artifact.content.trim()) return null;
     return buildArtifactPreviewHtml(artifact, theme.scheme);
-  }, [artifact, theme.scheme]);
+  }, [artifact, theme.scheme, useRemoteWebView]);
+
+  const imageSource = useMemo(() => {
+    if (artifact.kind !== "image") return null;
+    if (artifact.previewUrl) return { uri: artifact.previewUrl };
+    if (artifact.workspacePath && client) {
+      return client.getFilePreviewSource(artifact.workspacePath);
+    }
+    return null;
+  }, [artifact.kind, artifact.previewUrl, artifact.workspacePath, client]);
 
   const codeLines = useMemo(() => artifact.content.split("\n"), [artifact.content]);
 
   const handleCopy = useCallback(() => {
-    void Clipboard.setStringAsync(artifact.content);
+    const value = artifact.content || artifact.previewUrl || artifact.workspacePath || "";
+    if (!value) return;
+    void Clipboard.setStringAsync(value);
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setCopied(true);
     setTimeout(() => setCopied(false), 1400);
-  }, [artifact.content]);
+  }, [artifact.content, artifact.previewUrl, artifact.workspacePath]);
+
+  const handleOpenExternal = useCallback(() => {
+    const target = currentWebUrl || artifact.previewUrl || artifact.downloadUrl;
+    if (!target) return;
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    void Linking.openURL(target).catch(() => {});
+  }, [artifact.downloadUrl, artifact.previewUrl, currentWebUrl]);
+
+  const handleDownload = useCallback(() => {
+    const target = artifact.downloadUrl || artifact.previewUrl;
+    if (!target) return;
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    void Linking.openURL(target).catch(() => {});
+  }, [artifact.downloadUrl, artifact.previewUrl]);
 
   const handleShare = useCallback(() => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    const shareTarget = artifact.content || artifact.previewUrl || artifact.title;
     void Share.share({
       title: artifact.title,
-      message: artifact.content,
+      message: shareTarget,
+      ...(artifact.previewUrl ? { url: artifact.previewUrl } : {}),
     }).catch(() => {});
-  }, [artifact.content, artifact.title]);
+  }, [artifact.content, artifact.previewUrl, artifact.title]);
 
   const handlePromote = useCallback(async () => {
     if (!client || !artifact.reportId || promoting || promoted) return;
@@ -179,12 +274,50 @@ function ArtifactViewerComponent({
     <View style={styles.root}>
       {/* Action & mode toolbar */}
       <View style={[styles.toolbar, { borderBottomColor: t.border }]}>
-        <Text style={[styles.kindLabelText, { color: accent }]}>
-          {kindLabel}
-        </Text>
+        <View style={styles.toolbarLeft}>
+          {useRemoteWebView && (canGoBack || canGoForward) ? (
+            <View style={styles.navCluster}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Back in artifact"
+                disabled={!canGoBack}
+                onPress={() => {
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  webViewRef.current?.goBack();
+                }}
+                hitSlop={6}
+                style={({ pressed }) => [
+                  styles.toolBtn,
+                  { opacity: !canGoBack ? 0.3 : pressed ? 0.65 : 1 },
+                ]}
+              >
+                <ChevronLeft size={16} color={t.foreground} strokeWidth={2} />
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Forward in artifact"
+                disabled={!canGoForward}
+                onPress={() => {
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  webViewRef.current?.goForward();
+                }}
+                hitSlop={6}
+                style={({ pressed }) => [
+                  styles.toolBtn,
+                  { opacity: !canGoForward ? 0.3 : pressed ? 0.65 : 1 },
+                ]}
+              >
+                <ChevronRight size={16} color={t.foreground} strokeWidth={2} />
+              </Pressable>
+            </View>
+          ) : null}
+          <Text style={[styles.kindLabelText, { color: accent }]}>
+            {kindLabel}
+          </Text>
+        </View>
 
         <View style={styles.toolbarRight}>
-          {canPreview ? (
+          {canPreview && hasSourceText ? (
             <View
               style={[
                 styles.modeSegment,
@@ -247,6 +380,21 @@ function ArtifactViewerComponent({
                 </Text>
               </Pressable>
             </View>
+          ) : null}
+
+          {artifact.previewUrl || artifact.downloadUrl ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Open externally"
+              onPress={handleOpenExternal}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.toolBtn,
+                { opacity: pressed ? 0.65 : 1 },
+              ]}
+            >
+              <ExternalLink size={15} color={t.mutedForeground} strokeWidth={1.8} />
+            </Pressable>
           ) : null}
 
           <Pressable
@@ -321,7 +469,131 @@ function ArtifactViewerComponent({
       </View>
 
       {/* Body canvas */}
-      {viewMode === "preview" && previewHtml ? (
+      {viewMode === "preview" && useRemoteWebView && artifact.previewUrl ? (
+        <View
+          style={[
+            styles.webCanvas,
+            isFullscreen && styles.webCanvasFullscreen,
+            { backgroundColor: t.background },
+          ]}
+        >
+          <WebView
+            ref={webViewRef}
+            source={{ uri: artifact.previewUrl }}
+            style={styles.webView}
+            containerStyle={styles.webView}
+            originWhitelist={["http://*", "https://*", "about:blank", "data:*", "blob:*"]}
+            javaScriptEnabled
+            domStorageEnabled={false}
+            scalesPageToFit
+            setBuiltInZoomControls
+            setDisplayZoomControls={false}
+            setSupportMultipleWindows={false}
+            onNavigationStateChange={(navState) => {
+              setCanGoBack(navState.canGoBack);
+              setCanGoForward(navState.canGoForward);
+              if (navState.url && navState.url !== "about:blank") {
+                setCurrentWebUrl(navState.url);
+              }
+            }}
+            onShouldStartLoadWithRequest={(request) => {
+              if (
+                isAllowedRemotePreviewUrl(
+                  request.url,
+                  artifact.allowedUrlPrefix,
+                  artifact.previewUrl,
+                )
+              ) {
+                return true;
+              }
+              if (/^https?:\/\//i.test(request.url)) {
+                void Linking.openURL(request.url).catch(() => {});
+              }
+              return false;
+            }}
+          />
+        </View>
+      ) : viewMode === "preview" && artifact.kind === "image" && imageSource ? (
+        <View
+          style={[
+            styles.imageCanvas,
+            isFullscreen && styles.webCanvasFullscreen,
+            { backgroundColor: t.background },
+          ]}
+        >
+          <Image
+            source={imageSource}
+            style={styles.artifactImage}
+            resizeMode="contain"
+          />
+        </View>
+      ) : viewMode === "preview" &&
+        (artifact.kind === "pdf" || artifact.kind === "binary") ? (
+        <View style={[styles.binaryCanvas, { backgroundColor: t.background }]}>
+          <View
+            style={[
+              styles.binaryCard,
+              {
+                backgroundColor: t.surface,
+                borderColor: t.border,
+              },
+            ]}
+          >
+            <ArtifactKindIcon kind={artifact.kind} size={32} color={accent} />
+            <Text style={[styles.binaryTitle, { color: t.foreground }]}>
+              {artifact.title}
+            </Text>
+            <Text style={[styles.binaryMeta, { color: t.mutedForeground }]}>
+              {[kindLabel, sizeLabel, artifact.summary]
+                .filter(Boolean)
+                .join(" · ")}
+            </Text>
+            <View style={styles.binaryActions}>
+              {artifact.previewUrl ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    artifact.kind === "pdf" ? "Open PDF" : "Open file"
+                  }
+                  onPress={handleOpenExternal}
+                  style={({ pressed }) => [
+                    styles.binaryPrimaryBtn,
+                    {
+                      backgroundColor: accent,
+                      opacity: pressed ? 0.84 : 1,
+                    },
+                  ]}
+                >
+                  <ExternalLink size={15} color="#ffffff" strokeWidth={2} />
+                  <Text style={styles.binaryPrimaryLabel}>
+                    {artifact.kind === "pdf" ? "Open PDF" : "Open File"}
+                  </Text>
+                </Pressable>
+              ) : null}
+              {artifact.downloadUrl ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Download file"
+                  onPress={handleDownload}
+                  style={({ pressed }) => [
+                    styles.binarySecondaryBtn,
+                    {
+                      backgroundColor: t.surfaceElevated,
+                      borderColor: t.border,
+                      opacity: pressed ? 0.8 : 1,
+                    },
+                  ]}
+                >
+                  <Download size={15} color={t.foreground} strokeWidth={2} />
+                  <Text style={[styles.binarySecondaryLabel, { color: t.foreground }]}>
+                    Download
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </View>
+        </View>
+      ) : viewMode === "preview" && previewHtml ? (
         <View
           style={[
             styles.webCanvas,
@@ -554,6 +826,85 @@ const styles = StyleSheet.create({
   webCanvas: {
     flex: 1,
     minHeight: 340,
+  },
+  toolbarLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  navCluster: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+  },
+  imageCanvas: {
+    flex: 1,
+    minHeight: 340,
+    padding: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  artifactImage: {
+    width: "100%",
+    height: "100%",
+  },
+  binaryCanvas: {
+    flex: 1,
+    minHeight: 280,
+    padding: 20,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  binaryCard: {
+    width: "100%",
+    maxWidth: 420,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 24,
+    alignItems: "center",
+    gap: 10,
+  },
+  binaryTitle: {
+    fontSize: 16,
+    fontWeight: "600",
+    textAlign: "center",
+  },
+  binaryMeta: {
+    fontSize: 13,
+    textAlign: "center",
+  },
+  binaryActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "center",
+    gap: 10,
+    marginTop: 8,
+  },
+  binaryPrimaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 11,
+  },
+  binaryPrimaryLabel: {
+    color: "#ffffff",
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  binarySecondaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 11,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  binarySecondaryLabel: {
+    fontSize: 14,
+    fontWeight: "600",
   },
   webCanvasFullscreen: {
     minHeight: 0,

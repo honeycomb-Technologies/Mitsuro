@@ -48,6 +48,7 @@ import {
   applyDelegatedSessionState,
   parseBackgroundProcessCompletionText,
   parseChildCompletionText,
+  parseCompactionBoundaryText,
   settleBackgroundAgentInMessages,
   settleBackgroundProcessInMessages,
 } from "./delegated";
@@ -4665,8 +4666,30 @@ export function createSessionStore(
         }
         if (!text) return;
 
-        // Suppress internal `[BACKGROUND AGENT COMPLETE]` wakes over `/ws/sync`
-        // so they never appear as user chat bubbles.
+        // Suppress internal `[COMPACTION_BOUNDARY]` and background wake payloads
+        // over `/ws/sync` so they never appear as human chat bubbles.
+        const compactionBoundary = parseCompactionBoundaryText(text);
+        if (compactionBoundary) {
+          set((state) => {
+            if (state.messages[state.messages.length - 1]?.kind === "compaction_boundary") {
+              return {};
+            }
+            return {
+              messages: [
+                ...state.messages,
+                {
+                  id: compactionBoundary.checkpointId
+                    ? `compaction-${compactionBoundary.checkpointId}`
+                    : createChatMessageId("compaction"),
+                  role: "assistant" as const,
+                  kind: "compaction_boundary" as const,
+                  content: compactionBoundary.label,
+                },
+              ],
+            };
+          });
+          return;
+        }
         const childCompletion = parseChildCompletionText(text);
         if (childCompletion) {
           set((state) => {

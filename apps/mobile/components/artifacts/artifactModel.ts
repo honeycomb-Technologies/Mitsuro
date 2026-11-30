@@ -3,6 +3,9 @@ import type { ChatMessage, Report, ReportSummary } from "@mitsuro/api";
 export type ArtifactKind =
   | "document"
   | "html"
+  | "pdf"
+  | "image"
+  | "binary"
   | "svg"
   | "diagram"
   | "code"
@@ -22,6 +25,11 @@ export interface ArtifactItem {
   source: "saved" | "session";
   reportId?: string;
   projectDir?: string | null;
+  workspacePath?: string;
+  previewUrl?: string;
+  downloadUrl?: string;
+  allowedUrlPrefix?: string;
+  sizeBytes?: number;
   createdAt: string;
   lineCount: number;
 }
@@ -85,13 +93,54 @@ const WORKSPACE_IMAGE_EXTENSIONS = new Set([
   "ico",
 ]);
 
-export function isWorkspaceImagePath(filePath: string): boolean {
+const WORKSPACE_BINARY_EXTENSIONS = new Set([
+  "zip",
+  "tar",
+  "gz",
+  "gzip",
+  "tgz",
+  "7z",
+  "rar",
+  "mp4",
+  "webm",
+  "mov",
+  "mp3",
+  "wav",
+  "ogg",
+  "apk",
+  "dmg",
+  "bin",
+]);
+
+function filePathExtension(filePath: string): string {
   const withoutQueryOrHash = filePath.trim().split(/[?#]/, 1)[0] ?? "";
   const dot = withoutQueryOrHash.lastIndexOf(".");
-  if (dot <= 0 || dot === withoutQueryOrHash.length - 1) return false;
-  return WORKSPACE_IMAGE_EXTENSIONS.has(
-    withoutQueryOrHash.slice(dot + 1).toLowerCase(),
-  );
+  if (dot <= 0 || dot === withoutQueryOrHash.length - 1) return "";
+  return withoutQueryOrHash.slice(dot + 1).toLowerCase();
+}
+
+export function isWorkspaceImagePath(filePath: string): boolean {
+  return WORKSPACE_IMAGE_EXTENSIONS.has(filePathExtension(filePath));
+}
+
+export function isWorkspacePdfPath(filePath: string): boolean {
+  return filePathExtension(filePath) === "pdf";
+}
+
+export function isWorkspaceHtmlPath(filePath: string): boolean {
+  const ext = filePathExtension(filePath);
+  return ext === "html" || ext === "htm";
+}
+
+export function isWorkspaceBinaryPath(filePath: string): boolean {
+  return WORKSPACE_BINARY_EXTENSIONS.has(filePathExtension(filePath));
+}
+
+export function formatArtifactByteSize(bytes?: number | null): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, "")} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
 }
 
 export function parseWorkspaceFileLink(
@@ -216,6 +265,12 @@ export function artifactKindLabel(kind: ArtifactKind, language?: string | null):
   switch (kind) {
     case "html":
       return "HTML";
+    case "pdf":
+      return "PDF";
+    case "image":
+      return "Image";
+    case "binary":
+      return language ? language.toUpperCase() : "File";
     case "svg":
       return "SVG";
     case "diagram":
@@ -233,6 +288,9 @@ export function artifactKindLabel(kind: ArtifactKind, language?: string | null):
 export function artifactSupportsPreview(kind: ArtifactKind): boolean {
   return (
     kind === "html" ||
+    kind === "pdf" ||
+    kind === "image" ||
+    kind === "binary" ||
     kind === "svg" ||
     kind === "diagram" ||
     kind === "document"
@@ -247,13 +305,13 @@ export function matchesArtifactFilter(
     case "all":
       return true;
     case "document":
-      return kind === "document";
+      return kind === "document" || kind === "pdf";
     case "html":
       return kind === "html";
     case "code":
       return kind === "code" || kind === "json";
     case "visual":
-      return kind === "svg" || kind === "diagram";
+      return kind === "svg" || kind === "diagram" || kind === "image";
   }
 }
 
@@ -468,7 +526,75 @@ export function extractInlineArtifacts(
   return artifacts;
 }
 
-export function extractSessionArtifacts(messages: ChatMessage[]): ArtifactItem[] {
+function extractLinkedWorkspaceArtifacts(
+  markdown: string,
+  messageId: string,
+  workingDir?: string | null,
+  createdAt = new Date().toISOString(),
+): ArtifactItem[] {
+  if (!markdown || !markdown.includes("](")) return [];
+  const artifacts: ArtifactItem[] = [];
+  const seenPaths = new Set<string>();
+  // Match Markdown links `[label](href)` (including `![alt](href)`).
+  const linkRegex = /!?\[([^\]\n]{1,140})\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  let match: RegExpExecArray | null;
+  let idx = 0;
+
+  while ((match = linkRegex.exec(markdown)) !== null) {
+    const rawLabel = (match[1] ?? "").replace(/[*_`]/g, "").trim();
+    const rawHref = (match[2] ?? "").trim();
+    if (!rawHref) continue;
+
+    const workspacePath = parseWorkspaceFileLink(rawHref, workingDir);
+    if (!workspacePath || seenPaths.has(workspacePath)) continue;
+
+    const ext = filePathExtension(workspacePath);
+    let kind: ArtifactKind | null = null;
+    let language: string | null = ext || null;
+    if (isWorkspacePdfPath(workspacePath)) {
+      kind = "pdf";
+      language = "pdf";
+    } else if (isWorkspaceHtmlPath(workspacePath)) {
+      kind = "html";
+      language = "html";
+    } else if (isWorkspaceImagePath(workspacePath)) {
+      kind = "image";
+    } else if (ext === "svg") {
+      kind = "svg";
+      language = "svg";
+    } else if (isWorkspaceBinaryPath(workspacePath)) {
+      kind = "binary";
+    } else {
+      continue;
+    }
+
+    seenPaths.add(workspacePath);
+    const baseName = fileBasename(workspacePath);
+    const title = rawLabel.length >= 3 ? rawLabel : baseName;
+    artifacts.push({
+      id: `link:${messageId}:${idx}:${workspacePath}`,
+      title,
+      summary: baseName,
+      kind,
+      language,
+      content: "",
+      tags: Array.from(new Set([kind, ext, baseName].filter(Boolean))),
+      sources: [workspacePath],
+      source: "session",
+      workspacePath,
+      createdAt,
+      lineCount: 0,
+    });
+    idx += 1;
+  }
+
+  return artifacts;
+}
+
+export function extractSessionArtifacts(
+  messages: ChatMessage[],
+  workingDir?: string | null,
+): ArtifactItem[] {
   const results: ArtifactItem[] = [];
   const seenWrittenPaths = new Set<string>();
 
@@ -477,6 +603,18 @@ export function extractSessionArtifacts(messages: ChatMessage[]): ArtifactItem[]
     if (!message || message.role !== "assistant") continue;
 
     if (message.content) {
+      const linked = extractLinkedWorkspaceArtifacts(
+        message.content,
+        message.id,
+        workingDir,
+        new Date().toISOString(),
+      );
+      for (const item of linked) {
+        if (item.workspacePath && seenWrittenPaths.has(item.workspacePath)) continue;
+        if (item.workspacePath) seenWrittenPaths.add(item.workspacePath);
+        results.push(item);
+      }
+
       const found = extractInlineArtifacts(
         message.content,
         message.id,
@@ -502,12 +640,16 @@ export function extractSessionArtifacts(messages: ChatMessage[]): ArtifactItem[]
       const rawContent = typeof args.content === "string" ? args.content : "";
       if (!rawPath || !rawContent.trim() || seenWrittenPaths.has(rawPath)) continue;
 
+      const resolvedPath = parseWorkspaceFileLink(rawPath, workingDir) ?? rawPath;
+      if (seenWrittenPaths.has(resolvedPath)) continue;
+
       const artifact = buildWorkspaceFileArtifact(
         rawPath,
         rawContent,
         new Date().toISOString(),
         `write:${message.id}:${tc.id}`,
       );
+      artifact.workspacePath = resolvedPath;
       const isRichKind =
         artifact.kind === "html" ||
         artifact.kind === "svg" ||
@@ -519,6 +661,7 @@ export function extractSessionArtifacts(messages: ChatMessage[]): ArtifactItem[]
       if (!isRichKind && !isSubstantialCode) continue;
 
       seenWrittenPaths.add(rawPath);
+      seenWrittenPaths.add(resolvedPath);
       results.push(artifact);
     }
   }

@@ -1289,6 +1289,48 @@ export class MitsuroClient {
 		};
 	}
 
+	async createFilePreviewGrant(
+		path: string,
+		rootDir?: string | null,
+	): Promise<{
+		token: string;
+		url: string;
+		downloadUrl: string;
+		allowedUrlPrefix: string;
+		contentType: string;
+		fileName: string;
+		size: number;
+	}> {
+		const resp = await this.request<{
+			token: string;
+			url: string;
+			download_url: string;
+			content_type: string;
+			file_name: string;
+			size: number;
+		}>("/files/preview-grant", {
+			method: "POST",
+			body: JSON.stringify({
+				path,
+				...(rootDir ? { root_dir: rootDir } : {}),
+			}),
+		});
+		const base = this.baseUrl.replace(/\/+$/, "");
+		const toAbsolute = (relOrAbs: string) =>
+			/^https?:\/\//i.test(relOrAbs)
+				? relOrAbs
+				: `${base}${relOrAbs.startsWith("/") ? "" : "/"}${relOrAbs}`;
+		return {
+			token: resp.token,
+			url: toAbsolute(resp.url),
+			downloadUrl: toAbsolute(resp.download_url),
+			allowedUrlPrefix: `${base}/api/files/view/${encodeURIComponent(resp.token)}/`,
+			contentType: resp.content_type,
+			fileName: resp.file_name,
+			size: resp.size,
+		};
+	}
+
 	async listPairedDevices(signal?: AbortSignal): Promise<PairingOverview> {
 		return this.request("/device-pairing", { signal });
 	}

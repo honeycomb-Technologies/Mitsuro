@@ -42,6 +42,17 @@ function cleanAgentTitle(raw: string | null | undefined, fallback: string): stri
   return firstLine.length > 96 ? `${firstLine.slice(0, 95).trimEnd()}…` : firstLine;
 }
 
+function cleanSingleLinePreview(raw: string | null | undefined, maxChars = 110): string | null {
+  if (!raw) return null;
+  const plain = raw
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[`*~#]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!plain) return null;
+  return plain.length > maxChars ? `${plain.slice(0, maxChars - 1).trimEnd()}…` : plain;
+}
+
 function normalizeStatusFromToolCall(toolCall: ToolCall): DockAgentStatus {
   const stage = toolCall.delegated?.stage;
   if (stage === "running") return "running";
@@ -106,10 +117,10 @@ function extractFallbackAgentsFromMessages(
         status,
         currentTool: null,
         currentAction:
-          agent?.currentAction ||
+          cleanSingleLinePreview(agent?.currentAction) ||
           (status === "running"
             ? "Working in background"
-            : toolCall.delegated?.message || null),
+            : cleanSingleLinePreview(toolCall.delegated?.message)),
         toolCalls: agent?.toolCount ?? 0,
         tokensUsed: agent?.tokens ?? 0,
         summary:
@@ -185,7 +196,7 @@ export function buildSessionAgentsDockModel(
         ? `Running ${child.current_tool}`
         : child.status === "running"
           ? "Working in background"
-          : child.summary,
+          : cleanSingleLinePreview(child.summary),
       toolCalls: child.tool_calls,
       tokensUsed: child.tokens_used,
       summary: child.summary,

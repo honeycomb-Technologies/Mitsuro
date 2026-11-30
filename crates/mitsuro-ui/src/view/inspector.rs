@@ -1151,19 +1151,19 @@ fn build_changes_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
 fn artifact_kind_icon(kind: ArtifactKind) -> &'static rune::Icon {
     match kind {
         ArtifactKind::Html | ArtifactKind::React => &ICON_GLOBE,
-        ArtifactKind::Svg => &ICON_EYE,
+        ArtifactKind::Svg | ArtifactKind::Image => &ICON_EYE,
         ArtifactKind::Mermaid => &ICON_DIFF,
-        ArtifactKind::Markdown => &ICON_ARTIFACT,
-        ArtifactKind::Code => &ICON_CODE,
+        ArtifactKind::Markdown | ArtifactKind::Pdf => &ICON_ARTIFACT,
+        ArtifactKind::Code | ArtifactKind::Binary => &ICON_CODE,
     }
 }
 
 fn artifact_kind_color(kind: ArtifactKind, m: MitsuroTokens) -> Color {
     match kind {
         ArtifactKind::Html | ArtifactKind::React => m.pulse,
-        ArtifactKind::Svg | ArtifactKind::Mermaid => m.brass,
-        ArtifactKind::Markdown => m.thinking,
-        ArtifactKind::Code => m.muted_foreground,
+        ArtifactKind::Svg | ArtifactKind::Mermaid | ArtifactKind::Image => m.brass,
+        ArtifactKind::Markdown | ArtifactKind::Pdf => m.thinking,
+        ArtifactKind::Code | ArtifactKind::Binary => m.muted_foreground,
     }
 }
 
@@ -1802,7 +1802,10 @@ fn build_loaded_artifact_view(
                         status_box
                     }
                 }
-                ArtifactKind::Code => col(),
+                ArtifactKind::Code
+                | ArtifactKind::Pdf
+                | ArtifactKind::Image
+                | ArtifactKind::Binary => col(),
             }
         }
     };

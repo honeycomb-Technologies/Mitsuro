@@ -13,7 +13,6 @@ use mitsuro_core::process::{ProcessCompletionEvent, ProcessRegistry, ProcessStat
 use mitsuro_core::storage::{Database, SessionWaitKind, SessionWaitStore};
 use mitsuro_core::SessionManager;
 use tokio::sync::mpsc;
-use uuid::Uuid;
 
 use crate::routes::chat::deliver_steering_with_rollover;
 use crate::AppState;
@@ -65,7 +64,7 @@ async fn handle_process_completion(
     };
 
     let content = completion_steer_content(&event);
-    let pending_id = format!("proc-wake-{}", Uuid::new_v4());
+    let pending_id = format!("proc-wake-{}", event.process_id);
     let content_json = serde_json::to_string(&content)?;
 
     let db = Database::new(&state.db_path)?;
@@ -74,7 +73,20 @@ async fn handle_process_completion(
         &event.process_id,
         None,
     );
-    SessionManager::new(db).queue_pending_steering(session_id, &pending_id, &content_json)?;
+    let inserted = SessionManager::new(db).queue_pending_steering_once(
+        session_id,
+        &pending_id,
+        &content_json,
+    )?;
+    if !inserted {
+        tracing::debug!(
+            session_id = %session_id,
+            process_id = %event.process_id,
+            pending_id = %pending_id,
+            "Skipping duplicate process completion wake"
+        );
+        return Ok(());
+    }
 
     let sender = state.session_inputs.read().await.get(session_id).cloned();
     if let Some(sender) = sender {

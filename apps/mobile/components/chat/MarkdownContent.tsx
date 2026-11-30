@@ -1,5 +1,5 @@
 import { memo, useCallback, useMemo, useState } from 'react';
-import { Alert, StyleSheet, Text, View, Pressable, Linking, ScrollView } from 'react-native';
+import { Alert, Platform, StyleSheet, Text, View, Pressable, Linking, ScrollView } from 'react-native';
 import Markdown from '@ronradtke/react-native-markdown-display';
 import * as Clipboard from '../../platform/clipboard';
 import * as Haptics from '../../platform/haptics';
@@ -23,7 +23,10 @@ import {
   artifactKindLabel,
   buildWorkspaceFileArtifact,
   classifyArtifactContent,
+  isWorkspaceBinaryPath,
+  isWorkspaceHtmlPath,
   isWorkspaceImagePath,
+  isWorkspacePdfPath,
   parseWorkspaceFileLink,
 } from '../artifacts/artifactModel';
 import { InlineArtifactCard } from '../artifacts/InlineArtifactCard';
@@ -121,6 +124,130 @@ export const MarkdownContent = memo(function MarkdownContent({ content, isUser }
         });
         return false;
       }
+
+      if (isWorkspaceHtmlPath(workspacePath)) {
+        const title = workspacePath.split('/').pop() || workspacePath;
+        void client
+          .createFilePreviewGrant(workspacePath, workingDir)
+          .then(async (grant) => {
+            let sourceContent = '';
+            try {
+              const file = await client.getFile(workspacePath);
+              sourceContent = file.content;
+            } catch {
+              // Multi-file preview works directly from grant.url even without raw text.
+            }
+            const baseArtifact = sourceContent
+              ? buildWorkspaceFileArtifact(workspacePath, sourceContent)
+              : {
+                  id: `file:${workspacePath}`,
+                  title: grant.fileName || title,
+                  summary: grant.fileName || title,
+                  kind: 'html' as const,
+                  language: 'html',
+                  content: '',
+                  tags: ['html', grant.fileName || title],
+                  sources: [workspacePath],
+                  source: 'session' as const,
+                  createdAt: new Date().toISOString(),
+                  lineCount: 0,
+                };
+            setActiveArtifact({
+              ...baseArtifact,
+              kind: 'html',
+              workspacePath,
+              previewUrl: grant.url,
+              downloadUrl: grant.downloadUrl,
+              allowedUrlPrefix: grant.allowedUrlPrefix,
+              sizeBytes: grant.size,
+            });
+          })
+          .catch((cause) => {
+            Alert.alert(
+              'Could not open HTML preview',
+              cause instanceof Error
+                ? cause.message
+                : 'Unable to open workspace HTML file.',
+            );
+          });
+        return false;
+      }
+
+      if (isWorkspacePdfPath(workspacePath)) {
+        const title = workspacePath.split('/').pop() || workspacePath;
+        void client
+          .createFilePreviewGrant(workspacePath, workingDir)
+          .then((grant) => {
+            if (Platform.OS === 'ios') {
+              setActiveArtifact({
+                id: `pdf:${workspacePath}`,
+                title: grant.fileName || title,
+                summary: grant.fileName || title,
+                kind: 'pdf',
+                language: 'pdf',
+                content: '',
+                tags: ['pdf', grant.fileName || title],
+                sources: [workspacePath],
+                source: 'session',
+                workspacePath,
+                previewUrl: grant.url,
+                downloadUrl: grant.downloadUrl,
+                allowedUrlPrefix: grant.allowedUrlPrefix,
+                sizeBytes: grant.size,
+                createdAt: new Date().toISOString(),
+                lineCount: 0,
+              });
+              return;
+            }
+            void Linking.openURL(grant.url).catch(() => {
+              setActiveArtifact({
+                id: `pdf:${workspacePath}`,
+                title: grant.fileName || title,
+                summary: grant.fileName || title,
+                kind: 'pdf',
+                language: 'pdf',
+                content: '',
+                tags: ['pdf', grant.fileName || title],
+                sources: [workspacePath],
+                source: 'session',
+                workspacePath,
+                previewUrl: grant.url,
+                downloadUrl: grant.downloadUrl,
+                allowedUrlPrefix: grant.allowedUrlPrefix,
+                sizeBytes: grant.size,
+                createdAt: new Date().toISOString(),
+                lineCount: 0,
+              });
+            });
+          })
+          .catch((cause) => {
+            Alert.alert(
+              'Could not open PDF',
+              cause instanceof Error
+                ? cause.message
+                : 'Unable to open workspace PDF file.',
+            );
+          });
+        return false;
+      }
+
+      if (isWorkspaceBinaryPath(workspacePath)) {
+        void client
+          .createFilePreviewGrant(workspacePath, workingDir)
+          .then((grant) => {
+            void Linking.openURL(grant.downloadUrl).catch(() => {});
+          })
+          .catch((cause) => {
+            Alert.alert(
+              'Could not download file',
+              cause instanceof Error
+                ? cause.message
+                : 'Unable to download workspace file.',
+            );
+          });
+        return false;
+      }
+
       void client
         .getFile(workspacePath)
         .then((file) => {
@@ -128,12 +255,23 @@ export const MarkdownContent = memo(function MarkdownContent({ content, isUser }
             buildWorkspaceFileArtifact(file.path || workspacePath, file.content),
           );
         })
-        .catch((cause) => {
+        .catch(async (cause) => {
+          const message = cause instanceof Error ? cause.message : '';
+          if (/UTF-8|binary files/i.test(message)) {
+            try {
+              const grant = await client.createFilePreviewGrant(
+                workspacePath,
+                workingDir,
+              );
+              await Linking.openURL(grant.downloadUrl);
+              return;
+            } catch {
+              // Fall through to alert below.
+            }
+          }
           Alert.alert(
             'Could not open file',
-            cause instanceof Error
-              ? cause.message
-              : 'Unable to load workspace file.',
+            message || 'Unable to load workspace file.',
           );
         });
       return false;

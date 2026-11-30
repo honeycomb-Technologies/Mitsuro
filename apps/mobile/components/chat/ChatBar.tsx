@@ -970,18 +970,20 @@ function ChatBarComponent(props: ChatBarProps) {
     ExpoSpeechRecognitionModule.start({ lang: 'en-US', interimResults: false, continuous: false });
   }, []);
 
-  // ── Send ──
+  // ── Send (works both idle and mid-stream to steer/queue) ──
   const handleSend = useCallback(() => {
-    if (isStreamingRef.current) {
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-      onStopRef.current();
-      return;
-    }
+    if (disabledRef.current) return;
     const payload = resolveComposerSendPayload(
       textRef.current,
       attachmentsRef.current,
     );
-    if (!payload) return;
+    if (!payload) {
+      if (isStreamingRef.current) {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+        onStopRef.current();
+      }
+      return;
+    }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     if (isRecordingRef.current && ExpoSpeechRecognitionModule) {
       ExpoSpeechRecognitionModule.stop();
@@ -1063,13 +1065,8 @@ function ChatBarComponent(props: ChatBarProps) {
     if (!r.canceled && r.assets[0]) { const a = r.assets[0]; setAttachments(p => [...p, { uri: a.uri, type: 'file', name: a.name, mimeType: a.mimeType ?? undefined }]); }
   };
 
-  // Unified action button: mic when empty, send when has text, stop when streaming/recording
+  // Unified action button: send/steer whenever input is present, stop when streaming/recording with empty box, mic otherwise
   const handleActionBtn = useCallback(() => {
-    if (isStreamingRef.current) {
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-      onStopRef.current();
-      return;
-    }
     if (isRecordingRef.current) {
       void toggleRecording();
       return;
@@ -1079,6 +1076,11 @@ function ChatBarComponent(props: ChatBarProps) {
       (textRef.current.trim().length > 0 || attachmentsRef.current.length > 0);
     if (canSendNow) {
       handleSend();
+      return;
+    }
+    if (isStreamingRef.current) {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      onStopRef.current();
       return;
     }
     void toggleRecording();
@@ -1234,7 +1236,8 @@ function ChatBarComponent(props: ChatBarProps) {
     }
   }, [accordionOpen, attachPickerOpen, closeAttachPicker, closeModelPicker, modelPickerOpen]);
 
-  const canSend = !disabled && (isStreaming || text.trim().length > 0 || attachments.length > 0);
+  const hasInput = text.trim().length > 0 || attachments.length > 0;
+  const canSend = !disabled && (isStreaming || hasInput);
   const beamActive = shouldAnimateComposerPulse({
     isStreaming,
     inputFocused,
@@ -1700,7 +1703,13 @@ function ChatBarComponent(props: ChatBarProps) {
                       if (accordionOpen) requestAccordionCloseRef.current();
                     }}
                     onBlur={() => setInputFocused(false)}
-                    placeholder={isHive ? "Message Hive..." : "Message Agent..."}
+                    placeholder={
+                      isStreaming
+                        ? 'Steer response...'
+                        : isHive
+                          ? 'Message Hive...'
+                          : 'Message Agent...'
+                    }
                     placeholderTextColor={t.mutedForeground + '70'}
                     multiline
                     scrollEnabled={composerLayout.scrollEnabled}
@@ -1715,6 +1724,7 @@ function ChatBarComponent(props: ChatBarProps) {
               isStreaming={isStreaming}
               isRecording={isRecording}
               canSend={canSend}
+              hasInput={!disabled && hasInput}
               foreground={t.foreground}
               mutedForeground={t.thinking}
               onPress={handleActionBtn}

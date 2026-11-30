@@ -245,20 +245,18 @@ Deno.test("coalesceAssistantTurnMessages merges multi-message SQLite work stretc
   assertEquals(ids.size, coalesced.length, "every coalesced message must have a unique React key id");
 
   // Visual plan of the coalesced work cell splits cleanly on headed Amp milestones
-  // instead of over-merging distinct phases into one monolithic accordion.
+  // while pruning finished empty heading-only thought phases (no tools, no body).
   const segments = assistantVisualSegments(coalesced[2]!, false, false);
   assertEquals(
     segments.length,
-    3,
-    "coalesced work cell should split into separate Amp rows at headed milestones",
+    2,
+    "coalesced work cell should keep tool-backed Amp rows and prune empty trailing thought headings",
   );
   assertEquals(segments[0]?.type, "work_phase", "leading tool setup forms its own phase");
   assertEquals(segments[1]?.type, "work_phase", "headed milestone phase");
-  assertEquals(segments[2]?.type, "work_phase", "trailing headed milestone phase");
   if (
     segments[0]?.type === "work_phase" &&
-    segments[1]?.type === "work_phase" &&
-    segments[2]?.type === "work_phase"
+    segments[1]?.type === "work_phase"
   ) {
     assertEquals(segments[0].steps.length, 1, "setup phase holds pwd");
     assertEquals(segments[1].steps.length, 4, "Writing game loop holds heading + 3 tools");
@@ -266,12 +264,6 @@ Deno.test("coalesceAssistantTurnMessages merges multi-message SQLite work stretc
       summarizeWorkPhase(segments[1].steps, false).title,
       "Writing game loop",
       "milestone heading drives phase title",
-    );
-    assertEquals(segments[2].steps.length, 1, "Summarizing results holds its heading");
-    assertEquals(
-      summarizeWorkPhase(segments[2].steps, false).title,
-      "Summarizing results",
-      "trailing milestone title matches heading",
     );
   }
 });

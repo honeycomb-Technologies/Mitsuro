@@ -85,6 +85,7 @@ fn create_test_state() -> (AppState, PathBuf) {
             scheduler: crate::scheduler::SchedulerService::new(),
             terminal_manager: Arc::new(crate::routes::terminals::TerminalManager::production()),
             browser_runtime: Arc::new(crate::routes::browser::AtlasRuntime::default()),
+            file_preview_grants: Arc::new(crate::routes::files::FilePreviewGrantStore::default()),
         },
         temp_dir,
     )

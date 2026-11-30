@@ -132,13 +132,100 @@ impl AiClient {
         if message.is_none() && error_type.is_none() && error_code.is_none() {
             return None;
         }
+
+        let reset_hint = extract_codex_reset_hint(event);
+        let label = codex_error_label(error_code, error_type, reset_hint.as_deref());
         Some(safe_provider_event_error(
-            "Codex websocket API error",
+            &label,
             error_code,
             error_type,
             message,
         ))
     }
+}
+
+/// Extract a purely numeric quota reset countdown (`resets_in_seconds` or
+/// `resets_at` Unix timestamp) from a Codex error payload without reflecting
+/// any untrusted provider strings.
+fn extract_codex_reset_hint(event: &Value) -> Option<String> {
+    let resets_in_secs = [
+        event.pointer("/error/resets_in_seconds"),
+        event.pointer("/resets_in_seconds"),
+        event.pointer("/response/error/resets_in_seconds"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_u64)
+    .or_else(|| {
+        let resets_at = [
+            event.pointer("/error/resets_at"),
+            event.pointer("/resets_at"),
+            event.pointer("/response/error/resets_at"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(Value::as_u64)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        resets_at.checked_sub(now)
+    })?;
+
+    if resets_in_secs == 0 {
+        return None;
+    }
+    Some(format_reset_duration(resets_in_secs))
+}
+
+pub(crate) fn format_reset_duration(total_secs: u64) -> String {
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    if hours > 0 && mins > 0 {
+        format!("{hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{total_secs}s")
+    }
+}
+
+fn codex_error_label(
+    error_code: Option<&str>,
+    error_type: Option<&str>,
+    reset_hint: Option<&str>,
+) -> String {
+    let is_kind = |targets: &[&str]| {
+        [error_code, error_type]
+            .into_iter()
+            .flatten()
+            .any(|v| targets.iter().any(|t| v.trim().eq_ignore_ascii_case(t)))
+    };
+
+    if is_kind(&["usage_limit_reached"]) {
+        return match reset_hint {
+            Some(reset) => format!(
+                "ChatGPT Codex usage limit reached (resets in {reset}) — wait for reset or switch models"
+            ),
+            None => {
+                "ChatGPT Codex usage limit reached — wait for your quota reset or switch models"
+                    .to_string()
+            }
+        };
+    }
+    if is_kind(&["insufficient_quota", "quota_exceeded", "billing_hard_limit_reached"]) {
+        return "OpenAI/Codex usage quota exceeded — check account limits or switch models"
+            .to_string();
+    }
+    if is_kind(&["rate_limit_exceeded", "rate_limit_error", "too_many_requests"]) {
+        return match reset_hint {
+            Some(reset) => format!("ChatGPT Codex rate limit reached (retry in {reset})"),
+            None => "ChatGPT Codex rate limit reached — please wait a moment and retry".to_string(),
+        };
+    }
+    "Codex websocket API error".to_string()
 }
 
 #[cfg(test)]

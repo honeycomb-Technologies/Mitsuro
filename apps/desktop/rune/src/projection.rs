@@ -5,7 +5,8 @@
 //! so both live SSE streams and persisted thread loads share one tested boundary.
 
 use mitsuro_ui::{
-    ChatTurn, CitationView, ToolCallStatus, ToolCallView, ToolFamily, TurnRole, WorkStep,
+    ChatTurn, CitationView, NoticeTone, ToolCallStatus, ToolCallView, ToolFamily, TurnRole,
+    WorkStep,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -44,6 +45,71 @@ pub struct UnwrappedToolResult {
 
 const BACKGROUND_AGENT_COMPLETE_PREFIX: &str = "[BACKGROUND AGENT COMPLETE]";
 const BACKGROUND_PROCESS_COMPLETE_PREFIX: &str = "[BACKGROUND PROCESS COMPLETE]";
+const COMPACTION_BOUNDARY_PREFIX: &str = "[COMPACTION_BOUNDARY]";
+const COMPACTION_SUMMARY_PREFIX: &str = "# Conversation Compacted";
+
+fn format_compact_tokens_label(tokens: u64) -> String {
+    if tokens < 1_000 {
+        format!("{tokens}")
+    } else if tokens < 10_000 {
+        let k = (tokens as f64 / 1_000.0 * 10.0).round() / 10.0;
+        let formatted = format!("{k:.1}");
+        format!("{}k", formatted.trim_end_matches(".0"))
+    } else {
+        format!("{}k", (tokens + 500) / 1_000)
+    }
+}
+
+/// Parse an internal `[COMPACTION_BOUNDARY]` marker persisted with `role = "user"`
+/// so Desktop renders a subtle compaction notice instead of raw JSON user bubbles.
+pub fn parse_compaction_boundary_text(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    let rest = trimmed.strip_prefix(COMPACTION_BOUNDARY_PREFIX)?.trim();
+    if let Ok(json) = serde_json::from_str::<Value>(rest) {
+        let before = json.get("tokens_before").and_then(Value::as_u64);
+        let after = json.get("tokens_after").and_then(Value::as_u64);
+        if let (Some(b), Some(a)) = (before, after) {
+            if b > 0 {
+                return Some(format!(
+                    "Conversation compacted · {} → {} tokens",
+                    format_compact_tokens_label(b),
+                    format_compact_tokens_label(a)
+                ));
+            }
+        }
+    }
+    Some("Conversation compacted".to_string())
+}
+
+/// Detect the internal `# Conversation Compacted` continuation summary persisted
+/// immediately after `[COMPACTION_BOUNDARY]` for the LLM.
+pub fn is_compaction_summary_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with(COMPACTION_SUMMARY_PREFIX)
+        && (trimmed
+            .contains("This session is being continued from a previous conversation that was compacted")
+            || trimmed.contains("## Latest User Objective"))
+}
+
+fn extract_inline_token<'a>(haystack: &'a str, key: &str) -> Option<&'a str> {
+    let idx = haystack.find(key)?;
+    let rest = haystack[idx + key.len()..].trim_start();
+    let token = rest.split_whitespace().next()?;
+    (!token.is_empty()).then_some(token)
+}
+
+fn extract_inline_between<'a>(haystack: &'a str, start_key: &str, stop_keys: &[&str]) -> String {
+    let Some(idx) = haystack.find(start_key) else {
+        return String::new();
+    };
+    let rest = haystack[idx + start_key.len()..].trim_start();
+    let end = stop_keys
+        .iter()
+        .filter_map(|k| rest.find(k))
+        .min()
+        .unwrap_or(rest.len());
+    rest[..end].trim().to_string()
+}
 
 /// Structured metadata parsed from an internal `[BACKGROUND PROCESS COMPLETE]`
 /// wake message persisted with `role = "user"` for the LLM.
@@ -65,21 +131,49 @@ pub fn parse_process_completion_text(text: &str) -> Option<ParsedProcessCompleti
     let mut preview_lines: Vec<&str> = Vec::new();
     let mut in_preview = false;
 
-    for raw_line in rest.lines() {
-        if in_preview {
-            if raw_line.trim().starts_with("Continue from this result.") {
-                break;
-            }
-            preview_lines.push(raw_line);
-            continue;
+    if !rest.contains('\n') {
+        if let Some(pid) = extract_inline_token(rest, "process_id:") {
+            process_id = pid.to_string();
         }
-        let line = raw_line.trim();
-        if let Some(val) = line.strip_prefix("process_id:") {
-            process_id = val.trim().to_string();
-        } else if let Some(val) = line.strip_prefix("status:") {
-            status_line = val.trim().to_string();
-        } else if line == "output_preview:" {
-            in_preview = true;
+        status_line = extract_inline_between(
+            rest,
+            "status:",
+            &[
+                " command:",
+                " description:",
+                " output_preview:",
+                " Continue from this result.",
+            ],
+        );
+        let preview = extract_inline_between(
+            rest,
+            "output_preview:",
+            &[" Continue from this result."],
+        );
+        if !preview.is_empty() {
+            return Some(build_parsed_process_completion(
+                process_id,
+                status_line,
+                preview,
+            ));
+        }
+    } else {
+        for raw_line in rest.lines() {
+            if in_preview {
+                if raw_line.trim().starts_with("Continue from this result.") {
+                    break;
+                }
+                preview_lines.push(raw_line);
+                continue;
+            }
+            let line = raw_line.trim();
+            if let Some(val) = line.strip_prefix("process_id:") {
+                process_id = val.trim().to_string();
+            } else if let Some(val) = line.strip_prefix("status:") {
+                status_line = val.trim().to_string();
+            } else if line == "output_preview:" {
+                in_preview = true;
+            }
         }
     }
 
@@ -87,6 +181,18 @@ pub fn parse_process_completion_text(text: &str) -> Option<ParsedProcessCompleti
         return None;
     }
 
+    Some(build_parsed_process_completion(
+        process_id,
+        status_line,
+        preview_lines.join("\n").trim().to_string(),
+    ))
+}
+
+fn build_parsed_process_completion(
+    process_id: String,
+    status_line: String,
+    output_preview: String,
+) -> ParsedProcessCompletion {
     let lower = status_line.to_ascii_lowercase();
     let non_zero_exit = lower
         .split_whitespace()
@@ -95,7 +201,7 @@ pub fn parse_process_completion_text(text: &str) -> Option<ParsedProcessCompleti
         .is_some_and(|code| code != 0);
     let success = lower.starts_with("completed") && !non_zero_exit;
 
-    Some(ParsedProcessCompletion {
+    ParsedProcessCompletion {
         process_id,
         status: if status_line.is_empty() {
             if success { "completed" } else { "failed" }.to_string()
@@ -103,8 +209,8 @@ pub fn parse_process_completion_text(text: &str) -> Option<ParsedProcessCompleti
             status_line
         },
         success,
-        output_preview: preview_lines.join("\n").trim().to_string(),
-    })
+        output_preview,
+    }
 }
 
 pub fn settle_background_process_turn(turns: &mut [ChatTurn], completion: &ParsedProcessCompletion) {
@@ -169,31 +275,61 @@ pub fn parse_child_completion_text(text: &str) -> Option<ParsedChildCompletion> 
     let mut tool_calls = 0usize;
     let mut tokens_used = 0usize;
 
+    let is_single_line = !rest.contains('\n');
     let (header_block, body_block) = match rest.split_once("\n\n") {
         Some((h, b)) => (h, b),
         None => (rest, ""),
     };
 
-    for line in header_block.lines() {
-        let line = line.trim();
-        if let Some(val) = line.strip_prefix("child_session_id:") {
-            child_session_id = val.trim().to_string();
-        } else if let Some(val) = line.strip_prefix("mode:") {
-            mode = val.trim().to_string();
-        } else if let Some(val) = line.strip_prefix("model:") {
-            model = val.trim().to_string();
-        } else if let Some(val) = line.strip_prefix("status:") {
-            let raw = val.trim();
-            if let Some((st, reason)) = raw.split_once('(') {
-                status = st.trim().to_string();
-                stop_reason = reason.trim_end_matches(')').trim().to_string();
-            } else {
-                status = raw.to_string();
+    if is_single_line {
+        if let Some(cid) = extract_inline_token(rest, "child_session_id:") {
+            child_session_id = cid.to_string();
+        }
+        if let Some(m) = extract_inline_token(rest, "mode:") {
+            mode = m.to_string();
+        }
+        if let Some(m) = extract_inline_token(rest, "model:") {
+            model = m.to_string();
+        }
+        let raw_status = extract_inline_between(
+            rest,
+            "status:",
+            &[" tool_calls:", " tokens_used:", " Result:", " Error:"],
+        );
+        if let Some((st, reason)) = raw_status.split_once('(') {
+            status = st.trim().to_string();
+            stop_reason = reason.trim_end_matches(')').trim().to_string();
+        } else {
+            status = raw_status;
+        }
+        if let Some(tc) = extract_inline_token(rest, "tool_calls:") {
+            tool_calls = tc.parse().unwrap_or(0);
+        }
+        if let Some(tok) = extract_inline_token(rest, "tokens_used:") {
+            tokens_used = tok.parse().unwrap_or(0);
+        }
+    } else {
+        for line in header_block.lines() {
+            let line = line.trim();
+            if let Some(val) = line.strip_prefix("child_session_id:") {
+                child_session_id = val.trim().to_string();
+            } else if let Some(val) = line.strip_prefix("mode:") {
+                mode = val.trim().to_string();
+            } else if let Some(val) = line.strip_prefix("model:") {
+                model = val.trim().to_string();
+            } else if let Some(val) = line.strip_prefix("status:") {
+                let raw = val.trim();
+                if let Some((st, reason)) = raw.split_once('(') {
+                    status = st.trim().to_string();
+                    stop_reason = reason.trim_end_matches(')').trim().to_string();
+                } else {
+                    status = raw.to_string();
+                }
+            } else if let Some(val) = line.strip_prefix("tool_calls:") {
+                tool_calls = val.trim().parse().unwrap_or(0);
+            } else if let Some(val) = line.strip_prefix("tokens_used:") {
+                tokens_used = val.trim().parse().unwrap_or(0);
             }
-        } else if let Some(val) = line.strip_prefix("tool_calls:") {
-            tool_calls = val.trim().parse().unwrap_or(0);
-        } else if let Some(val) = line.strip_prefix("tokens_used:") {
-            tokens_used = val.trim().parse().unwrap_or(0);
         }
     }
 
@@ -201,18 +337,31 @@ pub fn parse_child_completion_text(text: &str) -> Option<ParsedChildCompletion> 
         return None;
     }
 
-    let body = body_block.trim();
-    let body = body
-        .strip_prefix("Result:")
-        .or_else(|| body.strip_prefix("Error:"))
-        .map(str::trim)
-        .unwrap_or(body);
-    let result = body
-        .split("\n\nSynthesize these findings")
-        .next()
-        .unwrap_or(body)
-        .trim()
-        .to_string();
+    let body_owned = if is_single_line && body_block.is_empty() {
+        let extracted = extract_inline_between(
+            rest,
+            "Result:",
+            &[" Synthesize these findings"],
+        );
+        if extracted.is_empty() {
+            extract_inline_between(rest, "Error:", &[" Synthesize these findings"])
+        } else {
+            extracted
+        }
+    } else {
+        let body = body_block.trim();
+        let body = body
+            .strip_prefix("Result:")
+            .or_else(|| body.strip_prefix("Error:"))
+            .map(str::trim)
+            .unwrap_or(body);
+        body.split("\n\nSynthesize these findings")
+            .next()
+            .unwrap_or(body)
+            .trim()
+            .to_string()
+    };
+    let result = body_owned;
     let success =
         status.eq_ignore_ascii_case("completed") || status.eq_ignore_ascii_case("success");
 
@@ -229,7 +378,7 @@ pub fn parse_child_completion_text(text: &str) -> Option<ParsedChildCompletion> 
     })
 }
 
-fn settle_background_agent_turn(turns: &mut [ChatTurn], completion: &ParsedChildCompletion) {
+pub fn settle_background_agent_turn(turns: &mut [ChatTurn], completion: &ParsedChildCompletion) {
     let status_word = if completion.success {
         "completed"
     } else if completion.stop_reason.eq_ignore_ascii_case("cancelled")
@@ -314,6 +463,14 @@ pub fn messages_to_turns(messages: &[WireMessage]) -> Vec<ChatTurn> {
                 if user_text.trim().is_empty() {
                     continue;
                 }
+                if let Some(label) = parse_compaction_boundary_text(&user_text) {
+                    turns.push(ChatTurn::notice(
+                        format!("hist-compact-{idx}"),
+                        label,
+                        NoticeTone::Compaction,
+                    ));
+                    continue;
+                }
                 if let Some(completion) = parse_child_completion_text(&user_text) {
                     settle_background_agent_turn(&mut turns, &completion);
                     continue;
@@ -325,6 +482,20 @@ pub fn messages_to_turns(messages: &[WireMessage]) -> Vec<ChatTurn> {
                 turns.push(ChatTurn::user(format!("hist-user-{idx}"), user_text));
             }
             "assistant" => {
+                let asst_text = extract_message_markdown(&msg.content);
+                if is_compaction_summary_text(&asst_text) {
+                    if turns
+                        .last()
+                        .is_none_or(|t| t.role != TurnRole::Notice || t.notice_tone != NoticeTone::Compaction)
+                    {
+                        turns.push(ChatTurn::notice(
+                            format!("hist-compact-summary-{idx}"),
+                            "Conversation compacted",
+                            NoticeTone::Compaction,
+                        ));
+                    }
+                    continue;
+                }
                 project_assistant_message(&mut turns, &msg.content, idx);
             }
             _ => {}
@@ -1562,5 +1733,76 @@ mod tests {
             .expect("bash tool");
         assert_eq!(bash.status, ToolCallStatus::Completed);
         assert!(bash.output.as_deref().unwrap_or("").contains("PROBE PASS"));
+    }
+
+    #[test]
+    fn compaction_boundary_and_single_line_process_wake_are_projected_cleanly() {
+        let messages = vec![
+            WireMessage {
+                role: "user".into(),
+                content: json!([{
+                    "type": "text",
+                    "text": "[COMPACTION_BOUNDARY]\n{\"checkpoint_id\":\"cp-1\",\"tokens_before\":240318,\"tokens_after\":26827}"
+                }]),
+            },
+            WireMessage {
+                role: "assistant".into(),
+                content: json!([{
+                    "type": "text",
+                    "text": "# Conversation Compacted\n\nThis session is being continued from a previous conversation that was compacted to stay within the context window."
+                }]),
+            },
+            WireMessage {
+                role: "user".into(),
+                content: json!([{"type": "text", "text": "Resume walkthrough"}]),
+            },
+            WireMessage {
+                role: "assistant".into(),
+                content: json!([{
+                    "type": "tool_use",
+                    "id": "call-bash-flat",
+                    "name": "bash",
+                    "input": {"command": "godot --headless", "run_in_background": true}
+                }]),
+            },
+            WireMessage {
+                role: "user".into(),
+                content: json!([{
+                    "type": "tool_result",
+                    "tool_use_id": "call-bash-flat",
+                    "output": "{\"is_error\":false,\"result\":{\"process_id\":\"ac502936-8423-4526-872c-084dc0244b66\"}}"
+                }]),
+            },
+            WireMessage {
+                role: "user".into(),
+                content: json!([{
+                    "type": "text",
+                    "text": "[BACKGROUND PROCESS COMPLETE] process_id: ac502936-8423-4526-872c-084dc0244b66 status: failed duration_ms=210284: Exit code: 124 command: /usr/bin/bwrap"
+                }]),
+            },
+        ];
+
+        let turns = messages_to_turns(&messages);
+        let notices: Vec<&ChatTurn> = turns
+            .iter()
+            .filter(|t| t.role == TurnRole::Notice && t.notice_tone == NoticeTone::Compaction)
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].markdown, "Conversation compacted · 240k → 27k tokens");
+
+        let users: Vec<&ChatTurn> = turns.iter().filter(|t| t.role == TurnRole::User).collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].markdown, "Resume walkthrough");
+
+        let asst = turns
+            .iter()
+            .find(|t| t.role == TurnRole::Assistant)
+            .expect("assistant turn");
+        let bash = asst
+            .tools
+            .iter()
+            .find(|t| t.id == "call-bash-flat")
+            .expect("bash tool");
+        assert_eq!(bash.status, ToolCallStatus::Failed);
     }
 }

@@ -2,9 +2,15 @@
 
 mod browse;
 mod policy;
+mod preview_grants;
 mod workspace;
 
-use axum::{routing::get, Router};
+use axum::{
+    routing::{get, post},
+    Router,
+};
+
+pub use preview_grants::FilePreviewGrantStore;
 
 use crate::AppState;
 
@@ -12,8 +18,18 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(workspace::read_file).put(workspace::write_file))
         .route("/preview", get(workspace::preview_file))
+        .route("/preview-grant", post(preview_grants::create_preview_grant))
         .route("/tree", get(workspace::get_tree))
         .route("/browse", get(browse::browse_directories))
+}
+
+/// Capability-authenticated static file view routes for multi-file HTML
+/// previews and binary downloads (PDFs, ZIPs, images).
+pub fn public_view_router() -> Router<AppState> {
+    Router::new().route(
+        "/api/files/view/:token/*rel_path",
+        get(preview_grants::serve_granted_file),
+    )
 }
 
 #[cfg(test)]
@@ -92,6 +108,7 @@ mod tests {
                 scheduler: crate::scheduler::SchedulerService::new(),
                 terminal_manager: Arc::new(crate::routes::terminals::TerminalManager::production()),
                 browser_runtime: Arc::new(crate::routes::browser::AtlasRuntime::default()),
+                file_preview_grants: Arc::new(super::FilePreviewGrantStore::default()),
             },
             temp_dir,
         )
@@ -344,5 +361,240 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("image/png")
         );
+    }
+
+    #[tokio::test]
+    async fn preview_grant_serves_multi_file_html_pdf_zip_and_blocks_traversal() {
+        let (state, temp_dir) = create_test_state();
+        let user_root = temp_dir.join("user");
+        let gallery = user_root.join("reviews/walkthrough/walk-gallery");
+        let views = user_root.join("reviews/walkthrough/views");
+        std::fs::create_dir_all(&gallery).expect("gallery dir");
+        std::fs::create_dir_all(&views).expect("views dir");
+        std::fs::write(
+            user_root.join("reviews/walkthrough/index.html"),
+            "<html><img src=\"walk-gallery/routes.svg\"></html>",
+        )
+        .expect("index.html");
+        std::fs::write(gallery.join("routes.svg"), "<svg></svg>").expect("routes.svg");
+        std::fs::write(views.join("shot.jpg"), b"\xff\xd8\xff\xd9").expect("shot.jpg");
+        std::fs::write(user_root.join("reviews/walkthrough.pdf"), b"%PDF-1.4\n%%EOF")
+            .expect("pdf");
+        std::fs::write(user_root.join("reviews/walkthrough.zip"), b"PK\x05\x06").expect("zip");
+        std::fs::write(temp_dir.join("secret.txt"), "top secret").expect("outside");
+
+        let Json(grant) = super::preview_grants::create_preview_grant(
+            State(state.clone()),
+            Some(current_user("alice", &user_root)),
+            Json(super::preview_grants::PreviewGrantRequest {
+                path: "reviews/walkthrough/index.html".to_string(),
+                root_dir: Some(user_root.to_string_lossy().into_owned()),
+            }),
+        )
+        .await
+        .expect("grant should succeed");
+
+        assert!(grant.url.starts_with(&format!("/api/files/view/{}/", grant.token)));
+        assert_eq!(grant.content_type, "text/html; charset=utf-8");
+
+        // Serve index.html, sibling SVG, and sibling JPEG through the same grant token.
+        let html_resp = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((
+                grant.token.clone(),
+                "reviews/walkthrough/index.html".to_string(),
+            )),
+            Query(super::preview_grants::ViewFileQuery::default()),
+        )
+        .await
+        .expect("html view should succeed");
+        assert_eq!(
+            html_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let html_csp = html_resp
+            .headers()
+            .get(axum::http::header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .expect("html csp");
+        assert!(html_csp.contains("img-src 'self'"));
+
+        let svg_resp = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((
+                grant.token.clone(),
+                "reviews/walkthrough/walk-gallery/routes.svg".to_string(),
+            )),
+            Query(super::preview_grants::ViewFileQuery::default()),
+        )
+        .await
+        .expect("sibling svg should succeed");
+        assert_eq!(
+            svg_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/svg+xml; charset=utf-8")
+        );
+
+        let pdf_resp = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((grant.token.clone(), "reviews/walkthrough.pdf".to_string())),
+            Query(super::preview_grants::ViewFileQuery::default()),
+        )
+        .await
+        .expect("pdf should succeed");
+        assert_eq!(
+            pdf_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/pdf")
+        );
+        assert!(pdf_resp
+            .headers()
+            .get(axum::http::header::CONTENT_SECURITY_POLICY)
+            .is_none());
+
+        let zip_resp = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((grant.token.clone(), "reviews/walkthrough.zip".to_string())),
+            Query(super::preview_grants::ViewFileQuery {
+                download: Some("1".to_string()),
+            }),
+        )
+        .await
+        .expect("zip download should succeed");
+        assert_eq!(
+            zip_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/zip")
+        );
+        assert_eq!(
+            zip_resp
+                .headers()
+                .get(axum::http::header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("attachment; filename=\"walkthrough.zip\"")
+        );
+
+        // Verify real URL query string deserialization (`?download=1`) through the Axum router.
+        let router_download_resp = tower::ServiceExt::oneshot(
+            super::public_view_router().with_state(state.clone()),
+            axum::http::Request::builder()
+                .uri(&grant.download_url)
+                .body(axum::body::Body::empty())
+                .expect("download request"),
+        )
+        .await
+        .expect("router oneshot");
+        assert_eq!(router_download_resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            router_download_resp
+                .headers()
+                .get(axum::http::header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("attachment; filename=\"index.html\"")
+        );
+
+        let traversal = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((grant.token.clone(), "../secret.txt".to_string())),
+            Query(super::preview_grants::ViewFileQuery::default()),
+        )
+        .await;
+        assert!(matches!(traversal, Err(AppError::BadRequest(_))));
+
+        let invalid = super::preview_grants::serve_granted_file(
+            State(state),
+            axum::extract::Path(("pv_nonexistent".to_string(), "reviews/walkthrough.pdf".to_string())),
+            Query(super::preview_grants::ViewFileQuery::default()),
+        )
+        .await;
+        assert!(matches!(invalid, Err(AppError::NotFound(_))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_grant_allows_mounted_workspace_symlink_and_blocks_escape() {
+        let (state, temp_dir) = create_test_state();
+        let user_root = temp_dir.join("home");
+        let data_mount = temp_dir.join("mnt-data-work");
+        let project = data_mount.join("Games/sd-prototype");
+        let review_dir = project.join("reviews/walkthrough");
+        std::fs::create_dir_all(&user_root).expect("home dir");
+        std::fs::create_dir_all(&review_dir).expect("review dir");
+        std::os::unix::fs::symlink(&data_mount, user_root.join("Work")).expect("Work symlink");
+        std::fs::write(review_dir.join("index.html"), "<html>ok</html>").expect("index.html");
+        std::fs::write(project.join("reviews/report.pdf"), b"%PDF-1.4\n%%EOF").expect("pdf");
+
+        let outside = temp_dir.join("outside-secret");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        std::fs::write(outside.join("secret.txt"), "nope").expect("secret");
+        std::os::unix::fs::symlink(&outside, project.join("escape")).expect("escape symlink");
+
+        let symlinked_project = user_root.join("Work/Games/sd-prototype");
+        let symlinked_html = symlinked_project.join("reviews/walkthrough/index.html");
+
+        let Json(grant) = super::preview_grants::create_preview_grant(
+            State(state.clone()),
+            Some(current_user("alice", &user_root)),
+            Json(super::preview_grants::PreviewGrantRequest {
+                path: symlinked_html.to_string_lossy().into_owned(),
+                root_dir: Some(symlinked_project.to_string_lossy().into_owned()),
+            }),
+        )
+        .await
+        .expect("mounted symlink preview grant should succeed");
+
+        assert!(grant.url.ends_with("/reviews/walkthrough/index.html"));
+
+        let html_resp = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((
+                grant.token.clone(),
+                "reviews/walkthrough/index.html".to_string(),
+            )),
+            Query(super::preview_grants::ViewFileQuery::default()),
+        )
+        .await
+        .expect("granted html should serve");
+        assert_eq!(html_resp.status(), axum::http::StatusCode::OK);
+
+        let pdf_resp = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((grant.token.clone(), "reviews/report.pdf".to_string())),
+            Query(super::preview_grants::ViewFileQuery::default()),
+        )
+        .await
+        .expect("sibling pdf should serve");
+        assert_eq!(pdf_resp.status(), axum::http::StatusCode::OK);
+
+        let escape = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((grant.token.clone(), "escape/secret.txt".to_string())),
+            Query(super::preview_grants::ViewFileQuery::default()),
+        )
+        .await;
+        assert!(matches!(escape, Err(AppError::BadRequest(_))));
+
+        let nested_grant = super::preview_grants::create_preview_grant(
+            State(state),
+            Some(current_user("alice", &user_root)),
+            Json(super::preview_grants::PreviewGrantRequest {
+                path: symlinked_project
+                    .join("escape/secret.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+                root_dir: Some(symlinked_project.to_string_lossy().into_owned()),
+            }),
+        )
+        .await;
+        assert!(matches!(nested_grant, Err(AppError::BadRequest(_))));
     }
 }

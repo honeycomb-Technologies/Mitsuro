@@ -241,3 +241,80 @@ Deno.test("processStoredMessages suppresses promoted [BACKGROUND PROCESS COMPLET
     .find((tc) => tc.id === "call-bash-bg");
   assertEquals(bashCall?.status, "success", "matching bash call settles cleanly");
 });
+
+Deno.test("processStoredMessages projects compaction boundary as divider and handles single-line flattened process wakes", () => {
+  const messages = processStoredMessages([
+    {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: '[COMPACTION_BOUNDARY]\n{"checkpoint_id":"cp-1","compaction_count":1,"tokens_before":240318,"tokens_after":26827,"trigger":"auto"}',
+        },
+      ],
+    },
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text: "# Conversation Compacted\n\nThis session is being continued from a previous conversation that was compacted to stay within the context window.",
+        },
+      ],
+    },
+    {
+      role: "user",
+      content: [{ type: "text", text: "Resume walkthrough" }],
+    },
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "tool_use",
+          id: "call-bash-flat",
+          name: "bash",
+          input: { command: "godot --headless", run_in_background: true },
+        },
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "call-bash-flat",
+          output: JSON.stringify({
+            is_error: false,
+            result: { process_id: "ac502936-8423-4526-872c-084dc0244b66" },
+          }),
+        },
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: "[BACKGROUND PROCESS COMPLETE] process_id: ac502936-8423-4526-872c-084dc0244b66 status: failed duration_ms=210284: Exit code: 124 command: /usr/bin/bwrap",
+        },
+      ],
+    },
+  ]);
+
+  const dividers = messages.filter((m) => m.kind === "compaction_boundary");
+  assertEquals(dividers.length, 1, "compaction boundary + summary collapse into one divider");
+  assertEquals(
+    dividers[0]?.content,
+    "Conversation compacted · 240k → 27k tokens",
+    "compaction divider formats token reduction",
+  );
+
+  const userMessages = messages.filter((m) => m.role === "user");
+  assertEquals(userMessages.length, 1, "neither compaction nor flattened wake leaks as user bubble");
+  assertEquals(userMessages[0]?.content, "Resume walkthrough", "original user prompt remains");
+
+  const bashCall = messages
+    .flatMap((m) => m.toolCalls ?? [])
+    .find((tc) => tc.id === "call-bash-flat");
+  assertEquals(bashCall?.status, "error", "single-line failed process wake settles matching bash call");
+});

@@ -597,6 +597,87 @@ export interface ParsedChildCompletion {
 }
 
 const BACKGROUND_AGENT_COMPLETE_PREFIX = '[BACKGROUND AGENT COMPLETE]';
+const COMPACTION_BOUNDARY_PREFIX = '[COMPACTION_BOUNDARY]';
+const COMPACTION_SUMMARY_PREFIX = '# Conversation Compacted';
+
+export interface ParsedCompactionBoundary {
+  checkpointId?: string;
+  compactionCount?: number;
+  tokensBefore?: number;
+  tokensAfter?: number;
+  trigger?: string;
+  label: string;
+}
+
+function formatCompactTokenCount(tokens: number): string {
+  if (tokens < 1_000) return `${tokens}`;
+  if (tokens < 10_000) return `${(tokens / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+  return `${Math.round(tokens / 1_000)}k`;
+}
+
+/**
+ * Parse an internal `[COMPACTION_BOUNDARY]` message persisted with
+ * `role = "user"` so UI transcripts render a subtle compaction divider instead
+ * of raw JSON inside a human chat bubble.
+ */
+export function parseCompactionBoundaryText(
+  text: string | null | undefined,
+): ParsedCompactionBoundary | undefined {
+  if (!text) return undefined;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith(COMPACTION_BOUNDARY_PREFIX)) return undefined;
+  const payloadText = trimmed.slice(COMPACTION_BOUNDARY_PREFIX.length).trim();
+  let parsed: Record<string, unknown> | null = null;
+  if (payloadText.startsWith('{')) {
+    try {
+      parsed = JSON.parse(payloadText) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+  }
+  const tokensBefore =
+    typeof parsed?.tokens_before === 'number' && Number.isFinite(parsed.tokens_before)
+      ? parsed.tokens_before
+      : undefined;
+  const tokensAfter =
+    typeof parsed?.tokens_after === 'number' && Number.isFinite(parsed.tokens_after)
+      ? parsed.tokens_after
+      : undefined;
+  const compactionCount =
+    typeof parsed?.compaction_count === 'number' && Number.isFinite(parsed.compaction_count)
+      ? parsed.compaction_count
+      : undefined;
+  const trigger = typeof parsed?.trigger === 'string' ? parsed.trigger : undefined;
+  const checkpointId = typeof parsed?.checkpoint_id === 'string' ? parsed.checkpoint_id : undefined;
+
+  const label =
+    tokensBefore !== undefined && tokensAfter !== undefined && tokensBefore > 0
+      ? `Conversation compacted · ${formatCompactTokenCount(tokensBefore)} → ${formatCompactTokenCount(tokensAfter)} tokens`
+      : 'Conversation compacted';
+
+  return {
+    checkpointId,
+    compactionCount,
+    tokensBefore,
+    tokensAfter,
+    trigger,
+    label,
+  };
+}
+
+/**
+ * Detect the internal `# Conversation Compacted` continuation summary persisted
+ * immediately after `[COMPACTION_BOUNDARY]` for the LLM.
+ */
+export function isCompactionSummaryText(text: string | null | undefined): boolean {
+  if (!text) return false;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith(COMPACTION_SUMMARY_PREFIX)) return false;
+  return (
+    trimmed.includes('This session is being continued from a previous conversation that was compacted')
+    || trimmed.includes('## Latest User Objective')
+  );
+}
 
 /**
  * Parse an internal `[BACKGROUND AGENT COMPLETE]` wake payload persisted with
@@ -611,6 +692,7 @@ export function parseChildCompletionText(
   if (!trimmed.startsWith(BACKGROUND_AGENT_COMPLETE_PREFIX)) return undefined;
 
   const rest = trimmed.slice(BACKGROUND_AGENT_COMPLETE_PREFIX.length);
+  const isSingleLine = !rest.includes('\n');
   const splitIdx = rest.indexOf('\n\n');
   const headerBlock = splitIdx >= 0 ? rest.slice(0, splitIdx) : rest;
   const bodyBlock = splitIdx >= 0 ? rest.slice(splitIdx + 2) : '';
@@ -623,41 +705,63 @@ export function parseChildCompletionText(
   let toolCalls = 0;
   let tokensUsed = 0;
 
-  for (const rawLine of headerBlock.split('\n')) {
-    const line = rawLine.trim();
-    if (line.startsWith('child_session_id:')) {
-      childSessionId = line.slice('child_session_id:'.length).trim();
-    } else if (line.startsWith('mode:')) {
-      mode = line.slice('mode:'.length).trim();
-    } else if (line.startsWith('model:')) {
-      model = line.slice('model:'.length).trim();
-    } else if (line.startsWith('status:')) {
-      const raw = line.slice('status:'.length).trim();
-      const openParen = raw.indexOf('(');
-      if (openParen >= 0) {
-        status = raw.slice(0, openParen).trim();
-        stopReason = raw.slice(openParen + 1).replace(/\)\s*$/, '').trim();
-      } else {
-        status = raw;
+  if (isSingleLine) {
+    // Handle whitespace-flattened payloads recovered from legacy summaries/objectives.
+    childSessionId = /child_session_id:\s*([A-Za-z0-9._:-]+)/.exec(rest)?.[1] ?? '';
+    mode = /mode:\s*([A-Za-z0-9._-]+)/.exec(rest)?.[1] ?? '';
+    model = /model:\s*([^\s]+)/.exec(rest)?.[1] ?? '';
+    const statusMatch = /status:\s*([A-Za-z0-9_-]+)(?:\s*\(([^)]+)\))?/.exec(rest);
+    if (statusMatch) {
+      status = statusMatch[1] ?? '';
+      stopReason = statusMatch[2]?.trim() ?? '';
+    }
+    const tcMatch = /tool_calls:\s*(\d+)/.exec(rest);
+    if (tcMatch) toolCalls = Number.parseInt(tcMatch[1]!, 10);
+    const tokMatch = /tokens_used:\s*(\d+)/.exec(rest);
+    if (tokMatch) tokensUsed = Number.parseInt(tokMatch[1]!, 10);
+  } else {
+    for (const rawLine of headerBlock.split('\n')) {
+      const line = rawLine.trim();
+      if (line.startsWith('child_session_id:')) {
+        childSessionId = line.slice('child_session_id:'.length).trim();
+      } else if (line.startsWith('mode:')) {
+        mode = line.slice('mode:'.length).trim();
+      } else if (line.startsWith('model:')) {
+        model = line.slice('model:'.length).trim();
+      } else if (line.startsWith('status:')) {
+        const raw = line.slice('status:'.length).trim();
+        const openParen = raw.indexOf('(');
+        if (openParen >= 0) {
+          status = raw.slice(0, openParen).trim();
+          stopReason = raw.slice(openParen + 1).replace(/\)\s*$/, '').trim();
+        } else {
+          status = raw;
+        }
+      } else if (line.startsWith('tool_calls:')) {
+        const parsed = Number.parseInt(line.slice('tool_calls:'.length).trim(), 10);
+        if (Number.isFinite(parsed) && parsed >= 0) toolCalls = parsed;
+      } else if (line.startsWith('tokens_used:')) {
+        const parsed = Number.parseInt(line.slice('tokens_used:'.length).trim(), 10);
+        if (Number.isFinite(parsed) && parsed >= 0) tokensUsed = parsed;
       }
-    } else if (line.startsWith('tool_calls:')) {
-      const parsed = Number.parseInt(line.slice('tool_calls:'.length).trim(), 10);
-      if (Number.isFinite(parsed) && parsed >= 0) toolCalls = parsed;
-    } else if (line.startsWith('tokens_used:')) {
-      const parsed = Number.parseInt(line.slice('tokens_used:'.length).trim(), 10);
-      if (Number.isFinite(parsed) && parsed >= 0) tokensUsed = parsed;
     }
   }
 
   if (!childSessionId) return undefined;
 
   let body = bodyBlock.trim();
+  if (!body && isSingleLine) {
+    const resultMatch = /(?:Result:|Error:)\s*([\s\S]*)$/.exec(rest);
+    if (resultMatch?.[1]) {
+      body = resultMatch[1].trim();
+    }
+  }
   if (body.startsWith('Result:')) {
     body = body.slice('Result:'.length).trim();
   } else if (body.startsWith('Error:')) {
     body = body.slice('Error:'.length).trim();
   }
-  const synthesizeIdx = body.indexOf('\n\nSynthesize these findings');
+  const synthesizeIdx = body.indexOf('Synthesize these findings');
   const result = (synthesizeIdx >= 0 ? body.slice(0, synthesizeIdx) : body).trim();
   const normalizedStatus = status.toLowerCase();
   const success = normalizedStatus === 'completed' || normalizedStatus === 'success';
@@ -818,26 +922,37 @@ export function parseBackgroundProcessCompletionText(
   if (!trimmed.startsWith(BACKGROUND_PROCESS_COMPLETE_PREFIX)) return undefined;
 
   const rest = trimmed.slice(BACKGROUND_PROCESS_COMPLETE_PREFIX.length);
+  const isSingleLine = !rest.includes('\n');
   let processId = '';
   let statusLine = '';
   const previewLines: string[] = [];
   let inPreview = false;
 
-  for (const rawLine of rest.split('\n')) {
-    if (inPreview) {
-      if (rawLine.trim().startsWith('Continue from this result.')) {
-        break;
-      }
-      previewLines.push(rawLine);
-      continue;
+  if (isSingleLine) {
+    processId = /process_id:\s*([A-Za-z0-9._:-]+)/.exec(rest)?.[1] ?? '';
+    const statusMatch = /status:\s*(.*?)(?=\s+(?:command:|description:|output_preview:|Continue from this result\.)|$)/.exec(rest);
+    statusLine = statusMatch?.[1]?.trim() ?? '';
+    const previewMatch = /output_preview:\s*([\s\S]*?)(?=\s*Continue from this result\.|$)/.exec(rest);
+    if (previewMatch?.[1]?.trim()) {
+      previewLines.push(previewMatch[1].trim());
     }
-    const line = rawLine.trim();
-    if (line.startsWith('process_id:')) {
-      processId = line.slice('process_id:'.length).trim();
-    } else if (line.startsWith('status:')) {
-      statusLine = line.slice('status:'.length).trim();
-    } else if (line === 'output_preview:') {
-      inPreview = true;
+  } else {
+    for (const rawLine of rest.split('\n')) {
+      if (inPreview) {
+        if (rawLine.trim().startsWith('Continue from this result.')) {
+          break;
+        }
+        previewLines.push(rawLine);
+        continue;
+      }
+      const line = rawLine.trim();
+      if (line.startsWith('process_id:')) {
+        processId = line.slice('process_id:'.length).trim();
+      } else if (line.startsWith('status:')) {
+        statusLine = line.slice('status:'.length).trim();
+      } else if (line === 'output_preview:') {
+        inPreview = true;
+      }
     }
   }
 

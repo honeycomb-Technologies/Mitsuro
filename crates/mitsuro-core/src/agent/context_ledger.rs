@@ -193,6 +193,8 @@ fn extract_latest_user_objective(conversation: &[ModelMessage]) -> Option<String
                 let trimmed = text.trim();
                 if trimmed.is_empty()
                     || trimmed.starts_with(super::compaction::COMPACTION_BOUNDARY_PREFIX)
+                    || trimmed.starts_with(super::subagent::BACKGROUND_AGENT_COMPLETE_PREFIX)
+                    || trimmed.starts_with("[BACKGROUND PROCESS COMPLETE]")
                 {
                     None
                 } else if trimmed.starts_with(super::compaction::COMPACTION_SUMMARY_PREFIX.trim()) {
@@ -241,6 +243,28 @@ fn extract_objective_from_compaction_summary(summary: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ledger_skips_background_completion_wakes_for_latest_user_objective() {
+        let conversation = vec![
+            text_message(Role::User, "Apply site-wide fixes and generate walkthrough"),
+            text_message(Role::Assistant, "Running walkthrough capture now."),
+            text_message(
+                Role::User,
+                "[BACKGROUND PROCESS COMPLETE]\nprocess_id: ac502936\nstatus: failed duration_ms=210284: Exit code: 124\n",
+            ),
+            text_message(
+                Role::User,
+                "[BACKGROUND AGENT COMPLETE]\nchild_session_id: child-1\nmode: write\nstatus: completed (completed)\n\nResult:\nDone.",
+            ),
+        ];
+
+        let ledger = ContextLedger::from_conversation(&conversation);
+        assert_eq!(
+            ledger.latest_user_objective.as_deref(),
+            Some("Apply site-wide fixes and generate walkthrough")
+        );
+    }
 
     fn text_message(role: Role, text: &str) -> ModelMessage {
         ModelMessage {

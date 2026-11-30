@@ -185,6 +185,10 @@ pub enum UiCommand {
         artifact_id: String,
         title: String,
         html: String,
+        workspace_path: Option<String>,
+    },
+    OpenMarkdownLink {
+        url: String,
     },
     RunTerminalCommand {
         command: String,
@@ -1566,6 +1570,25 @@ impl MitsuroUiState {
         }
     }
 
+    /// Decode fetched image bytes and open Desktop's native full-screen lightbox directly.
+    pub fn open_image_lightbox_bytes(
+        &mut self,
+        src: String,
+        alt: String,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) {
+        if let Some(ref cache) = self.image_cache {
+            let img = cache.load_mime(bytes, content_type, 1600.0, 2.0);
+            self.markdown_images.insert(src.clone(), img.clone());
+            self.lightbox_image = Some(LightboxImageView {
+                src,
+                alt,
+                image: img,
+            });
+        }
+    }
+
     /// Adjust keyboard zoom (`Ctrl+=` / `Ctrl+-`) and persist preferences.
     pub fn adjust_zoom(&mut self, delta: i8) {
         let next = self.zoom_steps.saturating_add(delta).clamp(-4, 6);
@@ -1813,6 +1836,15 @@ impl MitsuroUiState {
     /// Open any artifact (conversation HTML/SVG/Mermaid/React, workspace file, or server report)
     /// into the right workbench Artifact Viewer, loading remote content and live WebView preview as needed.
     pub fn open_artifact(&mut self, mut record: ArtifactRecord) {
+        if matches!(
+            record.kind,
+            ArtifactKind::Pdf | ArtifactKind::Image | ArtifactKind::Binary
+        ) {
+            if let Some(path) = record.file_path.clone() {
+                self.open_markdown_link(&path);
+                return;
+            }
+        }
         if record.content.is_none() {
             if let Some(cached) = self.artifact_cache.get(&record.id) {
                 record.content = Some(cached.clone());
@@ -1846,6 +1878,7 @@ impl MitsuroUiState {
         let art_id = record.id.clone();
         let art_title = record.title.clone();
         let art_kind = record.kind;
+        let art_workspace_path = record.file_path.clone();
         let dark = self.dark_override.unwrap_or(true);
         let maybe_html = (!needs_load
             && matches!(
@@ -1876,18 +1909,35 @@ impl MitsuroUiState {
                 artifact_id: art_id,
                 title: art_title,
                 html,
+                workspace_path: art_workspace_path,
             });
         }
+    }
+
+    /// Handle a clicked link inside an assistant Markdown message (workspace PDF,
+    /// multi-file HTML gallery, image lightbox, binary download, code file, or web URL).
+    pub fn open_markdown_link(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.emit(UiCommand::OpenMarkdownLink {
+            url: trimmed.to_string(),
+        });
     }
 
     /// Pop out an artifact into a real native OS WebView window (WebKitGTK).
     pub fn open_artifact_in_webview(&mut self, record: &ArtifactRecord) {
         let dark = self.dark_override.unwrap_or(true);
         let html = build_artifact_html_document(record, dark);
+        let workspace_url = (record.kind == ArtifactKind::Html)
+            .then(|| record.file_path.as_ref())
+            .flatten()
+            .map(|p| format!("workspace-file://{p}"));
         self.native_webview_open = true;
         self.emit(UiCommand::OpenNativeWebView {
             title: format!("{} — Mitsuro Artifact", record.title),
-            url: None,
+            url: workspace_url,
             html: Some(html),
             dark,
         });

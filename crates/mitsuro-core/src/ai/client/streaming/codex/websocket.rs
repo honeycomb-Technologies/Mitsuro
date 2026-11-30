@@ -208,6 +208,7 @@ pub(super) async fn call_streaming_chatgpt_codex_ws(
             Ok(connection) => {
                 state.connection = Some(connection);
                 state.connected_at = Some(Instant::now());
+                state.touch_activity();
                 info!(
                     "ChatGPT Codex websocket connected in {:?}",
                     call_start.elapsed()
@@ -285,6 +286,7 @@ pub(super) async fn call_streaming_chatgpt_codex_ws(
                 }
                 state.connection = Some(connection);
                 state.connected_at = Some(Instant::now());
+                state.touch_activity();
                 sent_delta = false;
             }
             Err(reconnect_error) => {
@@ -431,6 +433,7 @@ pub(super) async fn call_streaming_chatgpt_codex_ws(
                             assistant_fingerprint,
                         } => {
                             completed = true;
+                            state.touch_activity();
                             state.continuation = response_id.map(|response_id| CodexContinuation {
                                 response_id,
                                 request_fingerprint: prepared.request_fingerprint.clone(),
@@ -492,6 +495,7 @@ pub(super) async fn call_streaming_chatgpt_codex_ws(
                             assistant_fingerprint,
                         } => {
                             completed = true;
+                            state.touch_activity();
                             state.continuation = response_id.map(|response_id| CodexContinuation {
                                 response_id,
                                 request_fingerprint: prepared.request_fingerprint.clone(),
@@ -610,7 +614,7 @@ async fn connect_codex_websocket(
     }
 
     info!("Connecting ChatGPT Codex websocket");
-    let (connection, _) = connect_async(request).await.map_err(|error| {
+    let (connection, response) = connect_async(request).await.map_err(|error| {
         anyhow::Error::msg(safe_provider_event_error(
             "ChatGPT Codex websocket connection failed",
             None,
@@ -618,7 +622,48 @@ async fn connect_codex_websocket(
             Some(&error.to_string()),
         ))
     })?;
+    log_codex_quota_headers(response.headers());
     Ok(connection)
+}
+
+fn log_codex_quota_headers(headers: &tokio_tungstenite::tungstenite::http::HeaderMap) {
+    let parse_f64 = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<f64>().ok())
+    };
+    let parse_u64 = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    let primary_pct = parse_f64("x-codex-primary-used-percent");
+    let secondary_pct = parse_f64("x-codex-secondary-used-percent");
+    let primary_reset = parse_u64("x-codex-primary-reset-after-seconds");
+    let secondary_reset = parse_u64("x-codex-secondary-reset-after-seconds");
+
+    if primary_pct.is_some() || secondary_pct.is_some() {
+        let max_pct = primary_pct.unwrap_or(0.0).max(secondary_pct.unwrap_or(0.0));
+        if max_pct >= 85.0 {
+            warn!(
+                primary_used_percent = primary_pct,
+                secondary_used_percent = secondary_pct,
+                primary_reset_secs = primary_reset,
+                secondary_reset_secs = secondary_reset,
+                "ChatGPT Codex quota usage is running low"
+            );
+        } else {
+            info!(
+                primary_used_percent = primary_pct,
+                secondary_used_percent = secondary_pct,
+                primary_reset_secs = primary_reset,
+                secondary_reset_secs = secondary_reset,
+                "ChatGPT Codex quota telemetry"
+            );
+        }
+    }
 }
 
 async fn call_streaming_chatgpt_codex_http(

@@ -123,7 +123,7 @@ export interface ChatMessage {
   queuedUntilNextRun?: boolean;
   workerStagedInputId?: string;
   successorRunId?: string;
-  kind?: "recovery_notice" | "live_partial" | "streaming";
+  kind?: "recovery_notice" | "live_partial" | "streaming" | "compaction_boundary";
 }
 
 export type ChatRenderPart =

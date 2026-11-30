@@ -26,9 +26,9 @@ use rune_kit::{
 use crate::artifacts::{extract_turn_artifacts, strip_xml_artifact_blocks, ArtifactKind};
 use crate::brand::{
     ICON_AGENT, ICON_ARTIFACT, ICON_BACK, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
-    ICON_CLOSE, ICON_COMPRESS, ICON_COPY, ICON_DIFF, ICON_EDIT, ICON_EXTERNAL, ICON_FILE, ICON_GIT,
-    ICON_GLOBE, ICON_LINK, ICON_PANEL_RIGHT, ICON_REFRESH, ICON_SEARCH, ICON_STOP, ICON_TERMINAL,
-    ICON_TOOL,
+    ICON_CLOSE, ICON_COMPRESS, ICON_COPY, ICON_DIFF, ICON_EDIT, ICON_EXTERNAL, ICON_EYE,
+    ICON_FILE, ICON_GIT, ICON_GLOBE, ICON_LINK, ICON_PANEL_RIGHT, ICON_REFRESH, ICON_SEARCH,
+    ICON_STOP, ICON_TERMINAL, ICON_TOOL,
 };
 use crate::liquid_glass::running_line_beam;
 use crate::state::{
@@ -977,6 +977,9 @@ fn build_turn_row(
                         .streaming(turn.is_streaming)
                         .selectable(true)
                         .scroll_wide(true)
+                        .on_link(|s: &mut MitsuroUiState, url: &str| {
+                            s.open_markdown_link(url);
+                        })
                         .images(move |src| img_map.get(src).cloned())
                         .image_frame(move |img_el, frame| {
                             let src = frame.src.to_string();
@@ -1027,8 +1030,11 @@ fn build_turn_row(
                     let glyph = match art.kind {
                         ArtifactKind::Html | ArtifactKind::React => &ICON_GLOBE,
                         ArtifactKind::Mermaid => &ICON_DIFF,
-                        ArtifactKind::Svg | ArtifactKind::Markdown => &ICON_ARTIFACT,
-                        ArtifactKind::Code => &ICON_FILE,
+                        ArtifactKind::Svg | ArtifactKind::Markdown | ArtifactKind::Pdf => {
+                            &ICON_ARTIFACT
+                        }
+                        ArtifactKind::Image => &ICON_EYE,
+                        ArtifactKind::Code | ArtifactKind::Binary => &ICON_FILE,
                     };
                     let mut card_row = row()
                         .key(format!("inline-artifact-{}", art.id))
@@ -2737,9 +2743,9 @@ mod tests {
         let mut rt = Runtime::new(state, view, (1360.0, 960.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
-        // Two distinct Amp milestone phase rows render for the current assistant turn.
+        // Local tool work phase renders inline while `spawn_agent` stays cleanly in the Subagent Dock.
         assert!(rt.find("activity-toggle-t-curr").is_some());
-        assert!(rt.find("activity-toggle-t-curr::phase-1").is_some());
+        assert!(rt.find("activity-toggle-t-curr::phase-1").is_none());
 
         // Subagent dock and jump-to-bottom pill live inline on the same horizontal row.
         let (dx, dy) = rt

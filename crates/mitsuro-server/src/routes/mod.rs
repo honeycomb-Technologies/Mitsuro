@@ -8,7 +8,7 @@ pub(crate) mod browser;
 pub(crate) mod chat;
 mod credentials;
 pub(crate) mod device_pairing;
-mod files;
+pub(crate) mod files;
 mod git;
 mod hooks;
 mod mcp;

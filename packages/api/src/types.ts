@@ -530,7 +530,7 @@ export interface ChatMessage {
   renderParts?: ChatRenderPart[];
   isQueued?: boolean;
   queuedUntilNextRun?: boolean;
-  kind?: "recovery_notice" | "live_partial" | "streaming";
+  kind?: "recovery_notice" | "live_partial" | "streaming" | "compaction_boundary";
 }
 
 export type ChatRenderPart =

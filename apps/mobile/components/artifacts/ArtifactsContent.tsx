@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  Alert,
   FlatList,
+  Linking,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -18,7 +21,7 @@ import {
 import type { ChatMessage, ReportSummary } from "@mitsuro/api";
 import { useThemeContext } from "../../hooks/useTheme";
 import { useConnection } from "../../hooks/useConnection";
-import { useSessionStore } from "../../hooks/useStores";
+import { useSessionStore, useWorkspaceStore } from "../../hooks/useStores";
 import * as Haptics from "../../platform/haptics";
 import { DetailPaneSkeleton, ListRowsSkeleton } from "../ui/Skeleton";
 import { reportSummariesFromResponse } from "../reports/reportResponse";
@@ -79,6 +82,7 @@ function ArtifactsContentActive({ hideTitle }: { hideTitle: boolean }) {
     (state) => state.messages,
     "code",
   ) as ChatMessage[];
+  const workingDir = useWorkspaceStore((state) => state.directory, "code") ?? null;
 
   const [savedSummaries, setSavedSummaries] = useState<ReportSummary[]>([]);
   const [loading, setLoading] = useState(false);
@@ -115,8 +119,8 @@ function ArtifactsContentActive({ hideTitle }: { hideTitle: boolean }) {
   }, [loadSavedArtifacts]);
 
   const sessionArtifacts = useMemo(
-    () => extractSessionArtifacts(sessionMessages),
-    [sessionMessages],
+    () => extractSessionArtifacts(sessionMessages, workingDir),
+    [sessionMessages, workingDir],
   );
 
   const allArtifacts = useMemo<ArtifactItem[]>(() => {
@@ -140,6 +144,79 @@ function ArtifactsContentActive({ hideTitle }: { hideTitle: boolean }) {
   const handleOpenArtifact = useCallback(
     async (item: ArtifactItem) => {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      if (item.workspacePath && client) {
+        if (
+          item.kind === "html" ||
+          item.kind === "pdf" ||
+          item.kind === "binary" ||
+          item.kind === "image"
+        ) {
+          setDetailLoading(true);
+          try {
+            const grant = await client.createFilePreviewGrant(
+              item.workspacePath,
+              workingDir,
+            );
+            let sourceContent = item.content;
+            if (item.kind === "html" && !sourceContent) {
+              try {
+                const textFile = await client.getFile(item.workspacePath);
+                sourceContent = textFile.content;
+              } catch {
+                // Keep remote preview working even if raw HTML is huge/non-UTF-8.
+              }
+            }
+            const enriched: ArtifactItem = {
+              ...item,
+              content: sourceContent,
+              previewUrl: grant.url,
+              downloadUrl: grant.downloadUrl,
+              allowedUrlPrefix: grant.allowedUrlPrefix,
+              sizeBytes: grant.size,
+              lineCount: sourceContent ? sourceContent.split("\n").length : 0,
+            };
+            if (item.kind === "pdf" && Platform.OS === "android") {
+              void Linking.openURL(grant.url).catch(() => {});
+            } else if (item.kind === "binary") {
+              void Linking.openURL(grant.downloadUrl).catch(() => {});
+            }
+            setSelectedArtifact(enriched);
+            return;
+          } catch (cause) {
+            Alert.alert(
+              "Could not open artifact",
+              cause instanceof Error
+                ? cause.message
+                : "Unable to load workspace artifact.",
+            );
+            return;
+          } finally {
+            setDetailLoading(false);
+          }
+        }
+        if (!item.content) {
+          setDetailLoading(true);
+          try {
+            const file = await client.getFile(item.workspacePath);
+            setSelectedArtifact({
+              ...item,
+              content: file.content,
+              lineCount: file.content.split("\n").length,
+            });
+            return;
+          } catch (cause) {
+            Alert.alert(
+              "Could not open artifact",
+              cause instanceof Error
+                ? cause.message
+                : "Unable to load workspace file.",
+            );
+            return;
+          } finally {
+            setDetailLoading(false);
+          }
+        }
+      }
       if (item.source === "session" || item.content) {
         setSelectedArtifact(item);
         return;
@@ -155,7 +232,7 @@ function ArtifactsContentActive({ hideTitle }: { hideTitle: boolean }) {
         setDetailLoading(false);
       }
     },
-    [client],
+    [client, workingDir],
   );
 
   const handleBack = useCallback(() => {
