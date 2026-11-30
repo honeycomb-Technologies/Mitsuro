@@ -9,9 +9,11 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
+
+const MAX_OPEN_RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ArtifactHttpServer {
@@ -45,12 +47,20 @@ impl ArtifactHttpServer {
                         return;
                     }
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let raw_path = req
-                        .lines()
+                    let mut lines = req.lines();
+                    let raw_path = lines
                         .next()
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or("/");
-                    let clean_path = raw_path.split('?').next().unwrap_or(raw_path);
+                    let range_header = lines
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("range").then(|| v.trim().to_string())
+                        });
+                    let (clean_path, query_str) = match raw_path.split_once('?') {
+                        Some((p, q)) => (p, q),
+                        None => (raw_path, ""),
+                    };
 
                     if let Some(rest) = clean_path.strip_prefix("/workspace/") {
                         let (mount_id, rel_encoded) = match rest.split_once('/') {
@@ -61,16 +71,73 @@ impl ArtifactHttpServer {
                         if let Some(root) = maybe_root {
                             let rel_decoded = percent_decode(rel_encoded);
                             if let Some(target) = resolve_mounted_file(&root, &rel_decoded) {
-                                if let Ok(bytes) = tokio::fs::read(&target).await {
-                                    let mime = content_type_for_path(&target);
+                                let mime = content_type_for_path(&target);
+                                if query_has_param(query_str, "viewer", "video") {
+                                    let file_name = target
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("video");
+                                    let html = build_local_video_viewer_html(
+                                        file_name,
+                                        clean_path,
+                                        mime,
+                                    );
                                     let header = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                        bytes.len()
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        html.len()
                                     );
                                     let _ = socket.write_all(header.as_bytes()).await;
-                                    let _ = socket.write_all(&bytes).await;
+                                    let _ = socket.write_all(html.as_bytes()).await;
                                     let _ = socket.shutdown().await;
                                     return;
+                                }
+
+                                if let Ok(meta) = tokio::fs::metadata(&target).await {
+                                    let total_len = meta.len();
+                                    if let Some(ref raw_range) = range_header {
+                                        if let Some((start, end)) =
+                                            parse_single_byte_range(raw_range, total_len)
+                                        {
+                                            let slice_len = end - start + 1;
+                                            if let Ok(mut file) = tokio::fs::File::open(&target).await
+                                            {
+                                                if file
+                                                    .seek(std::io::SeekFrom::Start(start))
+                                                    .await
+                                                    .is_ok()
+                                                {
+                                                    let mut chunk = vec![0u8; slice_len as usize];
+                                                    if file.read_exact(&mut chunk).await.is_ok() {
+                                                        let header = format!(
+                                                            "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total_len}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {slice_len}\r\nConnection: close\r\n\r\n"
+                                                        );
+                                                        let _ = socket.write_all(header.as_bytes()).await;
+                                                        let _ = socket.write_all(&chunk).await;
+                                                        let _ = socket.shutdown().await;
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            let header = format!(
+                                                "HTTP/1.1 416 Range Not Satisfiable\r\nAccept-Ranges: bytes\r\nContent-Range: bytes */{total_len}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                            );
+                                            let _ = socket.write_all(header.as_bytes()).await;
+                                            let _ = socket.shutdown().await;
+                                            return;
+                                        }
+                                    }
+
+                                    if let Ok(bytes) = tokio::fs::read(&target).await {
+                                        let header = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                            bytes.len()
+                                        );
+                                        let _ = socket.write_all(header.as_bytes()).await;
+                                        let _ = socket.write_all(&bytes).await;
+                                        let _ = socket.shutdown().await;
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -227,14 +294,91 @@ fn content_type_for_path(path: &Path) -> &'static str {
         Some("avif") => "image/avif",
         Some("bmp") => "image/bmp",
         Some("ico") => "image/x-icon",
-        Some("mp4") => "video/mp4",
+        Some("mp4" | "m4v") => "video/mp4",
         Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        Some("mkv") => "video/x-matroska",
         Some("css") => "text/css; charset=utf-8",
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
+        Some("csv") => "text/csv; charset=utf-8",
         Some("woff2") => "font/woff2",
         Some("woff") => "font/woff",
         Some("md" | "markdown") => "text/markdown; charset=utf-8",
         _ => "application/octet-stream",
     }
+}
+
+fn query_has_param(query: &str, key: &str, expected: &str) -> bool {
+    query.split('&').any(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(k, v)| k == key && v.eq_ignore_ascii_case(expected))
+    })
+}
+
+fn parse_single_byte_range(raw: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = raw.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (start_str, end_str) = spec.split_once('-')?;
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let take = suffix.min(total_len);
+        return Some((total_len - take, total_len - 1));
+    }
+    let start: u64 = start_str.trim().parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_str.trim().is_empty() {
+        start
+            .saturating_add(MAX_OPEN_RANGE_CHUNK_BYTES.saturating_sub(1))
+            .min(total_len - 1)
+    } else {
+        end_str.trim().parse::<u64>().ok()?.min(total_len - 1)
+    };
+    (end >= start).then_some((start, end))
+}
+
+fn html_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn build_local_video_viewer_html(file_name: &str, media_path: &str, mime: &str) -> String {
+    let title = html_escape(file_name);
+    let src = html_escape(media_path);
+    let mime = html_escape(mime);
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{title}</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  html, body {{ margin: 0; width: 100%; height: 100%; background: #0c0c10; color: #eceaf0; font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif; display: flex; flex-direction: column; }}
+  .bar {{ display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; background: #14131a; border-bottom: 1px solid rgba(255,255,255,0.08); }}
+  .name {{ font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+  .stage {{ flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 12px; }}
+  video {{ max-width: 100%; max-height: 100%; width: 100%; height: auto; border-radius: 10px; background: #000; outline: none; }}
+</style>
+</head>
+<body>
+  <div class="bar"><span class="name">{title}</span></div>
+  <div class="stage">
+    <video controls playsinline preload="metadata">
+      <source src="{src}" type="{mime}" />
+    </video>
+  </div>
+</body>
+</html>"#
+    )
 }

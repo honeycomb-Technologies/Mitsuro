@@ -12,7 +12,11 @@ const INTERNAL_TOOL_NAMES = new Set([
 ]);
 
 function isInternalOrHiddenTool(toolCall: ToolCall): boolean {
-  return INTERNAL_TOOL_NAMES.has(toolCall.name) || isHiddenToolCall(toolCall);
+  return (
+    INTERNAL_TOOL_NAMES.has(toolCall.name) ||
+    toolCall.name.trim().toLowerCase() === "spawn_agent" ||
+    isHiddenToolCall(toolCall)
+  );
 }
 
 function isStandaloneInteractiveTool(toolCall: ToolCall): boolean {

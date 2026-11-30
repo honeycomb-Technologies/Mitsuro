@@ -3,7 +3,6 @@ import {
   Alert,
   FlatList,
   Linking,
-  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -148,6 +147,7 @@ function ArtifactsContentActive({ hideTitle }: { hideTitle: boolean }) {
         if (
           item.kind === "html" ||
           item.kind === "pdf" ||
+          item.kind === "video" ||
           item.kind === "binary" ||
           item.kind === "image"
         ) {
@@ -175,9 +175,7 @@ function ArtifactsContentActive({ hideTitle }: { hideTitle: boolean }) {
               sizeBytes: grant.size,
               lineCount: sourceContent ? sourceContent.split("\n").length : 0,
             };
-            if (item.kind === "pdf" && Platform.OS === "android") {
-              void Linking.openURL(grant.url).catch(() => {});
-            } else if (item.kind === "binary") {
+            if (item.kind === "binary") {
               void Linking.openURL(grant.downloadUrl).catch(() => {});
             }
             setSelectedArtifact(enriched);

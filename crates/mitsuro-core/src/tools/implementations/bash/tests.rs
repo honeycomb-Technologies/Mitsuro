@@ -688,6 +688,70 @@ async fn delegated_shell_sandbox_blocks_absolute_writes_outside_its_root() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn compatible_bwrap_shares_session_scoped_tmp_across_calls_without_touching_host_tmp() {
+    if !linux_bubblewrap_user_namespaces_work() {
+        return;
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let working_dir = temp.path().join("workspace");
+    std::fs::create_dir(&working_dir).expect("workspace");
+    let working_dir = working_dir.canonicalize().expect("canonical workspace");
+    let session_id = format!("test-sess-tmp-{}", uuid::Uuid::new_v4());
+    let ctx = ToolContext {
+        working_dir: working_dir.clone(),
+        sandbox_root: Some(working_dir.clone()),
+        session_id: Some(session_id.clone()),
+        ..Default::default()
+    };
+
+    let wrapped = sandboxed_shell_command("printf ok", &ctx).expect("wrapped command");
+    assert!(
+        wrapped.contains("mitsuro-session-tmp") && wrapped.contains(" /tmp "),
+        "expected session-scoped /tmp bind mount: {wrapped}"
+    );
+
+    let sentinel_name = format!("mitsuro-host-sentinel-{}.txt", uuid::Uuid::new_v4());
+    let host_sentinel = std::env::temp_dir().join(&sentinel_name);
+    std::fs::write(&host_sentinel, "host-untouched").expect("write host sentinel");
+
+    let write_call = BashTool
+        .execute(
+            json!({"command": format!(
+                "printf session-value > /tmp/persist.txt && printf shadow > /tmp/{sentinel_name}"
+            )}),
+            &ctx,
+        )
+        .await;
+    assert!(!write_call.is_error, "{}", write_call.output);
+
+    // Host /tmp file with the same name must be completely untouched.
+    assert_eq!(
+        std::fs::read_to_string(&host_sentinel).expect("read host sentinel"),
+        "host-untouched"
+    );
+
+    // A subsequent bash call in the SAME session must see /tmp/persist.txt.
+    let read_call = BashTool
+        .execute(json!({"command": "cat /tmp/persist.txt"}), &ctx)
+        .await;
+    assert!(!read_call.is_error, "{}", read_call.output);
+    assert!(
+        read_call.output.contains("session-value"),
+        "expected session /tmp file to persist across bash calls: {}",
+        read_call.output
+    );
+
+    let _ = std::fs::remove_file(&host_sentinel);
+    let _ = std::fs::remove_dir_all(
+        std::env::temp_dir()
+            .join("mitsuro-session-tmp")
+            .join(&session_id),
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn foreground_bash_never_claims_equal_directory_or_symlink_is_unchanged() {

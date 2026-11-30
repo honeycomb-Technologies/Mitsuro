@@ -405,6 +405,7 @@ mod tests {
                 "reviews/walkthrough/index.html".to_string(),
             )),
             Query(super::preview_grants::ViewFileQuery::default()),
+            axum::http::HeaderMap::new(),
         )
         .await
         .expect("html view should succeed");
@@ -429,6 +430,7 @@ mod tests {
                 "reviews/walkthrough/walk-gallery/routes.svg".to_string(),
             )),
             Query(super::preview_grants::ViewFileQuery::default()),
+            axum::http::HeaderMap::new(),
         )
         .await
         .expect("sibling svg should succeed");
@@ -444,6 +446,7 @@ mod tests {
             State(state.clone()),
             axum::extract::Path((grant.token.clone(), "reviews/walkthrough.pdf".to_string())),
             Query(super::preview_grants::ViewFileQuery::default()),
+            axum::http::HeaderMap::new(),
         )
         .await
         .expect("pdf should succeed");
@@ -464,7 +467,9 @@ mod tests {
             axum::extract::Path((grant.token.clone(), "reviews/walkthrough.zip".to_string())),
             Query(super::preview_grants::ViewFileQuery {
                 download: Some("1".to_string()),
+                ..Default::default()
             }),
+            axum::http::HeaderMap::new(),
         )
         .await
         .expect("zip download should succeed");
@@ -506,6 +511,7 @@ mod tests {
             State(state.clone()),
             axum::extract::Path((grant.token.clone(), "../secret.txt".to_string())),
             Query(super::preview_grants::ViewFileQuery::default()),
+            axum::http::HeaderMap::new(),
         )
         .await;
         assert!(matches!(traversal, Err(AppError::BadRequest(_))));
@@ -514,9 +520,196 @@ mod tests {
             State(state),
             axum::extract::Path(("pv_nonexistent".to_string(), "reviews/walkthrough.pdf".to_string())),
             Query(super::preview_grants::ViewFileQuery::default()),
+            axum::http::HeaderMap::new(),
         )
         .await;
         assert!(matches!(invalid, Err(AppError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn preview_grant_supports_byte_ranges_and_video_pdf_viewers() {
+        let (state, temp_dir) = create_test_state();
+        let user_root = temp_dir.join("workspace");
+        let reviews = user_root.join("reviews");
+        std::fs::create_dir_all(&reviews).expect("reviews dir");
+        std::fs::write(reviews.join("walk.mp4"), b"0123456789abcdef").expect("mp4");
+        std::fs::write(reviews.join("report.pdf"), b"%PDF-1.4\n%%EOF").expect("pdf");
+
+        let Json(grant) = super::preview_grants::create_preview_grant(
+            State(state.clone()),
+            Some(current_user("alice", &user_root)),
+            Json(super::preview_grants::PreviewGrantRequest {
+                path: "reviews/walk.mp4".to_string(),
+                root_dir: Some(user_root.to_string_lossy().into_owned()),
+            }),
+        )
+        .await
+        .expect("video grant should succeed");
+
+        // Closed byte range -> 206 Partial Content
+        let mut closed_headers = axum::http::HeaderMap::new();
+        closed_headers.insert(
+            axum::http::header::RANGE,
+            axum::http::HeaderValue::from_static("bytes=0-3"),
+        );
+        let partial = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((grant.token.clone(), "reviews/walk.mp4".to_string())),
+            Query(super::preview_grants::ViewFileQuery::default()),
+            closed_headers,
+        )
+        .await
+        .expect("closed byte range");
+        assert_eq!(partial.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial
+                .headers()
+                .get(axum::http::header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(
+            partial
+                .headers()
+                .get(axum::http::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 0-3/16")
+        );
+        let bytes = axum::body::to_bytes(partial.into_body(), 64)
+            .await
+            .expect("partial body");
+        assert_eq!(&bytes[..], b"0123");
+
+        // Open-ended byte range -> 206 Partial Content
+        let mut open_headers = axum::http::HeaderMap::new();
+        open_headers.insert(
+            axum::http::header::RANGE,
+            axum::http::HeaderValue::from_static("bytes=10-"),
+        );
+        let open_resp = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((grant.token.clone(), "reviews/walk.mp4".to_string())),
+            Query(super::preview_grants::ViewFileQuery::default()),
+            open_headers,
+        )
+        .await
+        .expect("open byte range");
+        assert_eq!(open_resp.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            open_resp
+                .headers()
+                .get(axum::http::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 10-15/16")
+        );
+        let open_bytes = axum::body::to_bytes(open_resp.into_body(), 64)
+            .await
+            .expect("open body");
+        assert_eq!(&open_bytes[..], b"abcdef");
+
+        // Suffix byte range -> 206 Partial Content
+        let mut suffix_headers = axum::http::HeaderMap::new();
+        suffix_headers.insert(
+            axum::http::header::RANGE,
+            axum::http::HeaderValue::from_static("bytes=-4"),
+        );
+        let suffix_resp = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((grant.token.clone(), "reviews/walk.mp4".to_string())),
+            Query(super::preview_grants::ViewFileQuery::default()),
+            suffix_headers,
+        )
+        .await
+        .expect("suffix byte range");
+        assert_eq!(suffix_resp.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            suffix_resp
+                .headers()
+                .get(axum::http::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 12-15/16")
+        );
+        let suffix_bytes = axum::body::to_bytes(suffix_resp.into_body(), 64)
+            .await
+            .expect("suffix body");
+        assert_eq!(&suffix_bytes[..], b"cdef");
+
+        // Out-of-bounds range -> 416 Range Not Satisfiable
+        let mut oob_headers = axum::http::HeaderMap::new();
+        oob_headers.insert(
+            axum::http::header::RANGE,
+            axum::http::HeaderValue::from_static("bytes=9999-"),
+        );
+        let oob_resp = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((grant.token.clone(), "reviews/walk.mp4".to_string())),
+            Query(super::preview_grants::ViewFileQuery::default()),
+            oob_headers,
+        )
+        .await
+        .expect("oob range returns 416 response");
+        assert_eq!(
+            oob_resp.status(),
+            axum::http::StatusCode::RANGE_NOT_SATISFIABLE
+        );
+        assert_eq!(
+            oob_resp
+                .headers()
+                .get(axum::http::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes */16")
+        );
+
+        // Video HTML5 viewer shell
+        let video_viewer = super::preview_grants::serve_granted_file(
+            State(state.clone()),
+            axum::extract::Path((grant.token.clone(), "reviews/walk.mp4".to_string())),
+            Query(super::preview_grants::ViewFileQuery {
+                viewer: Some("video".to_string()),
+                ..Default::default()
+            }),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .expect("video viewer html");
+        assert_eq!(video_viewer.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            video_viewer
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let video_html = String::from_utf8(
+            axum::body::to_bytes(video_viewer.into_body(), 64 * 1024)
+                .await
+                .expect("video html body")
+                .to_vec(),
+        )
+        .expect("utf8 video html");
+        assert!(video_html.contains("<video"));
+        assert!(video_html.contains("<source src=\""));
+
+        // PDF viewer HTML shell (falls back cleanly on minimal dummy PDF)
+        let pdf_viewer = super::preview_grants::serve_granted_file(
+            State(state),
+            axum::extract::Path((grant.token, "reviews/report.pdf".to_string())),
+            Query(super::preview_grants::ViewFileQuery {
+                viewer: Some("pdf".to_string()),
+                ..Default::default()
+            }),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .expect("pdf viewer html");
+        assert_eq!(pdf_viewer.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            pdf_viewer
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
     }
 
     #[cfg(unix)]
@@ -561,6 +754,7 @@ mod tests {
                 "reviews/walkthrough/index.html".to_string(),
             )),
             Query(super::preview_grants::ViewFileQuery::default()),
+            axum::http::HeaderMap::new(),
         )
         .await
         .expect("granted html should serve");
@@ -570,6 +764,7 @@ mod tests {
             State(state.clone()),
             axum::extract::Path((grant.token.clone(), "reviews/report.pdf".to_string())),
             Query(super::preview_grants::ViewFileQuery::default()),
+            axum::http::HeaderMap::new(),
         )
         .await
         .expect("sibling pdf should serve");
@@ -579,6 +774,7 @@ mod tests {
             State(state.clone()),
             axum::extract::Path((grant.token.clone(), "escape/secret.txt".to_string())),
             Query(super::preview_grants::ViewFileQuery::default()),
+            axum::http::HeaderMap::new(),
         )
         .await;
         assert!(matches!(escape, Err(AppError::BadRequest(_))));

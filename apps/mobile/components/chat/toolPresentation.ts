@@ -320,7 +320,11 @@ function buildSummary(
     return toolCall.description;
   }
   if (family === "bash") {
-    return firstString(args.command) || toolCall.output?.split("\n")[0] || "command";
+    return (
+      firstString(args.description, args.command) ||
+      toolCall.output?.split("\n")[0] ||
+      "command"
+    );
   }
 
   if (family === "edit" || family === "write") {
@@ -518,13 +522,23 @@ function canExpandTool(
 }
 
 function isPolicyRedirectOutput(toolCall: ToolCall): boolean {
-  return (
-    toolCall.status === "error" &&
-    Boolean(
-      toolCall.output?.includes("not allowed here") &&
-        toolCall.output?.includes("use the dedicated"),
-    )
-  );
+  if (toolCall.status !== "error" || !toolCall.output) {
+    return false;
+  }
+  const output = toolCall.output;
+  if (
+    output.includes("not allowed here") &&
+    output.includes("use the dedicated")
+  ) {
+    return true;
+  }
+  if (
+    output.includes("read_required") ||
+    output.includes("Read required before modifying")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function extractExitLabel(output?: string): string | undefined {

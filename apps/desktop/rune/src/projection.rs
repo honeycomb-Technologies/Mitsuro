@@ -738,7 +738,9 @@ pub fn parse_tool_arguments(name: &str, args: &Value) -> ParsedToolArgs {
             .map(|s| first_line_bounded(s, 72))
             .unwrap_or_default()
     } else if let Some(ref cmd) = command {
-        first_line_bounded(cmd, 72)
+        str_field(args, &["description"])
+            .map(|d| first_line_bounded(d, 72))
+            .unwrap_or_else(|| first_line_bounded(cmd, 72))
     } else if let Some(ref path) = file_path {
         short_path(path, 52)
     } else if let Some(s) = str_field(

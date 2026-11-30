@@ -1836,21 +1836,19 @@ impl MitsuroUiState {
     /// Open any artifact (conversation HTML/SVG/Mermaid/React, workspace file, or server report)
     /// into the right workbench Artifact Viewer, loading remote content and live WebView preview as needed.
     pub fn open_artifact(&mut self, mut record: ArtifactRecord) {
-        if matches!(
-            record.kind,
-            ArtifactKind::Pdf | ArtifactKind::Image | ArtifactKind::Binary
-        ) {
+        if matches!(record.kind, ArtifactKind::Image | ArtifactKind::Binary) {
             if let Some(path) = record.file_path.clone() {
                 self.open_markdown_link(&path);
                 return;
             }
         }
-        if record.content.is_none() {
+        let is_media_browser_kind = matches!(record.kind, ArtifactKind::Pdf | ArtifactKind::Video);
+        if record.content.is_none() && !is_media_browser_kind {
             if let Some(cached) = self.artifact_cache.get(&record.id) {
                 record.content = Some(cached.clone());
             }
         }
-        let needs_load = record.content.is_none();
+        let needs_load = record.content.is_none() && !is_media_browser_kind;
         if needs_load {
             record.loading = true;
         }
@@ -1866,7 +1864,11 @@ impl MitsuroUiState {
         if !self.inspector_wide
             && matches!(
                 record.kind,
-                ArtifactKind::Html | ArtifactKind::Svg | ArtifactKind::React
+                ArtifactKind::Html
+                    | ArtifactKind::Pdf
+                    | ArtifactKind::Video
+                    | ArtifactKind::Svg
+                    | ArtifactKind::React
             )
         {
             self.inspector_wide = true;
@@ -1880,12 +1882,16 @@ impl MitsuroUiState {
         let art_kind = record.kind;
         let art_workspace_path = record.file_path.clone();
         let dark = self.dark_override.unwrap_or(true);
-        let maybe_html = (!needs_load
-            && matches!(
-                art_kind,
-                ArtifactKind::Html | ArtifactKind::Svg | ArtifactKind::React
-            ))
-        .then(|| build_artifact_html_document(&record, dark));
+        let maybe_html = if is_media_browser_kind {
+            Some(String::new())
+        } else {
+            (!needs_load
+                && matches!(
+                    art_kind,
+                    ArtifactKind::Html | ArtifactKind::Svg | ArtifactKind::React
+                ))
+            .then(|| build_artifact_html_document(&record, dark))
+        };
 
         self.active_artifact_record = Some(record);
 
@@ -1930,10 +1936,13 @@ impl MitsuroUiState {
     pub fn open_artifact_in_webview(&mut self, record: &ArtifactRecord) {
         let dark = self.dark_override.unwrap_or(true);
         let html = build_artifact_html_document(record, dark);
-        let workspace_url = (record.kind == ArtifactKind::Html)
-            .then(|| record.file_path.as_ref())
-            .flatten()
-            .map(|p| format!("workspace-file://{p}"));
+        let workspace_url = matches!(
+            record.kind,
+            ArtifactKind::Html | ArtifactKind::Pdf | ArtifactKind::Video
+        )
+        .then(|| record.file_path.as_ref())
+        .flatten()
+        .map(|p| format!("workspace-file://{p}"));
         self.native_webview_open = true;
         self.emit(UiCommand::OpenNativeWebView {
             title: format!("{} — Mitsuro Artifact", record.title),

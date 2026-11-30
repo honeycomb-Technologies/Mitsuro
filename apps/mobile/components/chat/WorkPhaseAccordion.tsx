@@ -26,6 +26,7 @@ import {
   type AmpToolStepLine,
   type WorkPhaseStep,
 } from "./workPhaseModel";
+import { usePauseTranscriptAutoFollow } from "./transcriptAutoFollowContext";
 
 const MONO_FONT = Platform.select({
   ios: "Menlo",
@@ -47,6 +48,7 @@ export const WorkPhaseAccordion = memo(function WorkPhaseAccordion({
   const { theme } = useThemeContext();
   const { client } = useConnection();
   const router = useRouter();
+  const pauseTranscriptAutoFollow = usePauseTranscriptAutoFollow();
   const t = theme.colors;
 
   const [expanded, setExpanded] = useState(false);
@@ -75,16 +77,29 @@ export const WorkPhaseAccordion = memo(function WorkPhaseAccordion({
   const togglePhase = useCallback(() => {
     if (!canExpandPhase) return;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setExpanded((current) => !current);
-  }, [canExpandPhase]);
+    setExpanded((current) => {
+      if (!current) {
+        pauseTranscriptAutoFollow();
+      }
+      return !current;
+    });
+  }, [canExpandPhase, pauseTranscriptAutoFollow]);
 
-  const toggleStep = useCallback((stepId: string) => {
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setExpandedSteps((current) => ({
-      ...current,
-      [stepId]: !current[stepId],
-    }));
-  }, []);
+  const toggleStep = useCallback(
+    (stepId: string) => {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      setExpandedSteps((current) => {
+        if (!current[stepId]) {
+          pauseTranscriptAutoFollow();
+        }
+        return {
+          ...current,
+          [stepId]: !current[stepId],
+        };
+      });
+    },
+    [pauseTranscriptAutoFollow],
+  );
 
   const openChildAgent = useCallback(
     (childSessionId: string, title: string) => {

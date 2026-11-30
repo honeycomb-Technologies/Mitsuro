@@ -291,3 +291,127 @@ Deno.test("groupWorkPhases still condenses unheaded consecutive thinking and too
     assertEquals(segments[0].steps.length, 4, "both unheaded thoughts and both tools stay grouped");
   }
 });
+
+Deno.test("bash prefers human description, hides spawn_agent from coalescing, and shows explicit errors", () => {
+  const describedBash: ToolCall = {
+    id: "b1",
+    name: "bash",
+    arguments: {
+      command: "set -eu; python3 - <<'PY'\nprint('ok')\nPY",
+      description: "Check source baseline and player routes for filming",
+    },
+    status: "success",
+  };
+  const stepLine = formatAmpToolStepLine(describedBash, false);
+  assertEquals(stepLine.target, "Check source baseline and player routes for filming", "bash row prefers description");
+  assertEquals(stepLine.monoTarget, false, "described bash row renders in prose font");
+
+  const settledSingle = summarizeWorkPhase([{ kind: "tool", id: "b1", toolCall: describedBash }], false);
+  assertEquals(
+    settledSingle.title,
+    "Check source baseline and player routes for filming",
+    "single described bash title avoids raw shell snippet",
+  );
+
+  const failedRead: ToolCall = {
+    id: "r1",
+    name: "read",
+    arguments: { file_path: "/home/burgess/.agents/skills/godot/SKILL.md" },
+    status: "error",
+    output: JSON.stringify({
+      ok: false,
+      error: { message: "Access denied: path is outside the workspace access root" },
+    }),
+  };
+  const failedReadLine = formatAmpToolStepLine(failedRead, false);
+  assertEquals(failedReadLine.isError, true, "outside-workspace read is an error");
+  assertEquals(failedReadLine.meta, "outside workspace", "failed read surfaces short reason");
+
+  const readRequiredEdit: ToolCall = {
+    id: "e1",
+    name: "edit",
+    arguments: { file_path: "scripts/dressing.gd" },
+    status: "error",
+    output: JSON.stringify({
+      ok: false,
+      error: { code: "read_required", message: "Read required before modifying file" },
+    }),
+  };
+  const redirectLine = formatAmpToolStepLine(readRequiredEdit, false);
+  assertEquals(redirectLine.isPolicyRedirect, true, "read_required classifies as soft policy redirect");
+  assertEquals(redirectLine.isError, false, "soft redirect is not a hard error");
+  assertEquals(redirectLine.meta, "Redirected", "soft redirect shows Redirected badge");
+
+  const timedOutBash: ToolCall = {
+    id: "b2",
+    name: "bash",
+    arguments: { command: "ffmpeg ...", description: "Encode walking footage" },
+    status: "error",
+    output: "Command exited with code 124",
+  };
+  assertEquals(
+    formatAmpToolStepLine(timedOutBash, false).meta,
+    "exit 124",
+    "command exit status parses cleanly",
+  );
+
+  const multiFileSummary = summarizeWorkPhase(
+    [
+      {
+        kind: "tool",
+        id: "w1",
+        toolCall: {
+          id: "w1",
+          name: "write",
+          arguments: { file_path: "reviews/v0.40-resume/walk_shot_plan.py" },
+          status: "success",
+        },
+      },
+      {
+        kind: "tool",
+        id: "w2",
+        toolCall: {
+          id: "w2",
+          name: "write",
+          arguments: { file_path: "reviews/v0.40-resume/walk_shots.gd" },
+          status: "success",
+        },
+      },
+      { kind: "tool", id: "e1", toolCall: readRequiredEdit },
+      { kind: "tool", id: "r1", toolCall: failedRead },
+    ],
+    false,
+  );
+  assertEquals(
+    multiFileSummary.title,
+    "Updated walk_shot_plan.py and walk_shots.gd",
+    "multi-file settled title uses concise basenames",
+  );
+  assertEquals(
+    multiFileSummary.errorCount,
+    1,
+    "only real failures (not read_required redirects) increment errorCount",
+  );
+
+  // spawn_agent is dock-owned and must not create a split inline work cell.
+  const spawnTurn: ChatMessage[] = [
+    { id: "u-spawn", role: "user", content: "Run workers" },
+    {
+      id: "a-spawn",
+      role: "assistant",
+      content: "Delegating work to parallel specialists.",
+      toolCalls: [{ id: "sp1", name: "spawn_agent", arguments: { name: "Builder" }, status: "success" }],
+      renderParts: [
+        { type: "text", id: "t1", content: "Delegating work to parallel specialists." },
+        { type: "tool", id: "tool-sp1", toolCallId: "sp1" },
+      ],
+    },
+  ];
+  const coalescedSpawn = coalesceAssistantTurnMessages(spawnTurn);
+  assertEquals(coalescedSpawn.length, 2, "text + spawn_agent stays a single clean prose message");
+  assertEquals(
+    coalescedSpawn[1]?.content,
+    "Delegating work to parallel specialists.",
+    "spawn_agent prose content stays intact",
+  );
+});

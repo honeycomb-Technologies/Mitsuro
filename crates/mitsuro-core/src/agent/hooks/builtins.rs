@@ -32,13 +32,126 @@ impl SafetyHook {
         Self
     }
 
-    fn is_safe_temp_scratch_path(target: &str) -> bool {
+    fn is_valid_shell_var_name(name: &str) -> bool {
+        let mut chars = name.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        (first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    }
+
+    /// Extract shell variable names initialized directly via `mktemp` (defaulting
+    /// to `/tmp`, without an explicit workspace `-p`/`--tmpdir` override).
+    fn mktemp_temp_var_names(command: &str) -> Vec<String> {
+        let mut vars = Vec::new();
+        for raw_segment in command.split(['\n', ';']) {
+            for part in raw_segment.split("&&") {
+                let mut trimmed = part.trim();
+                for prefix in ["export ", "local ", "readonly ", "declare "] {
+                    if let Some(rest) = trimmed.strip_prefix(prefix) {
+                        trimmed = rest.trim_start();
+                    }
+                }
+                let Some((lhs, rhs)) = trimmed.split_once('=') else {
+                    continue;
+                };
+                let var_name = lhs.trim();
+                if !Self::is_valid_shell_var_name(var_name) {
+                    continue;
+                }
+                let rhs = rhs.trim().trim_matches('"');
+                let inner = rhs
+                    .strip_prefix("$(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .or_else(|| rhs.strip_prefix('`').and_then(|s| s.strip_suffix('`')));
+                let Some(inner) = inner.map(str::trim) else {
+                    continue;
+                };
+                let tokens: Vec<&str> = inner.split_whitespace().collect();
+                if tokens.first().copied() != Some("mktemp") {
+                    continue;
+                }
+                // Reject explicit `-p <dir>` or `--tmpdir=<dir>` overrides that
+                // might point inside the workspace or outside /tmp.
+                let mut targets_custom_dir = false;
+                for (idx, token) in tokens.iter().enumerate().skip(1) {
+                    if matches!(*token, "-p" | "--tmpdir") {
+                        let next = tokens.get(idx + 1).copied().unwrap_or("");
+                        if !next.starts_with("/tmp") {
+                            targets_custom_dir = true;
+                        }
+                    } else if let Some(val) = token.strip_prefix("--tmpdir=") {
+                        if !val.is_empty() && !val.starts_with("/tmp") {
+                            targets_custom_dir = true;
+                        }
+                    }
+                }
+                if !targets_custom_dir && !vars.iter().any(|existing| existing == var_name) {
+                    vars.push(var_name.to_string());
+                }
+            }
+        }
+        vars
+    }
+
+    fn parse_leading_shell_var(target: &str) -> Option<(&str, &str)> {
+        let rest = target.strip_prefix('$')?;
+        if let Some(braced) = rest.strip_prefix('{') {
+            let end = braced.find('}')?;
+            let var = &braced[..end];
+            if Self::is_valid_shell_var_name(var) {
+                return Some((var, &braced[end + 1..]));
+            }
+            return None;
+        }
+        let end = rest
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .unwrap_or(rest.len());
+        let var = &rest[..end];
+        if Self::is_valid_shell_var_name(var) {
+            Some((var, &rest[end..]))
+        } else {
+            None
+        }
+    }
+
+    fn is_safe_temp_scratch_path(target: &str, command: &str, ctx: &ToolContext) -> bool {
         if target.is_empty()
-            || target.contains('$')
             || target.contains('`')
             || target.contains('\n')
             || target.contains('\r')
         {
+            return false;
+        }
+
+        // Case 1: `$TMPDIR/...` or `$VAR/...` where `VAR=$(mktemp ...)` in this command.
+        if let Some((var, suffix)) = Self::parse_leading_shell_var(target) {
+            if suffix.contains('$') || suffix.contains('`') {
+                return false;
+            }
+            let suffix_is_safe = if suffix.is_empty() {
+                // Bare `$VAR` is only valid for a mktemp file variable, not `$TMPDIR`.
+                var != "TMPDIR"
+            } else {
+                suffix.starts_with('/')
+                    && !std::path::Path::new(suffix)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+            };
+            if !suffix_is_safe {
+                return false;
+            }
+            if var == "TMPDIR" {
+                return true;
+            }
+            let mktemp_vars = Self::mktemp_temp_var_names(command);
+            return mktemp_vars.iter().any(|bound| bound == var);
+        }
+
+        // Case 2: Literal absolute path under /tmp or system temp_dir that is
+        // outside the configured workspace sandbox root.
+        if target.contains('$') || ctx.sandboxed_resolve_new_path(target).is_ok() {
             return false;
         }
         let path = std::path::Path::new(target);
@@ -76,21 +189,20 @@ impl SafetyHook {
                 .map(String::as_str)
                 .collect();
 
-            // Allow ephemeral `cat > /tmp/...` scratch files when the dedicated
-            // `write` tool is sandboxed to the workspace root and cannot reach
-            // the system temp directory.
+            // Allow ephemeral `cat > /tmp/...` and `F=$(mktemp -d); cat > "$F/..."`
+            // scratch files when the dedicated `write` tool is sandboxed to the
+            // workspace root and cannot reach the temp directory.
             if operation.command == "cat"
                 && !operation.redirect_targets.is_empty()
-                && !outside_targets.is_empty()
-                && outside_targets.len() == operation.redirect_targets.len()
-                && outside_targets
+                && operation
+                    .redirect_targets
                     .iter()
-                    .all(|target| Self::is_safe_temp_scratch_path(target))
+                    .all(|target| Self::is_safe_temp_scratch_path(target, command, ctx))
             {
                 tracing::debug!(
                     command = command,
-                    targets = ?outside_targets,
-                    "Allowing bash cat redirect to temp scratch path outside workspace root"
+                    targets = ?operation.redirect_targets,
+                    "Allowing bash cat redirect to temp scratch path"
                 );
                 return HookResult::Continue;
             }
@@ -587,6 +699,50 @@ mod tests {
                 );
             }
             other => panic!("expected block for /etc redirect, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[tokio::test]
+    async fn safety_hook_allows_cat_redirect_to_mktemp_and_tmpdir_vars_only() {
+        let workspace =
+            std::env::temp_dir().join(format!("mitsuro-safety-mktemp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let hook = SafetyHook::new();
+        let ctx = ToolContext {
+            working_dir: workspace.clone(),
+            ..Default::default()
+        }
+        .with_sandbox(workspace.clone());
+
+        for allowed in [
+            "F=$(mktemp -d); cat > \"$F/check.gd\" <<'GD'\nextends SceneTree\nGD",
+            "TMP=$(mktemp); cat > \"$TMP\" <<'EOF'\nhello\nEOF",
+            "cat > \"${TMPDIR}/probe.py\" <<'PY'\nprint(1)\nPY",
+        ] {
+            let res = hook
+                .before_execute("bash", &json!({ "command": allowed }), &ctx)
+                .await;
+            assert!(
+                matches!(res, HookResult::Continue),
+                "expected temp var redirect to be allowed: {allowed:?}, got {res:?}"
+            );
+        }
+
+        for blocked in [
+            "F=/etc; cat > \"$F/evil.conf\" <<'EOF'\nx=1\nEOF",
+            "F=$(mktemp -d); cat > \"$F/../escape.txt\" <<'EOF'\nx=1\nEOF",
+            "F=$(mktemp -d -p .); cat > \"$F/local.gd\" <<'EOF'\nx=1\nEOF",
+            "cat > \"$TMPDIR\" <<'EOF'\nx=1\nEOF",
+        ] {
+            let res = hook
+                .before_execute("bash", &json!({ "command": blocked }), &ctx)
+                .await;
+            assert!(
+                matches!(res, HookResult::Block { .. }),
+                "expected unsafe var redirect to be blocked: {blocked:?}, got {res:?}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&workspace);

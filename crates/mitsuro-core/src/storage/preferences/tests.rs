@@ -105,3 +105,26 @@ fn legacy_model_write_clears_stale_exact_identity() {
     assert!(prefs.get_current_model_key().is_none());
     assert_eq!(prefs.get_current_model().as_deref(), Some("legacy-model"));
 }
+
+#[test]
+fn openrouter_decimal_prices_do_not_falsely_invalidate_model_cache() {
+    let (prefs, _temp) = create_preferences();
+    let mut model = ModelMetadata::new(
+        "deepseek/deepseek-v3.2",
+        "DeepSeek V3.2",
+        ProviderId::OpenRouter,
+    );
+    // Reproduce 1-ULP IEEE-754 drift from multiplying decimal per-token prices
+    // by 1_000_000.0 before JSON persistence and deserialization.
+    model.input_price = Some("0.00000014".parse::<f64>().unwrap() * 1_000_000.0);
+    model.output_price = Some("0.00000028".parse::<f64>().unwrap() * 1_000_000.0);
+
+    prefs
+        .cache_models(ProviderId::OpenRouter, &[model])
+        .unwrap();
+
+    assert!(
+        !prefs.is_model_cache_stale(ProviderId::OpenRouter),
+        "OpenRouter cache must stay fresh across serde_json float round-trips"
+    );
+}

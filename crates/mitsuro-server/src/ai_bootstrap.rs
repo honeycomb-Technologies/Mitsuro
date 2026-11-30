@@ -865,7 +865,7 @@ pub fn spawn_model_catalog_refresh(
 ) {
     tokio::spawn(async move {
         refresh_model_catalogs(&registry, &credentials, db_path.as_path(), false).await;
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
         // Consume Tokio's immediate first tick: the forced startup sweep above
         // already performed the initial network revalidation.
         interval.tick().await;

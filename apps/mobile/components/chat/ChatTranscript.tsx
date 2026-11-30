@@ -53,6 +53,7 @@ import {
   recordMitsuroPerformanceMetric,
 } from "@mitsuro/state";
 import { summarizeTranscriptRenderBudget } from "./transcriptRenderBudget";
+import { TranscriptAutoFollowContext } from "./transcriptAutoFollowContext";
 
 const MAX_COMMITTED_TRANSCRIPT_CACHES = 4;
 
@@ -184,6 +185,11 @@ function ChatTranscriptComponent({
   const isUserDraggingRef = useRef(false);
   const historyRevealArmedRef = useRef(true);
   const programmaticScrollUntilRef = useRef(0);
+  // Allow idle geometry settling right after session switch or new messages,
+  // but do NOT yank the viewport to bottom when the user expands an accordion
+  // in an already-settled thread.
+  const allowIdleGeometryAnchorUntilRef = useRef(Date.now() + 900);
+  const lastAnchoredMessageCountRef = useRef(messages.length);
   const loadedSessionIdRef = useRef<string | null>(
     restoredScrollStateRef.current
       ? `${scrollStateKey}::${sessionId ?? "new"}`
@@ -604,9 +610,18 @@ function ChatTranscriptComponent({
 
   const handleJumpToLatest = useCallback(() => {
     autoFollowRef.current = true;
+    allowIdleGeometryAnchorUntilRef.current = Date.now() + 600;
     setIsNearBottom(true);
     scheduleBottomAnchor(false);
   }, [scheduleBottomAnchor]);
+
+  const pauseAutoFollowForDisclosure = useCallback(() => {
+    autoFollowRef.current = false;
+    pendingAutoScrollRef.current = false;
+    allowIdleGeometryAnchorUntilRef.current = 0;
+    cancelBottomAnchor();
+    updateNearBottom(scrollOffsetRef.current, { allowEnable: false });
+  }, [cancelBottomAnchor, updateNearBottom]);
 
   useEffect(() => cancelBottomAnchor, [cancelBottomAnchor]);
 
@@ -645,6 +660,8 @@ function ChatTranscriptComponent({
     loadedSessionIdRef.current = selectionKey;
     historyRevealArmedRef.current = true;
     autoFollowRef.current = cached?.autoFollow ?? true;
+    allowIdleGeometryAnchorUntilRef.current =
+      cached?.autoFollow === false ? 0 : Date.now() + 900;
     pendingAutoScrollRef.current = false;
     cancelBottomAnchor();
     scrollOffsetRef.current = cached?.offset ?? 0;
@@ -674,6 +691,15 @@ function ChatTranscriptComponent({
     scrollStateKey,
     sessionId,
   ]);
+
+  useEffect(() => {
+    if (messageCount !== lastAnchoredMessageCountRef.current) {
+      lastAnchoredMessageCountRef.current = messageCount;
+      if (autoFollowRef.current) {
+        allowIdleGeometryAnchorUntilRef.current = Date.now() + 900;
+      }
+    }
+  }, [messageCount]);
 
   useEffect(() => {
     if (!isActive || messageCount !== 0) {
@@ -887,9 +913,23 @@ function ChatTranscriptComponent({
       markFirstPaintReady();
       if (height === contentHeightRef.current) return;
       contentHeightRef.current = height;
-      maintainBottomAfterGeometryChange();
+      if (
+        isStreaming ||
+        isLoading ||
+        Date.now() <= allowIdleGeometryAnchorUntilRef.current
+      ) {
+        maintainBottomAfterGeometryChange();
+      } else {
+        updateNearBottom(scrollOffsetRef.current, { allowEnable: false });
+      }
     },
-    [maintainBottomAfterGeometryChange, markFirstPaintReady],
+    [
+      isLoading,
+      isStreaming,
+      maintainBottomAfterGeometryChange,
+      markFirstPaintReady,
+      updateNearBottom,
+    ],
   );
 
   const handleScrollToIndexFailed = useCallback(
@@ -982,6 +1022,7 @@ function ChatTranscriptComponent({
   // One permanent backdrop target wraps empty and populated states alike so
   // switching threads never unmounts native blur targets or remounts glass.
   return (
+    <TranscriptAutoFollowContext.Provider value={pauseAutoFollowForDisclosure}>
     <View style={[styles.flex, { backgroundColor: t.background }]}>
       {useSharedAndroidBackdrop && blurTarget ? (
         <MitsuroBackdropTargetView
@@ -1100,6 +1141,7 @@ function ChatTranscriptComponent({
         )
         : null}
     </View>
+    </TranscriptAutoFollowContext.Provider>
   );
 }
 

@@ -99,7 +99,7 @@ async fn background_start_result(
                 "process_id": process_id,
                 "status": "running",
                 "endpoint_hints": endpoint_hints,
-                "next_action": "The process remains tracked after this turn. Use processes status/control when needed, and probe the advertised endpoint to verify service readiness."
+                "next_action": "The process remains tracked after this turn, and Honey will automatically wake you with [BACKGROUND PROCESS COMPLETE] when it exits or fails. Do NOT run bash sleep/until polling loops to wait for it; use processes status/control only when you need intermediate output, or probe the advertised endpoint to verify service readiness."
             }),
             warnings,
             None,
@@ -587,8 +587,16 @@ fn sandboxed_shell_command(command: &str, ctx: &ToolContext) -> Result<String, S
             workspace_only_shell_command(command, &root, &working_dir)
         } else {
             let quote = |value: &str| shell_words::quote(value).into_owned();
+            let tmp_mount = match session_scratch_tmp_dir(ctx) {
+                Some(session_tmp) => format!(
+                    "--bind {tmp} /tmp",
+                    tmp = quote(&session_tmp.display().to_string())
+                ),
+                None => "--tmpfs /tmp".to_string(),
+            };
             Ok(format!(
-                "/usr/bin/bwrap --die-with-parent --new-session --ro-bind / / --tmpfs /tmp --bind {root} {root} --proc /proc --dev /dev --chdir {working_dir} -- /bin/bash -lc {command}",
+                "/usr/bin/bwrap --die-with-parent --new-session --ro-bind / / {tmp_mount} --bind {root} {root} --proc /proc --dev /dev --chdir {working_dir} -- /bin/bash -lc {command}",
+                tmp_mount = tmp_mount,
                 root = quote(&root.display().to_string()),
                 working_dir = quote(&working_dir.display().to_string()),
                 command = quote(command),
@@ -607,6 +615,48 @@ fn sandboxed_shell_command(command: &str, ctx: &ToolContext) -> Result<String, S
             Ok(command.to_string())
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn session_scratch_tmp_dir(ctx: &ToolContext) -> Option<PathBuf> {
+    let raw_session = ctx
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let sanitized: String = raw_session
+        .chars()
+        .take(96)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        return None;
+    }
+
+    let root = std::env::temp_dir().join("mitsuro-session-tmp");
+    let session_dir = root.join(sanitized);
+    if let Err(error) = std::fs::create_dir_all(&session_dir) {
+        tracing::warn!(
+            path = %session_dir.display(),
+            error = %error,
+            "Failed to create session scratch /tmp directory; falling back to ephemeral tmpfs"
+        );
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    Some(session_dir)
 }
 
 fn launch_signature(command: &str, working_dir: &std::path::Path) -> (PathBuf, String) {
@@ -766,7 +816,8 @@ impl Tool for BashTool {
     fn description(&self) -> &str {
         "Execute shell commands for git, builds, tests, package managers, compilers, servers, and system utilities. \
          Prefer read, glob, and grep for workspace files. \
-         Set run_in_background:true for servers/watchers and bind preview listeners to 127.0.0.1/localhost."
+         Launch independent parallel commands as separate parallel bash calls instead of chaining with &. \
+         Set run_in_background:true for long-running jobs or servers (you will be woken automatically when they finish—do not poll with sleep loops) and bind preview listeners to 127.0.0.1/localhost."
     }
 
     fn parameters_schema(&self) -> Value {

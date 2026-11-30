@@ -1151,7 +1151,7 @@ fn build_changes_tab(s: &MitsuroUiState, k: &Kit, m: MitsuroTokens) -> El {
 fn artifact_kind_icon(kind: ArtifactKind) -> &'static rune::Icon {
     match kind {
         ArtifactKind::Html | ArtifactKind::React => &ICON_GLOBE,
-        ArtifactKind::Svg | ArtifactKind::Image => &ICON_EYE,
+        ArtifactKind::Svg | ArtifactKind::Image | ArtifactKind::Video => &ICON_EYE,
         ArtifactKind::Mermaid => &ICON_DIFF,
         ArtifactKind::Markdown | ArtifactKind::Pdf => &ICON_ARTIFACT,
         ArtifactKind::Code | ArtifactKind::Binary => &ICON_CODE,
@@ -1160,7 +1160,7 @@ fn artifact_kind_icon(kind: ArtifactKind) -> &'static rune::Icon {
 
 fn artifact_kind_color(kind: ArtifactKind, m: MitsuroTokens) -> Color {
     match kind {
-        ArtifactKind::Html | ArtifactKind::React => m.pulse,
+        ArtifactKind::Html | ArtifactKind::React | ArtifactKind::Video => m.pulse,
         ArtifactKind::Svg | ArtifactKind::Mermaid | ArtifactKind::Image => m.brass,
         ArtifactKind::Markdown | ArtifactKind::Pdf => m.thinking,
         ArtifactKind::Code | ArtifactKind::Binary => m.muted_foreground,
@@ -1363,7 +1363,8 @@ fn build_loaded_artifact_view(
         .center_y()
         .fill(m.surface_elevated);
 
-    if art.kind.supports_inline_preview() {
+    let has_text_source = !matches!(art.kind, ArtifactKind::Pdf | ArtifactKind::Video);
+    if art.kind.supports_inline_preview() && has_text_source {
         let is_preview = s.artifact_view_mode == ArtifactViewMode::Preview;
         subbar = subbar
             .child(
@@ -1448,8 +1449,8 @@ fn build_loaded_artifact_view(
             )
     } else {
         let content = art.content.as_deref().unwrap_or("");
-        let show_code =
-            s.artifact_view_mode == ArtifactViewMode::Code || !art.kind.supports_inline_preview();
+        let show_code = (s.artifact_view_mode == ArtifactViewMode::Code && has_text_source)
+            || !art.kind.supports_inline_preview();
 
         if show_code {
             let code_memo = memo(
@@ -1501,8 +1502,13 @@ fn build_loaded_artifact_view(
                                 }
                                 reader = reader.child(tags);
                             }
+                            let rendered_md = if art.language.eq_ignore_ascii_case("csv") {
+                                csv_to_markdown_table(content)
+                            } else {
+                                content.to_string()
+                            };
                             reader = reader.child(
-                                Markdown::new(content.to_string())
+                                Markdown::new(rendered_md)
                                     .style(mitsuro_markdown_style(k, m))
                                     .selectable(true)
                                     .scroll_wide(true)
@@ -1566,7 +1572,11 @@ fn build_loaded_artifact_view(
                         })
                         .child(mmd_memo)
                 }
-                ArtifactKind::Html | ArtifactKind::Svg | ArtifactKind::React => {
+                ArtifactKind::Html
+                | ArtifactKind::Svg
+                | ArtifactKind::React
+                | ArtifactKind::Pdf
+                | ArtifactKind::Video => {
                     if s.artifact_preview_has_frame {
                         let art_sid = s
                             .artifact_preview_session_id
@@ -1802,10 +1812,7 @@ fn build_loaded_artifact_view(
                         status_box
                     }
                 }
-                ArtifactKind::Code
-                | ArtifactKind::Pdf
-                | ArtifactKind::Image
-                | ArtifactKind::Binary => col(),
+                ArtifactKind::Code | ArtifactKind::Image | ArtifactKind::Binary => col(),
             }
         }
     };
@@ -1818,6 +1825,82 @@ fn build_loaded_artifact_view(
         .child(subbar)
         .child(el().w_full().h(1.0).fill(m.border))
         .child(body)
+}
+
+fn csv_to_markdown_table(raw: &str) -> String {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut current_row: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut in_quotes = false;
+    let mut chars = raw.trim_start_matches('\u{feff}').chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    cell.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cell.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            ',' => {
+                current_row.push(cell.trim().replace('|', "\\|"));
+                cell.clear();
+            }
+            '\n' | '\r' => {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                current_row.push(cell.trim().replace('|', "\\|"));
+                cell.clear();
+                if current_row.iter().any(|c| !c.is_empty()) {
+                    rows.push(std::mem::take(&mut current_row));
+                } else {
+                    current_row.clear();
+                }
+                if rows.len() >= 251 {
+                    break;
+                }
+            }
+            _ => cell.push(ch),
+        }
+    }
+    if rows.len() < 251 && (!cell.is_empty() || !current_row.is_empty()) {
+        current_row.push(cell.trim().replace('|', "\\|"));
+        if current_row.iter().any(|c| !c.is_empty()) {
+            rows.push(current_row);
+        }
+    }
+    if rows.is_empty() {
+        return raw.to_string();
+    }
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let mut out = String::new();
+    for (idx, r) in rows.iter().enumerate() {
+        out.push('|');
+        for c in 0..cols {
+            let v = r.get(c).map(String::as_str).unwrap_or("");
+            out.push(' ');
+            out.push_str(v);
+            out.push_str(" |");
+        }
+        out.push('\n');
+        if idx == 0 {
+            out.push('|');
+            for _ in 0..cols {
+                out.push_str(" --- |");
+            }
+            out.push('\n');
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

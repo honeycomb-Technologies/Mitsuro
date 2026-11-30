@@ -52,14 +52,16 @@ pub(super) fn parse_model(raw: OpenRouterModel) -> ModelMetadata {
         .as_ref()
         .and_then(|p| p.prompt.as_ref())
         .and_then(|s| s.parse::<f64>().ok())
-        .map(|p| p * 1_000_000.0);
+        .map(|p| p * 1_000_000.0)
+        .filter(|p| p.is_finite() && *p >= 0.0);
 
     let output_price = raw
         .pricing
         .as_ref()
         .and_then(|p| p.completion.as_ref())
         .and_then(|s| s.parse::<f64>().ok())
-        .map(|p| p * 1_000_000.0);
+        .map(|p| p * 1_000_000.0)
+        .filter(|p| p.is_finite() && *p >= 0.0);
 
     let display_name = raw.name.split(": ").last().unwrap_or(&raw.name).to_string();
     let sub_provider = raw.id.split('/').next().map(|s| s.to_string());

@@ -750,13 +750,7 @@ impl ProcessRegistry {
                         entry.info.completion_notified = true;
                         let output_preview = entry.output.try_lock().ok().and_then(|output| {
                             let text = String::from_utf8_lossy(&output.bytes);
-                            let trimmed = text.trim();
-                            if trimmed.is_empty() {
-                                None
-                            } else {
-                                let preview: String = trimmed.chars().take(2_000).collect();
-                                Some(preview)
-                            }
+                            format_completion_output_preview(&text, &entry.info.status)
                         });
                         completion_event = Some(ProcessCompletionEvent {
                             user_id: user_id.to_string(),
@@ -1385,4 +1379,80 @@ mod tests {
         assert!(kill_error.to_string().contains("does not fit"));
         assert!(registry.get(&id).await.expect("process").is_suspended());
     }
+
+    #[test]
+    fn completion_output_preview_preserves_failure_tail() {
+        let head_noise = "noise line\n".repeat(400); // > 4000 chars
+        let tail_error = "SCRIPT ERROR: Parse Error: Unexpected token at line 94";
+        let combined = format!("{head_noise}{tail_error}");
+
+        let failed_preview = super::format_completion_output_preview(
+            &combined,
+            &ProcessStatus::Failed {
+                error: "exit 1".to_string(),
+                duration_ms: 1200,
+            },
+        )
+        .expect("failed preview");
+
+        assert!(failed_preview.contains(tail_error), "{failed_preview}");
+        assert!(failed_preview.chars().count() <= 2_050);
+
+        let completed_preview = super::format_completion_output_preview(
+            &combined,
+            &ProcessStatus::Completed {
+                exit_code: 0,
+                duration_ms: 1200,
+            },
+        )
+        .expect("completed preview");
+        assert!(completed_preview.contains(tail_error), "{completed_preview}");
+        assert!(completed_preview.chars().count() <= 2_050);
+
+        assert_eq!(
+            super::format_completion_output_preview(
+                "  short ok  ",
+                &ProcessStatus::Completed {
+                    exit_code: 0,
+                    duration_ms: 5,
+                }
+            )
+            .as_deref(),
+            Some("short ok")
+        );
+        assert!(super::format_completion_output_preview(
+            "   \n\t  ",
+            &ProcessStatus::Completed {
+                exit_code: 0,
+                duration_ms: 5,
+            }
+        )
+        .is_none());
+    }
+}
+
+fn format_completion_output_preview(raw: &str, status: &ProcessStatus) -> Option<String> {
+    const MAX_PREVIEW_CHARS: usize = 2_000;
+    const SEPARATOR: &str = "\n... (output truncated; showing tail) ...\n";
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= MAX_PREVIEW_CHARS {
+        return Some(trimmed.to_string());
+    }
+
+    // Always prioritize the tail so errors, tracebacks, and final summary lines
+    // are visible when Honey wakes the agent after a background process finishes.
+    let (head_len, tail_len) = match status {
+        ProcessStatus::Failed { .. } | ProcessStatus::Killed { .. } => (250, 1_700),
+        _ => (550, 1_400),
+    };
+    let head: String = chars[..head_len.min(chars.len())].iter().collect();
+    let tail_start = chars.len().saturating_sub(tail_len);
+    let tail: String = chars[tail_start..].iter().collect();
+    Some(format!("{head}{SEPARATOR}{tail}"))
 }

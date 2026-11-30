@@ -4,6 +4,7 @@ export type ArtifactKind =
   | "document"
   | "html"
   | "pdf"
+  | "video"
   | "image"
   | "binary"
   | "svg"
@@ -38,7 +39,7 @@ const HTML_LANGUAGES = new Set(["html", "htm"]);
 const SVG_LANGUAGES = new Set(["svg", "image/svg+xml"]);
 const DIAGRAM_LANGUAGES = new Set(["mermaid", "diagram"]);
 const JSON_LANGUAGES = new Set(["json", "jsonc"]);
-const DOC_LANGUAGES = new Set(["md", "markdown", "mdx", "txt", "text"]);
+const DOC_LANGUAGES = new Set(["md", "markdown", "mdx", "txt", "text", "csv"]);
 const MIN_CODE_ARTIFACT_LINES = 14;
 
 const EXTENSION_LANGUAGE_MAP: Record<string, string> = {
@@ -53,6 +54,7 @@ const EXTENSION_LANGUAGE_MAP: Record<string, string> = {
   markdown: "markdown",
   mdx: "markdown",
   txt: "markdown",
+  csv: "csv",
   ts: "typescript",
   tsx: "tsx",
   js: "javascript",
@@ -61,6 +63,12 @@ const EXTENSION_LANGUAGE_MAP: Record<string, string> = {
   jsx: "jsx",
   rs: "rust",
   py: "python",
+  gd: "gdscript",
+  gdshader: "glsl",
+  tscn: "ini",
+  tres: "ini",
+  cfg: "ini",
+  ini: "ini",
   css: "css",
   scss: "scss",
   sh: "bash",
@@ -93,6 +101,14 @@ const WORKSPACE_IMAGE_EXTENSIONS = new Set([
   "ico",
 ]);
 
+const WORKSPACE_VIDEO_EXTENSIONS = new Set([
+  "mp4",
+  "webm",
+  "mov",
+  "m4v",
+  "mkv",
+]);
+
 const WORKSPACE_BINARY_EXTENSIONS = new Set([
   "zip",
   "tar",
@@ -101,9 +117,6 @@ const WORKSPACE_BINARY_EXTENSIONS = new Set([
   "tgz",
   "7z",
   "rar",
-  "mp4",
-  "webm",
-  "mov",
   "mp3",
   "wav",
   "ogg",
@@ -123,8 +136,16 @@ export function isWorkspaceImagePath(filePath: string): boolean {
   return WORKSPACE_IMAGE_EXTENSIONS.has(filePathExtension(filePath));
 }
 
+export function isWorkspaceVideoPath(filePath: string): boolean {
+  return WORKSPACE_VIDEO_EXTENSIONS.has(filePathExtension(filePath));
+}
+
 export function isWorkspacePdfPath(filePath: string): boolean {
   return filePathExtension(filePath) === "pdf";
+}
+
+export function isWorkspaceCsvPath(filePath: string): boolean {
+  return filePathExtension(filePath) === "csv";
 }
 
 export function isWorkspaceHtmlPath(filePath: string): boolean {
@@ -134,6 +155,22 @@ export function isWorkspaceHtmlPath(filePath: string): boolean {
 
 export function isWorkspaceBinaryPath(filePath: string): boolean {
   return WORKSPACE_BINARY_EXTENSIONS.has(filePathExtension(filePath));
+}
+
+export function buildArtifactViewerUrl(
+  previewUrl: string,
+  kind: ArtifactKind,
+): string {
+  if (kind !== "video" && kind !== "pdf") {
+    return previewUrl;
+  }
+  if (/[?&]viewer=/.test(previewUrl)) {
+    return previewUrl;
+  }
+  const [withoutHash, hash] = previewUrl.split("#", 2);
+  const sep = (withoutHash ?? previewUrl).includes("?") ? "&" : "?";
+  const viewer = kind === "video" ? "video" : "pdf";
+  return `${withoutHash ?? previewUrl}${sep}viewer=${viewer}${hash !== undefined ? `#${hash}` : ""}`;
 }
 
 export function formatArtifactByteSize(bytes?: number | null): string {
@@ -267,6 +304,8 @@ export function artifactKindLabel(kind: ArtifactKind, language?: string | null):
       return "HTML";
     case "pdf":
       return "PDF";
+    case "video":
+      return "Video";
     case "image":
       return "Image";
     case "binary":
@@ -281,7 +320,7 @@ export function artifactKindLabel(kind: ArtifactKind, language?: string | null):
       return language ? language.toUpperCase() : "Code";
     case "document":
     default:
-      return "Markdown";
+      return language?.toLowerCase() === "csv" ? "CSV" : "Markdown";
   }
 }
 
@@ -289,6 +328,7 @@ export function artifactSupportsPreview(kind: ArtifactKind): boolean {
   return (
     kind === "html" ||
     kind === "pdf" ||
+    kind === "video" ||
     kind === "image" ||
     kind === "binary" ||
     kind === "svg" ||
@@ -311,7 +351,7 @@ export function matchesArtifactFilter(
     case "code":
       return kind === "code" || kind === "json";
     case "visual":
-      return kind === "svg" || kind === "diagram" || kind === "image";
+      return kind === "svg" || kind === "diagram" || kind === "image" || kind === "video";
   }
 }
 
@@ -392,6 +432,10 @@ export function classifyArtifactContent(
 
   if (singleFence && singleFence.language && !DOC_LANGUAGES.has(singleFence.language)) {
     return { kind: "code", language: singleFence.language, body };
+  }
+
+  if (language === "csv") {
+    return { kind: "document", language: "csv", body: rawContent };
   }
 
   return { kind: "document", language: "markdown", body: rawContent };
@@ -554,6 +598,9 @@ function extractLinkedWorkspaceArtifacts(
     if (isWorkspacePdfPath(workspacePath)) {
       kind = "pdf";
       language = "pdf";
+    } else if (isWorkspaceVideoPath(workspacePath)) {
+      kind = "video";
+      language = ext || "mp4";
     } else if (isWorkspaceHtmlPath(workspacePath)) {
       kind = "html";
       language = "html";
@@ -562,6 +609,9 @@ function extractLinkedWorkspaceArtifacts(
     } else if (ext === "svg") {
       kind = "svg";
       language = "svg";
+    } else if (isWorkspaceCsvPath(workspacePath)) {
+      kind = "document";
+      language = "csv";
     } else if (isWorkspaceBinaryPath(workspacePath)) {
       kind = "binary";
     } else {

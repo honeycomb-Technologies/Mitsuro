@@ -1033,7 +1033,7 @@ fn build_turn_row(
                         ArtifactKind::Svg | ArtifactKind::Markdown | ArtifactKind::Pdf => {
                             &ICON_ARTIFACT
                         }
-                        ArtifactKind::Image => &ICON_EYE,
+                        ArtifactKind::Image | ArtifactKind::Video => &ICON_EYE,
                         ArtifactKind::Code | ArtifactKind::Binary => &ICON_FILE,
                     };
                     let mut card_row = row()

@@ -465,6 +465,14 @@ pub fn build_work_phases(turn: &ChatTurn, zen: bool) -> Vec<WorkPhase> {
     }
 }
 
+fn basename_only(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed.rsplit('/').next().unwrap_or(trimmed).to_string()
+}
+
 fn compact_filename(path: &str) -> String {
     let trimmed = path.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -485,6 +493,147 @@ fn compact_filename(path: &str) -> String {
     }
 }
 
+fn is_policy_redirect(tool: &ToolCallView) -> bool {
+    if tool.status != ToolCallStatus::Failed {
+        return false;
+    }
+    let Some(output) = tool.output.as_deref() else {
+        return false;
+    };
+    (output.contains("not allowed here") && output.contains("use the dedicated"))
+        || output.contains("read_required")
+        || output.contains("Read required before modifying")
+}
+
+fn bash_has_human_description(tool: &ToolCallView) -> bool {
+    let summary = tool.summary.trim();
+    if summary.is_empty() {
+        return false;
+    }
+    match tool.command.as_deref().map(str::trim) {
+        Some(cmd) if !cmd.is_empty() => {
+            let collapsed_cmd = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+            let collapsed_summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+            collapsed_summary != collapsed_cmd
+                && !collapsed_cmd.starts_with(collapsed_summary.trim_end_matches('…'))
+        }
+        _ => false,
+    }
+}
+
+fn extract_short_error_reason(tool: &ToolCallView) -> Option<String> {
+    let raw = tool.output.as_deref()?.trim();
+    if raw.is_empty()
+        || raw
+            .to_ascii_lowercase()
+            .starts_with("[old tool result content cleared")
+    {
+        return None;
+    }
+    let mut text = raw.to_string();
+    if raw.starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+            if let Some(code) = parsed
+                .pointer("/data/exit_code")
+                .or_else(|| parsed.pointer("/exit_code"))
+                .and_then(|v| v.as_i64())
+                .filter(|&code| code != 0)
+            {
+                return Some(format!("exit {code}"));
+            }
+            if let Some(msg) = parsed
+                .pointer("/error/message")
+                .or_else(|| parsed.get("error").filter(|v| v.is_string()))
+                .or_else(|| parsed.get("message"))
+                .or_else(|| parsed.pointer("/error/code"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                text = msg.to_string();
+            }
+        }
+    }
+
+    let lower = text.to_ascii_lowercase();
+    for needle in ["exited with code ", "exit code: ", "exit code ", "exit: ", "exit "] {
+        if let Some(pos) = lower.find(needle) {
+            let digits: String = text[pos + needle.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if let Ok(code) = digits.parse::<i32>() {
+                if code != 0 {
+                    return Some(format!("exit {code}"));
+                }
+            }
+        }
+    }
+    if lower.contains("outside the workspace")
+        || lower.contains("outside workspace")
+        || lower.contains("access denied")
+    {
+        return Some("outside workspace".to_string());
+    }
+    if lower.contains("file not found")
+        || lower.contains("no such file")
+        || lower.contains("enoent")
+    {
+        return Some("not found".to_string());
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return Some("timed out".to_string());
+    }
+    if lower.contains("permission denied") || lower.contains("not permitted") {
+        return Some("permission denied".to_string());
+    }
+    if lower.contains("old_string not found") || lower.contains("no match") {
+        return Some("match not found".to_string());
+    }
+    if lower.contains("blocked") || lower.contains("not allowed") {
+        return Some("blocked".to_string());
+    }
+
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|l| l.trim().trim_start_matches("Error:").trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('{') && !l.starts_with('}'))
+        .collect();
+    let error_prefixes = [
+        "traceback",
+        "error",
+        "fatal",
+        "script error",
+        "parse error",
+        "syntaxerror",
+        "assertionerror",
+        "runtimeerror",
+        "valueerror",
+        "typeerror",
+        "keyerror",
+        "failed",
+        "command failed",
+    ];
+    let candidate = lines
+        .iter()
+        .rev()
+        .copied()
+        .find(|line| {
+            let l = line.to_ascii_lowercase();
+            error_prefixes.iter().any(|p| l.starts_with(p))
+        })
+        .or_else(|| (lines.len() == 1).then_some(lines[0]))?;
+    if candidate.starts_with('/') || candidate.starts_with('[') {
+        return None;
+    }
+    if candidate.chars().count() > 32 {
+        let cut: String = candidate.chars().take(31).collect();
+        Some(format!("{cut}…"))
+    } else {
+        Some(candidate.to_string())
+    }
+}
+
 fn running_title_for_tool(tool: &ToolCallView) -> String {
     let lower = tool.name.trim().to_ascii_lowercase();
     match lower.as_str() {
@@ -502,7 +651,19 @@ fn running_title_for_tool(tool: &ToolCallView) -> String {
                 "Updating files".to_string()
             }
         }
-        "bash" | "shell" | "terminal" => "Running command".to_string(),
+        "bash" | "shell" | "terminal" => {
+            if bash_has_human_description(tool) {
+                let clean = tool.summary.split_whitespace().collect::<Vec<_>>().join(" ");
+                if clean.chars().count() > 52 {
+                    let cut: String = clean.chars().take(51).collect();
+                    format!("{cut}…")
+                } else {
+                    clean
+                }
+            } else {
+                "Running command".to_string()
+            }
+        }
         "grep" | "search" => "Searching codebase".to_string(),
         "glob" | "list" | "list_files" | "ls" => "Listing files".to_string(),
         "spawn_agent" | "agent" | "subagent" => "Running subagent".to_string(),
@@ -512,7 +673,17 @@ fn running_title_for_tool(tool: &ToolCallView) -> String {
 
 fn derive_natural_settled_title(tools: &[&ToolCallView]) -> String {
     if tools.len() == 1 {
-        let step = format_amp_tool_step(tools[0]);
+        let single = tools[0];
+        if single.family == ToolFamily::Bash && bash_has_human_description(single) {
+            let clean = single.summary.split_whitespace().collect::<Vec<_>>().join(" ");
+            return if clean.chars().count() > 56 {
+                let cut: String = clean.chars().take(55).collect();
+                format!("{cut}…")
+            } else {
+                clean
+            };
+        }
+        let step = format_amp_tool_step(single);
         if step.target.is_empty() {
             return step.verb;
         }
@@ -536,7 +707,7 @@ fn derive_natural_settled_title(tools: &[&ToolCallView]) -> String {
         let fname = tc
             .file_path
             .as_deref()
-            .map(compact_filename)
+            .map(basename_only)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| tc.id.clone());
         match tc.family {
@@ -544,7 +715,7 @@ fn derive_natural_settled_title(tools: &[&ToolCallView]) -> String {
                 read_files.insert(fname);
             }
             ToolFamily::Edit => {
-                if modified_seen.insert(fname.clone()) {
+                if tc.status != ToolCallStatus::Failed && modified_seen.insert(fname.clone()) {
                     modified_files.push(fname);
                 }
             }
@@ -676,7 +847,7 @@ pub fn summarize_work_phase(phase: &WorkPhase, is_streaming: bool) -> WorkPhaseS
                 tools.push(tc);
                 if tc.status == ToolCallStatus::Running {
                     running_tool = Some(tc);
-                } else if tc.status == ToolCallStatus::Failed {
+                } else if tc.status == ToolCallStatus::Failed && !is_policy_redirect(tc) {
                     error_count += 1;
                 }
                 if tc.family == ToolFamily::Agent {
@@ -744,7 +915,15 @@ pub fn summarize_work_phase(phase: &WorkPhase, is_streaming: bool) -> WorkPhaseS
 pub fn format_amp_tool_step(tool: &ToolCallView) -> AmpToolStepLine {
     let lower = tool.name.trim().to_ascii_lowercase();
     let is_running = tool.status == ToolCallStatus::Running;
-    let is_error = tool.status == ToolCallStatus::Failed;
+    let is_redirect = is_policy_redirect(tool);
+    let is_error = tool.status == ToolCallStatus::Failed && !is_redirect;
+    let error_meta = if is_redirect {
+        Some("Redirected".to_string())
+    } else if is_error {
+        Some(extract_short_error_reason(tool).unwrap_or_else(|| "failed".to_string()))
+    } else {
+        None
+    };
 
     if tool.family == ToolFamily::Read {
         let target = tool
@@ -756,7 +935,7 @@ pub fn format_amp_tool_step(tool: &ToolCallView) -> AmpToolStepLine {
         return AmpToolStepLine {
             verb: "Read".to_string(),
             target,
-            meta: tool.meta.clone(),
+            meta: error_meta.or_else(|| tool.meta.clone()),
             mono_target: false,
             is_error,
             is_running,
@@ -775,7 +954,7 @@ pub fn format_amp_tool_step(tool: &ToolCallView) -> AmpToolStepLine {
         return AmpToolStepLine {
             verb: "List".to_string(),
             target,
-            meta: tool.meta.clone(),
+            meta: error_meta.or_else(|| tool.meta.clone()),
             mono_target: false,
             is_error,
             is_running,
@@ -788,7 +967,7 @@ pub fn format_amp_tool_step(tool: &ToolCallView) -> AmpToolStepLine {
         return AmpToolStepLine {
             verb: "Grep".to_string(),
             target: tool.summary.clone(),
-            meta: tool.meta.clone(),
+            meta: error_meta.or_else(|| tool.meta.clone()),
             mono_target: false,
             is_error,
             is_running,
@@ -798,18 +977,22 @@ pub fn format_amp_tool_step(tool: &ToolCallView) -> AmpToolStepLine {
     }
 
     if tool.family == ToolFamily::Bash {
-        let cmd = tool
-            .command
-            .as_deref()
-            .unwrap_or(&tool.summary)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let has_description = bash_has_human_description(tool);
+        let target = if has_description {
+            tool.summary.split_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            tool.command
+                .as_deref()
+                .unwrap_or(&tool.summary)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         return AmpToolStepLine {
             verb: if is_running { "Run" } else { "Ran" }.to_string(),
-            target: cmd,
-            meta: tool.meta.clone(),
-            mono_target: true,
+            target,
+            meta: error_meta.or_else(|| tool.meta.clone()),
+            mono_target: !has_description,
             is_error,
             is_running,
             is_agent: false,
@@ -838,7 +1021,7 @@ pub fn format_amp_tool_step(tool: &ToolCallView) -> AmpToolStepLine {
         return AmpToolStepLine {
             verb: verb.to_string(),
             target,
-            meta: diff_meta,
+            meta: error_meta.or(diff_meta),
             mono_target: false,
             is_error,
             is_running,
@@ -851,7 +1034,7 @@ pub fn format_amp_tool_step(tool: &ToolCallView) -> AmpToolStepLine {
         return AmpToolStepLine {
             verb: "Subagent".to_string(),
             target: clean_subagent_title(&tool.summary, "subagent"),
-            meta: tool.meta.clone(),
+            meta: error_meta.or_else(|| tool.meta.clone()),
             mono_target: false,
             is_error,
             is_running,
@@ -863,7 +1046,7 @@ pub fn format_amp_tool_step(tool: &ToolCallView) -> AmpToolStepLine {
     AmpToolStepLine {
         verb: ToolFamily::display_label(&tool.name),
         target: tool.summary.clone(),
-        meta: tool.meta.clone(),
+        meta: error_meta.or_else(|| tool.meta.clone()),
         mono_target: false,
         is_error,
         is_running,

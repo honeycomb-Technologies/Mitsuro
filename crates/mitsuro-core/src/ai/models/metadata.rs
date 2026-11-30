@@ -371,9 +371,9 @@ pub fn dynamic_model_cache_ttl(provider: ProviderId) -> u64 {
         return 60;
     }
     match provider {
-        // Match the official Codex catalog manager's five-minute freshness
-        // window so newly entitled ChatGPT models appear promptly.
-        ProviderId::OpenAI => 5 * 60,
+        // Refresh OpenAI/Codex models every 30 minutes (and immediately on auth
+        // changes) to avoid unnecessary background polling noise.
+        ProviderId::OpenAI => 30 * 60,
         ProviderId::Anthropic
         | ProviderId::MiniMax
         | ProviderId::OpenCodeGo
@@ -381,6 +381,12 @@ pub fn dynamic_model_cache_ttl(provider: ProviderId) -> u64 {
         ProviderId::OpenRouter => 12 * 60 * 60,
         _ => 24 * 60 * 60,
     }
+}
+
+fn normalized_price_micros(price: Option<f64>) -> Option<i64> {
+    price
+        .filter(|value| value.is_finite())
+        .map(|value| (value * 1_000_000.0).round() as i64)
 }
 
 /// Stable fingerprint for a model catalog, used to validate cached metadata.
@@ -405,8 +411,8 @@ pub fn model_catalog_fingerprint(models: &[ModelMetadata]) -> u64 {
                 model.fast_mode,
                 model.supports_tools,
                 model.supports_vision,
-                model.input_price,
-                model.output_price,
+                normalized_price_micros(model.input_price),
+                normalized_price_micros(model.output_price),
             )
         })
         .collect::<Vec<_>>();

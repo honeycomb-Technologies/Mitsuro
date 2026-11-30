@@ -15,6 +15,7 @@ use crate::state::{ChatTurn, TurnRole};
 pub enum ArtifactKind {
     Html,
     Pdf,
+    Video,
     Image,
     Binary,
     Svg,
@@ -29,6 +30,7 @@ impl ArtifactKind {
         match self {
             Self::Html => "HTML App",
             Self::Pdf => "PDF",
+            Self::Video => "Video",
             Self::Image => "Image",
             Self::Binary => "File",
             Self::Svg => "SVG",
@@ -42,14 +44,26 @@ impl ArtifactKind {
     pub fn supports_webview(self) -> bool {
         matches!(
             self,
-            Self::Html | Self::Svg | Self::React | Self::Mermaid | Self::Markdown
+            Self::Html
+                | Self::Pdf
+                | Self::Video
+                | Self::Svg
+                | Self::React
+                | Self::Mermaid
+                | Self::Markdown
         )
     }
 
     pub fn supports_inline_preview(self) -> bool {
         matches!(
             self,
-            Self::Html | Self::Svg | Self::React | Self::Mermaid | Self::Markdown
+            Self::Html
+                | Self::Pdf
+                | Self::Video
+                | Self::Svg
+                | Self::React
+                | Self::Mermaid
+                | Self::Markdown
         )
     }
 
@@ -59,14 +73,15 @@ impl ArtifactKind {
         match ext.as_str() {
             "html" | "htm" => Some(Self::Html),
             "pdf" => Some(Self::Pdf),
+            "mp4" | "webm" | "mov" | "m4v" | "mkv" => Some(Self::Video),
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico" => Some(Self::Image),
-            "zip" | "tar" | "gz" | "gzip" | "tgz" | "7z" | "mp4" | "webm" => Some(Self::Binary),
+            "zip" | "tar" | "gz" | "gzip" | "tgz" | "7z" => Some(Self::Binary),
             "svg" => Some(Self::Svg),
             "jsx" | "tsx" => Some(Self::React),
             "mmd" | "mermaid" => Some(Self::Mermaid),
-            "md" | "markdown" => Some(Self::Markdown),
+            "md" | "markdown" | "csv" => Some(Self::Markdown),
             "rs" | "ts" | "js" | "py" | "go" | "css" | "json" | "toml" | "yaml" | "yml" | "sql"
-            | "sh" => Some(Self::Code),
+            | "sh" | "gd" | "gdshader" | "tscn" | "tres" | "cfg" | "ini" => Some(Self::Code),
             _ => None,
         }
     }
@@ -276,10 +291,11 @@ fn extract_linked_workspace_artifacts(
                                 kind,
                                 ArtifactKind::Html
                                     | ArtifactKind::Pdf
+                                    | ArtifactKind::Video
                                     | ArtifactKind::Image
                                     | ArtifactKind::Binary
                                     | ArtifactKind::Svg
-                            );
+                            ) || clean_path.to_ascii_lowercase().ends_with(".csv");
                             if is_deliverable
                                 && !out
                                     .iter()
@@ -556,6 +572,7 @@ fn infer_artifact_title(body: &str, kind: ArtifactKind, idx: usize) -> String {
             format!("Document {}", idx + 1)
         }
         ArtifactKind::Pdf => format!("PDF Document {}", idx + 1),
+        ArtifactKind::Video => format!("Video {}", idx + 1),
         ArtifactKind::Image => format!("Image {}", idx + 1),
         ArtifactKind::Binary => format!("File {}", idx + 1),
         ArtifactKind::Code => format!("Code Artifact {}", idx + 1),
@@ -567,6 +584,7 @@ fn summarize_artifact(body: &str, kind: ArtifactKind) -> String {
     match kind {
         ArtifactKind::Html => format!("Interactive HTML/CSS/JS document · {lines} lines"),
         ArtifactKind::Pdf => "PDF document".to_string(),
+        ArtifactKind::Video => "Video recording".to_string(),
         ArtifactKind::Image => "Workspace image".to_string(),
         ArtifactKind::Binary => "Downloadable file".to_string(),
         ArtifactKind::Svg => format!("Scalable vector graphic · {lines} lines"),
@@ -663,6 +681,7 @@ pub fn build_artifact_html_document(artifact: &ArtifactRecord, dark: bool) -> St
         | ArtifactKind::Markdown
         | ArtifactKind::Code
         | ArtifactKind::Pdf
+        | ArtifactKind::Video
         | ArtifactKind::Image
         | ArtifactKind::Binary => {
             let escaped = html_escape(content);

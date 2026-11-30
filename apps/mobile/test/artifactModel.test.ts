@@ -2,11 +2,14 @@ import {
   artifactKindLabel,
   artifactSupportsPreview,
   buildArtifactPreviewHtml,
+  buildArtifactViewerUrl,
   buildWorkspaceFileArtifact,
   classifyArtifactContent,
   extractInlineArtifacts,
   extractSessionArtifacts,
+  isWorkspaceCsvPath,
   isWorkspaceImagePath,
+  isWorkspaceVideoPath,
   matchesArtifactFilter,
   parseWorkspaceFileLink,
   reportSummaryToArtifact,
@@ -210,5 +213,56 @@ Deno.test("parses sandbox and file links and extracts write-tool artifacts", () 
   assert(
     extracted[0]!.kind === "html" && extracted[0]!.title === "Afterhours • Mouse Pong",
     "extracts successful write tool HTML artifact and skips errored write",
+  );
+});
+
+Deno.test("classifies workspace videos, PDFs, CSV tables, and Godot code files for in-app viewers", () => {
+  assert(isWorkspaceVideoPath("reviews/terrace-district-walk.mp4"), "mp4 is recognized as video");
+  assert(isWorkspaceVideoPath("clip.webm"), "webm is recognized as video");
+  assert(isWorkspaceCsvPath("reviews/shots.csv"), "csv is recognized as csv");
+  assert(artifactSupportsPreview("video"), "video supports in-app preview");
+  assert(matchesArtifactFilter("video", "visual"), "video appears under Visuals filter");
+  assert(artifactKindLabel("video") === "Video", "video label is Video");
+  assert(artifactKindLabel("document", "csv") === "CSV", "csv label is CSV");
+
+  assert(
+    buildArtifactViewerUrl("https://honey.local/api/files/view/pv_1/walk.mp4", "video") ===
+      "https://honey.local/api/files/view/pv_1/walk.mp4?viewer=video",
+    "video preview URL appends viewer=video",
+  );
+  assert(
+    buildArtifactViewerUrl("https://honey.local/api/files/view/pv_1/book.pdf", "pdf") ===
+      "https://honey.local/api/files/view/pv_1/book.pdf?viewer=pdf",
+    "pdf preview URL appends viewer=pdf",
+  );
+
+  const gdArtifact = buildWorkspaceFileArtifact("scripts/terrace.gd", "extends Node3D\nfunc _ready(): pass\n");
+  assert(
+    gdArtifact.kind === "code" && gdArtifact.language === "gdscript",
+    ".gd files classify as gdscript code instead of markdown",
+  );
+
+  const csvArtifact = buildWorkspaceFileArtifact("reviews/metrics.csv", "route,shots\nr01,12\n");
+  assert(
+    csvArtifact.kind === "document" && csvArtifact.language === "csv",
+    ".csv files preserve csv language for table rendering",
+  );
+
+  const linked = extractSessionArtifacts(
+    [
+      {
+        id: "m-media",
+        role: "assistant",
+        content:
+          "[Watch the walking video](reviews/terrace-district-walk.mp4) and [shot metrics](reviews/shots.csv)",
+      },
+    ],
+    "/mnt/data/Work/Games/sd-prototype",
+  );
+  assert(linked.length === 2, `expected 2 linked media/csv artifacts, got ${linked.length}`);
+  assert(linked[0]!.kind === "video", "mp4 markdown link extracts as video artifact");
+  assert(
+    linked[1]!.kind === "document" && linked[1]!.language === "csv",
+    "csv markdown link extracts as csv document artifact",
   );
 });

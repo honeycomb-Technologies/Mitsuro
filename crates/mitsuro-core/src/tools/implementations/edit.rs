@@ -31,7 +31,7 @@ impl Tool for EditTool {
     }
 
     fn description(&self) -> &str {
-        "String replacement in files with fuzzy matching. Handles whitespace and unicode differences automatically. Requires unique old_string match (or use replace_all:true for bulk rename)."
+        "String replacement in files with fuzzy matching. Requires reading the target file with the read tool first in this session. Handles whitespace and unicode differences automatically. Requires unique old_string match (or use replace_all:true for bulk rename)."
     }
 
     fn parameters_schema(&self) -> Value {

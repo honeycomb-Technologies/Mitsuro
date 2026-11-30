@@ -58,6 +58,7 @@ async fn process_codex_ws_payload(
     tx_err: &mpsc::UnboundedSender<StreamPart>,
 ) -> CodexPayloadState {
     if let Ok(json) = serde_json::from_str::<Value>(payload) {
+        log_codex_ws_rate_limits(&json);
         let event_type = json.get("type").and_then(|t| t.as_str()).unwrap_or("");
         if matches!(event_type, "error" | "response.failed") || event_type.contains("error") {
             let detail = AiClient::codex_ws_error_message(&json)
@@ -626,6 +627,37 @@ async fn connect_codex_websocket(
     Ok(connection)
 }
 
+fn log_codex_quota_snapshot(
+    primary_pct: Option<f64>,
+    secondary_pct: Option<f64>,
+    primary_reset: Option<u64>,
+    secondary_reset: Option<u64>,
+    source: &'static str,
+) {
+    if primary_pct.is_some() || secondary_pct.is_some() {
+        let max_pct = primary_pct.unwrap_or(0.0).max(secondary_pct.unwrap_or(0.0));
+        if max_pct >= 85.0 {
+            warn!(
+                source,
+                primary_used_percent = primary_pct,
+                secondary_used_percent = secondary_pct,
+                primary_reset_secs = primary_reset,
+                secondary_reset_secs = secondary_reset,
+                "ChatGPT Codex quota usage is running low"
+            );
+        } else {
+            info!(
+                source,
+                primary_used_percent = primary_pct,
+                secondary_used_percent = secondary_pct,
+                primary_reset_secs = primary_reset,
+                secondary_reset_secs = secondary_reset,
+                "ChatGPT Codex quota telemetry"
+            );
+        }
+    }
+}
+
 fn log_codex_quota_headers(headers: &tokio_tungstenite::tungstenite::http::HeaderMap) {
     let parse_f64 = |name: &str| {
         headers
@@ -639,30 +671,82 @@ fn log_codex_quota_headers(headers: &tokio_tungstenite::tungstenite::http::Heade
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
     };
-    let primary_pct = parse_f64("x-codex-primary-used-percent");
-    let secondary_pct = parse_f64("x-codex-secondary-used-percent");
-    let primary_reset = parse_u64("x-codex-primary-reset-after-seconds");
-    let secondary_reset = parse_u64("x-codex-secondary-reset-after-seconds");
+    log_codex_quota_snapshot(
+        parse_f64("x-codex-primary-used-percent"),
+        parse_f64("x-codex-secondary-used-percent"),
+        parse_u64("x-codex-primary-reset-after-seconds"),
+        parse_u64("x-codex-secondary-reset-after-seconds"),
+        "ws_handshake",
+    );
+}
+
+fn log_codex_http_quota_headers(headers: &reqwest::header::HeaderMap) {
+    let parse_f64 = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<f64>().ok())
+    };
+    let parse_u64 = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    log_codex_quota_snapshot(
+        parse_f64("x-codex-primary-used-percent"),
+        parse_f64("x-codex-secondary-used-percent"),
+        parse_u64("x-codex-primary-reset-after-seconds"),
+        parse_u64("x-codex-secondary-reset-after-seconds"),
+        "http_fallback",
+    );
+}
+
+fn extract_codex_ws_rate_limits(
+    json: &Value,
+) -> Option<(Option<f64>, Option<f64>, Option<u64>, Option<u64>)> {
+    let limits = json
+        .get("rate_limits")
+        .or_else(|| json.pointer("/response/rate_limits"))
+        .or_else(|| json.pointer("/response/usage/rate_limits"))?;
+
+    let read_pct = |obj: &Value| {
+        obj.get("used_percent")
+            .or_else(|| obj.get("usedPercent"))
+            .and_then(Value::as_f64)
+    };
+    let read_reset = |obj: &Value| {
+        obj.get("reset_after_seconds")
+            .or_else(|| obj.get("resets_in_seconds"))
+            .or_else(|| obj.get("resetsInSeconds"))
+            .and_then(Value::as_u64)
+    };
+
+    let primary = limits.get("primary");
+    let secondary = limits.get("secondary");
+    let primary_pct = primary.and_then(read_pct).or_else(|| read_pct(limits));
+    let secondary_pct = secondary.and_then(read_pct);
+    let primary_reset = primary.and_then(read_reset).or_else(|| read_reset(limits));
+    let secondary_reset = secondary.and_then(read_reset);
 
     if primary_pct.is_some() || secondary_pct.is_some() {
-        let max_pct = primary_pct.unwrap_or(0.0).max(secondary_pct.unwrap_or(0.0));
-        if max_pct >= 85.0 {
-            warn!(
-                primary_used_percent = primary_pct,
-                secondary_used_percent = secondary_pct,
-                primary_reset_secs = primary_reset,
-                secondary_reset_secs = secondary_reset,
-                "ChatGPT Codex quota usage is running low"
-            );
-        } else {
-            info!(
-                primary_used_percent = primary_pct,
-                secondary_used_percent = secondary_pct,
-                primary_reset_secs = primary_reset,
-                secondary_reset_secs = secondary_reset,
-                "ChatGPT Codex quota telemetry"
-            );
-        }
+        Some((primary_pct, secondary_pct, primary_reset, secondary_reset))
+    } else {
+        None
+    }
+}
+
+fn log_codex_ws_rate_limits(json: &Value) {
+    if let Some((primary_pct, secondary_pct, primary_reset, secondary_reset)) =
+        extract_codex_ws_rate_limits(json)
+    {
+        log_codex_quota_snapshot(
+            primary_pct,
+            secondary_pct,
+            primary_reset,
+            secondary_reset,
+            "ws_event",
+        );
     }
 }
 
@@ -677,6 +761,7 @@ async fn call_streaming_chatgpt_codex_http(
 
     info!("Falling back to ChatGPT Codex HTTP streaming");
     let response = request.json(&body).send().await?;
+    log_codex_http_quota_headers(response.headers());
     let response = ensure_success_stream_response(
         response,
         call_start,
@@ -721,8 +806,26 @@ fn resolve_codex_ws_url(api_url: &str) -> Result<Url> {
 #[cfg(test)]
 mod tests {
     use super::{
-        should_retry_codex_api_event, should_retry_missing_codex_continuation, RemoteAttemptPolicy,
+        extract_codex_ws_rate_limits, should_retry_codex_api_event,
+        should_retry_missing_codex_continuation, RemoteAttemptPolicy,
     };
+
+    #[test]
+    fn extracts_codex_ws_rate_limit_telemetry() {
+        let payload = serde_json::json!({
+            "type": "response.completed",
+            "response": {
+                "rate_limits": {
+                    "primary": { "used_percent": 91.5, "reset_after_seconds": 1800 },
+                    "secondary": { "used_percent": 42.0, "resets_in_seconds": 86400 }
+                }
+            }
+        });
+        assert_eq!(
+            extract_codex_ws_rate_limits(&payload),
+            Some((Some(91.5), Some(42.0), Some(1800), Some(86400)))
+        );
+    }
 
     #[test]
     fn governed_codex_stream_never_resends_after_remote_request() {

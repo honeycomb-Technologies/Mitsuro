@@ -272,11 +272,11 @@ impl AiClient {
         if thinking_enabled {
             body["reasoning"] = serde_json::json!({
                 "effort": reasoning_effort,
-                "summary": "auto"
+                "summary": "detailed"
             });
             body["include"] = serde_json::json!(["reasoning.encrypted_content"]);
             debug!(
-                "ChatGPT Codex: reasoning enabled (effort={}, summary=auto)",
+                "ChatGPT Codex: reasoning enabled (effort={}, summary=detailed)",
                 reasoning_effort
             );
         } else {

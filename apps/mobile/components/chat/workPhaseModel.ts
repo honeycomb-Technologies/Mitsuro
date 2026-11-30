@@ -124,6 +124,13 @@ function firstNumber(...values: unknown[]): number | undefined {
   return undefined;
 }
 
+function basenameOnly(rawPath: string): string {
+  const trimmed = rawPath.trim().replace(/\/+$/u, "");
+  if (!trimmed) return "";
+  const parts = trimmed.split("/").filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1]! : trimmed;
+}
+
 function compactFilename(rawPath: string): string {
   const trimmed = rawPath.trim().replace(/\/+$/u, "");
   if (!trimmed) return "";
@@ -136,6 +143,83 @@ function compactFilename(rawPath: string): string {
     return parts[parts.length - 1]!;
   }
   return shortPath(trimmed, 38);
+}
+
+function extractShortErrorReason(toolCall: ToolCall): string | undefined {
+  const raw = toolCall.output?.trim();
+  if (!raw || /^\[old tool result content cleared\b/i.test(raw)) {
+    return undefined;
+  }
+
+  let text = raw;
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const dataObj = parsed.data as Record<string, unknown> | undefined;
+      const errObj = parsed.error as Record<string, unknown> | undefined;
+      const exitCode = firstNumber(
+        dataObj?.exit_code,
+        dataObj?.exitCode,
+        parsed.exit_code,
+        parsed.exitCode,
+      );
+      if (exitCode !== undefined && exitCode !== 0) {
+        return `exit ${exitCode}`;
+      }
+      const msg = firstString(
+        errObj?.message,
+        typeof parsed.error === "string" ? parsed.error : undefined,
+        parsed.message,
+        errObj?.code,
+      );
+      if (msg) text = msg;
+    } catch {
+      // Keep raw output text.
+    }
+  }
+
+  const exitMatch = /exit(?:ed)?(?:\s+(?:with\s+)?code)?\s*[:=]?\s*(-?\d+)/i.exec(text);
+  if (exitMatch?.[1] && Number(exitMatch[1]) !== 0) {
+    return `exit ${exitMatch[1]}`;
+  }
+  if (/outside (?:the )?(?:workspace|filesystem|sandbox)|access denied/i.test(text)) {
+    return "outside workspace";
+  }
+  if (/file not found|no such file|enoent/i.test(text)) {
+    return "not found";
+  }
+  if (/timed out|timeout/i.test(text)) {
+    return "timed out";
+  }
+  if (/permission denied|not permitted/i.test(text)) {
+    return "permission denied";
+  }
+  if (/old_string not found|could not find|no match/i.test(text)) {
+    return "match not found";
+  }
+  if (/blocked|not allowed/i.test(text)) {
+    return "blocked";
+  }
+
+  const lines = text
+    .split("\n")
+    .map((line) => line.replace(/^Error:\s*/i, "").trim())
+    .filter((line) => line.length > 0 && !line.startsWith("{") && !line.startsWith("}"));
+  if (lines.length === 0) return undefined;
+
+  // Prefer an explicit error/diagnostic line near the tail over stdout or source dumps.
+  const errorLine = [...lines]
+    .reverse()
+    .find(
+      (line) =>
+        !/^\d+[:\t]/.test(line) &&
+        /^(?:traceback\b|error\b|fatal\b|script error\b|parse error\b|syntaxerror\b|assertionerror\b|runtimeerror\b|valueerror\b|typeerror\b|keyerror\b|failed\b|command failed\b|permission denied\b)/i.test(
+          line,
+        ),
+    );
+  const candidate = errorLine ?? (lines.length === 1 && !/^\d+[:\t]/.test(lines[0]!) ? lines[0] : undefined);
+  if (!candidate || candidate.startsWith("/") || candidate.startsWith("[")) return undefined;
+  return candidate.length > 32 ? `${candidate.slice(0, 31)}…` : candidate;
 }
 
 function compactRelativePath(rawPath: string): string {
@@ -228,6 +312,12 @@ export function formatAmpToolStepLine(
   const isPolicyRedirect = presentation.isPolicyRedirect;
   const isError = toolCall.status === "error" && !isPolicyRedirect;
 
+  const errorMeta = isPolicyRedirect
+    ? "Redirected"
+    : isError
+      ? (extractShortErrorReason(toolCall) ?? "failed")
+      : undefined;
+
   if (presentation.family === "read") {
     const filePath = firstString(args.file_path, args.path, args.target);
     const target = filePath ? compactFilename(filePath) : presentation.summary;
@@ -235,7 +325,7 @@ export function formatAmpToolStepLine(
     return {
       verb: "Read",
       target,
-      meta: range,
+      meta: errorMeta ?? range,
       monoTarget: false,
       isError,
       isPolicyRedirect,
@@ -255,6 +345,7 @@ export function formatAmpToolStepLine(
     return {
       verb: "List",
       target,
+      meta: errorMeta,
       monoTarget: false,
       isError,
       isPolicyRedirect,
@@ -271,7 +362,7 @@ export function formatAmpToolStepLine(
     return {
       verb: "Grep",
       target: target || (pattern ? `"${pattern}"` : presentation.summary),
-      meta: target ? meta : undefined,
+      meta: errorMeta ?? (target ? meta : undefined),
       monoTarget: false,
       isError,
       isPolicyRedirect,
@@ -281,13 +372,18 @@ export function formatAmpToolStepLine(
   }
 
   if (presentation.family === "bash") {
+    const description = firstString(args.description);
     const command = firstString(args.command, args.cmd);
-    const target = command ? collapseCommand(command) : presentation.summary;
+    const target = description
+      ? collapseCommand(description)
+      : command
+        ? collapseCommand(command)
+        : presentation.summary;
     return {
       verb: isRunning ? "Running" : "Ran",
       target,
-      meta: isPolicyRedirect ? "Redirected" : isError ? "failed" : undefined,
-      monoTarget: true,
+      meta: errorMeta,
+      monoTarget: !description,
       isError,
       isPolicyRedirect,
       isRunning,
@@ -302,7 +398,7 @@ export function formatAmpToolStepLine(
     return {
       verb: isRunning ? "Writing" : "Write",
       target,
-      meta: added && added > 0 ? `+${added}` : presentation.meta,
+      meta: errorMeta ?? (added && added > 0 ? `+${added}` : presentation.meta),
       monoTarget: false,
       isError,
       isPolicyRedirect,
@@ -325,7 +421,7 @@ export function formatAmpToolStepLine(
     return {
       verb: isRunning ? "Editing" : "Edit",
       target,
-      meta,
+      meta: errorMeta ?? meta,
       monoTarget: false,
       isError,
       isPolicyRedirect,
@@ -360,7 +456,7 @@ export function formatAmpToolStepLine(
     if (isRunning) {
       metaParts.push("running");
     } else if (isError) {
-      metaParts.push("failed");
+      metaParts.push(extractShortErrorReason(toolCall) ?? "failed");
     }
     if (toolCount && toolCount > 0) {
       metaParts.push(`${toolCount} ${toolCount === 1 ? "tool" : "tools"}`);
@@ -383,6 +479,7 @@ export function formatAmpToolStepLine(
     return {
       verb: isRunning ? "Searching" : "Searched",
       target: query,
+      meta: errorMeta,
       monoTarget: false,
       isError,
       isPolicyRedirect,
@@ -396,6 +493,7 @@ export function formatAmpToolStepLine(
     return {
       verb: isRunning ? "Fetching" : "Fetched",
       target: url,
+      meta: errorMeta,
       monoTarget: false,
       isError,
       isPolicyRedirect,
@@ -407,7 +505,7 @@ export function formatAmpToolStepLine(
   return {
     verb: formatToolLabel(toolCall.name),
     target: presentation.summary,
-    meta: presentation.meta,
+    meta: errorMeta ?? presentation.meta,
     monoTarget: false,
     isError,
     isPolicyRedirect,
@@ -431,6 +529,11 @@ function runningTitleForTool(toolCall: ToolCall): string {
     return line.target ? `Editing ${line.target}` : "Editing file";
   }
   if (normalized === "bash") {
+    const description = firstString(toolCall.arguments?.description);
+    if (description) {
+      const clean = collapseCommand(description);
+      return clean.length > 52 ? `${clean.slice(0, 51)}…` : clean;
+    }
     const shortCmd = line.target.length > 42 ? `${line.target.slice(0, 41)}…` : line.target;
     return shortCmd ? `Running ${shortCmd}` : "Running command";
   }
@@ -441,7 +544,16 @@ function runningTitleForTool(toolCall: ToolCall): string {
 function deriveNaturalSettledTitle(toolCalls: ToolCall[]): string {
   if (toolCalls.length === 0) return "Thought";
   if (toolCalls.length === 1) {
-    const line = formatAmpToolStepLine(toolCalls[0]!, false);
+    const single = toolCalls[0]!;
+    const description =
+      single.name.toLowerCase() === "bash"
+        ? firstString(single.arguments?.description)
+        : undefined;
+    if (description) {
+      const clean = collapseCommand(description);
+      return clean.length > 56 ? `${clean.slice(0, 55)}…` : clean;
+    }
+    const line = formatAmpToolStepLine(single, false);
     const target = line.target.length > 48 ? `${line.target.slice(0, 47)}…` : line.target;
     return target ? `${line.verb} ${target}` : line.verb;
   }
@@ -457,9 +569,9 @@ function deriveNaturalSettledTitle(toolCalls: ToolCall[]): string {
     const args = tc.arguments ?? {};
     const filePath = firstString(args.file_path, args.path);
     if (p.family === "read") {
-      readFiles.add(filePath ? compactFilename(filePath) : tc.id);
-    } else if (p.family === "write" || p.family === "edit") {
-      modifiedFiles.add(filePath ? compactFilename(filePath) : tc.id);
+      readFiles.add(filePath ? basenameOnly(filePath) : tc.id);
+    } else if ((p.family === "write" || p.family === "edit") && tc.status !== "error") {
+      modifiedFiles.add(filePath ? basenameOnly(filePath) : tc.id);
     } else if (p.family === "search" || p.family === "explore") {
       searchCount += 1;
     } else if (p.family === "bash") {

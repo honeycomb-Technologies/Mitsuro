@@ -1,5 +1,5 @@
 import { memo, useCallback, useMemo, useState } from 'react';
-import { Alert, Platform, StyleSheet, Text, View, Pressable, Linking, ScrollView } from 'react-native';
+import { Alert, StyleSheet, Text, View, Pressable, Linking, ScrollView } from 'react-native';
 import Markdown from '@ronradtke/react-native-markdown-display';
 import * as Clipboard from '../../platform/clipboard';
 import * as Haptics from '../../platform/haptics';
@@ -27,6 +27,7 @@ import {
   isWorkspaceHtmlPath,
   isWorkspaceImagePath,
   isWorkspacePdfPath,
+  isWorkspaceVideoPath,
   parseWorkspaceFileLink,
 } from '../artifacts/artifactModel';
 import { InlineArtifactCard } from '../artifacts/InlineArtifactCard';
@@ -178,46 +179,23 @@ export const MarkdownContent = memo(function MarkdownContent({ content, isUser }
         void client
           .createFilePreviewGrant(workspacePath, workingDir)
           .then((grant) => {
-            if (Platform.OS === 'ios') {
-              setActiveArtifact({
-                id: `pdf:${workspacePath}`,
-                title: grant.fileName || title,
-                summary: grant.fileName || title,
-                kind: 'pdf',
-                language: 'pdf',
-                content: '',
-                tags: ['pdf', grant.fileName || title],
-                sources: [workspacePath],
-                source: 'session',
-                workspacePath,
-                previewUrl: grant.url,
-                downloadUrl: grant.downloadUrl,
-                allowedUrlPrefix: grant.allowedUrlPrefix,
-                sizeBytes: grant.size,
-                createdAt: new Date().toISOString(),
-                lineCount: 0,
-              });
-              return;
-            }
-            void Linking.openURL(grant.url).catch(() => {
-              setActiveArtifact({
-                id: `pdf:${workspacePath}`,
-                title: grant.fileName || title,
-                summary: grant.fileName || title,
-                kind: 'pdf',
-                language: 'pdf',
-                content: '',
-                tags: ['pdf', grant.fileName || title],
-                sources: [workspacePath],
-                source: 'session',
-                workspacePath,
-                previewUrl: grant.url,
-                downloadUrl: grant.downloadUrl,
-                allowedUrlPrefix: grant.allowedUrlPrefix,
-                sizeBytes: grant.size,
-                createdAt: new Date().toISOString(),
-                lineCount: 0,
-              });
+            setActiveArtifact({
+              id: `pdf:${workspacePath}`,
+              title: grant.fileName || title,
+              summary: grant.fileName || title,
+              kind: 'pdf',
+              language: 'pdf',
+              content: '',
+              tags: ['pdf', grant.fileName || title],
+              sources: [workspacePath],
+              source: 'session',
+              workspacePath,
+              previewUrl: grant.url,
+              downloadUrl: grant.downloadUrl,
+              allowedUrlPrefix: grant.allowedUrlPrefix,
+              sizeBytes: grant.size,
+              createdAt: new Date().toISOString(),
+              lineCount: 0,
             });
           })
           .catch((cause) => {
@@ -226,6 +204,42 @@ export const MarkdownContent = memo(function MarkdownContent({ content, isUser }
               cause instanceof Error
                 ? cause.message
                 : 'Unable to open workspace PDF file.',
+            );
+          });
+        return false;
+      }
+
+      if (isWorkspaceVideoPath(workspacePath)) {
+        const title = workspacePath.split('/').pop() || workspacePath;
+        const ext = title.includes('.') ? title.split('.').pop()?.toLowerCase() ?? 'mp4' : 'mp4';
+        void client
+          .createFilePreviewGrant(workspacePath, workingDir)
+          .then((grant) => {
+            setActiveArtifact({
+              id: `video:${workspacePath}`,
+              title: grant.fileName || title,
+              summary: grant.fileName || title,
+              kind: 'video',
+              language: ext,
+              content: '',
+              tags: ['video', ext, grant.fileName || title],
+              sources: [workspacePath],
+              source: 'session',
+              workspacePath,
+              previewUrl: grant.url,
+              downloadUrl: grant.downloadUrl,
+              allowedUrlPrefix: grant.allowedUrlPrefix,
+              sizeBytes: grant.size,
+              createdAt: new Date().toISOString(),
+              lineCount: 0,
+            });
+          })
+          .catch((cause) => {
+            Alert.alert(
+              'Could not open video',
+              cause instanceof Error
+                ? cause.message
+                : 'Unable to open workspace video file.',
             );
           });
         return false;

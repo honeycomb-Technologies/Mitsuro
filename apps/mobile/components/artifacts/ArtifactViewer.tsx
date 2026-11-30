@@ -25,6 +25,7 @@ import {
   FileCode2,
   FileJson,
   FileText,
+  Film,
   GitFork,
   Globe2,
   Image as ImageIcon,
@@ -45,6 +46,7 @@ import {
   artifactKindLabel,
   artifactSupportsPreview,
   buildArtifactPreviewHtml,
+  buildArtifactViewerUrl,
   formatArtifactByteSize,
 } from "./artifactModel";
 
@@ -64,6 +66,7 @@ export function artifactKindAccent(
       return colors.warning;
     case "pdf":
       return colors.error;
+    case "video":
     case "image":
     case "svg":
     case "diagram":
@@ -93,6 +96,8 @@ export function ArtifactKindIcon({
   switch (kind) {
     case "html":
       return <Globe2 {...props} />;
+    case "video":
+      return <Film {...props} />;
     case "image":
       return <ImageIcon {...props} />;
     case "binary":
@@ -148,12 +153,82 @@ function isAllowedRemotePreviewUrl(
     return true;
   }
   if (previewUrl) {
-    const baseWithoutHash = previewUrl.split("#", 1)[0] ?? previewUrl;
-    if (requestUrl === previewUrl || requestUrl.startsWith(`${baseWithoutHash}#`)) {
+    const baseWithoutQuery = previewUrl.split(/[?#]/, 1)[0] ?? previewUrl;
+    if (
+      requestUrl === previewUrl ||
+      requestUrl.startsWith(`${baseWithoutQuery}#`) ||
+      requestUrl.startsWith(`${baseWithoutQuery}?`)
+    ) {
       return true;
     }
   }
   return false;
+}
+
+const MAX_CSV_PREVIEW_ROWS = 400;
+
+function parseCsvTable(raw: string): { headers: string[]; rows: string[][]; truncated: boolean } | null {
+  const text = raw.replace(/^\uFEFF/, "").trim();
+  if (!text) return null;
+  const parsed: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let inQuotes = false;
+  let truncated = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(cell.trim());
+      cell = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i += 1;
+      row.push(cell.trim());
+      if (row.some((value) => value.length > 0)) {
+        parsed.push(row);
+      }
+      row = [];
+      cell = "";
+      if (parsed.length > MAX_CSV_PREVIEW_ROWS) {
+        truncated = true;
+        break;
+      }
+    } else {
+      cell += ch;
+    }
+  }
+
+  if (!truncated && (cell.length > 0 || row.length > 0)) {
+    row.push(cell.trim());
+    if (row.some((value) => value.length > 0)) {
+      parsed.push(row);
+    }
+  }
+
+  if (parsed.length === 0) return null;
+  const colCount = parsed.reduce((max, r) => Math.max(max, r.length), 0);
+  const normalize = (r: string[]) =>
+    Array.from({ length: colCount }, (_, idx) => r[idx] ?? "");
+  return {
+    headers: normalize(parsed[0]!),
+    rows: parsed.slice(1).map(normalize),
+    truncated,
+  };
 }
 
 function ArtifactViewerComponent({
@@ -195,8 +270,19 @@ function ArtifactViewerComponent({
   const useRemoteWebView = Boolean(
     artifact.previewUrl &&
       (artifact.kind === "html" ||
-        (artifact.kind === "pdf" && Platform.OS === "ios")),
+        artifact.kind === "video" ||
+        artifact.kind === "pdf"),
   );
+  const remoteWebViewUri = useMemo(() => {
+    if (!useRemoteWebView || !artifact.previewUrl) return null;
+    return buildArtifactViewerUrl(artifact.previewUrl, artifact.kind);
+  }, [artifact.kind, artifact.previewUrl, useRemoteWebView]);
+  const csvTable = useMemo(() => {
+    if (artifact.kind !== "document" || artifact.language?.toLowerCase() !== "csv") {
+      return null;
+    }
+    return parseCsvTable(artifact.content);
+  }, [artifact.content, artifact.kind, artifact.language]);
 
   const previewHtml = useMemo(() => {
     if (useRemoteWebView) return null;
@@ -469,7 +555,7 @@ function ArtifactViewerComponent({
       </View>
 
       {/* Body canvas */}
-      {viewMode === "preview" && useRemoteWebView && artifact.previewUrl ? (
+      {viewMode === "preview" && useRemoteWebView && remoteWebViewUri ? (
         <View
           style={[
             styles.webCanvas,
@@ -479,12 +565,15 @@ function ArtifactViewerComponent({
         >
           <WebView
             ref={webViewRef}
-            source={{ uri: artifact.previewUrl }}
+            source={{ uri: remoteWebViewUri }}
             style={styles.webView}
             containerStyle={styles.webView}
             originWhitelist={["http://*", "https://*", "about:blank", "data:*", "blob:*"]}
             javaScriptEnabled
             domStorageEnabled={false}
+            allowsInlineMediaPlayback
+            allowsFullscreenVideo
+            mediaPlaybackRequiresUserAction={false}
             scalesPageToFit
             setBuiltInZoomControls
             setDisplayZoomControls={false}
@@ -620,6 +709,75 @@ function ArtifactViewerComponent({
             }
           />
         </View>
+      ) : viewMode === "preview" && csvTable ? (
+        <ScrollView
+          style={[styles.docScroll, { backgroundColor: t.background }]}
+          contentContainerStyle={styles.csvContainer}
+          showsVerticalScrollIndicator
+        >
+          <Text style={[styles.csvSummary, { color: t.mutedForeground }]}>
+            {`${csvTable.rows.length}${csvTable.truncated ? "+" : ""} rows · ${csvTable.headers.length} columns`}
+          </Text>
+          <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator>
+            <View style={[styles.csvTable, { borderColor: t.border }]}>
+              <View
+                style={[
+                  styles.csvRow,
+                  styles.csvHeaderRow,
+                  {
+                    backgroundColor: t.surfaceElevated,
+                    borderBottomColor: t.border,
+                  },
+                ]}
+              >
+                {csvTable.headers.map((header, colIdx) => (
+                  <Text
+                    key={`h-${colIdx}`}
+                    selectable
+                    style={[
+                      styles.csvCell,
+                      styles.csvHeaderCell,
+                      { color: t.foreground, borderRightColor: t.border },
+                    ]}
+                  >
+                    {header || `Col ${colIdx + 1}`}
+                  </Text>
+                ))}
+              </View>
+              {csvTable.rows.map((cells, rowIdx) => (
+                <View
+                  key={`r-${rowIdx}`}
+                  style={[
+                    styles.csvRow,
+                    {
+                      backgroundColor:
+                        rowIdx % 2 === 1 ? `${t.surface}cc` : "transparent",
+                      borderBottomColor: `${t.border}88`,
+                    },
+                  ]}
+                >
+                  {cells.map((cell, colIdx) => (
+                    <Text
+                      key={`c-${rowIdx}-${colIdx}`}
+                      selectable
+                      style={[
+                        styles.csvCell,
+                        { color: t.foreground, borderRightColor: `${t.border}66` },
+                      ]}
+                    >
+                      {cell}
+                    </Text>
+                  ))}
+                </View>
+              ))}
+            </View>
+          </ScrollView>
+          {csvTable.truncated ? (
+            <Text style={[styles.codeTruncated, { color: t.mutedForeground }]}>
+              Showing first {MAX_CSV_PREVIEW_ROWS} rows (switch to Source or Copy for full CSV)
+            </Text>
+          ) : null}
+        </ScrollView>
       ) : viewMode === "preview" && artifact.kind === "document" ? (
         <ScrollView
           style={styles.docScroll}
@@ -1005,6 +1163,39 @@ const styles = StyleSheet.create({
     marginTop: 10,
     fontSize: 12,
     fontStyle: "italic",
+  },
+  csvContainer: {
+    padding: 14,
+    paddingBottom: 40,
+    gap: 10,
+  },
+  csvSummary: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  csvTable: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 10,
+    overflow: "hidden",
+  },
+  csvRow: {
+    flexDirection: "row",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  csvHeaderRow: {
+    borderBottomWidth: 1,
+  },
+  csvCell: {
+    minWidth: 112,
+    maxWidth: 260,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 12,
+    lineHeight: 17,
+    borderRightWidth: StyleSheet.hairlineWidth,
+  },
+  csvHeaderCell: {
+    fontWeight: "700",
   },
   modalRoot: {
     flex: 1,

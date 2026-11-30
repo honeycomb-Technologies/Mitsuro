@@ -4460,6 +4460,13 @@ async fn resolve_hosted_artifact_url(
 ) -> String {
     if let Some(raw_path) = workspace_path {
         let resolved = resolve_desktop_workspace_path(raw_path, working_dir);
+        let ext = resolved
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_video = matches!(ext.as_str(), "mp4" | "webm" | "mov" | "m4v" | "mkv");
+        let is_pdf = ext == "pdf";
         let file_path = std::path::PathBuf::from(&resolved);
         if file_path.is_file() {
             if let Ok(canon_file) = std::fs::canonicalize(&file_path) {
@@ -4472,7 +4479,11 @@ async fn resolve_hosted_artifact_url(
                         if let Some(hosted) =
                             srv.register_workspace_dir(artifact_id, root, rel).await
                         {
-                            return hosted;
+                            return if is_video {
+                                format!("{hosted}?viewer=video")
+                            } else {
+                                hosted
+                            };
                         }
                     }
                 }
@@ -4482,7 +4493,13 @@ async fn resolve_hosted_artifact_url(
             if let Some((grant_url, _)) =
                 mint_server_preview_grant(client, base, &resolved, working_dir).await
             {
-                return grant_url;
+                return if is_video {
+                    format!("{grant_url}?viewer=video")
+                } else if is_pdf {
+                    format!("{grant_url}?viewer=pdf")
+                } else {
+                    grant_url
+                };
             }
         }
     }
@@ -4566,22 +4583,18 @@ async fn handle_open_markdown_link(
         }
     }
 
-    // 2. PDFs and binary archives (`.pdf`, `.zip`, media) -> open with OS native viewer/handler
-    // directly when local, or via Honey's scoped capability URL when connected remotely.
-    if matches!(
-        ext.as_str(),
-        "pdf" | "zip" | "tar" | "gz" | "gzip" | "tgz" | "7z" | "mp4" | "webm"
-    ) {
+    // 2. Downloadable archives (`.zip`, `.tar`, `.gz`, `.7z`) -> open/save with OS handler.
+    // PDFs and videos fall through to step 3 and open in-app inside the Artifact Inspector.
+    if matches!(ext.as_str(), "zip" | "tar" | "gz" | "gzip" | "tgz" | "7z") {
         let local_path = std::path::Path::new(&resolved);
         if local_path.is_file() {
             let _ = std::process::Command::new("xdg-open").arg(local_path).spawn();
             return;
         }
-        if let Some((view_url, download_url)) =
+        if let Some((_, download_url)) =
             mint_server_preview_grant(client, base_url, &resolved, working_dir).await
         {
-            let target = if ext == "pdf" { view_url } else { download_url };
-            let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+            let _ = std::process::Command::new("xdg-open").arg(download_url).spawn();
             return;
         }
         handle.update(move |s, _| {
