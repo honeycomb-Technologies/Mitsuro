@@ -46,6 +46,10 @@ export const IDENTITY_STORAGE_KEYS = {
     canonical: "mitsuro-permission-mode",
     legacy: ["krusty-permission-mode"],
   },
+  thinkingLevel: {
+    canonical: "mitsuro-thinking-level",
+    legacy: [],
+  },
   presenceClientId: {
     canonical: "mitsuro:presence-client-id",
     legacy: ["krusty:presence-client-id"],

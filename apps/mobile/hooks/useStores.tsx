@@ -74,6 +74,7 @@ const STORAGE_HYDRATION_KEYS = [
   IDENTITY_STORAGE_KEYS.workspaceChat.canonical,
   IDENTITY_STORAGE_KEYS.workspaceHive.canonical,
   IDENTITY_STORAGE_KEYS.permissionMode.canonical,
+  IDENTITY_STORAGE_KEYS.thinkingLevel.canonical,
   IDENTITY_STORAGE_KEYS.presenceClientId.canonical,
 ] as const;
 

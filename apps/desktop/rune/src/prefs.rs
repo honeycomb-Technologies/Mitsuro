@@ -5,8 +5,22 @@
 
 use std::path::PathBuf;
 
-use mitsuro_ui::{FollowUpMode, FontPreset, MitsuroUiState, ToolVisibilityMode, UiScale};
+use mitsuro_ui::{
+    FollowUpMode, FontPreset, MitsuroUiState, ThinkingLevelUi, ToolVisibilityMode, UiScale,
+};
 use serde::{Deserialize, Serialize};
+
+pub fn parse_thinking_level(raw: &str) -> Option<ThinkingLevelUi> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(ThinkingLevelUi::Off),
+        "low" => Some(ThinkingLevelUi::Low),
+        "medium" | "med" => Some(ThinkingLevelUi::Medium),
+        "high" => Some(ThinkingLevelUi::High),
+        "xhigh" | "extra_high" => Some(ThinkingLevelUi::XHigh),
+        "max" | "ultra" => Some(ThinkingLevelUi::Max),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,6 +32,7 @@ pub struct DesktopUiPrefs {
     pub liquid_glass_enabled: bool,
     pub tool_visibility: String,
     pub follow_up_mode: String,
+    pub thinking_level: Option<String>,
 }
 
 impl Default for DesktopUiPrefs {
@@ -30,6 +45,7 @@ impl Default for DesktopUiPrefs {
             liquid_glass_enabled: false,
             tool_visibility: "compact".to_string(),
             follow_up_mode: "queue".to_string(),
+            thinking_level: None,
         }
     }
 }
@@ -64,6 +80,9 @@ pub fn apply_ui_prefs(state: &mut MitsuroUiState, prefs: &DesktopUiPrefs) {
         "steer" => FollowUpMode::Steer,
         _ => FollowUpMode::Queue,
     };
+    if let Some(level) = prefs.thinking_level.as_deref().and_then(parse_thinking_level) {
+        state.thinking_level = level;
+    }
 }
 
 pub fn snapshot_ui_prefs(state: &MitsuroUiState) -> DesktopUiPrefs {
@@ -82,6 +101,7 @@ pub fn snapshot_ui_prefs(state: &MitsuroUiState) -> DesktopUiPrefs {
             FollowUpMode::Queue => "queue".to_string(),
             FollowUpMode::Steer => "steer".to_string(),
         },
+        thinking_level: Some(state.thinking_level.as_wire_str().to_string()),
     }
 }
 

@@ -236,6 +236,39 @@ function collapseCommand(rawCommand: string): string {
   return singleLine;
 }
 
+/**
+ * Produce a concise 1-line command shorthand for `Ran <cmd>` rows:
+ * skips leading shell boilerplate (`# comments`, `set -euo pipefail`, `cd ... &&`)
+ * and keeps only the first executable command line so heredoc bodies never leak.
+ */
+export function formatCommandShorthand(rawCommand: string): string {
+  const lines = rawCommand.split(/\r?\n/);
+  let chosen = "";
+  for (const rawLine of lines) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+
+    // Strip leading `set -euo pipefail; ` / `set -e && ` prefixes or skip pure `set` lines.
+    const setPrefixRe =
+      /^set(?:\s+(?:-[a-zA-Z]*o\s+\w+|-[a-zA-Z]+|\+o\s+\w+))+(?:\s*(?:;|&&)\s*|$)/;
+    while (setPrefixRe.test(line)) {
+      line = line.replace(setPrefixRe, "").trim();
+    }
+    if (!line) continue;
+
+    // Strip leading `cd <dir> && ` when followed by the actual command.
+    const cdStripped = line.replace(/^cd\s+(?:'[^']*'|"[^"]*"|\S+)\s*&&\s*/, "").trim();
+    if (cdStripped) {
+      line = cdStripped;
+    }
+
+    chosen = line;
+    break;
+  }
+
+  return collapseCommand(chosen || rawCommand);
+}
+
 function extractChildSessionId(toolCall: ToolCall): string | undefined {
   if (toolCall.delegatedRunId) return toolCall.delegatedRunId;
   if (!toolCall.output) return undefined;
@@ -372,18 +405,15 @@ export function formatAmpToolStepLine(
   }
 
   if (presentation.family === "bash") {
-    const description = firstString(args.description);
     const command = firstString(args.command, args.cmd);
-    const target = description
-      ? collapseCommand(description)
-      : command
-        ? collapseCommand(command)
-        : presentation.summary;
+    const target = command
+      ? formatCommandShorthand(command)
+      : presentation.summary;
     return {
       verb: isRunning ? "Running" : "Ran",
       target,
       meta: errorMeta,
-      monoTarget: !description,
+      monoTarget: Boolean(command),
       isError,
       isPolicyRedirect,
       isRunning,
@@ -500,6 +530,37 @@ export function formatAmpToolStepLine(
       isRunning,
       isAgent: false,
     };
+  }
+
+  if (normalized === "tool_search") {
+    const action = firstString(args.action)?.toLowerCase();
+    const targetTool = firstString(args.tool, args.name);
+    if (action === "execute" && targetTool) {
+      const innerArgs =
+        args.arguments && typeof args.arguments === "object"
+          ? (args.arguments as Record<string, unknown>)
+          : {};
+      const innerAction = firstString(innerArgs.action);
+      const innerDetail = firstString(
+        innerArgs.pattern,
+        innerArgs.query,
+        innerArgs.url,
+        innerArgs.path,
+        innerArgs.file_path,
+        innerArgs.port !== undefined ? `port ${innerArgs.port}` : undefined,
+      );
+      const target = [innerAction, innerDetail].filter(Boolean).join(" ") || targetTool;
+      return {
+        verb: formatToolLabel(targetTool),
+        target,
+        meta: errorMeta ?? presentation.meta,
+        monoTarget: Boolean(innerDetail),
+        isError,
+        isPolicyRedirect,
+        isRunning,
+        isAgent: false,
+      };
+    }
   }
 
   return {
@@ -689,6 +750,9 @@ export function summarizeWorkPhase(
       title = headings[headings.length - 1]!;
     } else {
       title = "Thinking";
+    }
+    if (uniqueHeadings.length === 1 && title === uniqueHeadings[0]) {
+      singleHeadingTitle = title;
     }
   } else if (toolCalls.length === 0) {
     // Pure thinking phase with no tools

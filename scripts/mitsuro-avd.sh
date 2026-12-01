@@ -6,7 +6,9 @@ set -euo pipefail
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-/mnt/data/SDKs/Android/Sdk}"
 export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
 export ANDROID_AVD_HOME="${ANDROID_AVD_HOME:-/mnt/data/SDKs/Android/avd}"
+export ANDROID_USER_HOME="${ANDROID_USER_HOME:-$ANDROID_AVD_HOME/.android}"
 export JAVA_HOME="${JAVA_HOME:-/home/burgess/.local/share/mise/installs/java/temurin-17.0.21+9}"
+mkdir -p "$ANDROID_USER_HOME" 2>/dev/null || true
 
 EMULATOR_BIN="$ANDROID_SDK_ROOT/emulator/emulator"
 ADB_BIN="$ANDROID_SDK_ROOT/platform-tools/adb"

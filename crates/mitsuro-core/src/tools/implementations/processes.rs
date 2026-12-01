@@ -282,12 +282,30 @@ async fn wait_for_ready(
             let Some(info) = process else {
                 return ToolResult::error_with_code("process_not_found", "Process not found");
             };
-            if !info.is_active() {
-                let output = match user_id {
-                    Some(uid) => registry.output_for_user(uid, pid).await,
-                    None => registry.output(pid).await,
+            let output = match user_id {
+                Some(uid) => registry.output_for_user(uid, pid).await,
+                None => registry.output(pid).await,
+            }
+            .unwrap_or_default();
+
+            // Always check whether the readiness pattern already appeared in the
+            // process output BEFORE treating completion as a premature exit. Fast
+            // commands (e.g. renders/builds) often print their readiness marker
+            // and exit 0 inside a single poll interval.
+            if let Some(needle) = pattern {
+                if output.0.contains(needle) {
+                    return ToolResult::success_data(json!({
+                        "ready": true,
+                        "matched": "pattern",
+                        "process_id": pid,
+                        "status": info.display_status(),
+                        "exit_code": process_exit_code(&info),
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }));
                 }
-                .unwrap_or_default();
+            }
+
+            if !info.is_active() {
                 let (tail, truncated) = bounded_output_for_model(output.0, output.1);
                 return ToolResult::error_with_details(
                     "process_exited_before_ready",
@@ -304,21 +322,6 @@ async fn wait_for_ready(
                     })),
                     None,
                 );
-            }
-            if let Some(needle) = pattern {
-                let output = match user_id {
-                    Some(uid) => registry.output_for_user(uid, pid).await,
-                    None => registry.output(pid).await,
-                }
-                .unwrap_or_default();
-                if output.0.contains(needle) {
-                    return ToolResult::success_data(json!({
-                        "ready": true,
-                        "matched": "pattern",
-                        "process_id": pid,
-                        "elapsed_ms": started.elapsed().as_millis() as u64,
-                    }));
-                }
             }
         }
 
@@ -358,7 +361,8 @@ async fn wait_for_ready(
 
 #[cfg(test)]
 mod tests {
-    use super::{bounded_output_for_model, MODEL_OUTPUT_TAIL_CHARS};
+    use super::{bounded_output_for_model, wait_for_ready, MODEL_OUTPUT_TAIL_CHARS};
+    use crate::process::ProcessRegistry;
 
     #[test]
     fn model_output_tail_is_bounded_without_splitting_unicode() {
@@ -368,5 +372,37 @@ mod tests {
         assert!(truncated);
         assert_eq!(tail.chars().count(), MODEL_OUTPUT_TAIL_CHARS);
         assert!(tail.ends_with("recent"));
+    }
+
+    #[tokio::test]
+    async fn wait_ready_matches_pattern_even_after_clean_process_exit() {
+        let registry = ProcessRegistry::new();
+        let pid = registry
+            .spawn(
+                "echo DISTRICT_FILM frames=47".to_string(),
+                std::env::temp_dir(),
+                None,
+            )
+            .await
+            .expect("spawn test process");
+
+        // Wait until the process has already exited cleanly before calling wait_for_ready.
+        for _ in 0..40 {
+            if let Some(info) = registry.get(&pid).await {
+                if !info.is_active() {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        let res = wait_for_ready(&registry, None, Some(&pid), None, Some("DISTRICT_FILM"), 2).await;
+        assert!(
+            !res.is_error,
+            "matched output before exit must succeed: {}",
+            res.output
+        );
+        assert!(res.output.contains("\"ready\":true"));
+        assert!(res.output.contains("\"matched\":\"pattern\""));
     }
 }

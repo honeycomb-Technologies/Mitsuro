@@ -292,7 +292,7 @@ Deno.test("groupWorkPhases still condenses unheaded consecutive thinking and too
   }
 });
 
-Deno.test("bash prefers human description, hides spawn_agent from coalescing, and shows explicit errors", () => {
+Deno.test("bash header prefers description while Ran row shows command shorthand", () => {
   const describedBash: ToolCall = {
     id: "b1",
     name: "bash",
@@ -303,14 +303,30 @@ Deno.test("bash prefers human description, hides spawn_agent from coalescing, an
     status: "success",
   };
   const stepLine = formatAmpToolStepLine(describedBash, false);
-  assertEquals(stepLine.target, "Check source baseline and player routes for filming", "bash row prefers description");
-  assertEquals(stepLine.monoTarget, false, "described bash row renders in prose font");
+  assertEquals(stepLine.verb, "Ran", "settled bash verb is Ran");
+  assertEquals(stepLine.target, "python3 - <<'PY'", "Ran row shows command shorthand without set/heredoc noise");
+  assertEquals(stepLine.monoTarget, true, "Ran command shorthand renders in monospace");
+
+  const cdBash: ToolCall = {
+    id: "b1b",
+    name: "bash",
+    arguments: {
+      command: "set -euo pipefail\ncd /mnt/data/Work/Mitsuro && cargo test -p mitsuro-server",
+      description: "Run server tests",
+    },
+    status: "success",
+  };
+  assertEquals(
+    formatAmpToolStepLine(cdBash, false).target,
+    "cargo test -p mitsuro-server",
+    "Ran row strips set/cd boilerplate to show the real command",
+  );
 
   const settledSingle = summarizeWorkPhase([{ kind: "tool", id: "b1", toolCall: describedBash }], false);
   assertEquals(
     settledSingle.title,
     "Check source baseline and player routes for filming",
-    "single described bash title avoids raw shell snippet",
+    "accordion header keeps human description rather than repeating raw shell snippet",
   );
 
   const failedRead: ToolCall = {
@@ -414,4 +430,90 @@ Deno.test("bash prefers human description, hides spawn_agent from coalescing, an
     "Delegating work to parallel specialists.",
     "spawn_agent prose content stays intact",
   );
+});
+
+Deno.test("deduplicates live_partial tool calls, avoids duplicate streaming heading, and labels tool_search execute", () => {
+  // 1. Duplicate tool call IDs across persisted + live_partial must collapse to 1 renderPart
+  const persistedCall: ToolCall = {
+    id: "call_dup_1",
+    name: "bash",
+    arguments: { command: "godot --export-debug Android", description: "Export APK" },
+    status: "running",
+  };
+  const livePartialDup: ToolCall = {
+    id: "call_dup_1",
+    name: "bash",
+    arguments: { command: "godot --export-debug Android", description: "Export APK" },
+    status: "running",
+  };
+  const dupTurn: ChatMessage[] = [
+    { id: "u-dup", role: "user", content: "Build APK" },
+    {
+      id: "m-persisted",
+      role: "assistant",
+      content: "",
+      toolCalls: [persistedCall],
+      renderParts: [{ type: "tool", id: "tool-call_dup_1", toolCallId: "call_dup_1" }],
+    },
+    {
+      id: "live-partial-1",
+      role: "assistant",
+      kind: "live_partial",
+      content: "",
+      toolCalls: [livePartialDup],
+      renderParts: [{ type: "tool", id: "live-partial-tool-call_dup_1", toolCallId: "call_dup_1" }],
+    },
+  ];
+  const coalesced = coalesceAssistantTurnMessages(dupTurn);
+  assertEquals(coalesced.length, 2, "persisted + live_partial collapse into 1 work bubble");
+  assertEquals(coalesced[1]?.toolCalls?.length, 1, "toolCalls deduplicated by ID");
+  assertEquals(
+    coalesced[1]?.renderParts?.filter((p) => p.type === "tool").length,
+    1,
+    "renderParts must not emit duplicate rows for the same toolCall.id",
+  );
+
+  // 2. Single-heading streaming phase sets singleHeadingTitle so heading isn't repeated in rail
+  const liveSummary = summarizeWorkPhase(
+    [
+      {
+        kind: "thought",
+        id: "th-live",
+        heading: "Shooting the restaurant baseline",
+        content: "**Shooting the restaurant baseline**",
+      },
+      { kind: "tool", id: "t-live", toolCall: persistedCall },
+    ],
+    true,
+  );
+  assertEquals(
+    liveSummary.title,
+    "Shooting the restaurant baseline",
+    "streaming single heading drives live accordion title",
+  );
+  assertEquals(
+    liveSummary.singleHeadingTitle,
+    "Shooting the restaurant baseline",
+    "streaming single heading suppresses duplicate rail row",
+  );
+
+  // 3. Deferred tool_search(action=execute, tool=processes) displays as Processes instead of Tool Search
+  const deferredProc: ToolCall = {
+    id: "ts-proc-1",
+    name: "tool_search",
+    arguments: {
+      action: "execute",
+      tool: "processes",
+      arguments: { action: "wait_ready", pattern: "DISTRICT_FILM", timeout_secs: 30 },
+    },
+    status: "error",
+    output: JSON.stringify({
+      ok: false,
+      error: { code: "wait_ready_timeout", message: "Timed out after 30s waiting for readiness" },
+    }),
+  };
+  const procLine = formatAmpToolStepLine(deferredProc, false);
+  assertEquals(procLine.verb, "Processes", "deferred tool_search execute shows underlying tool name");
+  assertEquals(procLine.target, "wait_ready DISTRICT_FILM", "target shows nested action and pattern");
+  assertEquals(procLine.meta, "timed out", "error badge stays concise");
 });

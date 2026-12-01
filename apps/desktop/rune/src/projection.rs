@@ -733,6 +733,21 @@ pub fn parse_tool_arguments(name: &str, args: &Value) -> ParsedToolArgs {
         "askuserquestion" | "planconfirm" | "plan_confirm"
     ) {
         String::new()
+    } else if lower == "tool_search"
+        && str_field(args, &["action"]).is_some_and(|a| a.eq_ignore_ascii_case("execute"))
+    {
+        let target_tool = str_field(args, &["tool", "name"]).unwrap_or("tool");
+        let inner = args.get("arguments").unwrap_or(&Value::Null);
+        let inner_action = str_field(inner, &["action"]);
+        let inner_detail = str_field(inner, &["pattern", "query", "url", "path", "file_path"]);
+        let mut parts = vec![target_tool];
+        if let Some(a) = inner_action {
+            parts.push(a);
+        }
+        if let Some(d) = inner_detail {
+            parts.push(d);
+        }
+        first_line_bounded(&parts.join(" "), 72)
     } else if matches!(lower.as_str(), "spawn_agent" | "agent") {
         str_field(args, &["name", "title", "task", "description", "prompt"])
             .map(|s| first_line_bounded(s, 72))

@@ -155,10 +155,34 @@ function appendWorkPart(
       id: uniquePartId,
     });
   } else if (entry.part.type === "tool" && entry.toolCall) {
-    if (!buffer.toolCallIds.has(entry.toolCall.id)) {
-      buffer.toolCallIds.add(entry.toolCall.id);
-      buffer.toolCalls.push(entry.toolCall);
+    if (buffer.toolCallIds.has(entry.toolCall.id)) {
+      // Never push a duplicate renderPart for the same toolCall.id across
+      // persisted + live_partial snapshots; merge richer status/output in place.
+      const existingIdx = buffer.toolCalls.findIndex(
+        (tc) => tc.id === entry.toolCall!.id,
+      );
+      if (existingIdx >= 0) {
+        const existing = buffer.toolCalls[existingIdx]!;
+        const incoming = entry.toolCall;
+        const incomingMoreSettled =
+          (existing.status === "pending" || existing.status === "running") &&
+          incoming.status !== "pending";
+        if (incomingMoreSettled || (!existing.output && incoming.output)) {
+          buffer.toolCalls[existingIdx] = {
+            ...existing,
+            ...incoming,
+            arguments: incoming.arguments ?? existing.arguments,
+            output: incoming.output ?? existing.output,
+          };
+        }
+      }
+      if (sourceKind) {
+        buffer.kind = sourceKind;
+      }
+      return;
     }
+    buffer.toolCallIds.add(entry.toolCall.id);
+    buffer.toolCalls.push(entry.toolCall);
     buffer.parts.push({
       ...entry.part,
       id: uniquePartId,

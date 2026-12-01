@@ -384,8 +384,49 @@ export function applyLivePartialAssistant(
   const citations = normalizeCitations(livePartial?.citations);
   const hasThinking = (livePartial?.thinking?.trim().length ?? 0) > 0;
   const liveToolCalls = livePartial?.tool_calls ?? [];
+
+  // Collect tool IDs already present in persisted assistant messages of the
+  // active turn so live_partial snapshots never duplicate in-flight tools.
+  let lastUserIndex = -1;
+  for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
+    if (nextMessages[i]?.role === 'user') {
+      lastUserIndex = i;
+      break;
+    }
+  }
+  const existingToolIds = new Set<string>();
+  const liveToolIdSet = new Set(liveToolCalls.map((tc) => tc.id));
+  const patchedMessages = nextMessages.slice();
+  let patchedAny = false;
+
+  for (let i = lastUserIndex + 1; i < patchedMessages.length; i += 1) {
+    const msg = patchedMessages[i];
+    if (!msg || msg.role !== 'assistant' || !msg.toolCalls?.length) continue;
+    let msgChanged = false;
+    const upgraded = msg.toolCalls.map((tc) => {
+      existingToolIds.add(tc.id);
+      if (
+        agentState === 'tool_executing'
+        && tc.status === 'pending'
+        && liveToolIdSet.has(tc.id)
+      ) {
+        msgChanged = true;
+        return { ...tc, status: 'running' as const };
+      }
+      return tc;
+    });
+    if (msgChanged) {
+      patchedMessages[i] = { ...msg, toolCalls: upgraded };
+      patchedAny = true;
+    }
+  }
+
+  const baseMessages = patchedAny ? patchedMessages : nextMessages;
+  const dedupedLiveToolCalls = liveToolCalls.filter(
+    (toolCall) => !existingToolIds.has(toolCall.id),
+  );
   const toolCalls = applyPendingInteractionsToToolCalls(
-    liveToolCalls.map((toolCall) => {
+    dedupedLiveToolCalls.map((toolCall) => {
       const argumentsValue = unwrapRecoveryToolArguments(toolCall.arguments);
       const delegatedKind = resolveDelegatedKind(toolCall.name, argumentsValue);
       return {
@@ -402,7 +443,7 @@ export function applyLivePartialAssistant(
   );
 
   if (!hasContent && !hasThinking && toolCalls.length === 0 && citations.length === 0) {
-    return nextMessages;
+    return baseMessages;
   }
 
   // Best-effort chronology when only a snapshot is available:
@@ -430,7 +471,7 @@ export function applyLivePartialAssistant(
     renderParts.push(...toolParts);
   }
 
-  return upsertTransientAssistantMessage(nextMessages, {
+  return upsertTransientAssistantMessage(baseMessages, {
     id: createChatMessageId('live-partial'),
     role: 'assistant',
     content: text,

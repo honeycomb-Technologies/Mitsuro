@@ -82,6 +82,11 @@ export function normalizeThinkingLevel(
   current: ThinkingLevel,
   model: ModelCapabilityInput,
 ): ThinkingLevel {
+  // Never clamp away a user's chosen effort (e.g. high/xhigh) before the
+  // session's model or catalog metadata has finished hydrating.
+  if (model == null || (typeof model === 'string' && model.trim().length === 0)) {
+    return current;
+  }
   const levels = selectableThinkingLevels(model);
   if (levels.includes(current)) return current;
 

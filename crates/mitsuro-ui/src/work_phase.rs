@@ -505,6 +505,107 @@ fn is_policy_redirect(tool: &ToolCallView) -> bool {
         || output.contains("Read required before modifying")
 }
 
+fn strip_leading_set_boilerplate(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("set ") else {
+            return trimmed;
+        };
+        let mut remainder = rest.trim_start();
+        let mut consumed_flag = false;
+        loop {
+            if let Some(after_o) = remainder.strip_prefix("-o ") {
+                let after_o = after_o.trim_start();
+                let tok_len = after_o
+                    .find(|c: char| c.is_whitespace() || c == ';' || c == '&')
+                    .unwrap_or(after_o.len());
+                if tok_len == 0 {
+                    break;
+                }
+                consumed_flag = true;
+                remainder = after_o[tok_len..].trim_start();
+            } else if remainder.starts_with('-') {
+                let tok_len = remainder
+                    .find(|c: char| c.is_whitespace() || c == ';' || c == '&')
+                    .unwrap_or(remainder.len());
+                if tok_len <= 1 {
+                    break;
+                }
+                let flag_tok = &remainder[..tok_len];
+                consumed_flag = true;
+                remainder = remainder[tok_len..].trim_start();
+                if flag_tok.ends_with('o') {
+                    let opt_len = remainder
+                        .find(|c: char| c.is_whitespace() || c == ';' || c == '&')
+                        .unwrap_or(remainder.len());
+                    if opt_len > 0 {
+                        remainder = remainder[opt_len..].trim_start();
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        if !consumed_flag {
+            return trimmed;
+        }
+        if remainder.is_empty() {
+            return "";
+        }
+        if let Some(next) = remainder
+            .strip_prefix("&&")
+            .or_else(|| remainder.strip_prefix(';'))
+        {
+            line = next;
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+fn strip_leading_cd_prefix(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    let Some(rest) = trimmed.strip_prefix("cd ") else {
+        return trimmed;
+    };
+    let Some(amp_idx) = rest.find("&&") else {
+        return trimmed;
+    };
+    let dir_part = rest[..amp_idx].trim();
+    let after = rest[amp_idx + 2..].trim();
+    if dir_part.is_empty() || after.is_empty() || dir_part.contains(';') || dir_part.contains('|') {
+        return trimmed;
+    }
+    after
+}
+
+/// Produce a concise 1-line command shorthand for `Ran <cmd>` rows:
+/// skips leading `#` comments, `set -euo pipefail`, and `cd ... &&` boilerplate,
+/// keeping only the first executable command line so heredoc bodies never leak.
+pub fn format_command_shorthand(raw_command: &str) -> String {
+    let mut chosen: Option<&str> = None;
+    for raw_line in raw_command.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        line = strip_leading_set_boilerplate(line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        line = strip_leading_cd_prefix(line).trim();
+        if !line.is_empty() {
+            chosen = Some(line);
+            break;
+        }
+    }
+    chosen
+        .unwrap_or(raw_command)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn bash_has_human_description(tool: &ToolCallView) -> bool {
     let summary = tool.summary.trim();
     if summary.is_empty() {
@@ -869,7 +970,7 @@ pub fn summarize_work_phase(phase: &WorkPhase, is_streaming: bool) -> WorkPhaseS
 
     let mut single_heading_title = None;
     let title = if is_running {
-        if let Some(WorkPhaseStep::Thought {
+        let live_title = if let Some(WorkPhaseStep::Thought {
             heading: Some(h), ..
         }) = phase.steps.last()
         {
@@ -883,7 +984,11 @@ pub fn summarize_work_phase(phase: &WorkPhase, is_streaming: bool) -> WorkPhaseS
             h.clone()
         } else {
             "Thinking".to_string()
+        };
+        if unique_headings.len() == 1 && live_title == unique_headings[0] {
+            single_heading_title = Some(live_title.clone());
         }
+        live_title
     } else if tools.is_empty() {
         if unique_headings.len() == 1 {
             single_heading_title = Some(unique_headings[0].clone());
@@ -977,22 +1082,24 @@ pub fn format_amp_tool_step(tool: &ToolCallView) -> AmpToolStepLine {
     }
 
     if tool.family == ToolFamily::Bash {
-        let has_description = bash_has_human_description(tool);
-        let target = if has_description {
-            tool.summary.split_whitespace().collect::<Vec<_>>().join(" ")
-        } else {
-            tool.command
-                .as_deref()
-                .unwrap_or(&tool.summary)
+        let raw_cmd = tool
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target = match raw_cmd {
+            Some(cmd) => format_command_shorthand(cmd),
+            None => tool
+                .summary
                 .split_whitespace()
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join(" "),
         };
         return AmpToolStepLine {
             verb: if is_running { "Run" } else { "Ran" }.to_string(),
             target,
             meta: error_meta.or_else(|| tool.meta.clone()),
-            mono_target: !has_description,
+            mono_target: raw_cmd.is_some(),
             is_error,
             is_running,
             is_agent: false,
@@ -1041,6 +1148,24 @@ pub fn format_amp_tool_step(tool: &ToolCallView) -> AmpToolStepLine {
             is_agent: true,
             child_session_id: tool.child_session_id.clone(),
         };
+    }
+
+    if lower == "tool_search" {
+        let mut words = tool.summary.splitn(2, ' ');
+        if let (Some(first), Some(rest)) = (words.next(), words.next()) {
+            if !first.is_empty() && !rest.trim().is_empty() && !first.eq_ignore_ascii_case("describe") && !first.eq_ignore_ascii_case("search") {
+                return AmpToolStepLine {
+                    verb: ToolFamily::display_label(first),
+                    target: rest.trim().to_string(),
+                    meta: error_meta.or_else(|| tool.meta.clone()),
+                    mono_target: true,
+                    is_error,
+                    is_running,
+                    is_agent: false,
+                    child_session_id: None,
+                };
+            }
+        }
     }
 
     AmpToolStepLine {

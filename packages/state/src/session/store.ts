@@ -514,6 +514,36 @@ export function createSessionStore(
     return "autonomous";
   }
 
+  const THINKING_LEVEL_STORAGE_KEY = "mitsuro-thinking-level";
+
+  function loadThinkingLevel(): ThinkingLevel {
+    try {
+      const stored = storage.get(THINKING_LEVEL_STORAGE_KEY);
+      if (
+        stored === "off" ||
+        stored === "minimal" ||
+        stored === "low" ||
+        stored === "medium" ||
+        stored === "high" ||
+        stored === "xhigh" ||
+        stored === "max"
+      ) {
+        return stored;
+      }
+    } catch {
+      /* ignore */
+    }
+    return "medium";
+  }
+
+  function saveThinkingLevel(level: ThinkingLevel): void {
+    try {
+      storage.set(THINKING_LEVEL_STORAGE_KEY, level);
+    } catch {
+      /* ignore */
+    }
+  }
+
   const persistMode = (getState: () => SessionStoreState, mode: SessionMode) =>
     persistSessionMode(
       client,
@@ -609,6 +639,8 @@ export function createSessionStore(
     });
   }
 
+  const initialThinkingLevel = loadThinkingLevel();
+
   const initialState: Omit<
     SessionStoreState,
     | "sendMessage"
@@ -659,8 +691,8 @@ export function createSessionStore(
     isStreaming: false,
     isThinking: false,
     thinkingContent: "",
-    thinkingEnabled: true,
-    thinkingLevel: "medium",
+    thinkingEnabled: isThinkingEnabled(initialThinkingLevel),
+    thinkingLevel: initialThinkingLevel,
     fastModeEnabled: false,
     tokenCount: 0,
     tokenUsage: null,
@@ -3910,31 +3942,37 @@ export function createSessionStore(
       // -- setThinkingLevel ---------------------------------------------------
 
       setThinkingLevel(level: ThinkingLevel) {
+        let saved: ThinkingLevel = level;
         set((state) => {
           const normalized = normalizeThinkingLevel(
             level,
             state.modelInfo ?? state.model,
           );
+          saved = normalized;
           return {
             thinkingLevel: normalized,
             thinkingEnabled: isThinkingEnabled(normalized),
           };
         });
+        saveThinkingLevel(saved);
       },
 
       // -- toggleThinking -----------------------------------------------------
 
       toggleThinking() {
+        let saved: ThinkingLevel | null = null;
         set((s) => {
           const newLevel = cycleThinkingLevel(
             s.thinkingLevel,
             s.modelInfo ?? s.model,
           );
+          saved = newLevel;
           return {
             thinkingEnabled: isThinkingEnabled(newLevel),
             thinkingLevel: newLevel,
           };
         });
+        if (saved) saveThinkingLevel(saved);
       },
 
       // -- setFastModeEnabled -------------------------------------------------

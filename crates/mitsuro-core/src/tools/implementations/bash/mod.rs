@@ -594,10 +594,27 @@ fn sandboxed_shell_command(command: &str, ctx: &ToolContext) -> Result<String, S
                 ),
                 None => "--tmpfs /tmp".to_string(),
             };
+            let mut extra_mounts = Vec::new();
+            if std::path::Path::new("/dev/kvm").exists() {
+                extra_mounts.push("--dev-bind /dev/kvm /dev/kvm".to_string());
+            }
+            if let Ok(avd_home) = std::env::var("ANDROID_AVD_HOME") {
+                let trimmed = avd_home.trim();
+                if !trimmed.is_empty() && std::path::Path::new(trimmed).is_dir() {
+                    let quoted = quote(trimmed);
+                    extra_mounts.push(format!("--bind {quoted} {quoted}"));
+                }
+            }
+            let extra_mounts = if extra_mounts.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", extra_mounts.join(" "))
+            };
             Ok(format!(
-                "/usr/bin/bwrap --die-with-parent --new-session --ro-bind / / {tmp_mount} --bind {root} {root} --proc /proc --dev /dev --chdir {working_dir} -- /bin/bash -lc {command}",
+                "/usr/bin/bwrap --die-with-parent --new-session --ro-bind / / {tmp_mount} --bind {root} {root} --proc /proc --dev /dev{extra_mounts} --chdir {working_dir} -- /bin/bash -lc {command}",
                 tmp_mount = tmp_mount,
                 root = quote(&root.display().to_string()),
+                extra_mounts = extra_mounts,
                 working_dir = quote(&working_dir.display().to_string()),
                 command = quote(command),
             ))

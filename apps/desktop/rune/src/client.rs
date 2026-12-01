@@ -917,7 +917,11 @@ pub fn spawn_worker(
                 let mut current_git_scope = GitDiffScopeUi::WorkingTree;
                 let mut current_model: Option<String> = None;
                 let mut current_model_key: Option<Value> = None;
-                let mut current_thinking = ThinkingLevelUi::Medium;
+                let mut current_thinking = crate::prefs::load_ui_prefs()
+                    .thinking_level
+                    .as_deref()
+                    .and_then(crate::prefs::parse_thinking_level)
+                    .unwrap_or(ThinkingLevelUi::Medium);
                 let mut current_work_mode = WorkModeUi::Build;
                 let mut current_permission_mode: Option<PermissionModeUi> = None;
                 let mut current_fast_mode = false;
@@ -2510,6 +2514,11 @@ pub fn spawn_worker(
                         }
                         UiCommand::SetThinkingLevel { level } => {
                             current_thinking = level;
+                            handle.update(move |s, _| {
+                                s.thinking_level = level;
+                                let snapshot = crate::prefs::snapshot_ui_prefs(s);
+                                crate::prefs::save_ui_prefs(&snapshot);
+                            });
                         }
                         UiCommand::SetFastMode { enabled } => {
                             current_fast_mode = enabled;
@@ -3762,7 +3771,7 @@ fn sync_worker_model(
             *current_model_key = None;
         }
         if let Some(opt) = catalog.options.iter().find(|o| o.id == *cur_id) {
-            if model_changed {
+            if model_changed && crate::prefs::load_ui_prefs().thinking_level.is_none() {
                 if let Some(default) = opt.default_reasoning_level {
                     *current_thinking = MitsuroUiState::normalize_thinking_for_model(default, opt);
                     return;
@@ -3985,11 +3994,13 @@ async fn refresh_models(
                 if dm_ui.is_some() || s.active_model.is_none() {
                     s.active_model = dm_ui;
                     s.active_model_key = dk_ui;
-                    if let Some(default) = s
-                        .selected_model_option()
-                        .and_then(|opt| opt.default_reasoning_level)
-                    {
-                        s.thinking_level = default;
+                    if crate::prefs::load_ui_prefs().thinking_level.is_none() {
+                        if let Some(default) = s
+                            .selected_model_option()
+                            .and_then(|opt| opt.default_reasoning_level)
+                        {
+                            s.thinking_level = default;
+                        }
                     }
                 }
             }
