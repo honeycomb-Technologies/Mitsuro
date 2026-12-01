@@ -54,6 +54,11 @@ import {
 } from "@mitsuro/state";
 import { summarizeTranscriptRenderBudget } from "./transcriptRenderBudget";
 import { TranscriptAutoFollowContext } from "./transcriptAutoFollowContext";
+import {
+  canDisableAutoFollowFromScroll,
+  latestUserMessageId,
+  shouldRevealOlderHistoryOnScroll,
+} from "./transcriptScrollPolicy";
 
 const MAX_COMMITTED_TRANSCRIPT_CACHES = 4;
 
@@ -105,6 +110,9 @@ const BOTTOM_CONTROL_INSET = 10;
 const BOTTOM_CONTROL_SIZE = 56;
 const BOTTOM_CONTROL_RADIUS = 18;
 const PROGRAMMATIC_SCROLL_SETTLE_MS = 700;
+const OPEN_ANCHOR_SETTLE_MS = 2500;
+const IDLE_GROWTH_EXTEND_MS = 600;
+const MAX_OPEN_ANCHOR_WINDOW_MS = 4500;
 /** Keep cold mode activation bounded; older turns enter only as the user scrolls up.
  *  Prior defaults (1 / 2) made long chats look like earlier messages were deleted
  *  once the live turn advanced. Keep a usable recent window mounted by default. */
@@ -183,13 +191,24 @@ function ChatTranscriptComponent({
   const bottomAnchorFrameRef = useRef<number | null>(null);
   const pendingBottomAnchorAnimatedRef = useRef(false);
   const isUserDraggingRef = useRef(false);
-  const historyRevealArmedRef = useRef(true);
+  const isUserScrollingRef = useRef(false);
+  const historyRevealArmedRef = useRef(false);
   const programmaticScrollUntilRef = useRef(0);
   // Allow idle geometry settling right after session switch or new messages,
   // but do NOT yank the viewport to bottom when the user expands an accordion
   // in an already-settled thread.
-  const allowIdleGeometryAnchorUntilRef = useRef(Date.now() + 900);
+  const allowIdleGeometryAnchorUntilRef = useRef(
+    Date.now() + OPEN_ANCHOR_SETTLE_MS,
+  );
+  const idleAnchorCeilingRef = useRef(
+    Date.now() + MAX_OPEN_ANCHOR_WINDOW_MS,
+  );
   const lastAnchoredMessageCountRef = useRef(messages.length);
+  const lastPromptSessionKeyRef = useRef(`${scrollStateKey}::${sessionId ?? "new"}`);
+  const lastSeenUserMessageIdRef = useRef<string | null>(
+    latestUserMessageId(messages),
+  );
+  const wasLoadingRef = useRef(isLoading);
   const loadedSessionIdRef = useRef<string | null>(
     restoredScrollStateRef.current
       ? `${scrollStateKey}::${sessionId ?? "new"}`
@@ -480,13 +499,18 @@ function ChatTranscriptComponent({
     }
 
     // onContentSizeChange has committed this measurement before the sole rAF
-    // scheduler runs. Include content-container insets explicitly; web
-    // scrollToEnd stops at the last row and can leave the composer inset below.
+    // scheduler runs. Include content-container insets explicitly on web; on
+    // native FlatList, scrollToEnd uses the freshest native layout extent
+    // including ListFooterComponent and bottom padding.
     const targetOffset = Math.max(0, contentHeight - listHeight);
     scrollOffsetRef.current = targetOffset;
     setIsNearBottom(true);
-    markProgrammaticScroll(animated ? PROGRAMMATIC_SCROLL_SETTLE_MS : 180);
-    flatListRef.current?.scrollToOffset({ animated, offset: targetOffset });
+    markProgrammaticScroll(animated ? PROGRAMMATIC_SCROLL_SETTLE_MS : 260);
+    if (Platform.OS === "web") {
+      flatListRef.current?.scrollToOffset({ animated, offset: targetOffset });
+    } else {
+      flatListRef.current?.scrollToEnd({ animated });
+    }
   }, [markProgrammaticScroll]);
 
   const stickToBottomNow = useCallback(
@@ -593,24 +617,38 @@ function ChatTranscriptComponent({
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const offsetY = event.nativeEvent.contentOffset.y;
       scrollOffsetRef.current = offsetY;
-      if (
-        isUserDraggingRef.current &&
-        offsetY <= SCROLL_FOLLOW_THRESHOLD
+      if (offsetY > SCROLL_FOLLOW_THRESHOLD * 2) {
+        historyRevealArmedRef.current = true;
+      } else if (
+        shouldRevealOlderHistoryOnScroll({
+          isUserDragging: isUserDraggingRef.current,
+          historyRevealArmed: historyRevealArmedRef.current,
+          hiddenHistoricalTurnCount,
+          offsetY,
+          contentHeight: contentHeightRef.current,
+          listHeight: listHeightRef.current,
+          threshold: SCROLL_FOLLOW_THRESHOLD,
+        })
       ) {
         revealOlderHistory();
-      } else if (offsetY > SCROLL_FOLLOW_THRESHOLD * 2) {
-        historyRevealArmedRef.current = true;
       }
       updateNearBottom(offsetY, {
-        allowDisable: Date.now() >= programmaticScrollUntilRef.current,
+        allowDisable: canDisableAutoFollowFromScroll({
+          isUserScrolling: isUserScrollingRef.current,
+          nowMs: Date.now(),
+          programmaticScrollUntilMs: programmaticScrollUntilRef.current,
+        }),
       });
     },
-    [revealOlderHistory, updateNearBottom],
+    [hiddenHistoricalTurnCount, revealOlderHistory, updateNearBottom],
   );
 
   const handleJumpToLatest = useCallback(() => {
     autoFollowRef.current = true;
-    allowIdleGeometryAnchorUntilRef.current = Date.now() + 600;
+    isUserScrollingRef.current = false;
+    const now = Date.now();
+    allowIdleGeometryAnchorUntilRef.current = now + OPEN_ANCHOR_SETTLE_MS;
+    idleAnchorCeilingRef.current = now + MAX_OPEN_ANCHOR_WINDOW_MS;
     setIsNearBottom(true);
     scheduleBottomAnchor(false);
   }, [scheduleBottomAnchor]);
@@ -619,6 +657,7 @@ function ChatTranscriptComponent({
     autoFollowRef.current = false;
     pendingAutoScrollRef.current = false;
     allowIdleGeometryAnchorUntilRef.current = 0;
+    idleAnchorCeilingRef.current = 0;
     cancelBottomAnchor();
     updateNearBottom(scrollOffsetRef.current, { allowEnable: false });
   }, [cancelBottomAnchor, updateNearBottom]);
@@ -639,7 +678,8 @@ function ChatTranscriptComponent({
     if (!sessionId) {
       loadedSessionIdRef.current = null;
       restoredScrollStateRef.current = null;
-      historyRevealArmedRef.current = true;
+      historyRevealArmedRef.current = false;
+      isUserScrollingRef.current = false;
       autoFollowRef.current = true;
       pendingAutoScrollRef.current = false;
       cancelBottomAnchor();
@@ -658,10 +698,16 @@ function ChatTranscriptComponent({
     const cached = transcriptScrollCache.get(scrollStateKey) ?? null;
     restoredScrollStateRef.current = cached;
     loadedSessionIdRef.current = selectionKey;
-    historyRevealArmedRef.current = true;
+    historyRevealArmedRef.current = Boolean(
+      cached && cached.offset > SCROLL_FOLLOW_THRESHOLD * 2,
+    );
+    isUserScrollingRef.current = false;
     autoFollowRef.current = cached?.autoFollow ?? true;
+    const now = Date.now();
     allowIdleGeometryAnchorUntilRef.current =
-      cached?.autoFollow === false ? 0 : Date.now() + 900;
+      cached?.autoFollow === false ? 0 : now + OPEN_ANCHOR_SETTLE_MS;
+    idleAnchorCeilingRef.current =
+      cached?.autoFollow === false ? 0 : now + MAX_OPEN_ANCHOR_WINDOW_MS;
     pendingAutoScrollRef.current = false;
     cancelBottomAnchor();
     scrollOffsetRef.current = cached?.offset ?? 0;
@@ -692,14 +738,57 @@ function ChatTranscriptComponent({
     sessionId,
   ]);
 
+  const currentLatestUserId = useMemo(
+    () => latestUserMessageId(messages),
+    [messages],
+  );
+
+  useEffect(() => {
+    const sameSession = lastPromptSessionKeyRef.current === transcriptCacheKey;
+    const prevUserId = lastSeenUserMessageIdRef.current;
+    lastPromptSessionKeyRef.current = transcriptCacheKey;
+    lastSeenUserMessageIdRef.current = currentLatestUserId;
+
+    // When the user sends a new prompt inside the active session, always
+    // re-engage bottom tracking even if they were scrolled up or had an
+    // accordion expanded beforehand.
+    if (
+      sameSession &&
+      currentLatestUserId !== null &&
+      currentLatestUserId !== prevUserId
+    ) {
+      const now = Date.now();
+      autoFollowRef.current = true;
+      isUserScrollingRef.current = false;
+      allowIdleGeometryAnchorUntilRef.current = now + OPEN_ANCHOR_SETTLE_MS;
+      idleAnchorCeilingRef.current = now + MAX_OPEN_ANCHOR_WINDOW_MS;
+      setIsNearBottom(true);
+      scheduleBottomAnchor(false);
+    }
+  }, [currentLatestUserId, scheduleBottomAnchor, transcriptCacheKey]);
+
+  useEffect(() => {
+    const wasLoading = wasLoadingRef.current;
+    wasLoadingRef.current = isLoading;
+    if (wasLoading && !isLoading && autoFollowRef.current && messageCount > 0) {
+      const now = Date.now();
+      allowIdleGeometryAnchorUntilRef.current = now + OPEN_ANCHOR_SETTLE_MS;
+      idleAnchorCeilingRef.current = now + MAX_OPEN_ANCHOR_WINDOW_MS;
+      scheduleBottomAnchor(false);
+    }
+  }, [isLoading, messageCount, scheduleBottomAnchor]);
+
   useEffect(() => {
     if (messageCount !== lastAnchoredMessageCountRef.current) {
       lastAnchoredMessageCountRef.current = messageCount;
       if (autoFollowRef.current) {
-        allowIdleGeometryAnchorUntilRef.current = Date.now() + 900;
+        const now = Date.now();
+        allowIdleGeometryAnchorUntilRef.current = now + OPEN_ANCHOR_SETTLE_MS;
+        idleAnchorCeilingRef.current = now + MAX_OPEN_ANCHOR_WINDOW_MS;
+        scheduleBottomAnchor(false);
       }
     }
-  }, [messageCount]);
+  }, [messageCount, scheduleBottomAnchor]);
 
   useEffect(() => {
     if (!isActive || messageCount !== 0) {
@@ -876,22 +965,31 @@ function ChatTranscriptComponent({
 
   const handleScrollBeginDrag = useCallback(() => {
     isUserDraggingRef.current = true;
-    historyRevealArmedRef.current = true;
+    isUserScrollingRef.current = true;
     cancelBottomAnchor();
-    if (scrollOffsetRef.current <= SCROLL_FOLLOW_THRESHOLD) {
-      revealOlderHistory();
-    }
     Keyboard.dismiss();
-  }, [cancelBottomAnchor, revealOlderHistory]);
+  }, [cancelBottomAnchor]);
 
-  const handleScrollEndDrag = useCallback(() => {
-    isUserDraggingRef.current = false;
-    updateNearBottom();
-    flushAutoScroll();
-  }, [flushAutoScroll, updateNearBottom]);
+  const handleScrollEndDrag = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      isUserDraggingRef.current = false;
+      const velocityY = event.nativeEvent.velocity?.y ?? 0;
+      if (Math.abs(velocityY) < 0.05) {
+        isUserScrollingRef.current = false;
+      }
+      updateNearBottom();
+      flushAutoScroll();
+    },
+    [flushAutoScroll, updateNearBottom],
+  );
+
+  const handleMomentumScrollBegin = useCallback(() => {
+    isUserScrollingRef.current = true;
+  }, []);
 
   const handleMomentumScrollEnd = useCallback(() => {
     isUserDraggingRef.current = false;
+    isUserScrollingRef.current = false;
     updateNearBottom();
     flushAutoScroll();
   }, [flushAutoScroll, updateNearBottom]);
@@ -913,11 +1011,16 @@ function ChatTranscriptComponent({
       markFirstPaintReady();
       if (height === contentHeightRef.current) return;
       contentHeightRef.current = height;
-      if (
-        isStreaming ||
-        isLoading ||
-        Date.now() <= allowIdleGeometryAnchorUntilRef.current
-      ) {
+      const now = Date.now();
+      const withinIdleAnchorWindow =
+        now <= allowIdleGeometryAnchorUntilRef.current;
+      if (isStreaming || isLoading || withinIdleAnchorWindow) {
+        if (autoFollowRef.current && withinIdleAnchorWindow) {
+          allowIdleGeometryAnchorUntilRef.current = Math.min(
+            idleAnchorCeilingRef.current,
+            now + IDLE_GROWTH_EXTEND_MS,
+          );
+        }
         maintainBottomAfterGeometryChange();
       } else {
         updateNearBottom(scrollOffsetRef.current, { allowEnable: false });
@@ -996,6 +1099,7 @@ function ChatTranscriptComponent({
         removeClippedSubviews={false}
         onScrollBeginDrag={handleScrollBeginDrag}
         onScrollEndDrag={handleScrollEndDrag}
+        onMomentumScrollBegin={handleMomentumScrollBegin}
         onMomentumScrollEnd={handleMomentumScrollEnd}
         onScroll={handleListScroll}
         scrollEventThrottle={32}
@@ -1005,9 +1109,9 @@ function ChatTranscriptComponent({
         }}
         renderItem={renderTranscriptRow}
         ListFooterComponent={liveFooter}
-        maintainVisibleContentPosition={isNearBottom
-          ? undefined
-          : { minIndexForVisible: 0 }}
+        maintainVisibleContentPosition={historyWindow.preserveRevealedWindow
+          ? { minIndexForVisible: 0 }
+          : undefined}
         style={styles.flex}
         contentContainerStyle={listContentContainerStyle}
         onLayout={handleListLayout}
